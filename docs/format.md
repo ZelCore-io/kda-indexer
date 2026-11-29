@@ -32,7 +32,7 @@ Integers are little-endian unless stated otherwise. `varint` is unsigned LEB128.
 
 ## Changes from version 1
 
-Version 2 is one reindex that bundles every stored-bytes change pending after P4. A v1 store
+Version 2 is one reindex that bundles every stored-bytes change pending at the time. A v1 store
 cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade").
 
 - **Transfer rule.** A transfer is chainweb-data's `mkTransferRows` row: the qualified event
@@ -49,10 +49,10 @@ cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade")
   defpact history. Entity = the first 8 bytes of the pactId, big-endian. A tx is posted when
   it has a pactId: an exec whose output `continuation.pactId` is set (it starts a pact) and
   every `cont` step (`payload.cont.pactId` of the cmd, else the output's). Readers verify
-  the full pactId on the record. The hot `Defpacts` table is deprecated (T-5): the tail no longer
+  the full pactId on the record. The hot `Defpacts` table is deprecated: the tail no longer
   writes it, nothing reads it, and rows left by older versions stay until an undo of their
   block removes them.
-- **`sndr` posting family** (FIX-2; family byte 6, file `sndr.pst`, `TailPostings` family 6):
+- **`sndr` posting family** (the sender index; family byte 6, file `sndr.pst`, `TailPostings` family 6):
   the txs an account sent. Entity = the AccountId of `meta.sender`
   (`kdx_decode::index::sender_of`). A tx is posted when it is a user tx whose cmd parses (not
   `cmd_unparsed`), `meta.sender` is a string and it is an indexable account (1..=256 bytes):
@@ -67,7 +67,7 @@ cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade")
   (`indexed_sender` plus the dictionary), never from a partial set of rows. A merge reads each
   step's `sndr.pst` and derives the postings from the records of a step without one, so the
   merged bytes are the same either way.
-- **Key filters** (FIX-2, `kf.fil`): optional per-range Binary Fuse 8 filters over the rk/bh
+- **Key filters** (`kf.fil`): optional per-range Binary Fuse 8 filters over the rk/bh
   key prefixes (see "`kf.fil`"), written by the range writer next to `sndr.pst`.
 - **Versions.** Hot `Meta format_version` 2; `manifest.json` and every `range.toml`
   `format_version` 2. Posting files keep their own version byte 1 and records keep 1.
@@ -153,7 +153,7 @@ delete one.
 
 At range open:
 
-- not listed: the range has no `sndr` lists / no filter (a range written before FIX-2);
+- not listed: the range has no `sndr` lists / no filter (a range written before the sender index);
 - listed but missing on disk: the same, with a WARN and `kdx_segment_optional_missing{file}`;
   the range still opens (a rollback and re-upgrade still starts; `add-index` restores it);
 - a listed `sndr.pst` with a bad header fails the open (fail-closed);
@@ -324,7 +324,7 @@ bytes = 0
 blake3 = "<hex>"
 ```
 
-A range written since FIX-2 also has `[postings.sndr]` and the `files` entries of
+A range written since the sender index also has `[postings.sndr]` and the `files` entries of
 `…-sndr-….pst` and `…-kf-….fil` (see "Optional files").
 
 ## `txs.seg` and `blocks.seg`
@@ -643,7 +643,7 @@ search/
 ```
 
 One tantivy document per distinct `exec` code body (CodeHash = blake2b-128 of `exec.code`,
-the `code` posting family's key; spec §3.8, B5). tantivy 0.27.0, doc store zstd, no field
+the `code` posting family's key). tantivy 0.27.0, doc store zstd, no field
 norms.
 
 | Field | Type | Meaning |
@@ -659,7 +659,7 @@ an expansion from a hash to txs reads the `code` postings in `first_h..=last_h` 
 `built_through_height`. A body seen only in a reorged block stays (its expansion finds no
 tx).
 
-Modes (S-1): `full` indexes every body; `fallback` indexes bodies of at least
+Modes: `full` indexes every body; `fallback` indexes bodies of at least
 `fallback_min_len` bytes plus every module or interface deployment. Compat `/txs/search` serves its hits for a
 pattern below the threshold marked truncated, and runs the bounded scan only when it has none. `manifest.json` records the mode the index was built with.
 
@@ -690,7 +690,7 @@ the segments `meta.json` lists, and writes both plus `.managed.json` (the linked
 
 ## Derived header fields
 
-GraphQL `Block.powHash` and `difficulty` (GQ-12) are derived from the stored `BlockRecord`,
+GraphQL `Block.powHash` and `difficulty` are derived from the stored `BlockRecord`,
 following chainweb-node's rules (read from its source, written here in our words):
 
 - The binary header is, in order, all integers little-endian: feature flags (u64), creation
@@ -707,7 +707,7 @@ following chainweb-node's rules (read from its source, written here in our words
 
 ## Additive tables
 
-The hot store can gain tables without a format version change (rule A-1). Such a table changes no
+The hot store can gain tables without a format version change (the additive-table rule). Such a table changes no
 stored byte of the base tables or the segments, and its rows are derived state that a rerun
 rebuilds. `HotStore::open` (read-write) creates every table, so `run` adds them on its first
 start. `open_ro` (`serve`, `inspect`, `hot stats`) opens the base tables strictly and the
@@ -724,10 +724,10 @@ reorg marks the affected balance rows dirty instead.
 | `Tokens` | ModuleId u32 | first_height u32, holders u64, kind u8 (0 = fungible) |
 | `NftBalances` | AccountId u32, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 | source u8 (1 = ledger event, 2 = `/local`), ledger ModuleId u32, as_of u32, token-id length u16, token id, balance text |
 | `NftDirty` | same | marked_height u32, seq u64 (write txn id), ledger ModuleId u32, token id |
-| `NftDetails` (P7, GQ-15) | 1, then the `NftBalances` key (a holding's guard) | status u8 (1 found, 2 absent, 3 failed), as_of u32, guard JSON |
-| `NftDetails` (P7, GQ-15) | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 (a token's info) | status u8 (1 found, 2 absent, 3 failed, 4 the ledger has no `get-token-info`), as_of u32, precision i32, supply length u16, supply text, uri |
+| `NftDetails` (GraphQL) | 1, then the `NftBalances` key (a holding's guard) | status u8 (1 found, 2 absent, 3 failed), as_of u32, guard JSON |
+| `NftDetails` (GraphQL) | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 (a token's info) | status u8 (1 found, 2 absent, 3 failed, 4 the ledger has no `get-token-info`), as_of u32, precision i32, supply length u16, supply text, uri |
 | `TokenSwaps` (`lastTokenPriceInKda`) | token name (utf-8, at most 256 bytes), chain u8 | the newest swap naming the token on that chain: `meta.creationTime` u64, TxKey u64, then four varint-length strings: element 0's token, its amount as JSON text, element 1's token, its amount as JSON text |
-| `RowCounts` (GraphQL `totalCount`, PR #48) | kind u8 (0 acct_xfer, 1 xfer, 2 evt_rows, 3 evt_txs, 4 token_xfer, 5 sndr, 6 pk), entity u64 (the kind's posting entity), chain u8 | user rows u64, coinbase rows u64; trusted only while `Meta row_counts_ready` (u64, the `next_txnum` it was built at) is set, every `Meta row_counts_at@<chain>` (the `Tail` checkpoint value the counts follow, written by apply, unwind and `reconcile-counts`) equals that chain's `Tail` checkpoint and `Meta row_counts_txnum` (u64, written by each freeze and `reconcile-counts`) equals `next_txnum` |
+| `RowCounts` (GraphQL `totalCount`) | kind u8 (0 acct_xfer, 1 xfer, 2 evt_rows, 3 evt_txs, 4 token_xfer, 5 sndr, 6 pk), entity u64 (the kind's posting entity), chain u8 | user rows u64, coinbase rows u64; trusted only while `Meta row_counts_ready` (u64, the `next_txnum` it was built at) is set, every `Meta row_counts_at@<chain>` (the `Tail` checkpoint value the counts follow, written by apply, unwind and `reconcile-counts`) equals that chain's `Tail` checkpoint and `Meta row_counts_txnum` (u64, written by each freeze and `reconcile-counts`) equals `next_txnum` |
 | `ChainCounters` (`networkInfo.countersOfEachChain`) | chain u8 | user txs u64, gas KDA whole part u128, gas KDA fraction u128 (units of 1e-36 KDA, below 10^36); Σ `gas × meta.gasPrice` of the chain's user txs, exact. Kept by tail apply and unwind, and by backfill in each range's MDBX commit; rebuilt by `reconcile-counts`. Trusted only while `Meta chain_counters_ready` (u64, the `next_txnum` it was set at; a new hot store sets it at 0) is set and every `Meta chain_counters_at@<chain>` (the `Tail` checkpoint value the counters follow, written by apply, unwind and `reconcile-counts`) equals that chain's `Tail` checkpoint, `Meta chain_counters_txnum` (u64, written by each backfill range with its totals, each freeze, `reconcile-counts` and a new store) equals `next_txnum`, and no row is damaged. A store whose first range starts above height 0 never sets it |
 | `Holders` (GraphQL `balance(module:)` without `accountName`) | ModuleId u32, chain u8, first TxKey u64, AccountId u32 | empty; one row per `(account, module, chain)` stock's `Balances` would hold (the sides of an event named exactly `TRANSFER` with three params, the marmalade ledgers' `MINT` account and `TRANSFER` receiver, both `RECONCILE` accounts in the marmalade namespaces, coinbase miners included; accounts 1..=1024 bytes), keyed by the first event naming it. Kept by tail apply (`TxIndex::holders`), the undo of a tx (removes the rows it is the first of, `HolderByTx`) and backfill (each range's first events, in its MDBX commit; the smallest TxKey wins, so a range built twice is harmless). Trusted only while `Meta holders_ready` is set, every `Meta holders_at@<chain>` equals that chain's `Tail` checkpoint and `Meta holders_txnum` (u64, written by each backfill range, each freeze, `reconcile-holders` and a new store) equals `next_txnum`; a new store sets the marker, `rebuild-range` and `run --start-height` clear it |
 | `HolderFirst` | AccountId u32, ModuleId u32, chain u8 (the `Balances` key) | first TxKey u64 (the reverse of `Holders`, for exact removal) |
@@ -749,7 +749,7 @@ fill finished) marks the one-time fill that walks the `evt` postings of every le
 Token swap rows (`prices.rs`, [graphql.md](graphql.md#token-price)): a tail block's swaps
 replace a `TokenSwaps` row only when newer by (`meta.creationTime`, TxKey), and every row it
 replaces is logged with its old value in `Meta price_undo/{chain:02}/{height:010}` (key, flag,
-old value; beside the undo record, like the D3 marks, so older binaries still read `Undo`). An
+old value; beside the undo record, like the token receivers pass's marks, so older binaries still read `Undo`). An
 unwind restores the log newest first, and the freezer drops it with the block. `Meta
 price_filled` (u32: the highest tail height when the history fill finished) and
 `price_fill_txnum` (u64: the last segment TxNum the fill finished, its resume point) belong to
@@ -773,7 +773,7 @@ reports orphan files (an optional file the range does not list is one).
 `--deep` also decodes every record, checks every tx's TxKey against `keys.ef`, resolves
 every request key and block hash through the indexes, decodes every adjacent ref and every
 posting list, and walks each Roaring list the way reads do (lazily, by container) from three
-bounds, requiring the same values as its full decode. With FIX-2 files it also decodes
+bounds, requiring the same values as its full decode. With `sndr.pst` and `kf.fil` present it also decodes
 every `sndr` list, requires every `sndr` posting to have an `acct` posting of the same entity
 (`sndr_not_in_acct`), runs every stored request key and block hash through its range's
 filter (`filter_misses`: a false negative there would be a 404), and reports a listed

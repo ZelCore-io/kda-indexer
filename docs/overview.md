@@ -4,8 +4,9 @@ kda-indexer is a single Rust binary that follows a chainweb-node over HTTP and i
 history of all 20 Kadena chains. It serves that history through a native API, a REST API
 compatible with chainweb-data and the kda-txs `/v1/txs` route, and Kadena's GraphQL schema.
 
-Status: validated against chainweb-data and the GraphQL indexer on mainnet; a 72-hour final
-validation is in progress (it ends 2026-11-19 17:05Z); not yet serving production traffic.
+Status: in production on mainnet since November 2026. It serves the compat routes
+behind a load balancer, with chainweb-data and kda-txs as the fallback, and production GraphQL
+traffic. Before that it was validated against chainweb-data, the GraphQL indexer and the node.
 
 ## What it indexes
 
@@ -59,9 +60,9 @@ places where it is slower are in [comparison.md](comparison.md).
 - **No mempool.** Only transactions in blocks are indexed. A GraphQL `Transaction.result` is
   never a `TransactionMempoolInfo`; a transaction that is not indexed is `null`.
 - **No Pact execution of its own.** It decodes what the node already executed; balances come
-  from the node's `/local`. GraphQL `pactQuery` and `gasLimitEstimate` pass client Pact to the
-  node's `/local`, as the stock indexer does (owner decision 2026-11-26), within the limits in
-  [graphql.md](graphql.md#pact-passthrough).
+  from the node's `/local`. GraphQL `pactQuery` and `gasLimitEstimate` can pass client Pact to
+  the node's `/local`, as the stock indexer does, when `[graphql.pact] enabled` is set (off by
+  default), within the limits in [graphql.md](graphql.md#pact-passthrough).
 - **No orphaned transactions.** Only the canonical chain is kept. A reorg is unwound and the
   new branch applied; cursors into a reorged block answer `400 cursor invalidated by reorg`.
 - **No unbounded queries.** Every request has a page cap, a 5 s deadline and an index behind
@@ -87,9 +88,6 @@ places where it is slower are in [comparison.md](comparison.md).
   `COUNT_TIMEOUT` instead of a number
   ([graphql.md](graphql.md#transactions-events-and-transfers)). The account tabs took about 2.5 s on the old count
   ([explorer.md](explorer.md#speed)).
-- **One known NFT issue.** Some early marmalade v1 tokens (ids without the `t:` prefix) are
-  missing from `nonFungibleAccount`; fixed, not released yet
-  ([explorer.md](explorer.md#what-works-what-differs-what-is-not-supported)).
 - **The native API is internal.** It refuses public bind addresses and may change until a
   public hostname is decided.
 

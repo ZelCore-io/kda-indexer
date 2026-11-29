@@ -31,14 +31,14 @@ All routes are `GET` under `/api/v1`. JSON field names are snake_case. Errors ar
 | Route | Returns |
 |---|---|
 | `GET /status` | Network, per-chain node and indexed tip, lag, halted chains, frozen frontier. |
-| `GET /stats` | Exact `user_tx_count` and `block_count`; per-chain frozen counts (`per_chain_ready` turns true once the background count of the frozen ranges finished). Circulating supply is added with the compat `/stats` work. |
+| `GET /stats` | Exact `user_tx_count` and `block_count`; per-chain frozen counts (`per_chain_ready` turns true once the background count of the frozen ranges finished). Circulating supply is on the compat `/stats` and `/coins`. |
 | `GET /blocks?minheight&maxheight&chains` | Blocks by height window, ordered by (height, chain); `chains=0,3` or `chain=`. A request walks at most 20,000 heights, then answers with a cursor. |
 | `GET /blocks/{hash}` | Header, miner, `tx_count` (user txs), `confirmations` (tip block = 1), `coinbase` (a full tx object). |
 | `GET /chains/{chain}/blocks/{height}` | Same, by height on the canonical chain. |
 | `GET /blocks/{hash}/txs` | User txs of the block as summaries, payload order (`order=desc` reverses). |
 | `GET /txs/{requestKey}?include=proof` | Full tx (below). `include=proof` adds the SPV proof of a continuation tx. |
 | `GET /accounts/{account}/transfers?token&chain` | Transfers of `token` (default `coin`) with the account on either side. A transfer to oneself is one row. Cross-chain halves carry `cross_chain_account` and `cross_chain_id`, resolved from the same tx's `TRANSFER_XCHAIN` and `X_RESUME` events. |
-| `GET /accounts/{account}/txs?role=any\|sender` | Tx summaries touching the account (any appearance, including coinbase rewards), or sent by it (meta sender). `role=sender` reads the account's `sndr` postings once the sender index is complete (FIX-2, see graphql.md "Sender lists"), so its pages are full; before that it filters the account's postings on `meta.sender` and can come back short (below). |
+| `GET /accounts/{account}/txs?role=any\|sender` | Tx summaries touching the account (any appearance, including coinbase rewards), or sent by it (meta sender). `role=sender` reads the account's `sndr` postings once the sender index is complete (see graphql.md "Sender lists"), so its pages are full; before that it filters the account's postings on `meta.sender` and can come back short (below). |
 | `GET /keys/{pubkey}/txs` | Tx summaries signed by the key. |
 | `GET /events?module&name&chain&param0..param9` | Events with exact module and name, and exact string match of parameter N. `name` needs `module`, or is written qualified (`coin.TRANSFER`). At least one of `module`, `name`, `param0..9` is required; a `param` filter alone needs `module` or `name`. |
 | `GET /accounts/{account}/balances?token&chain&cursor&limit` | Current balances from `/local` reconciles: `items` of `{module, chain, balance, guard, as_of_height, stale}`. `balance` is the decimal text the node printed; `as_of_height` is the node's tip height that read saw; `stale: true` means a later block (or a reorg) touched the row and a re-read is queued. Rows that exist on chain are listed at any balance, as stock does, 0 included (one rule with GraphQL). Rows the node reports absent are left out. A key waiting for its first read is listed with `balance`, `guard` and `as_of_height` null and `stale: true`; `stale` is also true when the last re-read after a change failed. Rows of modules marked not fungible are left out. Paged by (module, chain): `limit` 1..=100 (default 100), `cursor`; rows left out are skipped before `limit`, so a page with a `next_cursor` holds `limit` items (unless it stopped after reading 10,000 keys). |
@@ -47,7 +47,7 @@ All routes are `GET` under `/api/v1`. JSON field names are snake_case. Errors ar
 | `GET /tokens/{module}` | One token, same fields; `404` for a module never seen in a `TRANSFER` or marked not fungible. |
 | `GET /nft/accounts/{account}?chain&cursor&limit` | NFTs the account holds, balances above zero: `items` of `{token_id, ledger, chain, balance, as_of_height, source, stale}`, paged by token and chain. A *ledger* is a trusted marmalade ledger module (`[nft] ledgers`, default `marmalade.ledger` and `marmalade-v2.ledger`). `source` is `event` (the balance after a ledger `RECONCILE` event) or `local` (read with `get-balance`, used for rows a reorg touched and for ledgers that emit no `RECONCILE`); `stale: true` means a re-read is queued. Accounts that are not in the account dictionary (non-principal names never seen as a sender or a `TRANSFER` party) are not listed. |
 
-A store written before the balance tables existed (served read-only) answers the balance, key and token routes with empty lists (format rule A-1 in `format.md`).
+A store written before the balance tables existed (served read-only) answers the balance, key and token routes with empty lists (the additive-table rule in `format.md`).
 
 ## Objects
 
@@ -69,7 +69,7 @@ A store written before the balance tables existed (served read-only) answers the
 
 Every request reads one snapshot of the hot store and the segment set, so a tx is never listed twice nor torn across a freeze or a merge (see `docs/format.md`, "Readers"). A tx may briefly be missing while a block is being applied.
 
-## Search, `/coins` and defpact (P6)
+## Search, `/coins` and defpact
 
 Every search route runs under one gate: at most `search.concurrency` (4) searches at once (`503` beyond) and `search.per_client` (1) per client, keyed like the rate limiter. A client's further searches wait their turn, up to 3 of them and at most until the request deadline (`504` with `Retry-After: 1` past it); a waiting search takes no global slot until its turn comes (a client's search that ends hands its slot to the client's next waiting one), a search whose turn comes late still answers by the request deadline (a truncated page when its budget runs out), and only a search past those 3 answers `429` at once. Patterns are SQL `LIKE` patterns matched anywhere in the text (`%`, `_`, `\` escapes), at most 256 characters and 8 `%`. Refusals and cut answers count in `kdx_search_rejected_total{reason}` (`too_short`, `busy`, `client_busy` (the client's queue was full), `wait_timeout` (the deadline passed while it waited), `timeout`, `cap`); `kdx_search_docs` and `kdx_search_built_through_height` describe the code index served.
 
@@ -91,7 +91,7 @@ Every search route runs under one gate: at most `search.concurrency` (4) searche
   - The server answers within 35 s (5 s slot wait plus the 30 s read), so a balancer in front needs a server timeout of 40 s or more for this route (see [load-balancer.md](load-balancer.md)).
   - **Answers that differ from kda-txs.** Ours reads every row from its own store of the
     canonical chain; kda-txs takes its key list from a chainweb-data and its details from its
-    own database. The G4 replay of real `/v1/txs` traffic found these differences, with the
+    own database. The replay of real production `/v1/txs` traffic (November 2026) found these differences, with the
     node on ours' side each time it was read:
     - **Missing rows.** kda-txs leaves out transfers the node has (for example 2021
       `transfer-create` rows, and new rows its key source had not listed yet; 4 paths with
@@ -135,13 +135,13 @@ Every search route runs under one gate: at most `search.concurrency` (4) searche
   recent window. Every row of chainweb-data's is in ours' list with the same fields, and 10
   of 10 sampled ours-only rows are on the node. That chainweb-data shows only recent rows
   for other accounts is inferred from this one; the cause was not established. Ours keeps the
-  full history (it is what the node holds; R-G4-05); a client that relied on the short list
+  full history (it is what the node holds); a client that relied on the short list
   gets a longer one. With `minheight=0` chainweb-data did not answer within 60 s.
-- **`/txs/recent`.** Ours answers from its tip on every request. In the G4 replay,
+- **`/txs/recent`.** Ours answers from its tip on every request. In the replay of real production traffic (November 2026),
   chainweb-data served a stale cached answer: its newest row stayed at the same block for 18
   minutes while the chain moved on by more than 30 blocks, and five reads 3 s apart gave the
   same answer. This was seen once, on a test chainweb-data instance whose refresh queries were
   hung, so it may not reflect a healthy
   chainweb-data. While the cache is stale the two lists differ, and ours is the fresher one.
-- **`/txs/events` heavy reads.** A request that may walk without a selective posting list is a heavy read: one with no `modulename`, or with `modulename` plus a `param`, a `search`, or a `name` pattern (a `name` holding `%` or `_`, so `name=TRANSFER_XCHAIN` counts). Heavy reads share the heavy-read slots with the GraphQL lists and `/txs/search`. Each client (IPv4 address or IPv6 /64) runs one at a time with up to `api.heavy_waiting_per_client` (default 32, 1 to 256 and at most `api.max_in_flight / 8` minus 1, since a waiting read holds an in-flight permit) more waiting, each bounded by the request deadline; a further concurrent heavy request answers 503 `this client already runs a heavy request and has others waiting: retry when they are done` at once, with `Retry-After: 1`. `modulename` alone, or with a plain `name`, stays a normal read (with a plain `name` matching more than `api.max_event_lists` (64) event names in that module too). The answers themselves are unchanged.
-- **Decimal text (R-P5P9-98).** GraphQL `Decimal` values print the shortest exact text: no trailing zeros of the fraction. Only `transfers.amount` is a string; balances are JSON numbers. The node gives Pact decimals as `{"decimal":"138000.000000000000"}` and the reference GraphQL server often prints that scale (`"138000.000000000000"`, and at times 30 places); kda-indexer prints `"138000"` for `transfers.amount` and `138000` for a balance. The values are equal as exact decimals, so a client that parses the number gets the identical value. A client that compares the raw text, or shows the trailing zeros, sees a different string. The comparison harness counts amounts as equal when they are equal as exact decimals (never through floats), on both sides and against the node; this is a documented format difference, not a value difference.
+- **`/txs/events` heavy reads.** A request that may walk without a selective posting list is a heavy read: one with no `modulename`, or with `modulename` plus a `param`, a `search`, or a `name` pattern (a `name` holding `%` or `_`, so `name=TRANSFER_XCHAIN` counts). Heavy reads share the heavy-read slots with the GraphQL lists and `/txs/search`. Each client (IPv4 address or IPv6 /64) runs one at a time with up to `api.heavy_waiting_per_client` (default 32, 1 to 256 and at most `api.max_in_flight / 8` minus 1, since a waiting read holds an in-flight permit) more waiting, each bounded by the request deadline; a further concurrent heavy request answers 503 `this client already runs a heavy request and has others waiting: retry when they are done` at once, with `Retry-After: 1`. `modulename` alone, or with a plain `name`, stays a normal read (with a plain `name` matching more than `api.max_event_lists` (default 256) event names in that module too). The answers themselves are unchanged.
+- **Decimal text.** GraphQL `Decimal` values print the shortest exact text: no trailing zeros of the fraction. Only `transfers.amount` is a string; balances are JSON numbers. The node gives Pact decimals as `{"decimal":"138000.000000000000"}` and the reference GraphQL server often prints that scale (`"138000.000000000000"`, and at times 30 places); kda-indexer prints `"138000"` for `transfers.amount` and `138000` for a balance. The values are equal as exact decimals, so a client that parses the number gets the identical value. A client that compares the raw text, or shows the trailing zeros, sees a different string. The comparison harness counts amounts as equal when they are equal as exact decimals (never through floats), on both sides and against the node; this is a documented format difference, not a value difference.

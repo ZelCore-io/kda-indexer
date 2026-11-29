@@ -82,9 +82,21 @@ a balancer every TCP peer is the balancer, so:
   take the client from, are different. Settle this before the first step: a wrong list puts
   every client in one rate-limit bucket (429 for everyone).
 
+The per-client budgets behind a balancer:
+
+- `api.rate_per_ip` (default 20 requests/s) and `api.rate_burst` (default 40) shape each
+  client's request rate; past them the answer is 429. Wallets and explorers that page in
+  bursts may need a larger burst: production runs `rate_burst = 200`.
+- A client runs one heavy read at a time (event scans, account lists, `/v1/txs`), with up to
+  `api.heavy_waiting_per_client` (default 32, at most `api.max_in_flight / 8` minus 1) more
+  waiting their turn within the request deadline; one more is refused at once (503,
+  `Retry-After: 1`).
+- Searches have their own gate: `search.per_client` (default 1) at a time per client, up to 3
+  more waiting, 429 past that; `search.concurrency` (default 4) over all clients, 503 past it.
+
 ## 2. The backend
 
-Add one backend for the compat API. It is shared by every cutover step.
+Add one backend for the compat API. It is shared by every step below.
 
 ```haproxy
 backend kdx_compat
@@ -119,13 +131,13 @@ backend kdx_compat
 - `observe layer4 … on-error mark-down` takes a server out after connection errors without
   waiting for three failed checks.
 
-## 3. The cutover: every route in one step (default)
+## 3. Every route in one step (default)
 
 One change moves every route at once: the method ACL, the route ACLs and one `use_backend`
 line, added to the frontend that serves these routes today, above its existing rules:
 
 ```haproxy
-    # kda-indexer cutover (single step). Keep every kdx line above the existing use_backend lines.
+    # kda-indexer routes (single step). Keep every kdx line above the existing use_backend lines.
     acl kdx_read method GET HEAD OPTIONS
     acl kdx_routes path /txs/tx /txs/txs /txs/recent /stats /coins /txs/events /txs/search /v1/txs
     acl kdx_routes path_reg ^/txs/account/[^/]+$
@@ -141,6 +153,9 @@ After the reload, check the moved routes at 15 minutes, 1 hour and every hour fo
 24 hours (section 4 and the hourly validation in [operations.md](operations.md)): with every
 route moved at once there is no earlier step's canary to lean on, so the hourly answer check
 against the old services (which keep running) is what catches a wrong answer.
+
+This single step is how the routes moved in production in November 2026; the first 24 hours of
+hourly checks are summarised in [methodology.md](methodology.md#in-production-the-24-hour-replay-of-real-traffic).
 
 If the balancer also carries the GraphQL path to the old GraphQL indexer, move it in the same
 change with its own backend (section 7):
@@ -158,7 +173,7 @@ To move the routes in five steps instead, each with a 24 h canary, each step add
 for its paths and one `use_backend` line. The first step also adds the shared method ACL:
 
 ```haproxy
-    # kda-indexer cutover. Keep every kdx line above the existing use_backend lines.
+    # kda-indexer routes. Keep every kdx line above the existing use_backend lines.
     acl kdx_read method GET HEAD OPTIONS
     acl kdx_step1 path /txs/tx /txs/txs
     use_backend kdx_compat if kdx_read kdx_step1 { nbsrv(kdx_compat) gt 0 }
@@ -343,7 +358,7 @@ defaults
 
 frontend public
     bind 127.0.0.1:8080
-    # kda-indexer cutover, single step (section 3), above the existing rules
+    # kda-indexer routes, single step (section 3), above the existing rules
     acl kdx_read method GET HEAD OPTIONS
     acl kdx_routes path /txs/tx /txs/txs /txs/recent /stats /coins /txs/events /txs/search /v1/txs
     acl kdx_routes path_reg ^/txs/account/[^/]+$

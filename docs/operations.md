@@ -131,8 +131,8 @@ the top of [format.md](format.md)) cannot read the old store. It refuses to star
 store format v1, this build reads v2: rebuild it (docs/operations.md#format-upgrade)
 ```
 
-There is no in-place migration: the new store is a full backfill (about 9–10 hours on
-mainnet01). Do the "Before any big write" check first.
+There is no in-place migration: the new store is a full backfill (about 7.5 to 8.5 hours on
+mainnet01 on a dedicated 8 vCPU host; see [Backfill speed](#backfill-speed-november-2026)). Do the "Before any big write" check first.
 
 1. Stop the unit: `systemctl stop kda-indexer-mainnet01`. Record what you want to keep
    from the old store (`hot stats`, `segments list --json`, sizes).
@@ -153,7 +153,7 @@ mainnet01). Do the "Before any big write" check first.
 
 ## Adding the sender index and key filters to an existing store
 
-A store written before FIX-2 has no `sndr.pst` (the sender index) and no `kf.fil` (the
+A store written before the sender index existed has no `sndr.pst` (the sender index) and no `kf.fil` (the
 in-memory key filters) in its ranges and steps, and its hot tail has no `sndr` rows. It runs
 as before: `transactions(accountName)` keeps today's scan with its 1 s cap and every lookup
 probes every range. `segments add-index` adds the missing pieces once, with the service
@@ -284,7 +284,7 @@ systemctl start kda-indexer-<network>
   `storage.mdbx_max_gb = 64` covers it; check that a config that lowers it leaves room.
 - The counts are tied to the tail: every block the tail applies or unwinds records the
   chain's new tip in `Meta row_counts_at@<chain>`, and the run writes it for every chain. A
-  build before PR #48 moves the tips without it. The counts are then not used (lists walk),
+  build without stored counts moves the tips without it. The counts are then not used (lists walk),
   and `run` clears the marker at startup with a warning that names the chain and heights.
   Run `reconcile-counts` again after such a rollback.
 - They are also tied to the TxNum frontier: each freeze writes the store's new `next_txnum`
@@ -313,8 +313,8 @@ and `run` (at startup), every tail apply or unwind, every backfill range and eve
 clear the marker with a warning:
 
 - `Meta chain_counters_at@<chain>`: the `Tail` tip the counters follow, written with each
-  apply and unwind. It catches blocks such a build applied or unwound (a build with PR #48
-  but not this table included).
+  apply and unwind. It catches blocks such a build applied or unwound (a build with the stored counts
+  but without this table included).
 - `Meta chain_counters_txnum`: the `next_txnum` the counters follow, written in each backfill
   range's commit with its totals and in each freeze's commit. It catches ranges such a build
   backfilled (and, needlessly, ranges it froze).
@@ -378,14 +378,14 @@ systemctl start kda-indexer-<network>
   a store this build already marked, the list goes stale while the marker stays set. Before
   starting this build again, either delete `Meta token_chains_ready` (the next `run` rebuilds
   the list from `Holders`), or run `reconcile-holders`, which rebuilds both tables together.
-- A store whose table was built before PR #54's fix round (suffix `*TRANSFER` names, no
+- A store whose table was built by an older build (suffix `*TRANSFER` names, no
   marmalade rows, accounts at most 256 bytes) needs one `reconcile-holders` to match the new
   rule; on such a store, names longer than 256 bytes that were never interned stay out until
   a reindex.
 
-## Rolling back to a build before FIX-2
+## Rolling back to a build without the sender index
 
-From FIX-2 on, the tail writes the `sndr` posting family (family 6, the txs an account sent;
+A build with the sender index writes the `sndr` posting family (family 6, the txs an account sent;
 see [format.md](format.md)) into the hot store, and every range gets `sndr.pst` and `kf.fil`.
 `hot drop-family sndr` is **required** before installing an older package. Offline, with the
 new binary:
@@ -469,8 +469,8 @@ chainweb-data. Drain the server on the balancer before a planned restart.
 ## Request log
 
 `[api.request_log]` writes one JSON line per request served on the compat and GraphQL
-listeners (not native or admin). It is off by default; turn it on for a cutover and its
-hourly validation (next section), then off again.
+listeners (not native or admin). It is off by default; turn it on when routes move to kda-indexer, for
+the hourly validation (next section), then off again.
 
 ```toml
 [api.request_log]
@@ -530,7 +530,7 @@ mode 0640 (`keep` is at most 1000; `max_body_bytes` at most `queue_mb`).
 
 ## Hourly validation
 
-After a cutover, `scripts/hourly_check.py` (installed under
+After routes move to kda-indexer, `scripts/hourly_check.py` (installed under
 `/usr/share/kda-indexer/compare/`) checks every hour that the requests served in that hour
 were answered correctly and that the indexer follows the chain. It needs the request log on,
 the stock services still running, and a compare config for the replay; the example
@@ -696,10 +696,10 @@ Alerts to set up in your own alerting:
 - the unit restarting (`NRestarts` or a `systemd` failed-unit alert): the watchdog restarts a
   hung process and logs which component was silent.
 
-- A `serve` fixes its table list when it opens the store: one started before a P6 `run`
+- A `serve` fixes its table list when it opens the store: one started before a newer build's `run`
   created the additive tables (balances, keys, tokens, NFTs) keeps answering them as empty.
-  Restart `serve` (on replicas too) once after the first P6 `run` start, and after any release
-  that adds a table (M-12).
+  Restart `serve` (on replicas too) after the first `run` start of any release that adds a
+  table.
 
 ## Snapshots and replicas
 
@@ -785,7 +785,7 @@ the size and blake3 of every file each `range.toml` lists, so a copy that lost a
 transit, or paired the old and new files of a range that was swapped while it was taken, is
 refused before it answers anything. Start the service only when it passes.
 
-Snapshots taken before the audit fix F-02 (PR-5) lack the optional files of every range that
+Snapshots taken by older builds (before the snapshot fix for optional files) lack the optional files of every range that
 has them (`*.sndr.pst`, the sender postings, and `*.kf.fil`, the block-hash and request-key
 filters): the snapshot placed them and then deleted them again. `segments check` on such a copy
 fails on those files. Take a new snapshot with a fixed binary, or keep the copy and rebuild the
@@ -819,7 +819,7 @@ kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml search que
 - `--dry-run` measures the exact number of distinct bodies (census), samples 1% of them per
   range (average length, module share), builds a trial index of the first 1,000,000 bodies
   (`--trial-docs`) in `search.dryrun/` (removed afterwards) and prints the projected size and
-  the S-1 decision: `full` when the projection is at most 40 GB, else `fallback` with the
+  the mode decision: `full` when the projection is at most 40 GB, else `fallback` with the
   smallest `fallback_min_len` whose projection is at most 30 GB. Set `[search] mode` and
   `fallback_min_len` from it.
 - `search rebuild` is read-only on `hot/` and `segments/`, so it can run beside the service
@@ -893,7 +893,7 @@ with `[balances] enabled = false`.
   posting on that chain or `reconcile-balances --all`.
   NFT rows (`get-balance`, `NftDirty`) get the same check: an off-branch answer keeps the
   mark (served `stale: true`) and does not replace a row already held. The NFT holding guards
-  and token info (`NftDetails`, GraphQL only) are still checked by height alone (TODO D2):
+  and token info (`NftDetails`, GraphQL only) are still checked by height alone:
   they are re-read whenever the balance row's `as_of` moves, and rarely differ between
   sibling blocks.
 - **Errors**: a node error (timeout, connection, HTTP status) keeps the row dirty and moves it
@@ -924,7 +924,7 @@ with `[balances] enabled = false`.
   through `/local`, re-checked every `[balances] recheck_hours`, default 24). Any other module's
   balances are stored and served, but its guard indexes no key, and its keyset references are
   not resolved.
-- **By-key listing** (SEC-2): `GET /keys/{pk}/accounts` lists only the modules in
+- **By-key listing**: `GET /keys/{pk}/accounts` lists only the modules in
   `[balances] key_modules` (default `["coin"]`; each entry must be `name` or
   `namespace.name`). A confirmed `fungible-v2` module still only proves the interface: its
   `details` can report any balance under any key. Another module's rows are listed only when
@@ -1090,7 +1090,7 @@ form for 100 real `k:` accounts to `/local` and read `gas` and the body size fro
 A batch that runs out of gas is not wrong, only slow (it falls back to single reads).
 Raising it does not grow a reconcile batch past 1,024 rows.
 
-#### Receivers pass (D1)
+#### Receivers pass
 
 Before coin v3 some KDA credits named the receiver in no event, so no posting marks its row.
 After the seed, once per store (`Meta balances_seed_receivers`), the receivers pass walks every
@@ -1100,7 +1100,7 @@ in `exec.code`; at any height, the receiver of a `coin.transfer-crosschain` fini
 already has a `Balances` row is skipped (the tail keeps it correct). Fork heights are per
 network; a network this build has no heights for uses mainnet01's and logs a warning.
 
-- **It runs beside the reconcile loop**, in the service's receivers task (D1, then D3, then
+- **It runs beside the reconcile loop**, in the service's receivers task (the receivers pass, then the token receivers pass, then
   both again an hour after the round ended; a pass postponed because the store is not ready
   or has no coin module yet also waits that full hour). The loop starts right after the
   posting seed, so dirty rows are reconciled while the pass walks the segments (minutes to a
@@ -1108,7 +1108,7 @@ network; a network this build has no heights for uses mainnet01's and logs a war
   change the pass ran inline and held every `Balances` and `KeyAccounts` write until it
   ended. Its progress is logged every 1M txs, and the gauge
   `kdx_balance_receivers_pass{rules="d1"}` is 1 while it walks.
-- **Batch order while the passes mark.** D1 and D3 mark rows at the credit's historic
+- **Batch order while the passes mark.** The two passes mark rows at the credit's historic
   height, and the loop takes coin marks oldest first, so a large pass backlog would hold the
   tip back. Each batch therefore reserves a quarter of its slots for the newest tail marks of
   each chain (round-robin over chains; coin marks fill it first, the other modules take the
@@ -1123,7 +1123,7 @@ network; a network this build has no heights for uses mainnet01's and logs a war
   above the credit's height is skipped, and a mark the pass writes after the loop read the
   old one survives the loop's compare-and-clear, so the row is read again. The final value is
   exact either way. A failed pass is logged (`balances: receivers pass failed`) and retried a
-  minute later from its cursor; it does not stop the loop, and a D1 failure does not keep D3
+  minute later from its cursor; it does not stop the loop, and a receivers-pass failure does not keep the token receivers pass
   from running in the same round (separate cursors). While the last attempt failed,
   `kdx_balance_receivers_pass_failed{rules="d1|d3"}` is 1 (0 after an attempt succeeds);
   alert on it staying 1, since the walk gauge alone reads 0 between attempts.
@@ -1139,7 +1139,9 @@ network; a network this build has no heights for uses mainnet01's and logs a war
   (with `seed_receivers_height` and `seed_receivers_in_progress`).
 - To force a rerun, delete Meta `balances_seed_receivers`.
 
-#### Token receivers pass (D3)
+<a id="token-receivers-pass-d3"></a>
+
+#### Token receivers pass
 
 Some credits name the receiver in no TRANSFER event, for coin and for tokens alike, so no
 posting marks its row. Since fix round 1 the **tail marks them itself**, in the block's txn,
@@ -1154,9 +1156,9 @@ A row whose account or module is still unknown (for example a string of an `exec
 the hourly pass, which interns it.
 
 The token receivers pass marks the same rows for stored history, with its own flag
-(`Meta balances_seed_token_receivers`), cursor and error count, and the same mechanics as D1
+(`Meta balances_seed_token_receivers`), cursor and error count, and the same mechanics as the receivers pass
 (resumable, `stop` polled per chunk, refused until the backfill is complete and the tail has
-started, run beside the reconcile loop in the same receivers task right after D1). It walks
+started, run beside the reconcile loop in the same receivers task right after the receivers pass). It walks
 every stored height, not only those below coin v3. On a fresh store that first walk takes
 hours; the loop reconciles meanwhile, the newest tail marks of each chain (miners included)
 in each batch's tip share and the rest after the older coin marks (see *Batch order* above),
@@ -1179,18 +1181,18 @@ recheck walks only the new heights (a safety net now that the tail marks). Candi
   credits `args[1]` and step 0 debits `args[0]`; and the Hyperlane bridge tokens'
   (`n_e595….kb-*`) `<module>.transfer-create-to-crosschain (receiver guard amount
   target-chain)`, whose step 1 credits `args[0]` (step 0 runs inside the mailbox's `handle` and
-  debits nobody; R-G4-01 a). Tokens emit no TRANSFER for either. The bridge tokens' other
+  debits nobody). Tokens emit no TRANSFER for either. The bridge tokens' other
   credits are covered by the rules below: `handle` emits `RECEIVED_TRANSFER_REMOTE` (an event
   of a tracked token), and `transfer`/`transfer-create` emit TRANSFER;
-- an `exec` below the events fork: the D1 strings plus every string of `result.data`, for coin
+- an `exec` below the events fork: the receivers pass's strings plus every string of `result.data`, for coin
   and for each tracked token the code calls; from the events fork on, the same strings for a
   tracked token the code calls only when the tx has no event of that token. A tx that deploys
   a module (`(module <name> ..)` after `(namespace ..)`, a literal or `(read-msg 'k)`) counts
   as calling that module, since its init runs unqualified: its code literals without
   whitespace (a `ROOT` or genesis account) are candidates for that module only, up to 512 per
   tx; calls into other modules in the same tx keep the normal cap of 64;
-- a tracked token named anywhere in the code, with no event of that token in the tx
-  (R-G4-01 b): `(n_e595….mailbox.dispatch n_e595….kb-USDC 1 "<remote recipient>" 97.84)`
+- a tracked token named anywhere in the code, with no event of that token in the tx,
+  for example `(n_e595….mailbox.dispatch n_e595….kb-USDC 1 "<remote recipient>" 97.84)`
   burns `meta.sender`'s kb-USDC through the token's `transfer-remote` and emits nothing of
   kb-USDC. The tx's `meta.sender` is a candidate for every such token on that chain. A name is
   a dotted reference (`ns.module`) anywhere in code, including a `let` binding, a dead
@@ -1229,10 +1231,10 @@ token, anything else is dropped. Note: a namespace whose user guard lets anyone 
 like `free`; add it to `OPEN_NAMESPACES` if one is found.
 
 History of newly tracked tokens: when a module gets a `Tokens` row (first TRANSFER in the
-tail, a confirmed discovery, or a reconciler check) whose first height is below the D3 done
+tail, a confirmed discovery, or a reconciler check) whose first height is below the token receivers pass's done
 height, it is queued in `Meta balances_d3_rewalk/<ModuleId>`: a credit below that height may
 predate its tracking. A token first seen at or above the done height is covered by the tail
-marks and the next pass, so it queues no walk. The walk reads the D3 rules for the queued tokens
+marks and the next pass, so it queues no walk. The walk reads the token receivers rules for the queued tokens
 only over heights `[0, done)`. In the service it runs in slices of 50,000 txs, one per
 reconcile round, so tail marks, NFT steps and dirty rows keep flowing; each slice commits its
 marks with the walk's cursor (`Meta balances_d3_rewalk_walk`: done height, tokens, next TxNum
@@ -1240,7 +1242,7 @@ or hot key, budget counters), so a restart resumes there. A new walk starts at m
 (`balances_d3_rewalk_at`); tokens queued during a walk wait for the next one. The CLI walks to
 the end on every run.
 
-To re-mark and re-walk given tokens now (for example after a fix to the D3 rules or to the
+To re-mark and re-walk given tokens now (for example after a fix to the token receivers rules or to the
 reconciler, when their rows were missed), stop the service and run:
 
 ```
@@ -1256,8 +1258,8 @@ new ones together (its tokens stay queued until a walk ends). It prints `posting
 `rewalk_queued`, `walk_in_progress_restarted` and `rewalk_pending`. An unknown module name is
 an error and writes nothing. `coin` queues only its history walk, and marks no posting holders
 (that would mark every coin holder; use `--seed` or `--all`). Its walk begins at the events
-fork (1,138,000 on mainnet) and marks the accounts `coin.create-account` created (D3 rule 2c,
-zero rows): run `kda-indexer reconcile-balances --rewalk coin` once on a store whose D3 pass
+fork (1,138,000 on mainnet) and marks the accounts `coin.create-account` created (a token receivers
+rule, zero rows): run `kda-indexer reconcile-balances --rewalk coin` once on a store whose token receivers pass
 predates that rule. Stop the service first: the command takes the data dir lock and fails
 (writing nothing) while the service holds it. The sequence is stop the service, run
 `reconcile-balances --rewalk coin`, start the service. On mainnet it walks about 357 M of the 371 M frozen txs, about 50 min at
@@ -1266,18 +1268,18 @@ the measured 100 to 120 k tx/s, plus one `/local` read per created row it finds.
 (`--status` shows `d3_rewalk_pending`). Only tracked tokens are walked; an untracked name is
 queued and silently skipped by the walk, so check `/tokens` or `--status` first.
 
-Modules whose name fails the `/local` module check (B-1, for example a non-ASCII name that
+Modules whose name fails the `/local` module check (for example a non-ASCII name that
 Pact 5 cannot parse) are never marked, queued or tracked: the node API cannot read them.
-Likewise `lago.kwUSDC`, `lago.USD2` and `lago.kwBTC` (chains 0–2, R-G4-02): the live modules
+Likewise `lago.kwUSDC`, `lago.USD2` and `lago.kwBTC` (chains 0–2): the live modules
 are empty stubs with no `get-balance`, so the 489 funded rows left in their old `token-table`
 cannot be read by any node API and are excluded from balances. GraphQL and the native API
-serve no row for these modules, where the stock GraphQL indexer may list one (in the G4 replay
-it listed `lago.kwUSDC` at 0); the 23 non-ASCII rows the G4 balance recheck met are treated the
+serve no row for these modules, where the stock GraphQL indexer may list one (in the replay of real production traffic, November 2026,
+it listed `lago.kwUSDC` at 0); the 23 non-ASCII rows that replay's balance recheck met are treated the
 same way.
 
 After a change to these rules, rows the old rules missed in history stay missing until they are
 marked again: the tail and the hourly pass only see new blocks. Re-mark them with `--rewalk`
-for the affected tokens (below). For R-G4-01 that is every tracked `n_e595….kb-*` module.
+for the affected tokens (below). For the bridge-token rules above that is every tracked `n_e595….kb-*` module.
 
 Only successful txs give candidates. The injected-miner rule reads the block's miner data of
 coinbases below the coinbase injection fix (mainnet 121,452), on that block's chain only.
@@ -1298,7 +1300,7 @@ everyone: `--status` shows `seed_token_receivers_dropped` (`tokens`: drops per t
 budget (delete the flag first). The budget counters persist with the cursor, so a resumed pass
 does not grant a token its budget twice.
 
-`reconcile-balances --seed` runs D1 and then D3. `--seed --dry-run` opens the store read-only
+`reconcile-balances --seed` runs the receivers pass and then the token receivers pass. `--seed --dry-run` opens the store read-only
 and prints both reports, `receivers` and `token_receivers`; `dirty_inserted` is the number of
 node reads the pass would cause. `--status` shows `seed_token_receivers_height`,
 `seed_token_receivers_in_progress`, `seed_token_receivers_errors`, `d3_discover_queued`,
@@ -1308,11 +1310,11 @@ The service runs the first pass by itself in its receivers task (about 2.4 h on 
 beside the reconcile loop, which does not wait for it. Running it by hand with the service
 stopped (`reconcile-balances --seed`) is still possible.
 After the repair, the verify scan must show 0 missing rows, including indirect token credits
-with no event of the token after the events fork (another module crediting it, review L4).
+with no event of the token after the events fork (another module crediting it).
 
 #### Key listing of tracked tokens (rows no tx names)
 
-Some funded token rows are named in no transaction, so no D1/D3 rule can find them: a row a
+Some funded token rows are named in no transaction, so no receivers-pass rule can find them: a row a
 token writes in its own `init` code under a name that is only a literal of the module (for
 example a `ROOT` treasury account), or a row written under a name built at run time with no
 event (a fee account built from a user guard, a pool account with a hashed name). The node
@@ -1337,7 +1339,7 @@ skipping not-fungible verdicts and tokens at their row cap. One step is one (tok
 `defschema` has a top-level `balance` field, at most 4). Each read is sent once, with a 90 s
 timeout (no retry inside the node client). At most one step per second, inside the shared
 `/local` limits (`balances.local_rps`, `balances.local_concurrency`: a hung read holds one
-slot). With `balances.local_concurrency = 1` the listing is off (WARN at start): a read would hold the only slot and the reconcile would wait for it. A token never listed comes first, so a newly tracked token (D3 discovery or a first
+slot). With `balances.local_concurrency = 1` the listing is off (WARN at start): a read would hold the only slot and the reconcile would wait for it. A token never listed comes first, so a newly tracked token (token discovery or a first
 posting) is listed within about 10 minutes plus the queue ahead of it; after that each token
 is listed again every 7 days. A first sweep takes about 20 steps per token, so about 20 s per
 token (about 6 h for 1,000 tokens, estimate) when every read is quick.
@@ -1351,7 +1353,7 @@ first timeout does not help a production node, because that first read already f
 chain, so a module known to be huge is skipped up front. Setting `keylist_skip` replaces the
 default (keep `free.crankk01` in it). `reconcile-balances --status` shows `keylist_skipped`
 (`count`, `modules`). A skipped token's keys that no tx names are not found by the listing; the
-rest of the balance work (postings, D3 history, reconcile) covers it as before.
+rest of the balance work (postings, token history walk, reconcile) covers it as before.
 
 Only keys we hold nothing for (no `Balances` row, no dirty or seed mark) are marked, through
 the postings' mark path, at the height the node read; the reconcile then reads them like any
@@ -1457,15 +1459,15 @@ the rows of the unwound txs dirty, and the reconciler reads `NftDirty` rows with
 as balances) between its balance batches. `kda-indexer inspect nft-check --count 20
 --compare-node` samples stored rows and compares them with the node.
 
-For GraphQL (GQ-15) the reconciler also fills `NftDetails`: each loop walks up to 4,096
+For GraphQL the reconciler also fills `NftDetails`: each loop walks up to 4,096
 `NftBalances` rows from a cursor that wraps, and makes at most 32 calls in the same `/local`
 budget. The calls are `({ledger}.details (read-msg "t") (read-msg "a"))` for a positive holding's
 guard and `({ledger}.get-token-info (read-msg "t"))` for its token's info. A row is read again
 once its balance row moves. An unusable answer is stored as failed until then, with no back-off.
 A node error stores nothing and, when it is the majority of a step's calls, the cursor stays.
-`reconcile-balances --status` prints `nft_details_rows`. On a store from before P7 the first `run` creates the
+`reconcile-balances --status` prints `nft_details_rows`. On a store from before the GraphQL tables the first `run` creates the
 table, and the first laps fill it; until then `guard`/`info` answer `NOT_AVAILABLE`. A `serve`
-opened before that `run` sees the table only after a restart, as with the P6 tables.
+opened before that `run` sees the table only after a restart, as with the other additive tables.
 
 - The fill records the ledger set it walked (`Meta nft_filled_ledgers`). A ledger added to
   `[nft] ledgers` later is walked on the next `run` start: only that ledger's events, from its
@@ -1510,7 +1512,7 @@ rows on a reorg. History comes from a one-off fill that `run` starts in the back
 - To run the fill again, stop the service, delete `Meta price_filled` and
   `price_fill_txnum` and start it.
 - A `serve` process opened before the first `run` that created the table sees it only after a
-  restart, as with the P6 tables.
+  restart, as with the other additive tables.
 
 ## Rebuilding a range or step
 
@@ -1577,7 +1579,7 @@ Stop the service first: it takes the data dir lock.
   backfill rates of "Measured mainnet backfill" below, about 6 minutes in the sparse eras and
   about 11 minutes in the dense 3.7M to 5.3M era, plus the digest compare. Until the swap, the
   rebuilt files sit next to the old ones in `segments/rebuild.<S>/`: the largest mainnet
-  range has a 4.8 GB `txs.seg` (B10; the next is 4.3 GB), so check free space first.
+  range has a 4.8 GB `txs.seg` (the next is 4.3 GB), so check free space first.
 
 Compare stores with `segments digest --content` (per entry, plus a total that does not depend
 on the range/step split) and `hot stats --digest` (name-resolved: records, postings by name,
@@ -1587,9 +1589,112 @@ dictionaries as name sets). Between two stores built separately, only these `hot
 differ whenever the stores assigned ids in another order, and the `Dict*` name sets differ when
 one store interned names from blocks that were later orphaned.
 
+## Backfill speed (November 2026)
+
+Measured in November 2026 on 8 vCPU VMs with 23 to 24 GiB RAM and Ceph RBD block storage
+(NVMe OSDs). Every range logs one `backfill: range committed` line with `fetch_s`,
+`decode_index_s`, `finish_s`, `blocks_per_s` and `peak_rss_mb`; the figures below come from
+those lines. Three hosts:
+
+- **The dedicated host** runs only the indexer, at the default settings
+  (`backfill.ranges_in_flight = 2`, `ingest.node_concurrency = 8`, `ingest.max_rps = 200`) with
+  `backfill.mem_cap_mb = 10240`.
+- **Shared hosts A and B** each run the indexer beside a chainweb-node and a stock
+  chainweb-data, all on the same shared Ceph storage. The indexer runs at low priority there:
+  `Nice=10`, idle IO class, `CPUWeight=20` and `MemoryHigh=10G` (the `examples/backfill.conf`
+  drop-in plus a CPU weight and a memory limit).
+
+### Whole runs
+
+Two full backfills of mainnet01 on the dedicated host, from an empty store to the tip (heights 0
+to about 7.43M: 139.5M blocks, 369.4M txs):
+
+| Run | Wall time | Peak RSS |
+|---|---|---|
+| 23 November 2026 | 7 h 36 min | 8,166 MiB |
+| 26 to 27 November 2026 | 8 h 31 min | 8,454 MiB |
+
+### Speed per stage
+
+The 26 to 27 November run, by height band. The stage times are the average per 100,000-height
+range (2M blocks once all 20 chains exist). Two ranges are in flight, so the stages of
+neighbouring ranges overlap; blocks/s is the band's blocks over its wall time.
+
+| Heights | Blocks/s | fetch s | decode_index s | finish s | Limited by |
+|---|---:|---:|---:|---:|---|
+| 0 to 0.8M (10 chains) | 6,180 | 158 | 13 | 13 | node fetch |
+| 0.8M to 2.0M | 6,380 | 300 | 34 | 26 | node fetch |
+| 2.0M to 3.7M | 5,780 | 334 | 102 | 69 | node fetch |
+| 3.7M to 5.4M (dense) | 2,930 | 407 | 462 | 211 | CPU (decode and index) |
+| 5.4M to 6.3M (dense) | 3,510 | 317 | 379 | 186 | CPU |
+| 6.3M to 7.2M | 8,650 | 246 | 72 | 51 | node fetch |
+| 7.2M to 7.3M (13.5M txs in one range) | 2,390 | 305 | 457 | 157 | CPU |
+
+### What limits it
+
+- **Early on, the node fetch.** Up to height 3.7M the fetch takes two thirds (from 2.0M) to
+  more than 80% (below 2.0M) of a range's stage time; decoding, indexing and writing the
+  segment files are the smaller part.
+- **In the dense range, CPU.** From about 3.7M to 6.4M, `decode_index` takes longer than the
+  fetch. On shared host A, at low priority beside its node and stock, the range from 5.4M to
+  6.3M ran at 3,350 blocks/s (fetch 309 s, decode_index 379 s, finish 184 s per range), about
+  the dedicated host's 3,510: the indexer was CPU-bound in both places, and it sped up again to
+  about 9,150 blocks/s from 6.3M on.
+
+### What the fetch settings change
+
+`ingest.node_concurrency` and `ingest.max_rps` (the backfill takes `ingest.max_rps` unless
+`backfill.max_rps` is set) cap how hard the backfill pulls payloads from the node. On the shared
+hosts:
+
+| Host and setting | Heights | Blocks/s | fetch s | decode_index s | finish s |
+|---|---|---:|---:|---:|---:|
+| B, 2 / 50 | 0.1M to 0.8M | 1,580 | 623 | 13 | 34 |
+| B, 2 / 50 | 0.8M to 1.8M | 1,770 | 1,099 | 27 | 20 |
+| B, 8 / 200 | 1.8M to 2.0M | 5,690 | 298 | 65 | 35 |
+| B, 8 / 200 | 2.0M to 3.6M | 5,920 | 331 | 104 | 67 |
+| A, 4 / 100 | 0 to 2.0M | 3,500 | 302 to 537 | 13 to 32 | 11 to 22 |
+| A, 4 / 100 | 2.0M to 3.7M | 3,330 | 589 | 98 | 58 |
+| A, 4 / 100 | 3.7M to 5.4M | 2,620 | 717 | 455 | 239 |
+| A, 8 / 200 | 5.4M to 6.3M | 3,350 | 309 | 379 | 184 |
+| A, 8 / 200 | 6.3M to 6.7M | 9,150 | 253 | 93 | 76 |
+
+- At 2 / 50 the fetch was about 96% of a range's time (1,097 to 1,115 s for a 2M-block range,
+  against 26 to 30 s of decode_index and 19 to 22 s of finish), with node payload batches
+  taking 49 ms on average. Raising host B to 8 / 200 at height 1.8M raised the rate from about
+  1,800 to about 6,000 blocks/s, the dedicated host's rate for those heights.
+- At 8 / 200 the co-located services were not starved: over the two hours sampled every five
+  minutes, the node kept up with the chain (its cut never fell behind the dedicated host's
+  node), used at most 2.8 cores (median 1.8), and stock's `/txs/recent` answered within 27 ms.
+  IO pressure on the shared storage rose to about 55% (`avg10`).
+- Storage matters more than the fetch settings on shared hosts: host A's first run (at
+  4 / 100) stalled at 5.4M while the shared Ceph cluster was near full, and resumed once
+  space was freed. Check the storage first ("Before any big write" below).
+
+### Memory
+
+Peak resident memory follows the dense ranges: about 1 GiB in the early ranges, 2 to 3 GiB up
+to 3.4M, and 8.2 to 8.5 GiB in the dense range from 3.7M with two ranges in flight and
+`mem_cap_mb = 10240` (8,432 MiB on shared host A under `MemoryHigh=10G`; one earlier run on the
+dedicated host reached 10,037 MiB). The shipped unit's `MemoryHigh=12G` and `MemoryMax=16G`
+cover it on a 23 GiB host; below that, lower `ranges_in_flight` or `etl_mem_mb` (see "Measured
+mainnet backfill" below for a run with one range in flight).
+
+### Full-sync time on mainnet
+
+- **Dedicated 8 vCPU host, default settings:** 7.5 to 8.5 hours from an empty store to the tip.
+  The tail then reaches lag 0 within seconds; `/readyz` answers 200 once every chain is within
+  `api.ready_max_lag` blocks. The first balance pass (about 6 to 12 hours at
+  `balances.local_rps = 50`, see "Balances") runs afterwards while the service serves.
+- **Shared host at low priority, 8 / 200:** about 9 hours, estimated from the bands measured on
+  hosts A and B, which ran within about 5% of the dedicated host's rates where the settings
+  matched (not run end to end).
+- **Shared host, 2 / 50:** heights 0 to 3.7M alone take about 11 hours at the measured
+  1,600 to 1,800 blocks/s, against about 3 hours at 8 / 200 (estimate).
+
 ## Measured mainnet backfill
 
-One full format-v2 backfill of mainnet01 (20 chains, heights 0 to 7,390,000: 139,279,460
+An earlier full format-v2 backfill of mainnet01, with one range in flight (20 chains, heights 0 to 7,390,000: 139,279,460
 blocks and 369,200,367 transactions), from an empty store. Setup: one range in flight, the
 `examples/backfill.conf` drop-in (idle IO, nice 10), `etl_mem_mb = 512`, `mem_cap_mb = 8192`,
 `MemoryHigh=10G`, on a 24 GiB host that also ran the chainweb-node it read from (local service
@@ -1649,8 +1754,8 @@ frozen, 147,800 hot) in 84 minutes: every one `ok`, none `ok_unflagged`, `bad_fl
 
 Size and memory notes: the two 100k ranges whose `txs.seg` is above 4 GB are heights 4.4M to 4.5M
 (4.79 GB) and 4.5M to 4.6M (4.30 GB); they verify and read normally, and the range size stays
-100k. ≥ 32 GiB RAM recommended for a full backfill beside a node (this 24 GiB host swapped in the
-dense eras).
+100k. In that run the 24 GiB host swapped in the dense eras; the shared hosts of the November
+2026 runs above (23 to 24 GiB) kept 16 GiB or more available throughout.
 
 ## Before any big write
 
