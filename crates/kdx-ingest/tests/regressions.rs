@@ -1,6 +1,5 @@
-//! Finding fixtures B: review items that changed code, as regression tests
-//! where a test can express them. The others are listed in the run report with the existing
-//! tests that already cover them.
+//! Regression tests for code changes that a test can express. Changes that existing tests
+//! already cover are not repeated here.
 
 mod common;
 

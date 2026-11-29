@@ -1,4 +1,4 @@
-//! `kda-rk-bench` (B6, formerly `kda-indexer rk-bench`): PtrHash MPHF + slot table versus a sorted prefix array for the
+//! `kda-rk-bench` (formerly `kda-indexer rk-bench`): PtrHash MPHF + slot table versus a sorted prefix array for the
 //! request-key index (spec §3.7).
 //!
 //! Keys: the real user-tx request keys of the records files, padded with
@@ -27,7 +27,7 @@ use kda_indexer::cmd::frames::{read_frames, KIND_USER, KIND_USER_LEGACY};
 
 const QUERIES: usize = 1_000_000;
 
-/// Request-key index benchmark (B6). A separate binary so the release `kda-indexer` does not
+/// Request-key index benchmark. A separate binary so the release `kda-indexer` does not
 /// link `ptr_hash`'s non-optional MPL-2.0 dependency (`colored`); not a default workspace member.
 #[derive(Parser)]
 #[command(name = "kda-rk-bench")]

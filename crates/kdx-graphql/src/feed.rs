@@ -12,7 +12,7 @@
 //!   or a fork deeper than the ring, is a gap: one [`FeedItem::Gap`] and the feed resumes
 //!   from the new tip.
 //! - The block records (no txs) of the last [`RECENT`] heights per chain stay in memory for
-//!   `…FromDepth` releases, pruned per chain (M4). A tick
+//!   `…FromDepth` releases, pruned per chain. A tick
 //!   reads every moved chain before it caches, publishes tips or sends anything, and drops
 //!   the cached heights a rollback, reorg or gap made stale.
 //! - The ring is byte-bounded: the feed keeps an estimate of the decoded blocks among
@@ -805,7 +805,7 @@ mod tests {
         }
     }
 
-    /// M4: the recent cache keeps block records only (never a block's txs) and prunes each
+    /// The recent cache keeps block records only (never a block's txs) and prunes each
     /// chain on its own.
     #[test]
     fn recent_keeps_records_only_and_prunes_per_chain() {

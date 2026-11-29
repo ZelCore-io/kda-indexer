@@ -23,7 +23,7 @@ use serde::Deserialize;
 use crate::error::{limit, server, Code};
 use crate::{KdxSchema, ReqCtx};
 
-/// Past the passthrough's timeout, time to answer a `pactQuery` that timed out (B1).
+/// Past the passthrough's timeout, time to answer a `pactQuery` that timed out.
 pub(crate) const PACT_MARGIN: Duration = Duration::from_secs(1);
 /// Time kept back from the request deadline to answer `TIMEOUT` as GraphQL before the
 /// guard's 504.
@@ -133,7 +133,7 @@ async fn post_handler(
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
     let s = &crate::gql_settings(&schema);
-    // I2: the body read is bounded by the request's normal deadline (nothing has extended
+    // The body read is bounded by the request's normal deadline (nothing has extended
     // it yet), so a slow sender cannot hold the in-flight slot past it.
     let read = run.run(
         DEADLINE_MARGIN,
@@ -302,9 +302,9 @@ async fn execute(
             return error_body(StatusCode::OK, e);
         }
     }
-    // Store reads stop at the request's normal deadline (from arrival, I2). The outer timer
-    // follows the shared deadline, which only a Pact field that actually runs extends
-    // (I1): naming the fields in a comment, a string, an unused fragment, an operation not
+    // Store reads stop at the request's normal deadline (from arrival). The outer timer
+    // follows the shared deadline, which only a Pact field that actually runs extends:
+    // naming the fields in a comment, a string, an unused fragment, an operation not
     // selected or another batch member buys nothing.
     let deadline = run
         .get()

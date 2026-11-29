@@ -94,7 +94,7 @@ mainnet on 2026-11-15), <!--m:proc-cg5-explorer-ops-->1,160<!--/m--> explorer op
 <!--m:proc-cg5-graphql-queries-->2,072<!--/m--> GraphQL queries were answered by both
 kda-indexer and the GraphQL indexer and compared field by field. Where the two disagreed on
 data the node holds, the node was the referee. After the re-check rounds,
-<!--m:corr-unexplained-cg5-->0<!--/m--> differences were left unexplained.
+<!--m:corr-unexplained-final-->0<!--/m--> differences were left unexplained.
 
 One caveat: the stock GraphQL indexer instances used for this comparison stopped ingesting in
 June 2026, so they lack about five months of recent data that kda-indexer has. For that data

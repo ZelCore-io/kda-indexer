@@ -66,7 +66,7 @@ props! {
     }
 
     fn varint_padded_encoding_is_refused(v in u64_edges(), pad in 1usize..4) {
-        // Canonical form only (L5): append zero-continuation padding after the shortest form.
+        // Canonical form only: append zero-continuation padding after the shortest form.
         let mut out = Vec::new();
         put_u64(&mut out, v);
         let last = out.len() - 1;
@@ -217,7 +217,7 @@ props! {
     }
 
     fn value_depth_is_bounded(n in 100usize..400) {
-        // L3: nesting beyond MAX_DEPTH is an error, never a stack overflow.
+        // Nesting beyond MAX_DEPTH is an error, never a stack overflow.
         let mut enc = vec![0x91u8; n];
         enc.push(0xc0);
         let r = value::from_slice(&enc, &dict());
@@ -654,7 +654,7 @@ fn like_underscore_near_misses() {
 
 #[test]
 fn like_cost_is_bounded_by_pattern_times_text() {
-    // R5: the worst case for backtracking matchers, `%a%a%a..%b` over `aaaa..`, is O(n*m).
+    // The worst case for backtracking matchers, `%a%a%a..%b` over `aaaa..`, is O(n*m).
     let t = std::time::Instant::now();
     let pattern: String = "%a".repeat(300) + "%b";
     let hay = "a".repeat(3000);

@@ -18,8 +18,8 @@ validation is in progress (it ends 2026-11-19 17:05Z); not yet serving productio
   (interim) and slowest 1% <!--m:lat-rest-account-p99-->−46 s (about 95× faster, −99%)<!--/m--> (interim)
   against chainweb-data. chainweb-data failed or timed out on 338 more request pairs, which are excluded
   from its latency.
-- <!--m:corr-unexplained-cg5-->0<!--/m--> unexplained differences (interim) from chainweb-data, the
-  GraphQL indexer and the node at the end of the CG-5 comparison gate (the last record was
+- <!--m:corr-unexplained-final-->0<!--/m--> unexplained differences (interim) from chainweb-data, the
+  GraphQL indexer and the node at the end of the final comparison (the last record was
   accepted on node evidence).
 - Where it is slower: `/txs/search` slowest 1% is
   <!--m:lat-rest-search-p99-->+1.8 s (about 3.6× slower, +260%)<!--/m--> (interim), which users can

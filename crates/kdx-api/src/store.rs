@@ -88,7 +88,7 @@ pub struct Store {
 }
 
 /// Network id and the genesis height of every chain, from the hot store's `network` and
-/// `chain_graph` meta (R9: no mainnet constants in the API).
+/// `chain_graph` meta (no mainnet constants in the API).
 #[derive(Debug, Clone, Default)]
 pub struct Genesis {
     pub network: String,
@@ -689,7 +689,7 @@ impl View {
 
     /// Highest height whose txs are committed: the tail checkpoints, else the segment
     /// frontier. During backfill the `Headers` checkpoint runs far above the data, so walks
-    /// that start from `max_indexed_height` spend their budget on empty heights (R13).
+    /// that start from `max_indexed_height` spend their budget on empty heights.
     pub fn max_data_height(&self) -> ApiResult<Option<u32>> {
         let mut tail: Option<u32> = None;
         for c in 0..kdx_segment::SLOT_WIDTH as u8 {
@@ -1174,7 +1174,7 @@ mod data_height_tests {
     use kdx_hot::Stage;
     use kdx_types::Hash32;
 
-    /// R13: a Headers checkpoint far above the data does not move the data tip.
+    /// A Headers checkpoint far above the data does not move the data tip.
     #[test]
     fn headers_checkpoint_is_not_data() {
         let (_d, store) = crate::testutil::store();
@@ -1587,7 +1587,7 @@ mod pact_steps_tests {
         );
     }
 
-    /// Review minor 7: `pact_steps` carries each step's stored success flag, from a frozen
+    /// `pact_steps` carries each step's stored success flag, from a frozen
     /// record (segments) and from a hot one, so `crossChainTransfer` can skip failed steps
     /// before any decode.
     #[test]

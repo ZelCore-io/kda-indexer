@@ -411,7 +411,7 @@ mod stock_limits {
         let f = fixture();
         // 4000 by stock's formula passes, 4001 is refused: HTTP 500, stock's message, and
         // stock's code at the top level (ours keeps `extensions`, with the limit named).
-        // 4000 as four pages of 1,000 (one page of 4,000 is over the part D safety cap).
+        // 4000 as four pages of 1,000 (one page of 4,000 is over the safety cap).
         let four: String = (0..4)
             .map(|i| format!("t{i}: transactions(first: 1000) {{ edges {{ node {{ hash }} }} }} "))
             .collect();
@@ -471,7 +471,7 @@ mod stock_limits {
             let (s, v, _) = post(&f, json!({"query": two, "operationName": op}).to_string()).await;
             assert_eq!(s, want, "{op}: {v}");
         }
-        // A negative page next to an expensive one cannot lower the cost (S2).
+        // A negative page next to an expensive one cannot lower the cost.
         let neg = "{ a: transactions(first: -4000) { edges { node { hash } } } b: transactions(first: 4001) { edges { node { hash } } } }";
         let (s, v, _) = query(&f, neg).await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
@@ -596,7 +596,7 @@ mod budget_ceiling {
         let (s, v, _) = query(&f, &format!("{{ {a} }}")).await;
         assert_eq!((s, limit_of(&v)), (StatusCode::OK, Some("budget")), "{v}");
         // The holdings are read when the account resolves, so the account itself is priced
-        // per row, whatever is selected of it (security pass on part E).
+        // per row, whatever is selected of it.
         let a: String = (0..n)
             .map(|i| format!("a{i}: nonFungibleAccount(accountName: \"k:x\") {{ accountName }} "))
             .collect();

@@ -48,7 +48,7 @@ use crate::{ApiError, ApiResult};
 pub const COMPAT_HIDE_GENESIS: bool = true;
 
 /// True for a tx the compat list routes must not show. Genesis heights come from the
-/// store's chain graph, not mainnet constants (R9).
+/// store's chain graph, not mainnet constants.
 pub fn hidden(view: &View, k: TxKey) -> bool {
     COMPAT_HIDE_GENESIS && view.genesis.is_genesis(k)
 }
@@ -352,7 +352,7 @@ pub const SUB_HEIGHT_DONE: u16 = u16::MAX;
 
 /// Row sub-position `pos << shift | side` as a cursor `sub`. Positions that do not fit,
 /// or that would encode `SUB_HEIGHT_DONE`, are an error instead of a wrapped value that
-/// collides with another row or reads as "height done" (R8).
+/// collides with another row or reads as "height done".
 pub fn row_sub(pos: usize, shift: u32, side: u16) -> ApiResult<u16> {
     let v = u16::try_from(pos)
         .ok()
@@ -375,7 +375,7 @@ pub trait RowSource {
     /// Render row `sub` of `r`.
     fn render(&mut self, view: &View, r: &TxRecord, b: &BlockRecord, sub: u16) -> ApiResult<Value>;
     /// False when `render` ignores the block (keys-only sources): the walk then skips
-    /// loading it (R4).
+    /// loading it.
     fn needs_block(&self) -> bool {
         true
     }
@@ -416,7 +416,7 @@ pub fn store_floor(view: &View) -> u32 {
         .unwrap_or_else(|| view.hot_floor())
 }
 
-/// Rows of `offset` a height-done token `c` still owes (its key's pos, R7). Only a cut
+/// Rows of `offset` a height-done token `c` still owes (its key's pos). Only a cut
 /// scan mints such a token, and only with at most `MAX_OFFSET` owed: anything else is
 /// forged, a 400.
 fn owed_offset(c: &Cursor, scan: Option<ScanLimits>) -> ApiResult<u64> {
@@ -447,7 +447,7 @@ pub fn collect_page(
     }
     if let Some(c) = pg.next {
         if c.sub == SUB_HEIGHT_DONE {
-            // Rows of `offset` a cut scan still owed (R7).
+            // Rows of `offset` a cut scan still owed.
             skip = owed_offset(&c, scan)?;
         } else {
             let r = view
@@ -483,7 +483,7 @@ pub fn collect_page(
                 if let Some(l) = scan {
                     if progressed && Instant::now() >= l.until {
                         if let Some(Ok(k)) = it.peek() {
-                            // Cut before height `k`: every higher height is done (R7 token).
+                            // Cut before height `k`: every higher height is done (a height-done token).
                             let owed = u16::try_from(skip).unwrap_or(u16::MAX);
                             let next =
                                 Cursor::height_done(view, k.height() + 1, SUB_HEIGHT_DONE, owed)?;
@@ -724,7 +724,7 @@ mod tests {
         assert!(g.is_genesis(TxKey::new(852_054, 12, 1)));
         assert!(!g.is_genesis(TxKey::new(852_054, 2, 1)));
         assert!(!g.is_genesis(TxKey::new(1, 0, 1)));
-        // Another network's graph change height (R9).
+        // Another network's graph change height.
         let t = crate::store::Genesis::from_meta(
             Some(b"testnet04"),
             Some(b"[[0,[0,1,2,3,4,5,6,7,8,9]],[332604,[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]]]"),

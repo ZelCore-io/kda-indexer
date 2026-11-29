@@ -715,7 +715,7 @@ impl NodeClient {
     /// the body for any HTTP status, the body capped at the client's `max_body_bytes`
     /// ([`NodeError::TooLarge`] past it). The URL is the client's fixed base, network and a
     /// chain number: no caller text reaches it. GraphQL's `pactQuery` / `gasLimitEstimate`
-    /// passthrough (B1).
+    /// passthrough.
     pub async fn local_raw(
         &self,
         chain: u8,
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 
-    /// B1: `local_raw` posts to the fixed chain URL with both flags in the query, once (a
+    /// `local_raw` posts to the fixed chain URL with both flags in the query, once (a
     /// timeout costs one request, never three), and refuses a body past `max_body_bytes`.
     #[tokio::test]
     async fn local_raw_flags_single_try_and_body_cap() {

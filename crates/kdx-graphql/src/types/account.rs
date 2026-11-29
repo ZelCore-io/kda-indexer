@@ -1516,7 +1516,7 @@ mod by_key_tests {
         assert_eq!((k2.len(), cut), (super::MAX_KEY_ACCOUNTS, true));
     }
 
-    /// Owner ruling 2026-11-26 (stock compatibility): the `…ByPublicKey` lists hold every row
+    /// Decided (stock compatibility): the `…ByPublicKey` lists hold every row
     /// that exists on chain at any balance, so an account with every row at 0 is listed too.
     #[tokio::test]
     async fn rows_at_zero_are_listed_by_key() {

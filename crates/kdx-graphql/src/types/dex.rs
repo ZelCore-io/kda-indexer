@@ -1,7 +1,7 @@
 //! Stock's DEX surface (indexer-kadena `90a4be1`, `schema.graphql`): 8 root fields, 17 object
 //! types and 4 enums, beside Kadena's vendored schema (ZelCore extension, pinned in
 //! `tests/extensions.txt`), served from the Sushi ledger (`kdx_hot::dex`) and the hourly
-//! KDA/USD rate (`kdx_hot::dex_usd`) by [`crate::dexserve`] (stock-gap plan B3), which lists
+//! KDA/USD rate (`kdx_hot::dex_usd`) by [`crate::dexserve`] which lists
 //! the formulas and the deliberate divergences from stock.
 
 use async_graphql::{ComplexObject, Context, Enum, Object, Result, SimpleObject, ID};

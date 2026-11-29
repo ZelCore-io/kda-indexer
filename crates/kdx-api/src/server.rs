@@ -81,7 +81,7 @@ pub struct NodeTips {
 pub const TIPS_STALE: Duration = Duration::from_secs(60);
 
 /// How long `/readyz` keeps judging lag against the last node tips once they go stale
-/// (a node restart must not take the indexer out of the pool, R10).
+/// (a node restart must not take the indexer out of the pool).
 pub const TIPS_READY_GRACE: Duration = Duration::from_secs(600);
 
 impl TipWatch {
@@ -144,7 +144,7 @@ pub struct ApiState {
     /// `[balances] key_modules`: the modules `GET /keys/{pubkey}/accounts`
     /// lists without `token`; unset means `["coin"]`.
     key_modules: std::sync::OnceLock<Vec<String>>,
-    /// Extra time a `/graphql` request may run past `deadline` (B1: the `pactQuery` /
+    /// Extra time a `/graphql` request may run past `deadline` (the `pactQuery` /
     /// `gasLimitEstimate` node passthrough's timeout); unset is none. It is the ceiling of
     /// the request's [`RunDeadline`]: only a Pact field that runs extends it.
     graphql_extra: std::sync::OnceLock<std::time::Duration>,
@@ -650,7 +650,7 @@ pub async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) ->
     } else {
         (st.settings.max_body_bytes, st.settings.deadline)
     };
-    // B1: `/graphql` may run past `deadline` only once the handler extends
+    // `/graphql` may run past `deadline` only once the handler extends
     // the shared deadline for a Pact field that actually runs; the body read and every
     // other request keep `deadline`.
     let extra = if path == "/graphql" && !is_docs {
@@ -1439,7 +1439,7 @@ pub(crate) mod tests {
         assert_eq!(st.in_flight.available_permits(), 1);
     }
 
-    /// S3 and M3: the body cap does not apply to `/docs`, and a docs response does not hold
+    /// The body cap does not apply to `/docs`, and a docs response does not hold
     /// an in-flight slot while it streams; a data route and `/v1/txs` over the cap are 503.
     #[tokio::test]
     async fn docs_are_exempt_from_the_body_cap_and_the_slot() {

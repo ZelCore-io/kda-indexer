@@ -111,7 +111,7 @@ pub struct GraphqlSettings {
     /// How long a `totalCount` walk the stored counts cannot answer runs at most
     /// ([`txlist::COUNT_SCAN_WINDOW`]; tests lower it).
     pub count_window: Duration,
-    /// `pactQuery` / `gasLimitEstimate` limits (B1).
+    /// `pactQuery` / `gasLimitEstimate` limits.
     pub pact: pact::PactSettings,
 }
 
@@ -250,7 +250,7 @@ pub fn build_schema_with_search(
 }
 
 /// The schema with no store (`graphql print-schema`).
-/// [`build_schema_with_search`] plus the node `/local` passthrough (B1); `store` may be
+/// [`build_schema_with_search`] plus the node `/local` passthrough; `store` may be
 /// `None` (tests).
 pub fn build_schema_full(
     state: Option<Arc<ApiState>>,

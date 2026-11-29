@@ -38,13 +38,13 @@ pub struct Config {
     pub metrics: MetricsConfig,
     #[serde(default)]
     pub log: LogConfig,
-    /// `[dex_usd]`: the DIA KDA/USD feed for the DEX USD fields (B3). Off by default.
+    /// `[dex_usd]`: the DIA KDA/USD feed for the DEX USD fields. Off by default.
     #[serde(default)]
     pub dex_usd: DexUsdConfig,
 }
 
 /// `[dex_usd]`: poll DIA's KDA/USD quotation (stock's source) and store an hourly rate for
-/// the DEX USD fields (`kdx_ingest::dia`). Owner-approved outside dependency (B3). Off (the
+/// the DEX USD fields (`kdx_ingest::dia`). An approved outside dependency. Off (the
 /// default): the DEX USD fields answer 0, as stock does without a KDA/USD price.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -206,7 +206,7 @@ impl Default for BackfillConfig {
     }
 }
 
-/// `[storage]`: MDBX hot store geometry (spec section 3.3, B9).
+/// `[storage]`: MDBX hot store geometry (spec section 3.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageConfig {
@@ -476,7 +476,7 @@ impl Default for ApiConfig {
 
 impl ApiConfig {
     /// Parsed listen addresses, one or more per listener. Native and admin must be loopback
-    /// or private (decision Q4); compat and graphql may be any address (they bind loopback
+    /// or private; compat and graphql may be any address (they bind loopback
     /// until the load-balancer host config adds a private LAN address).
     ///
     /// Refused: an empty list, a placeholder, an address listed twice (within a listener or
@@ -636,7 +636,7 @@ pub struct GraphqlConfig {
     pub network_host: String,
     /// Automatic persisted queries. Not built: `true` is refused.
     pub apq: bool,
-    /// `[graphql.pact]`: the `pactQuery` / `gasLimitEstimate` node passthrough (B1).
+    /// `[graphql.pact]`: the `pactQuery` / `gasLimitEstimate` node passthrough.
     pub pact: PactConfig,
     /// `[graphql.account_miss]`: the node read on a missed account row (gap Q).
     pub account_miss: AccountMissConfig,
@@ -759,7 +759,7 @@ impl AccountMissConfig {
 }
 
 /// `[graphql.pact]`: client Pact run through the node's `/local` (`node.url`, `network`),
-/// as stock does (B1, owner-approved 2026-11-26). Never `/send`.
+/// as stock does. Never `/send`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PactConfig {
@@ -788,7 +788,7 @@ pub struct PactConfig {
     pub node_rps: u32,
 }
 
-/// Chains of a Chainweb network (M4): 20 on every network chainweb runs today. The store's
+/// Chains of a Chainweb network: 20 on every network chainweb runs today. The store's
 /// chain graph, when it has one, overrides this at `serve` (`cmd::serve::pact_pass`).
 pub fn network_chains(_network: &str) -> u8 {
     20
@@ -1077,7 +1077,7 @@ pub struct BalancesConfig {
     /// The node blocks its cut for about 14 minutes while it answers a `keys` of a huge table
     /// (`free.crankk01.crankk01-token-table`, Nov 2026), so even a first read must not happen.
     pub keylist_skip: Vec<String>,
-    /// Worker threads that read and decode the D3 history walk's frozen slices (marks are
+    /// Worker threads that read and decode the token receivers (D3) history walk's frozen slices (marks are
     /// still applied in TxNum order, one write txn per slice). 0: the cores less 2, at least 1.
     pub history_walk_threads: u32,
     /// Reconcile batches one refill takes keys for (1..=32; 1: a refill every batch). The
@@ -1274,7 +1274,7 @@ impl Config {
             self.ingest.node_concurrency > 0,
             "ingest.node_concurrency must be > 0"
         );
-        // Owner ruling: 0 is refused, not taken as "no limit".
+        // Decided: 0 is refused, not taken as "no limit".
         anyhow::ensure!(self.ingest.max_rps > 0, "ingest.max_rps must be > 0");
         kdx_segment::manifest::check_network(&self.network).context("network")?;
         if let Some(pin) = &self.node.p2p_cert_sha256 {
@@ -2037,7 +2037,7 @@ mod validate_tests {
             "ranges_in_flight",
         );
         refused("", "", "[ingest]\nnode_concurrency = 0", "node_concurrency");
-        // Owner ruling: 0 is refused rather than meaning "no limit".
+        // Decided: 0 is refused rather than meaning "no limit".
         refused("", "", "[ingest]\nmax_rps = 0", "ingest.max_rps");
         check("", "", "[ingest]\nmax_rps = 1").expect("1 passes");
     }

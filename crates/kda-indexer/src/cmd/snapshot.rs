@@ -870,7 +870,7 @@ mod tests {
         assert!(out.join("SNAPSHOT.json").is_file());
     }
 
-    /// I2: a backfill range commits its names after T began and its manifest before the
+    /// A backfill range commits its names after T began and its manifest before the
     /// manifest read. That read is refused (T cannot see the names), nothing is copied from
     /// T, and T plus the manifest are taken again; the hot copy then holds the names.
     #[test]
@@ -927,7 +927,7 @@ mod tests {
         );
     }
 
-    /// I2 and M5: a manifest whose names never reach the hot store is refused after
+    /// A manifest whose names never reach the hot store is refused after
     /// `MAX_NAME_WAITS` reads; the snapshot leaves nothing behind (a directory it created is
     /// removed, an existing empty one is emptied). An `--out` inside the data dir is refused
     /// before anything is created.

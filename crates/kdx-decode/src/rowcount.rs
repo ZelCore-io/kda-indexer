@@ -241,8 +241,8 @@ pub fn tx_counts(r: &TxRecord, dict: &dyn Dict) -> Result<Vec<RowTerm>, RenderEr
     Ok(t)
 }
 
-/// The rows of one tx per name, tallied in one pass over its events and transfers. PR #48
-/// review round 2: filtering every row for every name was O(names x rows), quadratic in the
+/// The rows of one tx per name, tallied in one pass over its events and transfers.
+/// Filtering every row for every name was O(names x rows), quadratic in the
 /// event count of a hostile tx, and it runs in the tail's apply and unwind.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RowsPerName<'a> {

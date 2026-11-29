@@ -484,7 +484,7 @@ mod tests {
         )
     }
 
-    /// S1: the per-client heavy-read refusal is a 503 of the routes that take a heavy slot.
+    /// The per-client heavy-read refusal is a 503 of the routes that take a heavy slot.
     #[test]
     fn heavy_read_refusal_is_documented() {
         let doc = parse(&compat_json());
@@ -495,7 +495,7 @@ mod tests {
         }
     }
 
-    /// S2: `/v1/txs` has its own deadline, slot pool and refusals; they must not drift from
+    /// `/v1/txs` has its own deadline, slot pool and refusals; they must not drift from
     /// the handler (`server.rs`) again.
     #[test]
     fn v1txs_limits_are_its_own() {
@@ -524,7 +524,7 @@ mod tests {
         }
     }
 
-    /// M5: above 10,000 a value is capped before its fraction is looked at.
+    /// Above 10,000 a value is capped before its fraction is looked at.
     #[test]
     fn v1txs_limit_text_matches_the_cap() {
         let doc = parse(&compat_json());
@@ -538,7 +538,7 @@ mod tests {
         assert!(e.contains("fractional `limit` up to 10,000"), "{e}");
     }
 
-    /// M2: every `.rs` file under `src/` is scanned for route registrations; a route in a
+    /// Every `.rs` file under `src/` is scanned for route registrations; a route in a
     /// file the spec test does not know, or a `route_service` or `nest` it cannot follow,
     /// fails here instead of going undocumented.
     #[test]
@@ -600,7 +600,7 @@ mod tests {
         }
     }
 
-    /// M2: every documented path, with sample parameters, reaches a handler of the real
+    /// Every documented path, with sample parameters, reaches a handler of the real
     /// routers (not the fallback 404).
     #[tokio::test]
     async fn every_spec_path_reaches_a_handler() {

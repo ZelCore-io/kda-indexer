@@ -1789,7 +1789,7 @@ async fn a_drained_account_keeps_its_history() {
     assert_eq!(v["fungibleAccount"], Value::Null, "{v}");
 }
 
-/// The review's minor 6: `Block.minerAccount` serves the miner's row though it is at 0.
+/// `Block.minerAccount` serves the miner's row though it is at 0.
 #[tokio::test]
 async fn miner_account_is_served_at_zero() {
     let fx = fixture();
@@ -3741,7 +3741,7 @@ mod stored_count {
         }
     }
 
-    /// I1-b: a partial store (started above height 0) holds fewer than 20,000 heights, so the
+    /// A partial store (started above height 0) holds fewer than 20,000 heights, so the
     /// walk would list all of them, but they are not all history: unfiltered `transactions`
     /// and `transfers` `totalCount` are `NOT_AVAILABLE`, before and after `reconcile-counts`
     /// (which marks the per-token counts ready there; one token's count is still served).

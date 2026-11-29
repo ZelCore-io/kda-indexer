@@ -48,7 +48,7 @@ const SLAB_TASKS: usize = 16;
 /// Blocks decoded per rayon batch.
 const DECODE_BATCH: usize = 1024;
 /// Range writer memory other than its posting buffers: per-tx index keys, samples, decode
-/// batches, list building at finish (M1).
+/// batches, list building at finish.
 const WRITER_BASE_MB: u64 = 1024;
 /// Bytes per buffered posting entry: 16 B of key plus Vec growth headroom.
 const POSTING_ENTRY_BYTES: u64 = 32;
@@ -291,7 +291,7 @@ pub struct MemPlan {
     pub cap_mb: u64,
 }
 
-/// A byte budget (M1): `(in_flight + 1) × spool + writer ≤ cap`, `in_flight` ranges fetching
+/// A byte budget: `(in_flight + 1) × spool + writer ≤ cap`, `in_flight` ranges fetching
 /// while one builds. The writer gets what the spools leave, and its posting buffers are
 /// sized from that in bytes, so a dense range spills its postings sooner instead of growing
 /// past the cap (the old plan scaled a per-100k-heights constant and ignored tx density).
@@ -417,7 +417,7 @@ pub(crate) async fn fetch_unit(
     })
 }
 
-/// One line of `backfill-stats.jsonl` (B10 input).
+/// One line of `backfill-stats.jsonl`.
 #[derive(Debug, Clone, Serialize)]
 pub struct RangeStats {
     pub kind: &'static str,
@@ -1058,7 +1058,7 @@ fn recover_merkle_spools(ctx: &Ctx) {
 mod mem_tests {
     use super::*;
 
-    /// M1: the plan fits the cap in bytes for any spool size, and the posting buffers
+    /// The plan fits the cap in bytes for any spool size, and the posting buffers
     /// shrink with the writer's share.
     #[test]
     fn plan_fits_cap() {

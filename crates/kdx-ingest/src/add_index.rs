@@ -350,7 +350,7 @@ pub fn add_entry(
 ) -> Result<EntryReport> {
     let t0 = Instant::now();
     // A committed swap's rebuild dir holds the files readers already take: never rebuild
-    // over it (M2). `run` recovers pending swaps at startup, so this is a guard.
+    // over it. `run` recovers pending swaps at startup, so this is a guard.
     if swap::pending(segdir, e.start) {
         bail!(
             "a committed swap of this entry is pending (the next writer start or add-index \
@@ -394,7 +394,7 @@ pub fn add_entry(
     rep.swapped = true;
     swap::commit_journal(segdir, e.start, &serde_json::to_vec_pretty(&rep)?)?;
     // Past the journal the swap is committed: a failure from here on is reported as such
-    // (M1), never as "nothing swapped". The next writer start or add-index run finishes it.
+    // and never as "nothing swapped". The next writer start or add-index run finishes it.
     let fin = (|| -> Result<()> {
         swap::finish(segdir, e.start, &names, &|| crash_at("add-index-mid-swap"))?;
         crash_at("add-index-before-cleanup");

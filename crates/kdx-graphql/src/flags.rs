@@ -171,7 +171,7 @@ mod tests {
         }
     }
 
-    /// The security finding on e7da3d0: one `crossChainTransfer` budget per request, shared
+    /// One `crossChainTransfer` budget per request, shared
     /// by its fields, fresh for the next request.
     #[tokio::test]
     async fn each_request_has_one_xchain_budget() {

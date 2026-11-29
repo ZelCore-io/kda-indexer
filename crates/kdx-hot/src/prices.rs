@@ -34,7 +34,7 @@
 //! | `TokenSwaps` | token (utf-8), chain u8 | creationTime u64, TxKey u64, then 4 × varint-length bytes: token 0, amount 0 JSON, token 1, amount 1 JSON |
 //!
 //! Reorgs: every row a tail block writes is logged with its previous value in
-//! `Meta price_undo/{chain}/{height}` (like the D3 marks); an unwind restores them newest first,
+//! `Meta price_undo/{chain}/{height}` (like the D3 token-receiver marks); an unwind restores them newest first,
 //! the freezer drops the log with the block.
 
 use std::collections::{HashMap, HashSet};
@@ -65,7 +65,7 @@ pub fn row_key(chain: u8, token: &str) -> Vec<u8> {
     k
 }
 
-/// The DEX swap events we trust (security review: swap events are written by anyone's
+/// The DEX swap events we trust (swap events are written by anyone's
 /// module, so only these exchanges feed `TokenSwaps`). Kaddex/eckoDEX, KDSwap and the
 /// namespaced Sushi exchange (`n_` principal namespace; Pact lets only that module emit events
 /// under its name, so trust is scoped to that one module).
@@ -755,8 +755,8 @@ struct Dec {
 }
 
 impl Dec {
-    /// `None` beyond [`MAX_AMOUNT_TEXT`], [`MAX_SIG_DIGITS`] or [`MAX_EXP`] (security
-    /// review: an unbounded exponent or digit string made division and rendering unbounded).
+    /// `None` beyond [`MAX_AMOUNT_TEXT`], [`MAX_SIG_DIGITS`] or [`MAX_EXP`] (an
+    /// unbounded exponent or digit string made division and rendering unbounded).
     fn parse(s: &str) -> Option<Dec> {
         if s.len() > MAX_AMOUNT_TEXT {
             return None;
@@ -1267,7 +1267,7 @@ mod tests {
         assert_eq!(creation_time(Some(b"{}")), 0);
     }
 
-    /// Security review: amounts, exponents and token lists are bounded.
+    /// Amounts, exponents and token lists are bounded.
     #[test]
     fn hostile_inputs_are_bounded() {
         // Exponents and digit counts past the limits are unreadable (null), and fast.
@@ -1439,7 +1439,7 @@ mod tests {
         assert_eq!(price_text(&junk).as_deref(), Some("0.000001000000"));
     }
 
-    /// Security review: a table larger than the scan budget answers exact names from one key
+    /// A table larger than the scan budget answers exact names from one key
     /// range instead of reading every row.
     #[test]
     fn lookup_is_bounded_on_a_large_table() {

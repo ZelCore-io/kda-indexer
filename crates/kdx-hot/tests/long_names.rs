@@ -94,7 +94,7 @@ fn rows(store: &HotStore) -> Vec<(String, Vec<u8>, Vec<u8>)> {
         for (k, v) in ro.scan(t, &[], |_| true).unwrap() {
             // The balance mark watermark records blocks applied with marks; an unwind
             // leaves it, like the additive tables' marks.
-            // So do the D3 history-walk and discovery queues (a token row's companions).
+            // So do the token receivers (D3) history-walk and discovery queues (a token row's companions).
             if t == kdx_hot::Table::Meta
                 && [
                     kdx_hot::balances::meta::MARKED_THROUGH,

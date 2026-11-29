@@ -1,4 +1,4 @@
-//! B1: `pactQuery` and `gasLimitEstimate` through a mock node's `/local`, checked against
+//! `pactQuery` and `gasLimitEstimate` through a mock node's `/local`, checked against
 //! answers captured from stock (`tests/data/pact/`), plus every cap, node failures and
 //! hostile input.
 
@@ -682,7 +682,7 @@ async fn malformed_and_huge_input() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 0);
 }
 
-// ---- Fix round 1: HTTP-level deadline, guard, budget, limiter, M1/M4/M7.
+// ---- HTTP-level deadline, guard, budget, limiter, duplicate keys, chain count, dropped calls.
 
 fn schema_with(
     base: url::Url,
@@ -785,7 +785,7 @@ async fn send(
     )
 }
 
-/// I1: naming the fields without running them (a comment, a string, an unused fragment, an
+/// Naming the fields without running them (a comment, a string, an unused fragment, an
 /// operation not selected, another batch member) leaves the request at its normal
 /// deadline; only a Pact field that runs extends it.
 #[tokio::test]
@@ -834,7 +834,7 @@ async fn only_a_running_pact_field_extends_the_deadline() {
     assert!(run.get() <= at + Duration::from_secs(11), "ceiling");
 }
 
-/// I1/I2 through the guard: a Pact field that runs gets past the listener's deadline (its
+/// Through the guard: a Pact field that runs gets past the listener's deadline (its
 /// node answer arrives after it), and its own timeout answers as stock's `timeout` item,
 /// not a 504.
 #[tokio::test]
@@ -863,7 +863,7 @@ async fn a_running_pact_field_outlives_the_listener_deadline() {
     assert!(el < Duration::from_millis(4500), "{el:?}");
 }
 
-/// I2: a body trickled in is cut at the listener's normal deadline even with the
+/// A body trickled in is cut at the listener's normal deadline even with the
 /// passthrough on (the guard's extra is only a ceiling).
 #[tokio::test]
 async fn a_slow_body_is_cut_at_the_normal_deadline() {
@@ -895,7 +895,7 @@ async fn a_slow_body_is_cut_at_the_normal_deadline() {
     assert!(el < Duration::from_millis(1500), "{st} {el:?}");
 }
 
-/// I5: one item budget for every operation of a JSON batch over HTTP.
+/// One item budget for every operation of a JSON batch over HTTP.
 #[tokio::test]
 async fn batch_operations_share_the_item_budget_over_http() {
     let (base, m) = mock(|_, _| ok("1")).await;
@@ -925,7 +925,7 @@ async fn batch_operations_share_the_item_budget_over_http() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 2);
 }
 
-/// M7: a request dropped mid-call gives its node slot and its request place back.
+/// A request dropped mid-call gives its node slot and its request place back.
 #[tokio::test]
 async fn a_cancelled_request_releases_its_slot_and_place() {
     let (base, m) = mock(|_, _| (200, ok("1").1, Duration::from_secs(3))).await;
@@ -962,7 +962,7 @@ fn signed_cmd(meta: &str) -> String {
     )
 }
 
-/// M1: a command with a key given twice, at any depth or spelled with an escape, never
+/// A command with a key given twice, at any depth or spelled with an escape, never
 /// reaches the node.
 #[tokio::test]
 async fn duplicate_keys_never_reach_the_node() {
@@ -994,7 +994,7 @@ async fn duplicate_keys_never_reach_the_node() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 1);
 }
 
-/// M4: chain `"20"` is past mainnet's last chain; the count comes from the settings.
+/// Chain `"20"` is past mainnet's last chain; the count comes from the settings.
 #[tokio::test]
 async fn chain_20_is_refused_and_the_count_is_configured() {
     let (base, m) = mock(|_, _| ok("1")).await;
@@ -1034,7 +1034,7 @@ fn rated() -> PactSettings {
     }
 }
 
-/// I3: on a dual-stack listener IPv4 clients arrive v4-mapped; each keeps its own bucket
+/// On a dual-stack listener IPv4 clients arrive v4-mapped; each keeps its own bucket
 /// (the mapped and plain forms are one client).
 #[tokio::test]
 async fn v4_mapped_clients_are_not_merged() {
@@ -1052,7 +1052,7 @@ async fn v4_mapped_clients_are_not_merged() {
     }
 }
 
-/// I3: a flood of new keys evicts drained buckets but never refills them: a returning
+/// A flood of new keys evicts drained buckets but never refills them: a returning
 /// drained /64 starts empty and draws on its /48's overflow bucket, which every /64 of
 /// that /48 shares; another /48 has its own.
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Sushi DEX history fill (`kdx_hot::dex`, stock-gap B2).
+//! Sushi DEX history fill (`kdx_hot::dex`).
 //!
 //! Once per store (`Meta dex_filled`), `run` walks the `evt` postings of the Sushi event names
 //! (`kdx_hot::dex::EVENT_NAMES`), hot tail first and then the segments (oldest first), and

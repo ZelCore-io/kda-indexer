@@ -106,7 +106,7 @@ fn store() -> (tempfile::TempDir, kdx_ingest::Ctx) {
     apply_linear(&c, &pool, &branch(&all, 0, 0, 0), 5);
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     apply_repro(&c, 24);
-    // The pass's own marks only (the tail marks D3 rows itself since an earlier fix).
+    // The pass's own marks only (the tail marks D3 rows itself).
     clear_marks(&c);
     (d, c)
 }
@@ -261,7 +261,7 @@ fn put_row_with(c: &kdx_ingest::Ctx, name: &str, unverified: bool) {
 
 #[test]
 fn keys_that_already_have_a_balances_row_are_not_marked() {
-    // M2 (b): a row the tail keeps fresh is correct; only absent keys are marked.
+    // A row the tail keeps fresh is correct; only absent keys are marked.
     let (_d, c) = store();
     put_row(&c, LEGACY);
     let rep = run(&c);
@@ -364,7 +364,7 @@ fn a_dry_run_counts_without_writing() {
 
 #[test]
 fn the_pass_refuses_a_store_without_a_tail() {
-    // L3: names interned before a backfill resume could be truncated and their ids reused.
+    // Names interned before a backfill resume could be truncated and their ids reused.
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     for ch in 0..kdx_segment::SLOT_WIDTH as u8 {
@@ -382,7 +382,7 @@ fn the_pass_refuses_a_store_without_a_tail() {
 
 #[test]
 fn the_pass_refuses_a_store_whose_backfill_is_incomplete() {
-    // L3: MDBX ahead of the segment manifest (a range committed, its manifest not).
+    // MDBX ahead of the segment manifest (a range committed, its manifest not).
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     let f = txn.frozen_frontier().unwrap();
@@ -396,7 +396,7 @@ fn the_pass_refuses_a_store_whose_backfill_is_incomplete() {
 
 #[test]
 fn a_tx_whose_cmd_is_not_json_is_counted_and_kept_in_meta() {
-    // L1: never silent; `--status` shows the stored count.
+    // Never silent; `--status` shows the stored count.
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     let (k, v) = txn
@@ -793,7 +793,7 @@ fn a_resumed_token_pass_keeps_its_cumulative_drop_counts() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: the pass on a store whose tail marked no D3 rows.
+// The pass on a store whose tail marked no D3 rows.
 // ---------------------------------------------------------------------------------------------
 
 /// Drop every dirty and seed mark, like a store whose tail predates the live D3 marking.
@@ -999,7 +999,7 @@ fn a_resumed_pass_ignores_a_stale_cap_hit_list() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: live tail marks, discovery, history walk.
+// Live tail marks, discovery, history walk.
 // ---------------------------------------------------------------------------------------------
 
 /// A chain-0 block at `height` with the given txs (from [`d3_tx`] / [`xchain_finish`]).
@@ -1211,7 +1211,7 @@ fn a_spoofed_modref_is_never_tracked_and_discovery_is_capped_per_namespace() {
     let after_tail = balances::discovered_queue(&c.hot.ro().unwrap(), 10_000)
         .unwrap()
         .len();
-    // One namespace holds at most a few queue entries (security review).
+    // One namespace holds at most a few queue entries.
     assert_eq!(after_tail, balances::D3_DISCOVER_PER_NAMESPACE);
     let rep = seed_receivers::run(&c.hot, &c.dict, &c.segdir, &d3_opts(false), &|| false).unwrap();
     assert!(
@@ -1298,7 +1298,7 @@ fn a_token_tracked_after_the_pass_gets_its_history_walked() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1, security review: exec rows are charged to the sender; discovery per namespace.
+// Exec rows are charged to the sender; discovery per namespace.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -1441,7 +1441,7 @@ fn a_discovery_dropped_at_a_quota_is_requeued_by_the_next_pass() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2.
+// Receivers pass edge cases.
 // ---------------------------------------------------------------------------------------------
 
 /// A discovered module name past the key limit (an `n_x.tok` event naming a
@@ -1467,7 +1467,7 @@ fn a_long_discovered_module_name_halts_neither_the_tail_nor_the_pass() {
         .all(|(m, _, _)| m.len() <= kdx_decode::receivers::MAX_MODULE_LEN));
 }
 
-/// Review (a): `requeue_pending` resumes after the last key it scanned, so entries the queue
+/// `requeue_pending` resumes after the last key it scanned, so entries the queue
 /// keeps refusing (one namespace over its quota, sorting first) cannot freeze the rest.
 #[test]
 fn refused_pending_entries_cannot_freeze_the_rest_of_the_list() {

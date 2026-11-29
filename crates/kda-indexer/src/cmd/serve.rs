@@ -178,7 +178,7 @@ pub fn api(
     let feed = kdx_graphql::BlockFeed::spawn(api.state(), gs.feed_poll, gs.feed_ring_bytes);
     let pact = pact_pass(cfg, &gs, &api.state())?;
     if let Some(p) = &pact {
-        // B1: a request naming the passthrough's fields may run its timeout past `deadline`.
+        // A request naming the passthrough's fields may run its timeout past `deadline`.
         api.state()
             .set_graphql_extra_deadline(p.settings().timeout + Duration::from_secs(1));
     }
@@ -237,7 +237,7 @@ fn miss_reader(
     ))))
 }
 
-/// The `pactQuery` / `gasLimitEstimate` passthrough (B1): its own node client on `node.url`
+/// The `pactQuery` / `gasLimitEstimate` passthrough: its own node client on `node.url`
 /// and `network` (never a client-given URL), with the passthrough's concurrency, rate and
 /// body cap, so it neither shares nor drains ingest's node budget.
 fn pact_pass(
@@ -249,7 +249,7 @@ fn pact_pass(
     if !p.enabled {
         return Ok(None);
     }
-    // M4: the network's chains from the store's chain graph when it has one (the node's own
+    // The network's chains from the store's chain graph when it has one (the node's own
     // graph), else the configured network's count.
     let mut settings = gs.pact.clone();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

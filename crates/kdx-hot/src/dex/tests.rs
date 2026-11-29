@@ -630,7 +630,7 @@ fn tail_apply_and_unwind() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: real history scope (C1) and hostile values at the limits (C2).
+// Real history scope and hostile values at the limits.
 
 /// Real chain-2 Sushi events (public chain data only): all 20 `CREATE_PAIR`s and the oldest
 /// and newest few of every other kind, one JSON object per line.
@@ -1027,7 +1027,7 @@ fn unreadable_stored_values_poison_only_their_pair() {
     }
 }
 
-/// M1: each row keeps the tx's `meta.creationTime` (stock's `timestamp`) beside the block time.
+/// Each row keeps the tx's `meta.creationTime` (stock's `timestamp`) beside the block time.
 #[test]
 fn rows_keep_the_tx_creation_time() {
     let (_d, hot) = store();
@@ -1047,7 +1047,7 @@ fn rows_keep_the_tx_creation_time() {
     assert_eq!(StoredEvent::decode(&e.encode()).unwrap(), e);
 }
 
-/// M5: the junk-pair rule reads what ingest stores; ingest itself keeps every pair.
+/// The junk-pair rule reads what ingest stores; ingest itself keeps every pair.
 #[test]
 fn pair_status_supports_the_junk_rule() {
     let (_d, hot) = store();

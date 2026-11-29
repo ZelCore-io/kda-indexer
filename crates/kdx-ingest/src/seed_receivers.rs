@@ -132,7 +132,7 @@ pub struct ReceiversReport {
     /// [`MAX_DISCOVERED_PER_PASS`].
     pub discovered_dropped: u64,
     /// D3: discovered modules not queued because their namespace reached
-    /// [`MAX_DISCOVERED_PER_NAMESPACE`] in this pass (security review).
+    /// [`MAX_DISCOVERED_PER_NAMESPACE`] in this pass.
     pub discovered_namespace_dropped: u64,
     /// Discoverable module names over `MAX_MODULE_LEN` bytes, dropped.
     pub discovered_too_long: u64,
@@ -150,7 +150,7 @@ pub struct ReceiversReport {
     /// walk.
     pub rewalk_tokens: u64,
     /// D3: the bound on tracked-token candidates of this pass: tracked tokens × the
-    /// per-token budget (review round 5: tracked candidates have no global ceiling; their
+    /// per-token budget (tracked candidates have no global ceiling; their
     /// total is bounded by this product, and a token at its budget keeps the pass pending).
     pub tracked_bound: u64,
     /// D3: capped candidates of untracked emitters dropped at the shared bucket's limit.
@@ -268,12 +268,12 @@ struct Pending {
     /// D3: hashes of the capped rows taken so far in this pass (a repeat is free).
     seen: HashSet<u64>,
     /// D3: modules queued by this pass so far (the per-pass discovery cap), and per namespace
-    /// (security review: junk namespaces must not fill the cap).
+    /// (junk namespaces must not fill the cap).
     queued: usize,
     queued_ns: HashMap<String, usize>,
     /// D3: discoveries dropped at the per-pass quotas, kept pending for the next pass.
     dropped_disc: HashMap<(String, u8), u32>,
-    /// D3: exec-derived rows taken per sender, and in all (security review: charged to the
+    /// D3: exec-derived rows taken per sender, and in all (charged to the
     /// sender, never to the called token).
     exec_senders: HashMap<String, u64>,
     exec_total: u64,
@@ -286,7 +286,7 @@ struct Pending {
 /// Modules the pass may queue for their `describe-module` check per pass.
 pub const MAX_DISCOVERED_PER_PASS: usize = 8192;
 /// Of those, per namespace (`ns` of `ns.module`; root modules share one), so a flood of junk
-/// namespaces cannot crowd out a real token (security review).
+/// namespaces cannot crowd out a real token.
 pub const MAX_DISCOVERED_PER_NAMESPACE: usize = 4;
 
 /// Why a module's candidate is not marked: a not-fungible verdict, or the row cap
@@ -588,7 +588,7 @@ fn apply(p: &mut Pending, k: TxKey, x: Extracted, w: &Walk, rep: &mut ReceiversR
             p.dropped_disc.entry(key).or_insert(k.height());
         }
     }
-    // Security review: budgets per tracked token, one shared bucket for untracked emitters, a
+    // Budgets per tracked token, one shared bucket for untracked emitters, a
     // global ceiling; events first, then exec rows.
     let mut v = x.pairs;
     for (x, em) in x.capped {
@@ -617,7 +617,7 @@ fn take(p: &mut Pending, w: &Walk, rep: &mut ReceiversReport, em: &str, row: u64
         return true;
     }
     if let Some(sender) = em.strip_prefix(kdx_decode::receivers::EXEC_BUCKET) {
-        // Exec-derived rows: per sender, under one exec ceiling (security review).
+        // Exec-derived rows: per sender, under one exec ceiling.
         if p.exec_total >= w.max_exec_candidates {
             rep.dropped_exec_ceiling += 1;
             return false;
@@ -637,7 +637,7 @@ fn take(p: &mut Pending, w: &Walk, rep: &mut ReceiversReport, em: &str, row: u64
         }
         *n += 1;
     } else {
-        // One check: the shared bucket and the global ceiling (review round 4: the ceiling
+        // One check: the shared bucket and the global ceiling (the ceiling
         // bounds untracked candidates only) count the same thing; the lower one binds and
         // names the drop.
         let limit = w.max_untracked_candidates.min(w.max_total_candidates);
@@ -684,7 +684,7 @@ fn tracked_tokens(txn: &impl Txn, dict: &MemDict) -> Result<HashSet<String>> {
     Ok(out)
 }
 
-/// D3 (a): `(account, coin, chain)` for the accounts an injected miner account of a block
+/// Early-coinbase rule: `(account, coin, chain)` for the accounts an injected miner account of a block
 /// below the coinbase injection fix really credited, on that block's chain only.
 fn miner_rows(
     p: &mut Pending,
@@ -873,7 +873,7 @@ pub struct Opts {
     /// D3: `run` walks the history of newly tracked tokens to the end itself (the CLI). The
     /// service sets false and runs it in slices between its other steps.
     pub history_inline: bool,
-    /// D3: distinct exec-derived token rows per tx sender per pass (security review).
+    /// D3: distinct exec-derived token rows per tx sender per pass.
     pub max_exec_per_sender: u64,
     /// D3: distinct exec-derived token rows per pass, all senders.
     pub max_exec_candidates: u64,
@@ -1248,8 +1248,8 @@ pub fn run(
         _ => rewalk,
     };
     if o.rules == Rules::D3 && !o.dry_run {
-        // Discoveries an earlier pass or the tail dropped at a quota go first (security
-        // review: nothing is lost for good).
+        // Discoveries an earlier pass or the tail dropped at a quota go first
+        // (nothing is lost for good).
         let mut txn = hot.rw()?;
         rep.discovered_requeued =
             balances::requeue_pending(&mut txn, MAX_DISCOVERED_PER_PASS)? as u64;

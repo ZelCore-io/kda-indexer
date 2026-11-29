@@ -26,7 +26,7 @@ pub fn parse_spool_key(k: &[u8]) -> Result<(u32, u8)> {
 
 /// Decode and verify one spooled block (`[header, payload]` JSON). Hard errors carry the
 /// chain and height. `verify_block`, not the strict one: legacy re-encoded `cmd`s are
-/// recorded in the report, not refused. The payload Merkle check (B8) runs here, in the
+/// recorded in the report, not refused. The payload Merkle check runs here, in the
 /// decode workers; its outcome is `report.merkle` (a mismatch is not an error: the callers
 /// apply the Merkle mismatch rule, soft in backfill, strict in the tail).
 pub fn prepare(chain: u8, height: u32, raw: &[u8]) -> Result<(DecodedBlock, VerifyReport)> {

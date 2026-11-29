@@ -11,7 +11,7 @@
 //!   is set while the module has at least one `Holders` row on it, and its first TxKey is the
 //!   smallest `first` among them (the first key of the `(module, chain)` prefix).
 //! - Why its own table and not the `Tokens` row (`balances.rs`): a `Tokens` row means "a
-//!   tracked fungible token" to the reconciler, the D3 pass and the key listing; stock's set
+//!   tracked fungible token" to the reconciler, the token receivers pass (D3) and the key listing; stock's set
 //!   also holds modules with no fungible transfer (the marmalade ledgers), which must not
 //!   become tracked tokens.
 //! - Kept by the three `Holders` writers, in the same write txn: [`note`] in `holders::touch`

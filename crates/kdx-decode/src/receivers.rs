@@ -39,7 +39,7 @@ pub struct Forks {
     /// cross-chain finishes included.
     pub coin_v3: u32,
     /// Coinbase injection fix (chainweb `vuln797Fix`): below it the coinbase code was built by
-    /// interpolating the miner account, so an account holding a `"` ran as code (D3 a).
+    /// interpolating the miner account, so an account holding a `"` ran as code (see the early-coinbase rule).
     pub coinbase_fix: u32,
 }
 
@@ -121,7 +121,7 @@ pub fn record_receivers(
         return Ok(Vec::new());
     };
     // Lenient parse: only string values are read, a faithful copy is not needed. A cmd that
-    // does not parse is an error (counted and logged by the pass), never a silent skip (L1).
+    // does not parse is an error (counted and logged by the pass), never a silent skip.
     let cmd = serde_json::from_slice::<Value>(cmd)
         .map_err(|e| RenderError::Shape(format!("cmd is not JSON: {e}")))?;
     let cont = if cmd.pointer("/payload/cont").is_some() {
@@ -212,7 +212,7 @@ fn is_delim(c: u8) -> bool {
 const COINBASE_HEAD: &str = "(coin.coinbase \"";
 const COINBASE_TAIL: &str = "\" (read-keyset \"miner-keyset\") 0.0)";
 
-/// D3 (a): the accounts an early coinbase really credited when the block's miner account
+/// Early-coinbase rule: the accounts an early coinbase really credited when the block's miner account
 /// carries a `"`. Early mainnet built the coinbase code by interpolating the miner account, so
 /// an account such as `<key>" (read-keyset "miner-keyset") 23045.23)(coin.coinbase "<key>`
 /// ran as code and credited `<key>`, a name no posting ever states on its own. Returns the
@@ -247,7 +247,7 @@ pub struct TokenReceivers {
     /// Token rows of an `exec` (rule 2 for tokens), at most [`MAX_EXEC_PAIRS_PER_TX`], charged
     /// to the tx's sender (`exec_emitters`: [`EXEC_BUCKET`] + sender, same index), never to the
     /// called token: anyone can call a token with junk strings, and that must not spend the
-    /// token's own budget (security review). Filled after the events, so exec strings never
+    /// token's own budget. Filled after the events, so exec strings never
     /// starve a tx's events.
     pub exec_pairs: Vec<(String, String)>,
     pub exec_emitters: Vec<String>,
@@ -264,14 +264,14 @@ pub struct TokenReceivers {
     pub modref_capped: u32,
 }
 
-/// Event-derived candidates one event may add for itself (security review: chain data must not
+/// Event-derived candidates one event may add for itself (chain data must not
 /// amplify the pass). Also the most strings and module references kept from one event. The
 /// allowance is per event and spent only by that event's own rows: an event that yields no row
 /// (junk) funds nothing, so it cannot raise another event's budget.
 pub const MAX_EVENT_PAIRS_PER_EVENT: usize = 64;
 /// Ceiling of event-derived candidates per tx, whatever its event count: half of the tail's
 /// per-emitter block budget (`kdx_hot::tail::D3_ROWS_PER_EMITTER_PER_BLOCK`, 1,024). A batch tx
-/// (D3 gap group 1: a kaddex migration WRAP tx credits 45 accounts in 90 events, about two
+/// (for example, a kaddex migration WRAP tx credits 45 accounts in 90 events, about two
 /// rows each) needs about 94; the old fixed 64 per tx kept only its first 21 accounts.
 pub const MAX_EVENT_PAIRS_PER_TX: usize = 512;
 /// Exec-derived token candidates kept per tx (own budget, see [`TokenReceivers::exec_pairs`]).
@@ -289,7 +289,7 @@ pub const MAX_COIN_CREATE_PER_TX: usize = 1_000;
 /// `exec.data` entry behind them) kept per tx: 64, the exec-literal cap before #56
 /// ([`MAX_EXEC_PAIRS_PER_TX`]). Such calls cost only parse gas when they never run.
 pub const MAX_COIN_CREATE_LITERALS_PER_TX: usize = 64;
-/// Exec-derived token candidates kept from a module-deploy tx (D3 gap group 5): its code holds
+/// Exec-derived token candidates kept from a module-deploy tx (a token deployed and used in one tx): its code holds
 /// the module's own constants (a `ROOT` or genesis account its init credits) among many other
 /// literals. Literals with whitespace (doc strings, messages) are skipped there; the rest are
 /// charged to the sender like any exec row.
@@ -558,7 +558,7 @@ pub fn d3_candidates(
     forks: Forks,
 ) -> D3Candidates {
     let mut c = D3Candidates::default();
-    // A failed tx credits nothing (security review).
+    // A failed tx credits nothing.
     if output.pointer("/result/status").and_then(Value::as_str) != Some("success") {
         return c;
     }
@@ -647,7 +647,7 @@ pub fn d3_candidates(
         let (refs, ref_calls) = modref_args(code);
         let refs: Vec<ModRef> = refs.into_iter().filter(|(m, _)| keep(m)).collect();
         // Rule 2c: code literals first, so a batch create-account reaches the account names
-        // (literals) before keyset data can fill the cap (review minor 2).
+        // (literals) before keyset data can fill the cap.
         let mut create_strings = Vec::new();
         let coin_created = if coin_create {
             coin_create_accounts(code, data)
@@ -723,7 +723,7 @@ pub fn d3_candidates(
 ///    either (only `pact.X_YIELD` / `X_RESUME`); coin did not before coin v3. `<m>` is
 ///    discovered.
 /// 2. **`exec`**: the D1 strings (`exec.data` values, `exec.code` literals) plus every string
-///    of `result.data` (a receiver built at run time and returned, D3 b), for every tracked
+///    of `result.data` (a receiver built at run time and returned), for every tracked
 ///    token `<m>` the code calls (`<m>.fn`; from the events fork on only one that emitted
 ///    nothing in the tx), and for coin below the events fork.
 ///
@@ -1026,7 +1026,7 @@ pub fn token_receivers(
 }
 
 /// The modules `code` calls as `<module>.<fn>` (`ns.mod.fn` → `ns.mod`, `mod.fn` → `mod`),
-/// outside string literals, `'symbols` and `;` comments (security review: a literal is data,
+/// outside string literals, `'symbols` and `;` comments (a literal is data,
 /// not a call).
 fn called_modules(code: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1294,7 +1294,7 @@ fn code_words(code: &str) -> Vec<String> {
 /// The modules `code` deploys (`(module <name> ..)`, qualified by the last `(namespace ..)`
 /// before it: a `"literal"`, a `'symbol` or `(read-msg 'k)` / `(read-string 'k)` of `data`),
 /// at most [`MAX_DEPLOYED_PER_TX`]. Strings and `;` comments are never code. A deploy runs its
-/// own functions unqualified (`(init)`), so [`called_modules`] cannot see them (D3 gap group 5).
+/// own functions unqualified (`(init)`), so [`called_modules`] cannot see them.
 fn deployed_modules(code: &str, data: Option<&Value>) -> Vec<String> {
     enum Tok {
         Open,
@@ -1443,7 +1443,7 @@ fn param_strings(v: &Value, out: &mut Vec<String>) {
 }
 
 /// A plain number text (`-`? digits, `.` digits?), as an amount param prints: never an account
-/// name in an event (D3 gap group 1: amounts used up the per-tx cap). A legacy account named
+/// name in an event (amounts used up the per-tx cap). A legacy account named
 /// only by digits is still marked by its TRANSFER postings and the exec rule.
 fn amount_text(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);

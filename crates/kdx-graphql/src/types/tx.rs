@@ -962,7 +962,7 @@ impl TransactionSummary {
     async fn chain_id(&self) -> BigInt {
         BigInt::new(i128::from(self.d.key().chain()))
     }
-    /// Whether the row's block is the stored block at its height, as `Block.canonical` (M9).
+    /// Whether the row's block is the stored block at its height, as `Block.canonical`.
     async fn canonical(&self, ctx: &Context<'_>) -> Result<bool> {
         super::block::is_stored(ctx, &self.d.block).await
     }
@@ -1358,7 +1358,7 @@ mod canonical_tests {
         }
     }
 
-    /// M9: a summary is canonical only while its block is the stored one at its height.
+    /// A summary is canonical only while its block is the stored one at its height.
     #[tokio::test]
     async fn summary_canonical_follows_the_stored_block() {
         let f = testutil::store();
@@ -1397,7 +1397,7 @@ mod canonical_tests {
     }
 }
 
-/// The served formats and values the gate's diff classes fixed.
+/// The served formats and values the comparison with stock settled.
 #[cfg(test)]
 mod cgfix_tests {
     use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
@@ -1608,7 +1608,7 @@ mod cgfix_tests {
         assert_eq!(v["transfer"]["requestKey"], json!("<coinbase>"));
     }
 
-    /// Review minor 4: `Transfer.creationTime`, `TransactionMeta.creationTime` and the
+    /// `Transfer.creationTime`, `TransactionMeta.creationTime` and the
     /// summary's `creationTime` share one parser (Pact's `ParsedInteger`): a number, a
     /// numeric string or `{"int": n}`, in whole seconds (a fraction rounds as Pact does).
     #[tokio::test]

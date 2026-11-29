@@ -105,7 +105,7 @@ pub fn finish(segdir: &Path, start: u32, names: &[String], mid: &dyn Fn()) -> Re
         fs::hard_link(d.join(n), &tmp).with_context(|| format!("link {n}"))?;
         fs::rename(&tmp, segdir.join(n)).with_context(|| format!("swap {n}"))?;
         // When `<name>` already is this inode (a finish run again by `recover`), POSIX
-        // `rename` does nothing and both names stay: drop the `.swap-` link (m8).
+        // `rename` does nothing and both names stay: drop the `.swap-` link.
         let _ = fs::remove_file(&tmp);
         if i == 0 {
             fsync_dir(segdir)?;
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn finish_run_again_after_a_finished_swap_leaves_no_swap_links() {
-        // m8 (T9): a crash after `finish` but before `remove` makes `recover` finish again.
+        // A crash after `finish` but before `remove` makes `recover` finish again.
         // `<name>` is then the same inode as the rebuilt file, so `rename(.swap-n, n)` is a
         // no-op and the `.swap-` link stayed, holding the old inode's space.
         let t = tempfile::tempdir().unwrap();

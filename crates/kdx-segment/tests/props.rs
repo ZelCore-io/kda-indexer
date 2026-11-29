@@ -238,7 +238,7 @@ props! {
             // Oldest first (m5, `inspect postings --oldest`): ascending.
             let asc: Vec<u64> = set.iter().map(|&v| base + v as u64).collect();
             prop_assert_eq!(pf.list(*e).unwrap().oldest_first().collect::<Vec<_>>(), asc);
-            // Any bound: the lazy walk equals the filtered full decode (R4), with and without
+            // Any bound: the lazy walk equals the filtered full decode, with and without
             // a memo, and from the container edges (the first two and the top one).
             let mut bs: Vec<u32> = bounds.iter().map(|b| b % (r + 2)).collect();
             let top = (r >> 16) << 16;
@@ -499,7 +499,7 @@ props! {
         let ik: Vec<IndexKey> = all.iter().enumerate().map(|(i, k)| IndexKey::new(k, i as u32)).collect();
         write_index(&p, ik, false).unwrap();
         let good = std::fs::read(&p).unwrap();
-        // Truncation is always refused (M5).
+        // Truncation is always refused.
         std::fs::write(&p, &good[..cut.index(good.len())]).unwrap();
         prop_assert!(Index::open(&p).is_err());
         // A flip in magic, version, kind or key count is refused; any other flip opens at most,

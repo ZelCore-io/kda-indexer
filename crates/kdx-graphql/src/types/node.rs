@@ -255,7 +255,7 @@ async fn lookup(ctx: &Context<'_>, key: NodeKey) -> Result<Option<Node>> {
                                 item,
                             }))
                         }
-                        // Past the cap: unknown, not absent (part E, S1).
+                        // Past the cap: unknown, not absent.
                         None if cut => return Err(super::nft::holdings_cut()),
                         None => None,
                     }

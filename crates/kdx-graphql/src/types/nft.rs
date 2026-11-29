@@ -39,7 +39,7 @@ pub struct NftItem {
 }
 
 /// The positive holdings of `account` (on `chain` when given), at most `cap`, in key order,
-/// and whether there are more (part E, S1: a cut list is never served as complete).
+/// and whether there are more (a cut list is never served as complete).
 pub fn nft_rows(
     view: &View,
     account: &str,
@@ -440,8 +440,8 @@ pub async fn non_fungible(
     Ok((!items.is_empty()).then_some((account, items, cut)))
 }
 
-/// The partial-data error of a holdings list cut at [`crate::MAX_NFT_HOLDINGS`] (part E,
-/// S1): `LIMIT`, `extensions.limit = "nft_holdings"`.
+/// The partial-data error of a holdings list cut at [`crate::MAX_NFT_HOLDINGS`]:
+/// `LIMIT`, `extensions.limit = "nft_holdings"`.
 pub fn holdings_cut() -> async_graphql::Error {
     use async_graphql::ErrorExtensions;
     kdx_metrics::get().graphql_rejected("nft_holdings");

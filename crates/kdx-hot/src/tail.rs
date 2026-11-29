@@ -26,7 +26,7 @@ pub mod counters {
     pub const CMD_REENCODED: &str = "cmd_reencoded";
     /// Account strings longer than `MAX_ACCOUNT_LEN`, left unindexed.
     pub const UNINDEXED_ACCOUNTS: &str = "unindexed_accounts";
-    /// D3 rows dropped at the tail's per-block-per-emitter cap.
+    /// Token receiver (D3) rows dropped at the tail's per-block-per-emitter cap.
     pub const D3_TAIL_DROPPED: &str = crate::balances::counters::D3_TAIL_DROPPED;
     /// Per-chain tx records: `txs.cNN`.
     pub fn txs_chain(chain: u8) -> String {
@@ -187,7 +187,7 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
     Ok(())
 }
 
-/// D3 rows one emitter may have marked per tail block (review sketch 5); more are dropped and
+/// D3 rows one emitter may have marked per tail block; more are dropped and
 /// counted ([`counters::D3_TAIL_DROPPED`]), the block is applied regardless.
 pub const D3_ROWS_PER_EMITTER_PER_BLOCK: u32 = 1024;
 /// Discovered modules one tail block may queue for their `describe-module` check.

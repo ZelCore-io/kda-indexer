@@ -704,7 +704,7 @@ mod tests {
         }
     }
 
-    /// Review of f675c6e (Important 1): the step budget is per message, not per stream. The
+    /// The step budget is per message, not per stream. The
     /// extensions run as in `build_schema` (`Flags` installs one budget per stream), and
     /// every message of a long subscription still gets all its reads, so its
     /// `crossChainTransfer` still resolves.

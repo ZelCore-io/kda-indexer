@@ -2,7 +2,7 @@
 //!
 //! `Meta` keys: `format_version` (u64), `network` (utf-8), `chain_graph` (JSON of the node's
 //! `ChainGraph`), `frozen_frontier` (u32: every height below it is in segments), `next_txnum`
-//! (u64), `geometry` (JSON of `Geometry` plus the page size, B9).
+//! (u64), `geometry` (JSON of `Geometry` plus the page size).
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -30,13 +30,13 @@ pub fn format_refusal(found: u64) -> String {
     )
 }
 
-/// MDBX page size (B9: 4 KB pages on Ceph RBD, matching the block device and ext4).
+/// MDBX page size (4 KB pages on Ceph RBD, matching the block device and ext4).
 pub const PAGE_SIZE: usize = 4096;
 
 const GIB: usize = 1 << 30;
 const MIB: usize = 1 << 20;
 
-/// Map geometry from `[storage]` (B9). Growth steps of 256 MB keep remaps rare on Ceph; the
+/// Map geometry from `[storage]`. Growth steps of 256 MB keep remaps rare on Ceph; the
 /// upper bound only reserves address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {

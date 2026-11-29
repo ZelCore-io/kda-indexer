@@ -306,7 +306,7 @@ fn a_sender_missing_from_the_dictionary_fails_the_entry_and_swaps_nothing() {
     check_deep(&b, "filter only");
 }
 
-/// M2: an entry with a committed swap pending is refused, never rebuilt over: its rebuild
+/// An entry with a committed swap pending is refused, never rebuilt over: its rebuild
 /// dir (the new files readers already take, and the journal) stays as it is.
 #[test]
 fn an_entry_with_a_pending_swap_is_refused() {
@@ -330,7 +330,7 @@ fn an_entry_with_a_pending_swap_is_refused() {
     }
 }
 
-/// M1: a swap that fails after its journal is committed is reported as committed and
+/// A swap that fails after its journal is committed is reported as committed and
 /// failed (not "nothing swapped"); recovery then completes it.
 #[test]
 fn a_swap_that_fails_after_its_commit_is_reported_as_committed() {

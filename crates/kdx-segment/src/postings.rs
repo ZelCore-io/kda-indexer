@@ -217,7 +217,7 @@ pub struct Postings {
 /// and cut at the bound: both are short by construction (an Elias-Fano list holds at most
 /// `range_txs / 32` entries), and the Elias-Fano decode checks every stored length.
 /// Roaring lists, the long ones, are walked lazily from the back, so a page of 10 from a list
-/// of a million entries touches about 10 of them (R4).
+/// of a million entries touches about 10 of them.
 pub struct PostingIter {
     inner: Inner,
     base: u64,
@@ -972,7 +972,7 @@ pub struct MemoKey {
 /// Bytes one request may hold in a `ListMemo`.
 pub const MEMO_CAP: usize = 64 << 20;
 
-/// Per-request memo of parsed Roaring directories (R4). Containers are walked in place, so
+/// Per-request memo of parsed Roaring directories. Containers are walked in place, so
 /// there is nothing to decode and cache per container; what a re-seek repeats is the header
 /// parse (keys, cardinalities, offsets, prefix counts), and that is what is kept. Cheap to
 /// clone (shared). Entries past the cap are not kept; the walk then parses as without a memo.
@@ -1029,7 +1029,7 @@ impl ListMemo {
 mod list_tests {
     use super::*;
 
-    /// R4: the lazy walk of `list_le` matches a full decode, for every encoding and bound.
+    /// The lazy walk of `list_le` matches a full decode, for every encoding and bound.
     #[test]
     fn list_le_matches_full_decode() {
         let range_txs = 1u64 << 20;

@@ -1,4 +1,4 @@
-//! Finding fixtures A at the decode level: the transfer rule (that of
+//! Regression fixtures at the decode level: the transfer rule (that of
 //! chainweb-data's `mkTransferRows` and its six amount forms, `WIZ_TRANSFER` included) and
 //! The `acct` posting rule (`acct` postings only from an event named exactly `TRANSFER`). Input: an event as
 //! the node serves it; expected: the record's `transfers` list and the postings.

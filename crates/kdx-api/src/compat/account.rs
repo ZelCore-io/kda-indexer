@@ -32,7 +32,7 @@ pub struct Src {
     /// Keys-only mode (`/v1/txs`): rows are not rendered, the tx of each is recorded.
     keys: Option<Vec<KeyRow>>,
     /// Keys-only mode: rendered outputs kept for the caller, so it does not render them
-    /// a second time (R4).
+    /// a second time.
     outs: HashMap<TxKey, Value>,
     /// Keys-only mode: what the kept records may hold.
     budget: KeepBudget,

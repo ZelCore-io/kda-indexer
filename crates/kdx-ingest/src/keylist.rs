@@ -1,4 +1,4 @@
-//! D3 gap groups 3 and 4: the key listing of tracked tokens ("system accounts").
+//! Token rows no tx names: the key listing of tracked tokens ("system accounts").
 //!
 //! Some funded rows of a token are named in no tx: the token's own `init` writes an account
 //! that is a string literal of the module code (`free.shatter` `ROOT` on 18 chains, `free.KAYC`
@@ -283,7 +283,7 @@ pub struct ListState {
     /// Chain failures since the token's last round that ended with no failed chain.
     pub fail_total: u16,
     /// Rows marked since the last full round began: the room under the row cap counts them,
-    /// as the module's `rows` grow only when the reconcile reads the marks (review note 1).
+    /// as the module's `rows` grow only when the reconcile reads the marks.
     pub marked_round: u32,
     /// The chains whose last listing failed.
     pub chains: Vec<ChainFail>,
@@ -536,8 +536,8 @@ pub fn mark_keys(
     already: u64,
 ) -> Result<Marked> {
     // The dictionary lock is held across the write txn (up to 150,000 x 3 lookups); ingest
-    // interns under the same lock, so a big listing can pause it for a fraction of a second
-    // (review note 5). Fine at the measured sizes; a two-phase lookup is parked.
+    // interns under the same lock, so a big listing can pause it for a fraction of a second.
+    // Fine at the measured sizes; a two-phase lookup is parked.
     let mut d = dict.lock().unwrap_or_else(|e| e.into_inner());
     let r = (|| -> Result<Marked> {
         let mut txn = hot.rw()?;
@@ -708,7 +708,7 @@ async fn list_chain(
     };
     let tables = ledger_tables(&code);
     if tables.is_empty() {
-        // Nothing this rule can list (review note 6): done until the next sweep, not a failure
+        // Nothing this rule can list: done until the next sweep, not a failure
         // retried and logged forever. A ledger whose field is not `balance` is a known gap.
         tracing::debug!(module = %name, chain, "balances: key listing: no table with a balance field");
         return Ok(ChainResult::Done(Marked::default()));
@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(state(&ro, ids[0]).unwrap().marked_round, 7);
     }
 
-    /// D3 gap groups 3 and 4 end to end: `free.KAYC` `ROOT` (only in its code, written by
+    /// The key listing end to end: `free.KAYC` `ROOT` (only in its code, written by
     /// `init`) on chain 0, the module absent on chain 1; the `kaddex.kdx` pool account (a
     /// run-time name) on chain 1, with its other tables not listed.
     #[tokio::test]
@@ -1617,7 +1617,7 @@ mod tests {
 
     /// Fail-closed: a refused `keys` read and a node that stays down mark nothing, are logged
     /// and counted, and leave the chain failed (retried after `RETRY_BASE_SECS`); the other
-    /// chain of the same token still lists. A module with no ledger table (review note 6) is
+    /// chain of the same token still lists. A module with no ledger table is
     /// no failure: nothing to list, done until the next sweep.
     #[tokio::test]
     async fn failures_mark_nothing_and_are_retried() {
@@ -2042,7 +2042,7 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 3);
     }
 
-    /// `free.KAYC` (chain 0, D3 gap group 3), as `describe-module` answered it.
+    /// `free.KAYC` (chain 0), as `describe-module` answered it.
     const KAYC: &str = r#"(module KAYC GOVERNANCE
   @doc " KoolApes is the koolest token. "
   (defconst ROOT_ACCOUNT_ID:string 'ROOT)
@@ -2062,7 +2062,7 @@ mod tests {
   (deftable token-table:{token-schema})
 )"#;
 
-    /// The heron token (D3 gap group 4): its table is `coin-table`, with an `@model` that
+    /// The heron token: its table is `coin-table`, with an `@model` that
     /// names `balance` before the field.
     const HERON: &str = r#"(module heron GOV
   (defschema coin-schema
@@ -2080,7 +2080,7 @@ mod tests {
   (deftable coin-table:{coin-schema})
 )"#;
 
-    /// `kaddex.kdx` (D3 gap group 4): six tables, one ledger.
+    /// `kaddex.kdx`: six tables, one ledger.
     const KDX: &str = r#"(module kdx GOVERNANCE
   @model
     [ (defproperty conserves-mass

@@ -339,7 +339,7 @@ pub fn walk_blocks(
 ) -> ApiResult<Vec<Arc<BlockRecord>>> {
     let want = page.n + 1;
     let mut out = Vec::new();
-    // Nothing is stored below the store floor: start there, as `totalCount` does (M7).
+    // Nothing is stored below the store floor: start there, as `totalCount` does.
     let floor = u64::from(kdx_api::compat::store_floor(view));
     let set = &BlockSet {
         chains: set
@@ -644,7 +644,7 @@ mod walk_tests {
     use super::*;
     use crate::testutil;
 
-    /// M7: a walk from genesis on a partial store starts at the store floor instead of
+    /// A walk from genesis on a partial store starts at the store floor instead of
     /// probing every empty height below it until the deadline.
     #[tokio::test]
     async fn block_walks_start_at_the_store_floor() {

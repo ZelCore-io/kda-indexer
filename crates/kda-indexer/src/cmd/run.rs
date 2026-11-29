@@ -458,7 +458,7 @@ async fn follow(
         search_stop.clone(),
     ));
     // One-off fills (each resumable; new blocks keep their tables themselves): the swap price
-    // history (`lastTokenPriceInKda`), the Sushi DEX ledger (stock-gap B2) and the token chain
+    // history (`lastTokenPriceInKda`), the Sushi DEX ledger and the token chain
     // list (`tokens`). A failure is recorded and retried with backoff ([`supervise_fill`]);
     // ingest goes on without them.
     let price_stop = token.child_token();
@@ -480,7 +480,7 @@ async fn follow(
         price_stop.clone(),
         token_chains_fill,
     ));
-    // DEX USD feed (B3): DIA's KDA/USD rate, polled into `DexUsd` when `[dex_usd]` is on.
+    // DEX USD feed: DIA's KDA/USD rate, polled into `DexUsd` when `[dex_usd]` is on.
     // Failures are logged and keep the last good rate; ingest never waits on it.
     if let Some(d) = dia {
         tokio::spawn(kdx_ingest::dia::run(ctx.hot.clone(), d, price_stop.clone()));

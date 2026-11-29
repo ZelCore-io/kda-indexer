@@ -1,4 +1,4 @@
-//! Sushi DEX ledger (stock-gap B2): the store side of stock's DEX fields (`pools`, `pool`,
+//! Sushi DEX ledger: the store side of stock's DEX fields (`pools`, `pool`,
 //! `poolTransactions`, `liquidityPositions`, `dexMetrics`, `tokenPrice(s)`, `tokens`).
 //!
 //! Stock (indexer-kadena `90a4be1`, `services/pair.ts`, `pair-service.ts`) indexes one DEX:

@@ -1,4 +1,4 @@
-//! Stock's DEX root fields served from the Sushi ledger (stock-gap B3): each field over a
+//! Stock's DEX root fields served from the Sushi ledger: each field over a
 //! small store, its JSON shape (field names, string vs number, nesting) against stock's
 //! answers (`tests/data/dex-stock-samples.json`, one read-only query per field, 2026-11-26),
 //! stock's paging and cursors, the junk-pair filter, a poisoned pair, error texts and the
@@ -529,7 +529,7 @@ async fn dex_metrics_dates() {
     }
 }
 
-/// I1: junk pairs (no coin leg, or a coin leg without reserves) whose names sort before
+/// Junk pairs (no coin leg, or a coin leg without reserves) whose names sort before
 /// `coin`, and more listable spam pairs than the cap, leave every real pool served (ranked
 /// by coin reserve, the listable filter runs before the cap); the cut is flagged
 /// `extensions.dexPairsCapped`, not an error.
@@ -638,7 +638,7 @@ async fn unfunded_spam_never_uses_the_cap() {
     assert!(keys.contains(&"coin:free.new"), "{keys:?}");
 }
 
-/// I1 residual: 1,500 dust-funded coin pairs created before three real pools (a few KDA of
+/// Junk pairs, remaining case: 1,500 dust-funded coin pairs created before three real pools (a few KDA of
 /// gas each on chain) never hide them: ranked by coin reserve, the real pools come first,
 /// no error, and the rows read stay bounded.
 #[tokio::test]
@@ -756,7 +756,7 @@ async fn dex_fields_wait_for_the_fill() {
     assert_eq!(v["pools"]["totalCount"], 1);
 }
 
-/// I2: a pair with a history larger than the row budget answers a one-day `dexMetrics`,
+/// A pair with a history larger than the row budget answers a one-day `dexMetrics`,
 /// `pool`, its `poolTransactions` (count from the stored counts) and its charts.
 #[tokio::test]
 async fn large_history_reads_only_the_range() {

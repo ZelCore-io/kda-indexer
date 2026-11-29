@@ -13,7 +13,7 @@
 //! - **Dirty reconcile** ([`step`], called by the reconciler loop): `NftDirty` rows are read
 //!   with `{ledger}.get-balance` through the shared [`LocalClient`] and stored as source 2.
 //!   A cursor walks the table in key order and wraps, so a row that keeps failing at the node
-//!   never blocks the others. Branch check (D2, as in `reconcile`): an answer clears its mark
+//!   never blocks the others. Branch check (as in `reconcile`): an answer clears its mark
 //!   only when its `metaData.prevBlockHash` equals our stored header at its height; otherwise
 //!   the mark stays (served `stale`), and a row we hold is not replaced by an answer known to
 //!   come from another branch. An absent answer carries no hash and stays height-only.
@@ -247,7 +247,7 @@ pub struct StepStats {
     /// A delivered but unusable answer, or a module-name refusal: the mark is dropped.
     pub dropped: u64,
     pub node_errors: u64,
-    /// Of `ok`: answers not read on the block we hold at their height (D2); the mark is kept.
+    /// Of `ok`: answers not read on the block we hold at their height (the branch check); the mark is kept.
     pub other_branch: u64,
 }
 
@@ -268,7 +268,7 @@ struct Item {
 }
 
 enum Outcome {
-    /// Balance, the tip height read, and its hash (`metaData.prevBlockHash`, D2).
+    /// Balance, the tip height read, and its hash (`metaData.prevBlockHash`, for the branch check).
     Found(String, u32, Option<String>),
     Absent,
     Dropped,
@@ -385,7 +385,7 @@ pub async fn step(
     for (it, out) in items.iter().zip(outcomes) {
         match out {
             Outcome::Found(balance, as_of, prev) => {
-                // D2: only an answer read on the block we hold at its height
+                // Branch check: only an answer read on the block we hold at its height
                 // clears the mark. Off our branch the mark stays (the row is served stale and
                 // re-read when the cursor comes round); an answer known to come from another
                 // branch does not replace a row we hold.
@@ -517,7 +517,7 @@ mod tests {
         assert!(read(&hot).is_none());
     }
 
-    /// M2 (D2 review): a `get-balance` answer read on another branch than the header we hold
+    /// A `get-balance` answer read on another branch than the header we hold
     /// at its height keeps the row's dirty mark (served `stale`); the same read on our branch
     /// clears it.
     #[tokio::test]

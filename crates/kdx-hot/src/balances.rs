@@ -22,7 +22,7 @@
 //!   reconciler deletes it only when it is still the exact mark it read and not above the
 //!   answer's `as_of`.
 //! - `unverified`: the row's last re-read failed or was parked, or its answer was read on a block
-//!   other than our header at its `as_of` (another branch, D2); the route serves it `stale`.
+//!   other than our header at its `as_of` (another branch); the route serves it `stale`.
 //! - `holders` counts rows with a balance above zero; it is approximate (reorgs, rows not yet
 //!   reconciled).
 
@@ -55,7 +55,7 @@ pub mod meta {
     pub const BALANCES_SEED_RECEIVERS: &str = "balances_seed_receivers";
     /// Resume cursor of a running receivers pass: start height u32 ‖ next frozen TxNum u64.
     pub const BALANCES_SEED_RECEIVERS_CURSOR: &str = "balances_seed_receivers_cursor";
-    /// Txs the receivers pass could not read (u64), over the pass and its resumes (D1 L1).
+    /// Txs the receivers pass could not read (u64), over the pass and its resumes (D1).
     /// Kept after the pass ends so `--status` shows it; non-zero needs a look at the logs.
     pub const BALANCES_SEED_RECEIVERS_ERRORS: &str = "balances_seed_receivers_errors";
     /// u32: the token receivers pass (D3, `kdx_ingest::seed_receivers` with `Rules::D3`) has
@@ -73,8 +73,8 @@ pub mod meta {
     pub const BALANCES_SEED_TOKEN_RECEIVERS_START: &str = "balances_seed_token_receivers_start";
     /// Txs the D3 pass could not read (u64), like [`BALANCES_SEED_RECEIVERS_ERRORS`].
     pub const BALANCES_SEED_TOKEN_RECEIVERS_ERRORS: &str = "balances_seed_token_receivers_errors";
-    /// Legacy (builds before an earlier fix withheld the D3 pass on a budget hit and listed the
-    /// tokens here). A D3 pass deletes it; nothing reads it.
+    /// Legacy: older builds withheld the D3 pass on a budget hit and listed the
+    /// tokens here. A D3 pass deletes it; nothing reads it.
     pub const BALANCES_SEED_TOKEN_RECEIVERS_CAP_HIT: &str = "balances_seed_token_receivers_cap_hit";
     /// JSON `{"untracked", "ceiling", "tokens", "discovered", "tracked_bound"}`: capped
     /// candidates the last D3 pass dropped (shared bucket of untracked emitters, global
@@ -100,7 +100,7 @@ pub mod meta {
     /// u32: entries in the pending list.
     pub const D3_DISCOVER_PENDING_LEN: &str = "balances_d3_discover_pending_len";
     /// The last pending key `requeue_pending` scanned: the next call starts after it and wraps
-    /// around (review (a): entries the queue keeps refusing cannot freeze the rest).
+    /// around (entries the queue keeps refusing cannot freeze the rest).
     pub const D3_DISCOVER_PENDING_FROM: &str = "balances_d3_discover_pending_from";
     /// Prefix of `balances_d3_rewalk/{ModuleId:010}` (empty): tokens tracked since the last
     /// D3 pass walked history. The next pass walks the D3 rules for them from height 0 up to
@@ -123,7 +123,7 @@ pub mod meta {
     /// tokens, the next slice's start and its budget counters; written with each slice's
     /// marks, deleted when it ends.
     pub const D3_REWALK_WALK: &str = "balances_d3_rewalk_walk";
-    /// Prefix + 10-digit ModuleId: the token's key listing (D3 gap groups 3 and 4): layout
+    /// Prefix + 10-digit ModuleId: the token's key listing (rows no tx names): layout
     /// version 2, u32 unix seconds of the last complete listing (0: never), the index of the
     /// next chain, flags, u16 failures, then per failed chain its id, failures in a row and
     /// u32 retry time (`kdx_ingest::keylist::ListState`).
@@ -137,7 +137,7 @@ pub mod meta {
 pub const D3_DISCOVER_QUEUE_MAX: usize = 16_384;
 /// Dropped discoveries kept for a later pass at most.
 pub const D3_DISCOVER_PENDING_MAX: usize = 1_000_000;
-/// Entries one namespace may hold in the discovery queue (security review).
+/// Entries one namespace may hold in the discovery queue.
 pub const D3_DISCOVER_PER_NAMESPACE: usize = 4;
 
 /// Counters of the D3 marks outside the seed pass.
@@ -157,7 +157,7 @@ pub mod counters {
     pub const D3_MODREF_CAPPED: &str = "d3_modref_capped";
 }
 
-/// The key a discovered module's quota counts against (security review): its namespace
+/// The key a discovered module's quota counts against: its namespace
 /// (`ns` of `ns.module`; `-` for root modules), or in an open namespace (`free`, `user`: anyone
 /// deploys there) the module itself, so junk modules there cannot starve a real one.
 pub fn discover_namespace(module: &str) -> &str {
@@ -178,7 +178,7 @@ fn discover_key(module: &str, chain: u8) -> String {
 
 /// Queue `module` (a discovered name, not tracked yet) for its `describe-module` check on
 /// `chain`. Returns false when it is dropped and counted: its namespace already has
-/// [`D3_DISCOVER_PER_NAMESPACE`] entries queued (security review: junk namespaces cannot crowd
+/// [`D3_DISCOVER_PER_NAMESPACE`] entries queued (junk namespaces cannot crowd
 /// out a real token), or the queue is full.
 pub fn queue_discovered(txn: &mut RwTxn<'_>, module: &str, chain: u8, height: u32) -> Result<bool> {
     if too_long(txn, module)? {
@@ -235,7 +235,7 @@ pub fn pend_discovered(txn: &mut RwTxn<'_>, module: &str, chain: u8, height: u32
 /// Move up to `n` pending discoveries into the queue (those it refuses stay pending). Returns
 /// how many moved. Each call scans from after the last key the previous call scanned
 /// ([`meta::D3_DISCOVER_PENDING_FROM`]) and wraps around, so refused entries sorting first
-/// cannot hold back the rest (review (a)).
+/// cannot hold back the rest.
 pub fn requeue_pending(txn: &mut RwTxn<'_>, n: usize) -> Result<usize> {
     let p = meta::D3_DISCOVER_PENDING.as_bytes();
     let from = txn

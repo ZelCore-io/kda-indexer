@@ -180,7 +180,7 @@ fn json_names(v: &[&str]) -> serde_json::Value {
     serde_json::json!(v)
 }
 
-/// A D3 pass done at height 0: tracking a token in the setup queues no history walk.
+/// A token receivers pass (D3) done at height 0: tracking a token in the setup queues no history walk.
 fn no_walk_on_tracking(txn: &mut kdx_hot::RwTxn<'_>) {
     txn.set_meta(
         balances::meta::BALANCES_SEED_TOKEN_RECEIVERS,

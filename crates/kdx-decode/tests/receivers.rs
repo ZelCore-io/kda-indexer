@@ -91,7 +91,7 @@ fn pre_event_transfer_names_the_receiver_in_the_data() {
 
 #[test]
 fn every_literal_counts_below_the_events_fork() {
-    // M1: a receiver outside a `coin.` form is still a candidate; comments are skipped.
+    // A receiver outside a `coin.` form is still a candidate; comments are skipped.
     let cmd = exec(
         r#"; (coin.transfer "in-comment" "x" 1.0)
            (free.other.pay "outside-acct" 1.0)
@@ -137,7 +137,7 @@ fn a_literal_passed_to_another_module_counts() {
 
 #[test]
 fn execs_from_the_events_fork_on_give_nothing() {
-    // M2: from the events fork every exec credit has an event naming the account.
+    // From the events fork every exec credit has an event naming the account.
     let cmd = exec(
         r#"(coin.transfer "alice" "bobby" 1.0)"#,
         json!({"x": "carol"}),
@@ -158,7 +158,7 @@ fn forks_are_per_network() {
 
 #[test]
 fn a_cmd_that_is_not_json_is_an_error() {
-    // L1: counted in the pass's errors, never skipped silently.
+    // Counted in the pass's errors, never skipped silently.
     let mut dict = MemDict::new();
     let cmd = exec(r#"(coin.transfer "alice" "bobby" 1.0)"#, Value::Null);
     let b = block(&cmd, Value::Null, 10);

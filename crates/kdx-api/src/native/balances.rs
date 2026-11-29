@@ -145,7 +145,7 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
         };
         // Keys are walked in batches until `limit` items are listed and one more listed item
         // is seen (it sets `next_cursor`), so rows left out (absent, other chain,
-        // hidden module) never make a page short while it carries a cursor (review minor 1).
+        // hidden module) never make a page short while it carries a cursor.
         // The walk stops after `MAX_BALANCE_WALK` keys; that page carries a cursor at the
         // last key read.
         // Keys per table scan: at least `BALANCE_BATCH`, so a small `limit` over many
@@ -588,7 +588,7 @@ mod key_accounts_tests {
         assert!(rows(&v).is_empty(), "{v}");
     }
 
-    /// Owner ruling 2026-11-26 (stock compatibility): a row that exists on chain is listed at
+    /// Decided (stock compatibility): a row that exists on chain is listed at
     /// any balance, 0 included, on `/accounts/{a}/balances` (with or without `chain`) and on
     /// `/keys/{pk}/accounts`; a row the node reported absent is not.
     #[tokio::test]

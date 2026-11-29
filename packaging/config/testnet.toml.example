@@ -1,6 +1,6 @@
 # kda-indexer, testnet instance (unit kda-indexer-testnet.service). Ports differ from mainnet01 so both can
 # run on one host. Every <placeholder> must be replaced; `config check` refuses it otherwise.
-# The testnet network id is not settled yet (open question B2/Q6); fill in the real one.
+# The testnet network id is not settled yet (an open question); fill in the real one.
 # Install as /opt/coins/kda-indexer/testnet/config/testnet.toml with a copy of the unit
 # (kda-indexer-testnet.service) pointing at it; see install.md.
 network = "<testnet-network-id>"
@@ -118,7 +118,7 @@ local_concurrency = 8      # /local calls in flight
 # Modules the key listing never reads, on any chain: the node blocks its cut while it answers a
 # `keys` of a huge table. Default ["free.crankk01"]; setting it replaces the default.
 # keylist_skip = ["free.crankk01"]
-# Threads that decode the D3 history walk of newly tracked tokens; 0 = cores less 2.
+# Threads that decode the token receivers (D3) history walk of newly tracked tokens; 0 = cores less 2.
 # history_walk_threads = 0
 
 [metrics]

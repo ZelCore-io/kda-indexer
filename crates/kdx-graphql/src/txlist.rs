@@ -761,7 +761,7 @@ struct Bounds {
 
 /// Whether `spec`'s newest-first walk puts each block's coinbase before its user txs:
 /// `transactions(isCoinbase: true)`, as stock orders by creation time and the coinbase has the
-/// block's (accepted after review). A list of one block is already in node order, the
+/// block's. A list of one block is already in node order, the
 /// coinbase first ([`run_page`]), and lists without the flag have no coinbase rows, so both keep
 /// the TxKey order and their cursors.
 fn coinbase_first(spec: &ListSpec) -> bool {
@@ -2463,7 +2463,7 @@ mod xchain_tests {
         assert_eq!(XCHAIN_BUDGET - budget.left(), XCHAIN_STEPS_MAX + 1);
     }
 
-    /// The security finding on e7da3d0: a page of N edges whose pacts each carry many failed
+    /// A page of N edges whose pacts each carry many failed
     /// retries (and no success) spends at most the request budget in total, and reads no
     /// step it has not paid for; past it every lookup answers `None`, not an error.
     #[test]

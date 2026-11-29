@@ -19,7 +19,7 @@
 //!
 //! Answers: a success gives the value, the tip height it was read at
 //! (`metaData.blockHeight − 1`) and that tip's block hash (`metaData.prevBlockHash`: the
-//! pending block's parent), which says which branch the state was read on (D2: after a quick
+//! pending block's parent), which says which branch the state was read on (the branch check: after a quick
 //! reorg flip-and-back the node can still answer from the orphan's state at the same height).
 //! `/local` sends no hash of the pending block itself. A failure whose message says
 //! the row or keyset does not exist is [`Local::Absent`] (the node sends no `metaData` then).
@@ -59,7 +59,7 @@ pub enum Local<T> {
     /// The value, and the block whose state the node read: its tip, at height
     /// `metaData.blockHeight − 1` (`blockHeight` is the pending block's height), with hash
     /// `metaData.prevBlockHash` (base64url as the node sent it; `None` when the answer has
-    /// none). The hash tells which branch the height belongs to (D2).
+    /// none). The hash tells which branch the height belongs to.
     Found {
         value: T,
         height: u64,
@@ -90,7 +90,7 @@ pub enum LocalError {
     Failure(String),
     /// The answer arrived but this build cannot use it (not JSON, over the body cap, no
     /// `result`, no `metaData.blockHeight`, no decimal balance). Says nothing about the row:
-    /// callers keep their work queued for a few retries and report it (D3 gap group 2: valid
+    /// callers keep their work queued for a few retries and report it (valid
     /// long decimals were read as failures and their marks dropped at once).
     #[error("invalid answer: {0}")]
     Invalid(String),
@@ -631,7 +631,7 @@ impl LocalClient {
     }
 
     /// `(keys {module}.{table})`: every row key of a module's table on `chain`, at most
-    /// `max` (D3 gap groups 3 and 4: rows no tx names). The node allows it in `/local` for
+    /// `max` (rows no tx names). The node allows it in `/local` for
     /// any module's table and charges a flat 40,000 gas whatever the table's size (measured
     /// on mainnet01, 2026-11-23: 4 keys and 9,480 keys alike), but the time grows with the
     /// table (about 2,000 keys/s measured), so the read is sent once, with `timeout`: a table
@@ -1084,7 +1084,7 @@ mod tests {
         .is_err());
     }
 
-    /// D3 gap group 2: `free.wiza` balances carry Pact's full 255 decimal places (about 260
+    /// `free.wiza` balances carry Pact's full 255 decimal places (about 260
     /// bytes, e.g. `0.0161938904166666…`). They are valid decimals and must read; only absurd
     /// lengths are refused.
     #[test]
@@ -1173,7 +1173,7 @@ mod tests {
         ));
     }
 
-    /// D2: a success carries the tip's height and hash (`prevBlockHash`); an answer without
+    /// A success carries the tip's height and hash (`prevBlockHash`); an answer without
     /// the hash still reads (`None`), and an absent answer carries neither.
     #[test]
     fn a_success_names_the_block_it_read() {

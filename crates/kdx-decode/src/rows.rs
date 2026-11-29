@@ -12,7 +12,7 @@ pub fn parse_decimal(s: &str) -> Option<(bool, String, i64)> {
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     // Exponents beyond ±10^15 are refused (callers fall back to the raw text), so the
-    // digit-count arithmetic below and in the formatters cannot overflow (R12).
+    // digit-count arithmetic below and in the formatters cannot overflow.
     let (mant, exp) = match s.find(['e', 'E']) {
         Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
         None => (s, 0),

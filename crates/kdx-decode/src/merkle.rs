@@ -1,4 +1,4 @@
-//! Chainweb payload Merkle roots (B8, spec §2.2 check 3), recomputed from the exact leaf
+//! Chainweb payload Merkle roots (spec §2.2 check 3), recomputed from the exact leaf
 //! bytes the node served. The rules are described in `docs/format.md` ("Payload Merkle
 //! verification"); in short:
 //!

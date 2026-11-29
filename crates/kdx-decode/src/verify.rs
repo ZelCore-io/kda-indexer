@@ -1,5 +1,5 @@
 //! Consistency checks on a decoded block (spec §2.2 checks 1-2), parent linkage, and the
-//! payload Merkle check (check 3, B8).
+//! payload Merkle check (check 3).
 //!
 //! `verify_block` does not verify payload *contents*: the payload-hash check only compares
 //! the payload's own `payloadHash` claim with the header, and the tx checks compare fields of
@@ -126,7 +126,7 @@ pub fn merkle_check_roots(b: &DecodedBlock) -> MerkleRoots {
     )
 }
 
-/// Payload Merkle check (spec §2.2 check 3, B8): the computed transactions root against the
+/// Payload Merkle check (spec §2.2 check 3): the computed transactions root against the
 /// payload's `transactionsHash`, the computed outputs root against `outputsHash`, and
 /// `payload_root(computed …)` against the header's `payloadHash`. `legacy` (only computed on
 /// a mismatch) = some user tx's served `cmd` does not hash to its `hash` (`cmd_reencoded`).

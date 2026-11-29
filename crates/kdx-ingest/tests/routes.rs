@@ -1,4 +1,4 @@
-//! Finding fixtures served through the real routes: a store populated by
+//! Regression fixtures served through the real routes: a store populated by
 //! the tail writer from the captured mainnet blocks (`tests/fixtures/chain0_3125000.json.zst`),
 //! then asked over the compat and native routers.
 //!
@@ -345,7 +345,7 @@ async fn search_serves_fallback_index_hits_marked_truncated() {
     assert_eq!(truncated.as_deref(), Some(&b"true"[..]));
 }
 
-/// The review's minor 6: a full, current index answers completely, with no truncated
+/// A full, current index answers completely, with no truncated
 /// header; the same index marked stale still serves its hits, marked truncated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_full_index_header_absent_and_stale_index_serves_hits() {
@@ -359,7 +359,7 @@ async fn search_full_index_header_absent_and_stale_index_serves_hits() {
     assert_eq!(truncated.as_deref(), Some(&b"true"[..]), "stale: marked");
 }
 
-/// The review's minor 6: a fallback index that leaves the tx's body out has no hit for the
+/// A fallback index that leaves the tx's body out has no hit for the
 /// pattern, so the bounded scan runs and finds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_without_index_hits_falls_back_to_the_scan() {

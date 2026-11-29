@@ -28,7 +28,7 @@
 //!   absent answer carries
 //!   no height, so its `as_of` is the chain's tail height read before the call (the node is at
 //!   or past it).
-//! - Branch check (D2): a height alone does not say which branch the node read. Right after a
+//! - Branch check: a height alone does not say which branch the node read. Right after a
 //!   quick reorg flip-and-back, `/local` can still answer from the orphan's state at the same
 //!   height. A success therefore clears its mark only when its `metaData.prevBlockHash` (the
 //!   hash of the tip it read) equals our stored header at `as_of` on that chain. Otherwise
@@ -37,10 +37,10 @@
 //!   moves up to the tail height, back of the queue, with no retry count
 //!   (`BatchStats::other_branch`, `result="other_branch"`). When we hold another header at
 //!   that height (a definite other branch) and already have a row, the row is kept (balance,
-//!   guard, key index) and only flagged unverified (L1). A batch whose answers were all
+//!   guard, key index) and only flagged unverified. A batch whose answers were all
 //!   off-branch pauses the loop [`OFF_BRANCH_PAUSE`] ([`off_branch_pause`]); [`BranchWatch`]
 //!   WARNs on answers without `prevBlockHash` and on an off-branch majority over a window.
-//! - Residual race (D2): an `Absent` answer carries no `metaData`, so its branch cannot be
+//! - Residual race of the branch check: an `Absent` answer carries no `metaData`, so its branch cannot be
 //!   checked. If the node answers absent from an orphan's state (a row that exists only on our
 //!   branch), the row is stored absent and its mark cleared as before; only the account's next
 //!   posting on that chain, or `reconcile-balances --all`, re-reads it. Reorgs are logged, not
@@ -134,7 +134,7 @@ pub struct Caps {
     pub account_rows: u32,
     /// Seconds after which a module's fungible checks and a not-fungible verdict are re-done.
     pub recheck_secs: u32,
-    /// Txs per slice of the D3 history walk, one write txn each.
+    /// Txs per slice of the token receivers (D3) history walk, one write txn each.
     pub history_slice_txs: u64,
     /// Worker threads that read and decode the history walk's frozen slices
     /// (`balances.history_walk_threads`; 0: [`crate::seed_receivers::default_history_threads`]).
@@ -691,7 +691,7 @@ struct Answer {
     details: Details,
     /// The tip height the node read.
     as_of: u32,
-    /// The hash of the block at `as_of` the node read (`metaData.prevBlockHash`), D2.
+    /// The hash of the block at `as_of` the node read (`metaData.prevBlockHash`), for the branch check.
     prev_hash: Option<String>,
     /// A keyset reference resolved with `describe-keyset`: (name, keyset or none).
     resolved: Option<(String, Option<Value>)>,
@@ -802,7 +802,7 @@ async fn outcome_of(
             Outcome::Failure
         }
         Err(LocalError::Invalid(m)) => {
-            // Never a silent drop (D3 gap group 2): the key stays dirty and is reported.
+            // Never a silent drop: the key stays dirty and is reported.
             tracing::warn!(
                 module = %module,
                 chain = it.chain,
@@ -1338,7 +1338,7 @@ fn account_has_key(
 /// an untrusted module at [`Caps::module_rows`] (and is flagged, so the tail stops marking new keys of it),
 /// and an account takes at most [`Caps::account_rows`] untrusted rows: absent rows, rows of
 /// not-fungible modules and trusted rows do not count, so dust from spam modules cannot fill
-/// an account's cap and keep a real token's row out (security review ruling).
+/// an account's cap and keep a real token's row out.
 fn admit(txn: &mut RwTxn<'_>, it: &Item, coin: Option<u32>, caps: &Caps) -> Result<bool> {
     if Some(it.module) == coin || txn.get(Table::Balances, &it.d.key)?.is_some() {
         return Ok(true);
@@ -1483,7 +1483,7 @@ fn clear_if_covered(txn: &mut RwTxn<'_>, it: &Item, as_of: u32) -> Result<()> {
     Ok(())
 }
 
-/// D2: where an answer was read, relative to the block we hold at its height.
+/// Branch check: where an answer was read, relative to the block we hold at its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Branch {
     /// `prevBlockHash` equals our stored header at `as_of`: the node read our branch.
@@ -1495,7 +1495,7 @@ pub(crate) enum Branch {
     Unknown,
 }
 
-/// D2: whether the answer read the block we hold at `as_of` on its chain: its `prevBlockHash`
+/// Branch check: whether the answer read the block we hold at `as_of` on its chain: its `prevBlockHash`
 /// (the hash of the node's tip, whose state `/local` read) against our stored header there. A
 /// height alone does not say which branch it is on: right after a quick reorg flip-and-back the
 /// node can still answer from the orphan's state at the same height. Shared by the fungible
@@ -1529,7 +1529,7 @@ fn drop_mark(txn: &mut RwTxn<'_>, it: &Item) -> Result<()> {
 pub struct BatchStats {
     pub ok: u64,
     /// Of `ok`: answers read on a block other than the header we hold at their height (another
-    /// branch, or above our tail). Stored unverified; the key stays dirty (D2).
+    /// branch, or above our tail). Stored unverified; the key stays dirty.
     pub other_branch: u64,
     /// Of `other_branch`: answers with no `metaData.prevBlockHash` at all.
     pub no_hash: u64,
@@ -1630,7 +1630,7 @@ pub fn backs_off(st: &BatchStats) -> bool {
 /// The pause before the next batch when every answer of this one was read off our branch.
 pub const OFF_BRANCH_PAUSE: Duration = Duration::from_secs(2);
 
-/// M1 (D2 review): when every answer of a batch was read off our branch (or on it, but below
+/// When every answer of a batch was read off our branch (or on it, but below
 /// the key's mark), wait [`OFF_BRANCH_PAUSE`] before the next batch instead of re-reading the
 /// same keys at once.
 pub fn off_branch_pause(st: &BatchStats) -> Option<Duration> {
@@ -1662,7 +1662,7 @@ pub struct BranchAlert {
     pub dominant: Option<(u64, u64)>,
 }
 
-/// M1 (D2 review): watches off-branch answers over [`BRANCH_WINDOW`] windows. The caller
+/// Watches off-branch answers over [`BRANCH_WINDOW`] windows. The caller
 /// passes the time, so tests drive it with made-up instants.
 #[derive(Debug, Default)]
 pub struct BranchWatch {
@@ -1881,7 +1881,7 @@ pub async fn reconcile_batch_with(
                 // A lagging read node's answer never moves a row back.
                 let newer = holds_newer(&txn, it, as_of)?;
                 let held = txn.get(Table::Balances, &it.d.key)?.is_some();
-                // L1 (D2 review): an answer known to come from another branch does not replace
+                // An answer known to come from another branch does not replace
                 // a row we hold: the row (balance, guard, key index) stays and is only flagged
                 // unverified. With no row yet, or when the answer cannot be checked (no hash,
                 // node ahead of our tail), the answer is stored unverified.
@@ -1945,7 +1945,7 @@ pub async fn reconcile_batch_with(
                 }
                 let tc = Instant::now();
                 if ours && newer {
-                    // I3: the row held is newer than this answer; a later read decides the
+                    // The row held is newer than this answer; a later read decides the
                     // mark (to the back of the queue, like a node error, no retry count).
                     let m =
                         balances::mark_dirty(&mut txn, it.account, it.module, it.chain, it.tail)?;
@@ -1964,7 +1964,7 @@ pub async fn reconcile_batch_with(
                 } else if ours {
                     clear_if_covered(&mut txn, it, as_of)?;
                 } else {
-                    // D2: read on another branch (or above our tail). Served `stale`; the key
+                    // Branch check: read on another branch (or above our tail). Served `stale`; the key
                     // stays dirty and goes to the back of the queue, like a node error but
                     // without a retry count (it is not the key's fault).
                     tracing::debug!(
@@ -2000,7 +2000,7 @@ pub async fn reconcile_batch_with(
                 let newer = holds_newer(&txn, it, as_of)?;
                 ph.branch += secs_since(tb);
                 if newer {
-                    // I3: never over a newer row; a later read decides the mark.
+                    // Never over a newer row; a later read decides the mark.
                     let tc = Instant::now();
                     let m =
                         balances::mark_dirty(&mut txn, it.account, it.module, it.chain, it.tail)?;
@@ -2192,7 +2192,7 @@ impl Drop for PassGauge {
 /// D1: the receivers pass of the seed (`seed_receivers`), when the store has not had it, or
 /// its stored history below coin v3 grew since. Postponed (to the next recheck) while the
 /// store is not ready for it. It runs in [`receivers_task`], beside the reconcile
-/// loop: tail, seed and miss-feed dirty rows are reconciled while it walks (an earlier review kept it
+/// loop: tail, seed and miss-feed dirty rows are reconciled while it walks (it ran
 /// inline when it was D1 alone; D3's first walk over every stored height held all of them
 /// for hours on a fresh store). Returns false when stopped.
 ///
@@ -2568,7 +2568,7 @@ async fn run_with(
         return Ok(());
     }
     let local = Arc::new(LocalClient::new(node, o.local));
-    // D3 gap groups 3 and 4: rows no tx names, from the node's key listing, in its own task
+    // Rows no tx names, from the node's key listing, in its own task
     // (a slow listing read never holds up this loop). It shares the `/local`
     // limits and ends with this loop (the guard cancels it on every return).
     let keylist_stop = stop.child_token();
@@ -2728,7 +2728,7 @@ async fn reconcile_loop(
             kdx_metrics::get()
                 .balance_dirty_rows
                 .set(balances::dirty_count(&ctx.hot.ro()?)? as i64);
-            // Off-branch NFT answers (D2) are not progress either: no immediate re-loop.
+            // Off-branch NFT answers are not progress either: no immediate re-loop.
             if nft.rows() > nft.node_errors + nft.other_branch || det.calls() > det.node_errors {
                 continue;
             }
@@ -2797,7 +2797,7 @@ async fn reconcile_loop(
             tracing::warn!(
                 answers = n,
                 "balances: /local answers carry no metaData.prevBlockHash; rows cannot be \
-                 verified and stay queued (D2)"
+                 verified and stay queued"
             );
         }
         if let Some((other, ok)) = alert.dominant {
@@ -2823,7 +2823,7 @@ async fn reconcile_loop(
             }
         } else {
             backoff = None;
-            // M1: every answer was off our branch; re-reading the same keys at once would
+            // Every answer was off our branch; re-reading the same keys at once would
             // only spin the `/local` budget. Never stops re-reading, only spaces it out.
             if let Some(d) = off_branch_pause(&st) {
                 tracing::debug!(
@@ -3126,7 +3126,7 @@ pub(crate) mod tests {
                            "balance": 1.5, "guard": {"keys": keys, "pred": "keys-all"}}},
                            "metaData": meta.clone()})
                 } else if acct == "wiza" {
-                    // D3 gap group 2: a full-precision Pact decimal (255 places, 257 bytes).
+                    // A full-precision Pact decimal (255 places, 257 bytes).
                     json!({"result": {"status": "success", "data": {"account": acct,
                            "balance": {"decimal": wiza_balance()}, "guard": null}},
                            "metaData": meta.clone()})
@@ -3258,12 +3258,12 @@ pub(crate) mod tests {
         BalanceRow::decode(&hot.ro().unwrap().get(Table::Balances, k).unwrap().unwrap()).unwrap()
     }
 
-    /// The `free.wiza` balance text of D3 gap group 2 (`0.0161938904166666…`, 255 places).
+    /// The `free.wiza` balance text that once lost rows (`0.0161938904166666…`, 255 places).
     pub(crate) fn wiza_balance() -> String {
         format!("0.0161938904166666{}8", "6".repeat(255 - 17))
     }
 
-    /// D3 gap group 2: a 257-byte Pact decimal is a balance like any other.
+    /// A 257-byte Pact decimal is a balance like any other.
     #[tokio::test]
     async fn a_full_precision_decimal_balance_is_stored() {
         let dir = tempfile::tempdir().unwrap();
@@ -3282,7 +3282,7 @@ pub(crate) mod tests {
     }
 
     /// One key whose answer is unusable is counted as `invalid` and stays queued (its mark
-    /// kept, never dropped: D3 gap group 2 lost 364 rows that way); the other keys of the batch
+    /// kept, never dropped: 364 rows were once lost that way); the other keys of the batch
     /// reconcile, the batch does not back off and the module is not counted as failing.
     #[tokio::test]
     async fn one_invalid_answer_does_not_stall_the_batch() {
@@ -3585,7 +3585,7 @@ pub(crate) mod tests {
         assert!(!row_of(&hot, &k).unverified);
     }
 
-    /// D2: an answer whose `prevBlockHash` is not the header we hold at its height (another
+    /// Branch check: an answer whose `prevBlockHash` is not the header we hold at its height (another
     /// branch) is stored unverified (served `stale`) and its mark stays queued; the same read
     /// on our branch clears the mark and verifies the row.
     #[tokio::test]
@@ -3624,7 +3624,7 @@ pub(crate) mod tests {
             .get()
     }
 
-    /// M1 (D2 review): an off-branch answer is counted under its own metric label, so a
+    /// An off-branch answer is counted under its own metric label, so a
     /// dashboard can tell it from a verified `ok`.
     #[tokio::test]
     async fn an_off_branch_answer_has_its_own_metric_label() {
@@ -3641,7 +3641,7 @@ pub(crate) mod tests {
         assert!(other_branch_count() > before);
     }
 
-    /// M1: an answer with no `prevBlockHash` is off-branch (unverified, kept dirty) and counted
+    /// An answer with no `prevBlockHash` is off-branch (unverified, kept dirty) and counted
     /// in `no_hash` for the warning.
     #[tokio::test]
     async fn an_answer_without_prev_block_hash_is_counted_and_kept_dirty() {
@@ -3658,7 +3658,7 @@ pub(crate) mod tests {
         assert!(row_of(&hot, &k).unverified);
     }
 
-    /// M1: a batch whose answers were all off-branch pauses the loop briefly; a batch with one
+    /// A batch whose answers were all off-branch pauses the loop briefly; a batch with one
     /// verified answer, or none at all, does not.
     #[test]
     fn an_all_off_branch_batch_pauses_the_next() {
@@ -3709,7 +3709,7 @@ pub(crate) mod tests {
         assert_eq!(invalid_pause(&BatchStats::default()), None);
     }
 
-    /// M1: off-branch answers that are the majority of `ok` over a window, with enough answers,
+    /// Off-branch answers that are the majority of `ok` over a window, with enough answers,
     /// raise one alert at the window's end; a missing hash alerts at once, then at most once
     /// per window.
     #[test]
@@ -3741,7 +3741,7 @@ pub(crate) mod tests {
         assert_eq!(w.note(at(261), &batch(5, 5, 2)).no_hash, Some(2));
     }
 
-    /// L1 (D2 review): an answer from a definite other branch (we hold another header at its
+    /// An answer from a definite other branch (we hold another header at its
     /// height) keeps the previous row's balance, guard and public-key index; the row is only
     /// flagged unverified and the mark stays.
     #[tokio::test]
@@ -3787,7 +3787,7 @@ pub(crate) mod tests {
         assert!(idx.is_none(), "the other branch's key is not indexed");
     }
 
-    /// D2: an answer read at a height whose header we do not hold yet (the node is ahead of
+    /// Branch check: an answer read at a height whose header we do not hold yet (the node is ahead of
     /// our tail) cannot be checked: it is treated like another branch's.
     #[tokio::test]
     async fn an_answer_above_our_headers_keeps_the_mark() {
@@ -4272,7 +4272,7 @@ pub(crate) mod tests {
     }
 
     /// Past an untrusted module's row cap new keys are dropped and the module is flagged.
-    /// The account cap counts only untrusted rows (security review ruling): an account with
+    /// The account cap counts only untrusted rows: an account with
     /// cap-many spam rows still gets its coin and confirmed fungible-v2 rows.
     #[tokio::test]
     async fn row_caps_drop_new_keys() {
@@ -4361,7 +4361,7 @@ pub(crate) mod tests {
         let segdir = dir.path().join("segments");
         std::fs::create_dir_all(&segdir).unwrap();
         let k = undecodable_ledger_event(&hot);
-        // D1 L3: the receivers pass waits for a tail; this store's tail reached height 1.
+        // D1: the receivers pass waits for a tail; this store's tail reached height 1.
         let mut txn = hot.rw().unwrap();
         kdx_hot::set_checkpoint(
             &mut txn,
@@ -5299,7 +5299,7 @@ pub(crate) mod tests {
             assert!(rows_of(&hot).iter().all(|r| !r.absent), "never absent");
         }
 
-        /// I2: a Pact failure only on a secondary (it does not know the module yet) neither
+        /// A Pact failure only on a secondary (it does not know the module yet) neither
         /// drops a mark nor counts toward the not-fungible verdict: the key is read on the
         /// primary and written.
         #[tokio::test]
@@ -5338,7 +5338,7 @@ pub(crate) mod tests {
             id
         }
 
-        /// I3: an answer from a lagging node never moves a row back: the row read at 20 stays,
+        /// An answer from a lagging node never moves a row back: the row read at 20 stays,
         /// and the key is marked again so a later read decides; an answer at or above it
         /// replaces it.
         #[tokio::test]

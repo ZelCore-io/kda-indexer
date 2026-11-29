@@ -1,7 +1,7 @@
 //! `dump` command: fetch a bounded height range, decode, run the consistency checks, build
 //! records with one shared `MemDict`, encode, decode back and check the round trip: values
 //! and the exact Merkle leaf bytes the node served (tx objects, outputs,
-//! coinbase, minerData). `--merkle` also recomputes the payload Merkle roots (B8) from the
+//! coinbase, minerData). `--merkle` also recomputes the payload Merkle roots from the
 //! served leaves and from the built records, and prints the outcome per block.
 //!
 //! Heights stay `ingest.finality_depth` below the lowest cut height, so no block that can

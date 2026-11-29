@@ -1,5 +1,5 @@
-//! `pactQuery` and `gasLimitEstimate`: client Pact run through the node's `/local` (B1,
-//! owner-approved 2026-11-26), answered the way stock (hack-a-chain `indexer-kadena`)
+//! `pactQuery` and `gasLimitEstimate`: client Pact run through the node's `/local`,
+//! answered the way stock (hack-a-chain `indexer-kadena`)
 //! answers them.
 //!
 //! Stock behaviour copied (fixtures in `tests/data/pact/`, captured from stock):
@@ -131,7 +131,7 @@ pub struct PactPass {
     /// Requests inside the passthrough (2 × `max_in_flight`): past it a request is refused at
     /// once, so waiting requests cannot hold the API's in-flight slots.
     requests: Arc<Semaphore>,
-    /// Per-client buckets (`None` when `per_ip_rps` is 0): the API's limiter (I3).
+    /// Per-client buckets (`None` when `per_ip_rps` is 0): the API's limiter.
     rate: Option<kdx_api::limits::RateLimiter>,
 }
 
@@ -228,7 +228,7 @@ impl PactPass {
         )
     }
 
-    /// I1: a Pact field is about to call the node, so the request may now run to the
+    /// A Pact field is about to call the node, so the request may now run to the
     /// passthrough's timeout (plus the answer margin). Only here is the request's shared
     /// deadline extended, never past the ceiling the guard set.
     fn extend_deadline(&self, ctx: &Context<'_>) {
@@ -563,7 +563,7 @@ impl PactPass {
         sigs: Vec<String>,
         verify: bool,
     ) -> async_graphql::Result<GasPlan> {
-        // M1: a key given twice anywhere could read one way here (serde_json keeps the last)
+        // A key given twice anywhere could read one way here (serde_json keeps the last)
         // and another way at the node; such a command never reaches it.
         let parsed: Option<Value> = serde_json::from_str(cmd).ok();
         if parsed.is_some() && serde_json::from_str::<NoDupKeys>(cmd).is_err() {

@@ -114,7 +114,7 @@ const WIDE: &[&str] = &[
 /// The `transactions` subscription's `quantity` when absent (its SDL default).
 const SUB_TXS_QUANTITY: i64 = 20;
 
-/// An account's NFT holdings (priced per row, part E S1).
+/// An account's NFT holdings (priced per row).
 const NFT_HOLDINGS: &str = "nonFungibleTokenBalances";
 
 /// Deferred `totalCount`s (count walks) one operation may run, outer multipliers included.
@@ -128,7 +128,7 @@ pub const MAX_COUNTS: u64 = 2;
 /// tx keys, a tx's own rows, a block range): bounded and cheap. Every other `totalCount`,
 /// including one under a type the walker cannot resolve, is a deferred count walk (fail
 /// closed). A block's `events` count is neither: see [`BLOCK_EVENTS`]. Only
-/// connections that have a `totalCount` field are listed (M8).
+/// connections that have a `totalCount` field are listed.
 const CHEAP_COUNTS: &[&str] = &[
     "BlockTransactionsConnection",
     "QueryBlocksFromDepthConnection",
@@ -139,7 +139,7 @@ const CHEAP_COUNTS: &[&str] = &[
 
 /// A block's `events` count decodes every tx output of the block: priced as a default page
 /// of tx loads per block, not a count walk (kadscan counts the events of every block of a
-/// block page) (M2).
+/// block page).
 const BLOCK_EVENTS: &str = "BlockEventsConnection";
 
 fn cheap_count(ty: &str) -> bool {
@@ -180,7 +180,7 @@ pub struct Cost {
     pub complexity: u64,
     /// The largest `first`, `last` or `quantity` given a value (before any cap): above
     /// [`crate::MAX_PAGE_ROWS`] the resolver refuses it (`page`), which `check-ops` reports
-    /// without running the document (part E, M4).
+    /// without running the document.
     pub rows_asked: u64,
 }
 
@@ -218,7 +218,7 @@ struct Walk<'a> {
 /// A `crossChainTransfer` inside another one: priced as the per-item store read it
 /// would be if not answered from the pair already loaded.
 pub const NESTED_XCHAIN_COST: u64 = 10;
-/// DEX (B3) costs in the read budget: `dexMetrics` reads every listable pair over its range,
+/// DEX costs in the read budget: `dexMetrics` reads every listable pair over its range,
 /// a DEX list (`tokenPrice` too: its path search may read many pairs) or `Pool.charts` reads
 /// every listable pair or a pair's range, and a single pool or its transactions read a
 /// bounded number of rows (stored counts, seeks and one page).
@@ -369,7 +369,7 @@ impl<'a> Walk<'a> {
                         "node" if wrap == Wrap::Edges => 0,
                         "crossChainTransfer" if self.xchain > 0 => NESTED_XCHAIN_COST,
                         // The holdings are read when the account resolves, whatever is
-                        // selected of it: one read per row up to the cap (part E, S1).
+                        // selected of it: one read per row up to the cap.
                         "nonFungibleAccount" | "nonFungibleChainAccount" if ty == Some("Query") => {
                             crate::MAX_NFT_HOLDINGS as u64
                         }
@@ -378,7 +378,7 @@ impl<'a> Walk<'a> {
                         "lastTokenPriceInKda" if ty == Some("Query") => {
                             kdx_hot::prices::LIKE_SCAN_ROWS as u64
                         }
-                        // DEX fields (B3): what each reads, so aliases and nesting reach the
+                        // DEX fields: what each reads, so aliases and nesting reach the
                         // ceiling (pages multiply them as usual).
                         "dexMetrics" if ty == Some("Query") => DEX_METRICS_COST,
                         "pools" | "liquidityPositions" | "tokenPrices" | "tokenPrice"
@@ -464,7 +464,7 @@ impl<'a> Walk<'a> {
                         own.saturating_add(all - part)
                             .saturating_add(mult.saturating_mul(per))
                     } else if name == NFT_HOLDINGS {
-                        // One details read per holding, made whatever the selection (S1);
+                        // One details read per holding, made whatever the selection;
                         // the resolver work and response size grow with holdings x the
                         // selection, so each holding is priced at least 1.
                         own.saturating_add(mult.saturating_mul(all.max(1)))
@@ -541,7 +541,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// What the ids of `node(id)` / `nodes(ids)` read (security pass on part E): an NFT id
+    /// What the ids of `node(id)` / `nodes(ids)` read: an NFT id
     /// (or one not known before the request runs) reads the account's holdings, up to
     /// [`crate::MAX_NFT_HOLDINGS`] rows; any other id (or one that does not decode) 1.
     fn node_reads(&self, f: &'a Field) -> u64 {
@@ -680,7 +680,7 @@ impl<'a> Walk<'a> {
             return self.dex_rows(f, list, first, last).min(cap as u64);
         }
         if first.is_some() || last.is_some() {
-            // As served (part E, B1): `0` without a cursor is the default page, with one 0.
+            // As served: `0` without a cursor is the default page, with one 0.
             // A cursor bound to an unbound variable counts as absent (the higher price).
             let cursor = |a: &str| self.arg(f, a).val().is_some_and(|v| *v != Value::Null);
             let (_, n) = crate::connection::served_page(
@@ -694,9 +694,9 @@ impl<'a> Walk<'a> {
         }
         // ZelCore `quantity` (subscriptions `newBlocks`, `transactions`): the list size, clamped
         // to `max_page` as the resolver clamps it. The `transactions` subscription's absent
-        // `quantity` is its SDL default (M3).
-        // An unbound `quantity` or `ids` is priced at the most the resolver serves (part E,
-        // M5): the safety cap in the read budget, `max_page` in the legacy model.
+        // `quantity` is its SDL default.
+        // An unbound `quantity` or `ids` is priced at the most the resolver serves:
+        // the safety cap in the read budget, `max_page` in the legacy model.
         let unbound = if self.enforce {
             s.max_page as u64
         } else {
@@ -730,7 +730,7 @@ impl<'a> Walk<'a> {
             "fungibleAccountsByPublicKey" | "fungibleChainAccountsByPublicKey" => {
                 crate::types::account::MAX_KEY_ACCOUNTS as u64
             }
-            // Every holding up to the cap (part E, S1), each one details read: priced per
+            // Every holding up to the cap, each one details read: priced per
             // row whatever is selected of it (see `set`).
             "nonFungibleTokenBalances" => crate::MAX_NFT_HOLDINGS as u64,
             _ if PAGED.contains(&name) => page(None),
@@ -768,7 +768,7 @@ pub fn over_ceiling(cost: u64) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// The read budget of one request of a batch (part E, B1: a batch's budget is the sum of its
+/// The read budget of one request of a batch (a batch's budget is the sum of its
 /// operations'). `None` when the request is refused before its budget counts (sizes, parse,
 /// the bounds of the walk): it is answered with its own error when it runs.
 pub fn request_budget(query: &str, vars: &Variables, s: &GraphqlSettings) -> Option<u64> {
@@ -1151,7 +1151,7 @@ mod tests {
         })
     }
 
-    /// M3: the `transactions` subscription's absent `quantity` is priced at its SDL default
+    /// The `transactions` subscription's absent `quantity` is priced at its SDL default
     /// (20, not `default_page`), and `quantity` at most `max_page`, as the resolver serves.
     #[test]
     fn subscription_quantity_is_priced_as_served() {
@@ -1203,7 +1203,7 @@ mod tests {
         assert_eq!(side, 1 + 10 * 4, "{side}");
     }
 
-    /// M8: every cheap count names a connection that has a `totalCount` field.
+    /// Every cheap count names a connection that has a `totalCount` field.
     #[test]
     fn cheap_counts_are_real_count_fields() {
         let reg = type_registry();
@@ -1216,7 +1216,7 @@ mod tests {
         }
     }
 
-    /// M2: a block's `events` count decodes the whole block: priced at a default page per
+    /// A block's `events` count decodes the whole block: priced at a default page per
     /// block, so a wide block list of them is refused and a default page passes.
     #[test]
     fn block_event_counts_are_priced_per_block() {
@@ -1372,7 +1372,7 @@ mod tests {
     }
 
     /// The served read budget still refuses more than [`MAX_COUNTS`]
-    /// count walks (resource protection, as before part C), and prices a page as it is
+    /// count walks (resource protection), and prices a page as it is
     /// served: an absent `first`/`last` at `default_page`, a given one as asked, up to the
     /// safety cap.
     #[test]
@@ -1428,7 +1428,7 @@ mod tests {
         assert_eq!(page("(first: -5)"), 1);
     }
 
-    /// The B1 document: `transactions` with nested `events`, both pages given by `args`.
+    /// The nested document: `transactions` with nested `events`, both pages given by `args`.
     fn nested(outer: &str, inner: &str) -> String {
         format!(
             "transactions{outer} {{ edges {{ node {{ result {{ ... on TransactionResult {{ \
@@ -1482,7 +1482,7 @@ mod tests {
         assert_eq!(page("(after: null, first: 0)"), 21);
     }
 
-    /// B3: DEX aggregates cost their reads; a normal page with charts is served, aliases
+    /// DEX aggregates cost their reads; a normal page with charts is served, aliases
     /// of the long-range aggregates reach the ceiling.
     #[test]
     fn dex_fields_cost_their_reads() {
@@ -1598,7 +1598,7 @@ mod tests {
         assert!(served(&format!("{{ {few} }}"), json!({})).is_ok());
     }
 
-    /// B1: aliases of the nested `first: 0` document past the ceiling are refused by the
+    /// Aliases of the nested `first: 0` document past the ceiling are refused by the
     /// budget with `limit = "budget"`; the explorer's documents at real page sizes are not.
     #[test]
     fn the_budget_refuses_above_its_ceiling() {
@@ -1628,7 +1628,7 @@ mod tests {
         let c = |q: &str| cost(q, serde_json::json!({})).map(|c| c.complexity);
         let over = Err("\"counts\"".to_string());
         // Happy path: two deferred counts pass, a block's own counts are not walks (its
-        // events count is priced at a default page, M2).
+        // events count is priced at a default page).
         assert_eq!(
             c("{ a: transactions(accountName: \"a\") { totalCount } b: events(qualifiedEventName: \"x\") { totalCount } }"),
             Ok(2 * 101)

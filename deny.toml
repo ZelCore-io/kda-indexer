@@ -22,7 +22,7 @@ ignore = [
 ]
 
 [licenses]
-# Global Constraints: MIT/Apache/BSD/zlib/ISC/BSL-1.0/Unicode/CDLA-Permissive-2.0,
+# Allowed licences: MIT/Apache/BSD/zlib/ISC/BSL-1.0/Unicode/CDLA-Permissive-2.0,
 # or dual-licensed with one of these.
 allow = [
     "MIT",
@@ -45,7 +45,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
-# async-graphql must stay without playground/graphiql/apollo features (Global Constraints):
+# async-graphql must stay without playground/graphiql/apollo features (a project rule):
 [[bans.features]]
 crate = "async-graphql"
 deny = ["playground", "graphiql", "apollo_tracing", "apollo_persisted_queries"]

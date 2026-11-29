@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(aeson_number("0.00000334"), "3.34e-6");
         assert_eq!(aeson_number("0.90404266"), "0.90404266");
         assert_eq!(aeson_number("1.0"), "1.0");
-        // R12: huge exponents fall back to the raw text instead of overflowing.
+        // Huge exponents fall back to the raw text instead of overflowing.
         assert_eq!(
             aeson_number("1.5e-9223372036854775808"),
             "1.5e-9223372036854775808"
@@ -749,7 +749,7 @@ mod tests {
         );
     }
 
-    /// Finding fixture: a command whose `meta.gasLimit` is absent or `null` renders
+    /// Regression fixture: a command whose `meta.gasLimit` is absent or `null` renders
     /// `gasLimit: null`, not 0; present values render as integers in every Pact spelling.
     #[test]
     fn f1_gas_limit_null_and_spellings() {
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(int_of(Some(&json!(true))), Value::Null);
     }
 
-    /// Finding fixture: `meta.gasPrice` as the node serves it (a JSON number, a numeric
+    /// Regression fixture: `meta.gasPrice` as the node serves it (a JSON number, a numeric
     /// string or `{"decimal": ..}`) renders as aeson prints the double.
     #[test]
     fn f3_gas_price_meta_number_forms() {

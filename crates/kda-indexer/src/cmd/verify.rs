@@ -1,4 +1,4 @@
-//! `verify merkle` (B8, read-only): recompute the payload Merkle roots of stored blocks from
+//! `verify merkle` (read-only): recompute the payload Merkle roots of stored blocks from
 //! their records (leaves re-rendered through `render.rs`, so the storage round trip is
 //! checked too) and compare them with the stored `transactionsHash`, `outputsHash` and
 //! `payloadHash` and with the record's `merkle_verified` bit.

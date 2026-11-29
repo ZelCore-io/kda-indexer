@@ -248,7 +248,7 @@ pub fn postings(
         )
     };
     if oldest {
-        // B3: ranges from the lowest up, each list oldest first; stops at `limit` without
+        // Ranges from the lowest up, each list oldest first; stops at `limit` without
         // touching later ranges.
         'ranges: for r in &s.seg.ranges {
             for t in r

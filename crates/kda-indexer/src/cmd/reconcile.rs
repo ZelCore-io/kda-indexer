@@ -16,7 +16,7 @@ use crate::config::Config;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     /// Re-mark the posting holders of these modules and queue their D3 history walk now
-    /// (D3 gaps: tokens whose rows a fixed rule missed).
+    /// (tokens whose rows a fixed rule missed).
     Rewalk(Vec<String>),
     /// Run (or resume) the seed walk. Marks rows dirty; the next `run` reads them.
     Seed,
@@ -213,7 +213,7 @@ fn module_ids(hs: &HotStore, names: &[String]) -> anyhow::Result<Vec<u32>> {
     Ok(out)
 }
 
-/// A receivers pass (D1 or D3), or its dry run; fails when it could not read some txs (L1).
+/// A receivers pass (D1 or D3), or its dry run; fails when it could not read some txs.
 fn receivers(
     cfg: &Config,
     hs: &HotStore,
@@ -389,7 +389,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "seed_receivers_in_progress": txn
             .meta(meta::BALANCES_SEED_RECEIVERS_CURSOR)?
             .is_some(),
-        // D1 L1: txs the receivers pass could not read; must be 0 (see its logs otherwise).
+        // D1: txs the receivers pass could not read; must be 0 (see its logs otherwise).
         "seed_receivers_errors": txn
             .meta(meta::BALANCES_SEED_RECEIVERS_ERRORS)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
@@ -419,7 +419,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "guards_capped": txn
             .meta(meta::GUARDS_CAPPED)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
-        // D3 gap groups 3 and 4: the key listing of tracked tokens (tokens listed clean, in
+        // Token rows no tx names: the key listing of tracked tokens (tokens listed clean, in
         // progress, with a failed chain waiting for its retry, given up over their failure
         // budget; totals of keys listed and marked, failures, last failure).
         "keylist_tokens": kl,

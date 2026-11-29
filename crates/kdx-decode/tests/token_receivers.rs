@@ -406,7 +406,7 @@ fn modref_discovery_is_capped_and_only_from_its_module_or_governed_namespace() {
     );
 }
 
-/// D3 gap group 1: a kaddex staking-migration batch tx (chain 2, height 2,895,667, 136
+/// Per-tx cap: a kaddex staking-migration batch tx (chain 2, height 2,895,667, 136
 /// events): the gas `coin.TRANSFER`, then 45 × (`kaddex.alchemist.WRAP` [skdx modref, amount,
 /// "kdx-bank", account], `kaddex.kdx.WRAP` ["kaddex.skdx", "kdx-bank", account, amount]), then
 /// 45 × `aggregator.PRIVILEGE-GUARD`. Amounts are `{"decimal": ..}` objects. The old per-tx cap
@@ -491,7 +491,7 @@ fn many_hostile_events_stay_under_the_ceiling() {
 // Well below the tail's per-emitter block cap (1,024).
 const _: () = assert!(MAX_EVENT_PAIRS_PER_TX <= 1024 / 2);
 
-/// Security review: events that yield no row (junk of an untracked emitter, TRANSFERs, events
+/// Events that yield no row (junk of an untracked emitter, TRANSFERs, events
 /// with nothing but amounts) cannot fund another event. One event naming many accounts keeps
 /// only its own allowance, however many junk events the tx carries.
 #[test]
@@ -519,7 +519,7 @@ fn junk_events_do_not_raise_another_events_allowance() {
         .all(|(a, _)| a.starts_with("k:victim-")));
 }
 
-/// D3 gap group 5: `free.kpepe` (chain 0, height 3,657,409). The deploy tx defines the module
+/// A token deployed and used in one tx: `free.kpepe` (chain 0, height 3,657,409). The deploy tx defines the module
 /// (namespace from `(read-msg 'ns)`) and runs its init unqualified, crediting `ROOT`, a literal
 /// of the code; the only event is the gas TRANSFER. A deploy counts as calling its own module.
 #[test]
@@ -556,7 +556,7 @@ fn a_deploy_tx_counts_as_calling_its_own_module() {
         "{:?}",
         r.exec_pairs
     );
-    // Security review: deploying a throwaway module gives no bigger cap to calls into another
+    // Deploying a throwaway module gives no bigger cap to calls into another
     // tracked token; that token keeps the normal exec cap.
     let mut lits = String::new();
     for i in 0..300 {
@@ -774,7 +774,7 @@ fn reference_rows_are_capped_per_tx_and_the_excess_is_counted() {
     assert_eq!(got[8], ("k:0000", toks[0].as_str()));
 }
 
-/// Review I1 (a): a reference bound through `let` (the call receives the bare `t`), or sitting
+/// A reference bound through `let` (the call receives the bare `t`), or sitting
 /// in a dead `if false` branch, still names the token: rule 2b marks the sender. Over-marking
 /// is safe; a missed debit is not.
 #[test]
@@ -804,7 +804,7 @@ fn a_let_bound_or_dead_branch_reference_still_marks_the_sender() {
     }
 }
 
-/// Review I1 (b): untracked module names placed before the real token never use up the
+/// Untracked module names placed before the real token never use up the
 /// reference cap; it applies to tracked tokens only.
 #[test]
 fn untracked_references_do_not_spend_the_reference_cap() {
@@ -831,7 +831,7 @@ fn untracked_references_do_not_spend_the_reference_cap() {
     assert_eq!(r.modref_capped, 0);
 }
 
-/// Review I1 (c): tracked references over the per-tx reference cap are dropped and counted one
+/// Tracked references over the per-tx reference cap are dropped and counted one
 /// each, and a sender also named in the call's strings is counted once.
 #[test]
 fn dropped_references_and_rows_are_each_counted_once() {
@@ -936,7 +936,7 @@ fn only_a_code_reference_counts_for_rule_2b() {
     }
 }
 
-/// Review I2: one call passing thousands of distinct names plus 64 long strings must not copy
+/// One call passing thousands of distinct names plus 64 long strings must not copy
 /// the strings once per name. The stored strings stay within calls x 64, whatever the number
 /// of names; the rows are unchanged (the tracked token still gets its sender and strings).
 #[test]

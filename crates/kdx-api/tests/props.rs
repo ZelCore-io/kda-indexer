@@ -220,7 +220,7 @@ props! {
 
 props! {
     fn one_v6_slash64_shares_one_bucket(hi in any::<u64>(), lows in proptest::collection::vec(any::<u64>(), 40), burst in 1u32..12) {
-        // S2: rotating the low 64 bits does not mint new buckets. The rate is 1/s and the loop
+        // Rotating the low 64 bits does not mint new buckets. The rate is 1/s and the loop
         // takes microseconds, so at most `burst` (plus one refill) requests pass.
         let lim = RateLimiter::new(1, burst);
         let mut allowed = 0;
@@ -257,12 +257,12 @@ props! {
             let _ = lim.allow(o);
             prop_assert!(lim.len() <= cap, "table grew to {} (cap {})", lim.len(), cap);
         }
-        // Eviction never refills a drained key (S2): the victim is still empty.
+        // Eviction never refills a drained key: the victim is still empty.
         prop_assert!(!lim.allow(victim));
     }
 }
 
-// ---------------------------------------------------------------- compat number text (R12)
+// ---------------------------------------------------------------- compat number text
 
 fn decimal_text() -> impl Strategy<Value = String> {
     (
@@ -318,7 +318,7 @@ props! {
 
 #[test]
 fn compat_number_edge_table_matches_chainweb_data() {
-    // R12: values as chainweb-data (aeson) renders them.
+    // Values as chainweb-data (aeson) renders them.
     for (input, want) in [
         ("3.34e-6", "3.34e-6"),
         ("0.00000334", "3.34e-6"),

@@ -366,7 +366,7 @@ mod tests {
         );
     }
     /// `reconcile-balances --rewalk` re-marks the posting holders of the listed modules only
-    /// (D3 gap group 2: `free.wiza` keys whose marks were dropped), and leaves the seed's own
+    /// (`free.wiza` keys whose marks were dropped), and leaves the seed's own
     /// state alone.
     #[test]
     fn mark_modules_marks_only_the_listed_modules() {

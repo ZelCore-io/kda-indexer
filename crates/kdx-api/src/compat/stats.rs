@@ -3,7 +3,7 @@
 //! chainweb-data answers a Postgres row estimate; this is the exact user-tx count of the
 //! served store, genesis txs included (chainweb-data's transactions table holds them).
 //! `X` is the circulating supply at the highest stored height and the current time, on
-//! mainnet01 only (the supply tables are mainnet's, R9); `null` on other networks. The key order is the
+//! mainnet01 only (the supply tables are mainnet's); `null` on other networks. The key order is the
 //! record's field order, not alphabetical (chainweb-data encodes the record directly).
 //!
 //! The count walks every hot tx key, so a request never makes it: a background

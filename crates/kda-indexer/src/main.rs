@@ -45,7 +45,7 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Probe node routes and limits (B1, B2, B11).
+    /// Probe node routes and limits.
     Probe {
         /// Call each client method once and print sizes (client smoke check).
         #[arg(long)]
@@ -79,7 +79,7 @@ enum Command {
         /// encoding round trip; print per-family posting counts.
         #[arg(long)]
         index: bool,
-        /// Recompute the payload Merkle roots (B8) per block from the served leaves and
+        /// Recompute the payload Merkle roots per block from the served leaves and
         /// from the built records; print verified / mismatch per block and write a summary
         /// JSON (default `test-runs/dump-merkle-<network>-<from>-<to>.json`).
         #[arg(long)]
@@ -288,7 +288,7 @@ enum Command {
         /// Records file from `dump` (recent era).
         #[arg(long)]
         records: PathBuf,
-        /// Second records file (historical era) for the cross-era dictionary check (B7).
+        /// Second records file (historical era) for the cross-era dictionary check.
         #[arg(long)]
         records_b: Option<PathBuf>,
         /// JSON report path.
@@ -369,7 +369,7 @@ enum SearchAction {
 #[derive(Subcommand)]
 enum VerifyWhat {
     /// Recompute payload Merkle roots from stored records (leaves re-rendered) and compare
-    /// them with the stored roots and the `merkle_verified` bit (B8). Read-only; a fresh read
+    /// them with the stored roots and the `merkle_verified` bit. Read-only; a fresh read
     /// txn per chunk. Classes ok / ok_unflagged / bad_flagged / bad_legacy / bad_other;
     /// exit 1 on any bad_flagged, bad_other or render error.
     Merkle {

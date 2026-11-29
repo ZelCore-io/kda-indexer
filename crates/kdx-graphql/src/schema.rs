@@ -1,5 +1,5 @@
 //! The `Query` root. `pactQuery` and `gasLimitEstimate` run client Pact through the node's
-//! `/local` ([`crate::pact`], B1, owner-approved 2026-11-26); without a node passthrough
+//! `/local` ([`crate::pact`]); without a node passthrough
 //! configured they answer `NOT_SUPPORTED`.
 
 use async_graphql::{Context, InputObject, Object, Result, SimpleObject};

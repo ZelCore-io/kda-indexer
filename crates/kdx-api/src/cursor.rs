@@ -34,8 +34,8 @@ impl Cursor {
     /// A token for "every row at heights >= `done` consumed" (a bounded scan cut, `sub` is
     /// the route's height-done marker). It fingerprints the block of the first chain that
     /// has one at `done` and names that chain in the key, so a lagging or halted chain 0
-    /// does not make the token dead on arrival (R6). The key's pos carries `skip`, the
-    /// rows of `offset` still owed (R7). With no block at `done` on any chain, fp is 0 and
+    /// does not make the token dead on arrival. The key's pos carries `skip`, the
+    /// rows of `offset` still owed. With no block at `done` on any chain, fp is 0 and
     /// `check` accepts it while that is still so.
     pub fn height_done(view: &View, done: u32, sub: u16, skip: u16) -> ApiResult<Cursor> {
         for c in 0..kdx_segment::SLOT_WIDTH as u8 {
@@ -450,7 +450,7 @@ mod tests {
         assert!(t.admits(10, b"Zz", 0));
     }
 
-    /// R6/R7: a cut token fingerprints a chain that has a block at `done` (chain 0 lags
+    /// A cut token fingerprints a chain that has a block at `done` (chain 0 lags
     /// here) and carries the owed offset.
     #[test]
     fn height_done_uses_a_present_chain() {
