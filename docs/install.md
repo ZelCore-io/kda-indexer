@@ -25,8 +25,8 @@ start it.
   grows with the chain; a backfill also needs room for its spool (`etl/`, about 20 GB at the
   peak). The indexer refuses to start a backfill with less than `backfill.min_free_gb`
   (default 60) free.
-- For a first sync, 8 vCPUs and 24 GiB RAM worked in November 2026: the dense eras of mainnet are CPU-bound and
-  peak at about 8.5 GiB of resident memory (see "Backfill speed" in
+- For a first sync, 8 vCPUs and 24 GiB RAM worked in November 2026: decode_index is the longest stage in the dense
+  eras of mainnet, and resident memory peaks at about 8.3 GiB (see "Backfill speed" in
   [operations.md](operations.md#backfill-speed-november-2026)).
 - Build tools (below). They are not needed at run time.
 
@@ -150,8 +150,8 @@ curl -s http://127.0.0.1:31369/status
 ```
 
 On an empty data dir the service backfills the whole history and then follows the tip. On
-mainnet that took 7.5 to 8.5 hours on a dedicated 8 vCPU host at the default settings, and
-about 9 hours at low priority on a host shared with a node and a stock indexer (November 2026;
+mainnet a full backfill measured 7 h 37 min to 8 h 44 min on host C, an 8 vCPU VM that shares CPU
+and storage with a node and a stock indexer, at fetch settings 8 / 200 (November 2026;
 [operations.md](operations.md#backfill-speed-november-2026)). The unit reports `READY` as soon as the API is bound, so the start does not
 time out during a long backfill; `/readyz` answers 503 until the indexer has caught up.
 
@@ -191,8 +191,8 @@ Remove the drop-in when the backfill has finished.
 On a host that shares CPU and storage with a node and a stock indexer, `CPUWeight=20` and a
 `MemoryHigh` (for example `10G`) in the same drop-in keep the backfill behind them. Keep the
 default fetch settings (`[ingest] node_concurrency = 8`, `max_rps = 200`) unless the node is
-already overloaded: in November 2026 a shared host at 8 / 200 backfilled at the dedicated
-host's rate while its node kept up and stock answered within 30 ms, and at 2 / 50 the early
+already overloaded: in November 2026 host B at 8 / 200 backfilled at host C's rate for the
+same heights while its node kept up and stock answered within 30 ms, and at 2 / 50 the early
 ranges ran about 3.5 times slower, almost all of it waiting on the node.
 
 ### Memory limits

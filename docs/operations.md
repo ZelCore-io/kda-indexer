@@ -131,8 +131,8 @@ the top of [format.md](format.md)) cannot read the old store. It refuses to star
 store format v1, this build reads v2: rebuild it (docs/operations.md#format-upgrade)
 ```
 
-There is no in-place migration: the new store is a full backfill (about 7.5 to 8.5 hours on
-mainnet01 on a dedicated 8 vCPU host; see [Backfill speed](#backfill-speed-november-2026)). Do the "Before any big write" check first.
+There is no in-place migration: the new store is a full backfill (7 h 37 min to 8 h 44 min on
+mainnet01 on host C; see [Backfill speed](#backfill-speed-november-2026)). Do the "Before any big write" check first.
 
 1. Stop the unit: `systemctl stop kda-indexer-mainnet01`. Record what you want to keep
    from the old store (`hot stats`, `segments list --json`, sizes).
@@ -1592,27 +1592,42 @@ one store interned names from blocks that were later orphaned.
 ## Backfill speed (November 2026)
 
 Measured in November 2026 on 8 vCPU VMs with 23 to 24 GiB RAM and Ceph RBD block storage
-(NVMe OSDs). Every range logs one `backfill: range committed` line with `fetch_s`,
+(NVMe OSDs). All three hosts share CPU and storage with a chainweb node and a stock indexer. Every range logs one `backfill: range committed` line with `fetch_s`,
 `decode_index_s`, `finish_s`, `blocks_per_s` and `peak_rss_mb`; the figures below come from
 those lines. Three hosts:
 
-- **The dedicated host** runs only the indexer, at the default settings
+- **Host C** runs the indexer at the default settings
   (`backfill.ranges_in_flight = 2`, `ingest.node_concurrency = 8`, `ingest.max_rps = 200`) with
   `backfill.mem_cap_mb = 10240`.
-- **Shared hosts A and B** each run the indexer beside a chainweb-node and a stock
-  chainweb-data, all on the same shared Ceph storage. The indexer runs at low priority there:
-  `Nice=10`, idle IO class, `CPUWeight=20` and `MemoryHigh=10G` (the `examples/backfill.conf`
-  drop-in plus a CPU weight and a memory limit).
+- **Hosts A and B** each run the indexer beside a chainweb-node and a stock chainweb-data, all
+  on the same shared Ceph storage, with `backfill.mem_cap_mb = 8192`. The indexer runs at low
+  priority there: `Nice=10`, idle IO class, `CPUWeight=20` and `MemoryHigh=10G` (the
+  `examples/backfill.conf` drop-in plus a CPU weight and a memory limit).
 
 ### Whole runs
 
-Two full backfills of mainnet01 on the dedicated host, from an empty store to the tip (heights 0
-to about 7.43M: 139.5M blocks, 369.4M txs):
+Three full backfills of mainnet01 on host C, from an empty store to the tip. The two most recent
+ran to about 7.43M (139.5M blocks, 369.4M txs); the 11 November run is described under
+"Measured mainnet backfill" below.
 
-| Run | Wall time | Peak RSS |
-|---|---|---|
-| 23 November 2026 | 7 h 36 min | 8,166 MiB |
-| 26 to 27 November 2026 | 8 h 31 min | 8,454 MiB |
+| Run | Start to end | Wall time | Peak RSS |
+|---|---|---|---|
+| 23 November 2026 | 11:09 to 18:46Z | 7 h 37 min | 8,166 MiB |
+| 26 to 27 November 2026 | 21:01 to 05:32Z | 8 h 31 min | 8,454 MiB |
+| 11 November 2026 (one range in flight) | not recorded | 8 h 44 min | 10,037 MiB |
+
+The start times are estimated from the first range commit minus that range's stage seconds.
+
+Hosts A and B were still running when this was written:
+
+- **Host A:** at `node_concurrency` / `max_rps` 4 / 100 from 22:04Z on 28 November, it reached
+  5.4M at 06:59Z (8 h 56 min), then paused while the shared Ceph storage was full. At 8 / 200
+  from 16:48Z on 29 November, it went from 5.4M to 6.7M by 18:32Z (1 h 44 min).
+- **Host B:** at 2 / 50 it covered heights 0.1M to 1.8M from 12:29Z to 16:46Z on 29 November
+  (4 h 17 min, peak 1,183 MiB). At 8 / 200 it covered 1.8M to 3.6M from 16:48Z to 18:30Z
+  (1 h 42 min, peak 4,276 MiB).
+
+Their start times are estimated the same way.
 
 ### Speed per stage
 
@@ -1620,26 +1635,28 @@ The 26 to 27 November run, by height band. The stage times are the average per 1
 range (2M blocks once all 20 chains exist). Two ranges are in flight, so the stages of
 neighbouring ranges overlap; blocks/s is the band's blocks over its wall time.
 
-| Heights | Blocks/s | fetch s | decode_index s | finish s | Limited by |
+| Heights | Blocks/s | fetch s | decode_index s | finish s | Longest stage |
 |---|---:|---:|---:|---:|---|
-| 0 to 0.8M (10 chains) | 6,180 | 158 | 13 | 13 | node fetch |
-| 0.8M to 2.0M | 6,380 | 300 | 34 | 26 | node fetch |
-| 2.0M to 3.7M | 5,780 | 334 | 102 | 69 | node fetch |
-| 3.7M to 5.4M (dense) | 2,930 | 407 | 462 | 211 | CPU (decode and index) |
-| 5.4M to 6.3M (dense) | 3,510 | 317 | 379 | 186 | CPU |
-| 6.3M to 7.2M | 8,650 | 246 | 72 | 51 | node fetch |
-| 7.2M to 7.3M (13.5M txs in one range) | 2,390 | 305 | 457 | 157 | CPU |
+| 0 to 0.8M (10 chains) | 6,180 | 158 | 13 | 13 | fetch |
+| 0.8M to 2.0M | 6,380 | 300 | 34 | 26 | fetch |
+| 2.0M to 3.7M | 5,780 | 334 | 102 | 69 | fetch |
+| 3.7M to 5.4M (dense) | 2,930 | 407 | 462 | 211 | decode_index |
+| 5.4M to 6.3M (dense) | 3,510 | 317 | 379 | 186 | decode_index |
+| 6.3M to 7.2M | 8,650 | 246 | 72 | 51 | fetch |
+| 7.2M to 7.3M (13.5M txs in one range) | 2,390 | 305 | 457 | 157 | decode_index |
 
-### What limits it
+### Which stage is longest
 
 - **Early on, the node fetch.** Up to height 3.7M the fetch takes two thirds (from 2.0M) to
   more than 80% (below 2.0M) of a range's stage time; decoding, indexing and writing the
   segment files are the smaller part.
-- **In the dense range, CPU.** From about 3.7M to 6.4M, `decode_index` takes longer than the
-  fetch. On shared host A, at low priority beside its node and stock, the range from 5.4M to
-  6.3M ran at 3,350 blocks/s (fetch 309 s, decode_index 379 s, finish 184 s per range), about
-  the dedicated host's 3,510: the indexer was CPU-bound in both places, and it sped up again to
-  about 9,150 blocks/s from 6.3M on.
+- **In the dense range, decode_index was the longest stage in some runs.** On host C
+  (26 November), decode_index exceeded fetch from 4.0M to 6.3M. On host C (23 November), fetch
+  was longer in every range except 7.2M. On host A at 4 / 100 (3.7M to 5.4M), fetch was longer
+  (717 s against 455 s). Host A at 8 / 200 ran the range from 5.4M to 6.3M at 3,350 blocks/s
+  (fetch 309 s, decode_index 379 s, finish 184 s per range), close to host C's 3,510, and sped
+  up again to about 9,150 blocks/s from 6.3M on. No CPU use was measured, so these figures show
+  which stage took longest, not what limited the run.
 
 ### What the fetch settings change
 
@@ -1662,9 +1679,9 @@ hosts:
 - At 2 / 50 the fetch was about 96% of a range's time (1,097 to 1,115 s for a 2M-block range,
   against 26 to 30 s of decode_index and 19 to 22 s of finish), with node payload batches
   taking 49 ms on average. Raising host B to 8 / 200 at height 1.8M raised the rate from about
-  1,800 to about 6,000 blocks/s, the dedicated host's rate for those heights.
+  1,800 to about 6,000 blocks/s, host C's rate for those heights.
 - At 8 / 200 the co-located services were not starved: over the two hours sampled every five
-  minutes, the node kept up with the chain (its cut never fell behind the dedicated host's
+  minutes, the node kept up with the chain (its cut never fell behind host C's
   node), used at most 2.8 cores (median 1.8), and stock's `/txs/recent` answered within 27 ms.
   IO pressure on the shared storage rose to about 55% (`avg10`).
 - Storage matters more than the fetch settings on shared hosts: host A's first run (at
@@ -1674,23 +1691,24 @@ hosts:
 ### Memory
 
 Peak resident memory follows the dense ranges: about 1 GiB in the early ranges, 2 to 3 GiB up
-to 3.4M, and 8.2 to 8.5 GiB in the dense range from 3.7M with two ranges in flight and
-`mem_cap_mb = 10240` (8,432 MiB on shared host A under `MemoryHigh=10G`; one earlier run on the
-dedicated host reached 10,037 MiB). The shipped unit's `MemoryHigh=12G` and `MemoryMax=16G`
+to 3.4M, still 5.5 to 5.9 GiB at 3.7M, and 8,166 to 8,454 MiB (7.97 to 8.26 GiB) in the dense
+range after that with two ranges in flight (host C, `mem_cap_mb = 10240`; 8,432 MiB on host A
+with `mem_cap_mb = 8192` under `MemoryHigh=10G`; the 11 November run on host C, with one range
+in flight, reached 10,037 MiB). The shipped unit's `MemoryHigh=12G` and `MemoryMax=16G`
 cover it on a 23 GiB host; below that, lower `ranges_in_flight` or `etl_mem_mb` (see "Measured
 mainnet backfill" below for a run with one range in flight).
 
 ### Full-sync time on mainnet
 
-- **Dedicated 8 vCPU host, default settings:** 7.5 to 8.5 hours from an empty store to the tip.
-  The tail then reaches lag 0 within seconds; `/readyz` answers 200 once every chain is within
-  `api.ready_max_lag` blocks. The first balance pass (about 6 to 12 hours at
-  `balances.local_rps = 50`, see "Balances") runs afterwards while the service serves.
-- **Shared host at low priority, 8 / 200:** about 9 hours, estimated from the bands measured on
-  hosts A and B, which ran within about 5% of the dedicated host's rates where the settings
-  matched (not run end to end).
-- **Shared host, 2 / 50:** heights 0 to 3.7M alone take about 11 hours at the measured
-  1,600 to 1,800 blocks/s, against about 3 hours at 8 / 200 (estimate).
+- **Host C, default settings (8 / 200):** 7 h 37 min to 8 h 44 min from an empty store to the
+  tip, in three runs (see "Whole runs"). The tail then reaches lag 0 within seconds; `/readyz`
+  answers 200 once every chain is within `api.ready_max_lag` blocks. The first balance pass
+  (about 6 to 12 hours at `balances.local_rps = 50`, see "Balances") runs afterwards while the
+  service serves.
+- **Hosts A and B:** no end-to-end run had finished when this was written. Their measured bands
+  are in the tables above and under "Whole runs".
+- **Fetch settings 2 / 50:** host B covered heights 0.1M to 1.8M in 4 h 17 min at 2 / 50, and
+  1.8M to 3.6M in 1 h 42 min at 8 / 200 (different heights, so a rough comparison only).
 
 ## Measured mainnet backfill
 
@@ -1713,7 +1731,7 @@ API, 8 cores) and a local data volume. Use these numbers to size a host, not as 
 | Time to tail lag 0 after the post-backfill restart | under 10 s |
 
 Rate by density band (blocks/s and txs/s are the band's blocks and txs over the summed wall time
-of its ranges; the dense eras are CPU-bound in decode and index, the sparse ones wait on the node):
+of its ranges; decode_index is the longest stage in the dense eras, fetch in the sparse ones):
 
 | Heights | Blocks | Txs | Blocks/s | Txs/s |
 |---|---|---|---|---|
