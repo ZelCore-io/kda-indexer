@@ -541,10 +541,11 @@ the oracle puts them.
   row's block): portable between instances, refused with `BAD_USER_INPUT` after a reorg of
   that block.
 - **Coinbase.** Coinbase txs are not `Transaction`s (as in Kadena graph): transaction lists
-  leave them out, except `transactions(isCoinbase: true)` (see the extensions table).
+  leave them out, except `transactions(isCoinbase: true)` (see the extensions table), and
+  `transaction(requestKey)` with the coinbase's request key answers it (see below).
   `Event.transaction`/`Transfer.transaction` of a coinbase row is `null`, also when reached
-  from a listed coinbase's `result.events` or `result.transfers`, and `node(id)` with a listed
-  coinbase's `Transaction` id answers `null` (stock most likely resolves both).
+  from a listed coinbase's `result.events` or `result.transfers` (stock most likely resolves
+  it). `node(id)` with a listed coinbase's `Transaction` id answers that coinbase.
   Their events and transfers are listed with order index 0 and the node's coinbase request
   key (the `reqKey` of the stored coinbase output, as the oracle lists it; R-P5P9-57 F4).
   Event and Transfer ids carry that key; `node(id)` still accepts ids with `<coinbase>`.
@@ -620,13 +621,19 @@ the oracle puts them.
   poly-fungible `TRANSFER (id, from, to, amount)` whose token `id` equals a non-principal
   string, and does not also name it as a side, is not listed for that string.
 - **`transaction(requestKey)`**: `null` when not indexed; a request key stored in several
-  genesis blocks answers `BAD_USER_INPUT` unless `blockHash` picks one copy. A
-  `requestKey` that is not a hash (for example the base64-wrapped coinbase key stock lists
-  as a coinbase `hash`) finds nothing, as in stock, which compares the text with its stored
-  keys: `transaction` answers `null` and `transactions`, `transfers` and `events` with that
-  `requestKey` list no rows, all without an error. A coinbase is never answered by
-  `transaction(requestKey)`, in stock or here. Other bad arguments beside it (a malformed
-  `blockHash`, `minimumDepth` out of range) keep their errors.
+  genesis blocks answers `BAD_USER_INPUT` unless `blockHash` picks one copy. A coinbase's
+  request key (the node's coinbase `reqKey`: on Pact 5 base64url of the parent block hash's
+  text, 58 characters; before it the bare parent hash) answers that coinbase, as stock, which
+  stores the key as the coinbase's `hash` and compares the text with it. The answer is the
+  coinbase as `transactions(isCoinbase: true)` lists it (`hash` the key, sender `coinbase`,
+  its block the child of the block the key names); `blockHash` and `minimumDepth` filter it as
+  they filter a user tx. Only the stored `reqKey` text matches: the hash text inside a Pact 5
+  key, or another wrapping of it, finds nothing. Any other `requestKey` that is not a hash
+  finds nothing, as in stock: `transaction` answers `null`, without an error. The lists by
+  `requestKey` (`transactions`, `transfers`, `events`) list no rows for a key that is not a
+  hash, a coinbase's included (stock's lists with a coinbase key are not compared yet). Other
+  bad arguments beside it (a malformed `blockHash`, `minimumDepth` out of range) keep their
+  errors.
 - **`totalCount`** is exact, as stock's (GQ-10, owner ruling 2026-11-26): it is the number
   of rows the full walk of the list returns, with every filter applied, and has no cap. It
   is computed only when selected: from the stored per-key counts where they hold the list
