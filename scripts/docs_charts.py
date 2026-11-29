@@ -285,7 +285,7 @@ def _tick_label(t):
 
 
 # Chart and metric ids are written into SVG attributes (`id="..."`) and chart files are
-# joined to the output dir, so both must be plain names (F-59).
+# joined to the output dir, so both must be plain names.
 PLAIN_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 

@@ -1,4 +1,4 @@
-//! FVH-E3b (R-P5P9-92 (2), R-P5P9-93; R-P5P9-88 W; R-P5P9-87 stored forms).
+//! Stored forms.
 
 use super::*;
 use crate::graphql::H6;
@@ -82,7 +82,7 @@ fn node_of(rows: &[(&str, u64)], lo: u64, txs: &[usize]) -> NodeMock {
 }
 
 /// The operation the oracle-counts-heights entry is scoped to, from its entry (no capture
-/// stem in the sources, M1).
+/// stem in the sources).
 fn tc243() -> String {
     d2_shipped()
         .entries
@@ -129,7 +129,7 @@ fn unexplained_on(ctx: &Ctx, op: &str, d: &[DiffEntry]) -> Vec<String> {
     un.into_iter().map(|e| e.path).collect()
 }
 
-/// R-P5P9-93: #243's exact shape. Ours lists 2 rows over the window 100..=102 on chain 0 =
+/// #243's exact shape. Ours lists 2 rows over the window 100..=102 on chain 0 =
 /// the node's [2, 0, 0] txs, and the oracle counts the window's 3 heights over the same 2
 /// rows: explained by the ACCEPTED oracle-counts-heights predicate, live and from the stored
 /// record. The node's [2, 1, 0], an oracle count of 4 and no configured rule stay
@@ -180,7 +180,7 @@ async fn e3b_tc_243_the_oracle_counts_the_windows_heights() {
                 "{case}"
             );
         }
-        // The stored record (R-P5P9-87): the node and the frozen oracle as they are now.
+        // The stored record: the node and the frozen oracle as they are now.
         let rec = e2_stored(
             &op_name,
             Value::Object(vars.clone()),
@@ -200,7 +200,7 @@ async fn e3b_tc_243_the_oracle_counts_the_windows_heights() {
     }
 }
 
-/// R-P5P9-92 (2), live: ours lists a row above the oracle's height (7,000,000) that the
+/// Live: ours lists a row above the oracle's height (7,000,000) that the
 /// oracle cannot hold. It is in ours' count, and explained only when the node places it
 /// canonical at its height (`aboveOracleTip` 1). Unplaced on the node it stays unexplained,
 /// and past 50 such rows the reason is "rows above the oracle tip: capped".
@@ -273,7 +273,7 @@ async fn e3b_tc_rows_above_the_oracle_tip_are_node_canonical_up_to_50() {
     }
 }
 
-/// R-P5P9-105 (W #2025): in referee mode the above-tip cap is 2,000 rows (the oracle is
+/// In referee mode the above-tip cap is 2,000 rows (the oracle is
 /// frozen, so ours' newer rows pile up above its tip). #2025's 392 rows above the tip, every
 /// one node-canonical, are explained; live, the same 392 stay capped at 50.
 #[tokio::test]
@@ -352,7 +352,7 @@ async fn i_w_the_referee_polls_up_to_2000_rows_above_the_oracle_tip() {
     }
 }
 
-/// R-P5P9-92 (2) with R-P5P9-87, the stored form: the record's height (7,000,001, ours'
+/// The stored form: the record's height (7,000,001, ours'
 /// highest stored row) is above the oracle's (7,000,000). Ours' row there was in ours'
 /// count at the time and is polled node-canonical; ours' newer row at 7,000,009 (above the
 /// record) is left out: explained. Before, the bound at the oracle's height dropped both
@@ -384,7 +384,7 @@ async fn e3b_tc_the_referee_counts_ours_rows_between_the_oracle_and_the_record()
     assert_eq!(rep.by_class.get("graphql-count-walk"), Some(&1), "{rep:?}");
 }
 
-/// R-P5P9-88 (3b), W: a stored record whose rows carry no height (#404's shape: the
+/// A stored record whose rows carry no height (#404's shape: the
 /// document on the host selected none). The referee reads the node's height for each row's
 /// request key (`/poll`) and applies the normal rules: the oracle's extra row below ours'
 /// cut (100, ours' lowest 101) is outside ours' window, explained. The same row at 102
@@ -433,7 +433,7 @@ async fn e3b_w_the_referee_places_height_less_rows_by_poll() {
     }
 }
 
-/// R-P5P9-92 (9) with R-P5P9-93: the /v1/txs edge's stored form reads ours and kda-txs now,
+/// The /v1/txs edge's stored form reads ours and kda-txs now,
 /// and each of those reads takes one read of `--max-reads`. #1871's shape: with the reads
 /// the record needs it is explained; one read fewer leaves the re-read of kda-txs past the
 /// cap, unexplained with that reason.
@@ -448,7 +448,7 @@ async fn e3b_the_v1txs_stored_reread_counts_in_max_reads() {
         async move {
             let dir = tempfile::tempdir().unwrap();
             let nu = node_server(super::e2b::v1_node(None)).await;
-            // R-P5P9-95 I-3: ours' window floor above kda-txs' rows.
+            // Ours' window floor above kda-txs' rows.
             let au = super::e2b::paths_server(
                 Value::Array(all.clone()),
                 super::e2b::floor_rows(7_006_546, 10),
@@ -480,7 +480,7 @@ async fn e3b_the_v1txs_stored_reread_counts_in_max_reads() {
     );
 }
 
-/// R-P5P9-88 (3a): at start the harness takes its assets hash and build sha into the day's
+/// At start the harness takes its assets hash and build sha into the day's
 /// summary (and the log), from the allowlist and the documents it loads.
 #[tokio::test]
 async fn e3b_the_harness_records_its_assets_at_start() {
@@ -488,7 +488,7 @@ async fn e3b_the_harness_records_its_assets_at_start() {
     let nu = node_server(NodeMock::default()).await;
     let ops = c3_ops(dir.path());
     let cfg = c3_cfg(&nu, &nu, &nu, dir.path(), &ops, "");
-    // R-P5P9-95 m-13: with the config's field rules and replay documents.
+    // With the config's field rules and replay documents.
     let want = crate::assets::assets_line_with(
         &cfg.allowlist,
         &ops,
@@ -501,7 +501,7 @@ async fn e3b_the_harness_records_its_assets_at_start() {
     assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![want]);
 }
 
-/// R-P5P9-86 (diff log volume): the past days' diff logs rotate to zstd. Every record is
+/// (diff log volume): the past days' diff logs rotate to zstd. Every record is
 /// kept (the rotated file decompresses to the raw bytes, and the referee reads all of its
 /// records), the day's bytes are recorded in its summary, today's log stays as it is, and
 /// `kda-compare summary` prints the bytes per day from the rotated files.
@@ -577,7 +577,7 @@ async fn e3b_diff_logs_rotate_daily_and_keep_every_record() {
         .is_empty());
 }
 
-/// R-P5P9-95 I-1: ours' rows above the oracle tip get the ours-only checks before they
+/// Ours' rows above the oracle tip get the ours-only checks before they
 /// count in the walk. One above-tip row the node places but outside the query's account
 /// filter, and one above-tip row ours lists twice, each leave the count unexplained.
 #[tokio::test]
@@ -625,7 +625,7 @@ async fn f_i1_rows_above_the_oracle_tip_get_the_ours_only_checks() {
     }
 }
 
-/// R-P5P9-95 m-5: ours' count must be ours' walked rows. Ours counts 3 and lists 2 (t2 and
+/// Ours' count must be ours' walked rows. Ours counts 3 and lists 2 (t2 and
 /// u1, u1 node-canonical and only ours'); the oracle counts 2 and lists t2. The counts and
 /// the one-sided rows differ by one each, but ours overcounts: unexplained.
 #[tokio::test]
@@ -664,7 +664,7 @@ async fn f_m5_ours_count_is_ours_walked_rows() {
     );
 }
 
-/// R-P5P9-95 m-10: the walk has a byte budget a side; past it, `count walk capped`.
+/// The walk has a byte budget a side; past it, `count walk capped`.
 #[tokio::test]
 async fn f_m10_the_walk_has_a_byte_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -709,7 +709,7 @@ async fn f_m10_the_walk_has_a_byte_budget() {
     assert!(note.unwrap_or_default().contains("bytes"));
 }
 
-/// R-P5P9-95 m-8: S′'s stored height search must converge. Block times that jump between
+/// S′'s stored height search must converge. Block times that jump between
 /// two hours before and after the record's time leave the search swinging between the tip
 /// and the genesis; the miner's coinbases near the tip then explain nothing.
 #[tokio::test]

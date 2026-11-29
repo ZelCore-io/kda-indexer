@@ -71,15 +71,16 @@ Ingest uses the node's HTTP API only; it never opens the node's database files.
   blocks touched, rate-limited (`balances.local_rps`). Pact is executed by the node, not by
   kda-indexer.
 - **The Pact passthrough** (GraphQL `pactQuery`, `gasLimitEstimate`) sends client Pact to the
-  node's `/local`, as the stock indexer does (owner decision 2026-11-26, replacing the earlier
-  rule that the indexer never runs Pact for clients). The node executes it; nothing is
+  node's `/local`, as the stock indexer does, when `[graphql.pact] enabled` is set (it is off
+  by default, and both fields then answer `NOT_SUPPORTED`). The node executes it; nothing is
   committed and nothing goes to `/send`. It has its own node client on the configured
   `node.url`, and is bounded per request, per IP, in flight, by time, gas limit and answer
   size ([graphql.md](graphql.md#pact-passthrough)).
 - **The search stage** adds new distinct `exec` code bodies to the code index every
   `search.commit_secs` (60 s).
 
-Measured backfill rates by height range are in [operations.md](operations.md#measured-mainnet-backfill).
+Measured backfill rates by height range, and what limits them, are in
+[operations.md](operations.md#backfill-speed-november-2026).
 
 ## Hot store and freezer
 
@@ -102,7 +103,8 @@ Each range or step is a set of files covering all chains for its heights:
 | `txs.seg`, `blocks.seg` | Transaction and block records, zstd-compressed with trained dictionaries, with offset files |
 | `keys.ef` | First transaction number of every block slot |
 | `rk.idx`, `bh.idx` | Request key → transaction, block hash → block |
-| `acct`, `xfer`, `pk`, `evt`, `code`, `pact` `.pst` | Posting lists: transactions by account, by transfer (account and token), by signing key, by event name or module, by code body, by pactId |
+| `acct`, `xfer`, `pk`, `evt`, `code`, `pact`, `sndr` `.pst` | Posting lists: transactions by account, by transfer (account and token), by signing key, by event name or module, by code body, by pactId, by sender |
+| `kf.fil` | Optional in-memory filters over the request-key and block-hash prefixes, so a lookup skips ranges that cannot hold the key |
 | `range.toml` | The range header, with a blake3 sum of every other file |
 
 `segments/manifest.json` lists the ranges and steps that are live; files it does not list are

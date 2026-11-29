@@ -180,7 +180,7 @@ impl Generator for SeedGen {
 mod p5_seed_tests {
     use super::*;
 
-    /// The shipped seed file holds the P5 seeds: five WIZ_TRANSFER accounts asked with
+    /// The shipped seed file holds the search seeds: five WIZ_TRANSFER accounts asked with
     /// `token=free.wiz-arena` and five cross-chain pact ids.
     #[test]
     fn mainnet_seed_file_has_the_p5_seeds() {

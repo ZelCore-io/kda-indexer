@@ -5,8 +5,9 @@ Rust. It follows a chainweb-node and serves the full history of all 20 chains th
 API, a chainweb-data compatible REST API (`/txs/*`, `/stats`, `/coins`, plus the kda-txs route
 `/v1/txs`) and Kadena's GraphQL schema.
 
-**Status:** validated against chainweb-data and the GraphQL indexer on mainnet; a 72-hour final
-validation is in progress (it ends 2026-11-19 17:05Z); not yet serving production traffic.
+**Status:** in production on mainnet since November 2026. It serves the compat routes
+behind a load balancer, with chainweb-data and kda-txs as the fallback, and production GraphQL
+traffic. Before that it was validated against chainweb-data, the GraphQL indexer and the node.
 
 ## In short
 
@@ -19,19 +20,23 @@ validation is in progress (it ends 2026-11-19 17:05Z); not yet serving productio
   against chainweb-data. chainweb-data failed or timed out on 338 more request pairs, which are excluded
   from its latency.
 - <!--m:corr-unexplained-final-->0<!--/m--> unexplained differences (interim) from chainweb-data, the
-  GraphQL indexer and the node at the end of the final comparison (the last record was
-  accepted on node evidence).
+  GraphQL indexer and the node at the end of the last comparison window before release
+  (15 November 2026; the last record was accepted on node evidence).
+- In the 24-hour replay of real production traffic (November 2026), every difference from the
+  stock services was explained, and none was wrong data from kda-indexer.
+- A full mainnet backfill measured 7 h 37 min and 8 h 31 min (two runs) on host C, an 8 vCPU VM
+  that shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 200
+  ([docs/operations.md](docs/operations.md#backfill-speed-november-2026)).
 - Where it is slower: `/txs/search` slowest 1% is
   <!--m:lat-rest-search-p99-->+1.8 s (about 3.6× slower, +260%)<!--/m--> (interim), which users can
   notice, because patterns that cannot use the code index run a bounded scan. On GraphQL, the
-  account Transactions and Transfers tabs of an explorer take about
-  <!--m:exp-count-active-ms-->2,500 ms<!--/m--> (interim) today because of kda-indexer's own
-  `totalCount` walk; a bounded count (default 200 ms) is fixed, not released yet.
-  The comparison against the stock GraphQL indexer is pending; see
-  [docs/explorer.md](docs/explorer.md#speed).
+  account Transactions and Transfers tabs of an explorer took about
+  <!--m:exp-count-active-ms-->2,500 ms<!--/m--> (interim) in the measured build because of
+  kda-indexer's own `totalCount` walk. The current build answers those plain account lists from
+  stored per-key counts; see [docs/explorer.md](docs/explorer.md#speed).
 
-All numbers are interim until the 72-hour validation ends; sources, hardware and caveats are in
-[docs/comparison.md](docs/comparison.md).
+Numbers marked interim come from the November 2026 comparison runs on the validation host;
+sources, hardware and caveats are in [docs/comparison.md](docs/comparison.md).
 
 ![Disk use on mainnet: kda-indexer against chainweb-data, the GraphQL indexer and the chainweb-node database](docs/img/disk.svg)
 
@@ -44,7 +49,7 @@ Start at [docs/README.md](docs/README.md). The main pages:
 - [Comparison](docs/comparison.md): disk, response time, correctness, sync and memory, as change rates.
 - [Methodology](docs/methodology.md): how it was built and checked.
 - [Explorer](docs/explorer.md): powering a Kadena explorer with the GraphQL API.
-- [Install](docs/install.md) and [operations](docs/operations.md): running it.
+- [Install](docs/install.md), [operations](docs/operations.md) and [load balancer](docs/load-balancer.md): running it.
 - [Native API](docs/api.md), [GraphQL](docs/graphql.md), [on-disk format](docs/format.md): reference.
 
 ## Building
@@ -60,7 +65,7 @@ The pinned toolchain in `rust-toolchain.toml` is installed automatically by `rus
 
 Build a Debian package on the host and install it: [docs/install.md](docs/install.md). The package ships a hardened systemd unit (`kda-indexer-<network>`, binary and config under `/opt/coins/kda-indexer/<network>/`, data under `/opt/coins/data/kadena/kda-indexer/<network>/`), a config with loopback listeners and the licence notices.
 
-Operating notes (systemd, the data-dir lock, moving a data dir, read-only `serve`, metrics and alerts, recovering a halted chain): [docs/operations.md](docs/operations.md).
+Operating notes (systemd, the data-dir lock, moving a data dir, read-only `serve`, metrics and alerts, recovering a halted chain, backfill speed and sizing): [docs/operations.md](docs/operations.md).
 
 ## License
 

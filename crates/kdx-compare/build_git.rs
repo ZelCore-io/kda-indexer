@@ -1,5 +1,5 @@
-//! The build sha and the git files `build.rs` watches (R-P5P9-95 m-13), shared with the
-//! crate's tests (R-P5P9-96 (4)).
+//! The build sha and the git files `build.rs` watches, shared with the
+//! crate's tests.
 
 use std::path::Path;
 use std::process::Command;
@@ -62,7 +62,7 @@ mod tests {
         assert!(ok.status.success(), "git {args:?}: {ok:?}");
     }
 
-    /// R-P5P9-96 (4), m-13: an edit to a tracked file marks the sha `-dirty`, and in a
+    /// An edit to a tracked file marks the sha `-dirty`, and in a
     /// worktree (whose `.git` is a file, so `.git/HEAD` names nothing) the watched files are
     /// the worktree's own and exist.
     #[test]

@@ -1,30 +1,30 @@
-//! R-P5P9-62: `kda-compare referee`, the CG-3T method as a harness subcommand, so the FV
+//! `kda-compare referee`, the node re-referee method as a harness subcommand, so the FV
 //! daily read needs no ad hoc scripts.
 //!
 //! It reads stored diff logs (`diffs-YYYY-MM-DD.jsonl`) after a run and takes every GraphQL
 //! record the run left unexplained (class `diff`). For each oracle-pair record it re-runs, on
 //! the stored answers, the live compare's own rules ([`Ctx::gql_rules`], with the document):
-//! the row rules, H8, the `payload.data` matcher, H7 and the diff with the ruled field
-//! matchers (H9 among them), then classifies with the allowlist as the run does. It does
-//! not finish cut nested lists: H6's stored entries (a harness limit, an unfinished list)
-//! are carried into the result and keep the record unexplained (R-P5P9-64 M-1). The one
-//! oracle read is R-P5P9-86 TC's count walk over the frozen oracle (R-P5P9-87).
+//! the row rules, the orderIndex check, the `payload.data` matcher, the window referee and the diff
+//! with the ruled field matchers (the creationTime-fraction rule among them), then classifies with
+//! the allowlist as the run does. It does not finish cut nested lists: the harness-limit rule's
+//! stored entries (a harness limit, an unfinished list) are carried into the result and keep the
+//! record unexplained. The one oracle read is TC's count walk over the frozen oracle.
 //!
-//! R-P5P9-86 with R-P5P9-87, the REST records: an `account` record against chainweb-data
+//! The REST records: an `account` record against chainweb-data
 //! and a `v1txs` record against kda-txs are settled by their stored forms
 //! ([`Ctx::rest_stored`]): the rules combined row by row, and the v1txs edge.
 //!
-//! Nothing is dropped from the verdict (R-P5P9-64 I-4): a line that is not a diff record,
+//! Nothing is dropped from the verdict: a line that is not a diff record,
 //! a GraphQL diff record whose B target this config does not know as an oracle, a record
-//! that cannot be re-run and every record after the read cap is spent (M-8) are listed as
+//! that cannot be re-run and every record after the read cap is spent are listed as
 //! not refereed with the reason, and count in the exit code.
 //!
 //! Node reads are single-row, paced by the node client's limiter at `rps` reads a second
-//! (header-by-hash reads included, R-P5P9-65 (2)), and capped at `max_reads` for the whole
-//! run (plus H7's cap per compare): the node's chain graph at the start, the row rules', H8's,
-//! the `payload.data` matcher's and H7's. A record the cap leaves unsettled stays
-//! unexplained and says so. The output counts the classes and lists every record still
-//! unexplained with its evidence.
+//! (header-by-hash reads included), and capped at `max_reads` for the whole
+//! run (plus the window referee's cap per compare): the node's chain graph at the start, the row
+//! rules', the orderIndex check's, the `payload.data` matcher's and the window referee's. A record
+//! the cap leaves unsettled stays unexplained and says so. The output counts the classes and lists
+//! every record still unexplained with its evidence.
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -41,10 +41,10 @@ use crate::normalize::RouteKind;
 use crate::report::{DiffEntry, DiffRecord};
 use crate::run::Ctx;
 
-/// `by_class` of the records listed as not refereed for want of reads (R-P5P9-64 M-8).
+/// `by_class` of the records listed as not refereed for want of reads.
 pub const UNREAD: &str = "not refereed: unread, the node read cap is reached";
 
-/// Defaults of the FV daily read (R-P5P9-61 ruling (4)).
+/// Defaults of the FV daily read (ruling (4)).
 pub const DEFAULT_MAX_READS: usize = 6_000;
 pub const DEFAULT_RPS: u32 = 10;
 /// Unexplained diff entries listed per record at most (the count is always given).
@@ -65,7 +65,7 @@ pub struct Report {
     pub refereed: usize,
     pub explained: usize,
     pub unexplained: usize,
-    /// R-P5P9-86 (P, Q): records whose every difference a KNOWN-GAP entry matches. They are
+    /// Records whose every difference a KNOWN-GAP entry matches. They are
     /// never explained; the FV gate counts them per entry against its baseline.
     pub known_gap: usize,
     /// Lines and taken-up records that could not be re-run (a line that is not a diff
@@ -88,9 +88,9 @@ pub struct Report {
 }
 
 impl Report {
-    /// The verdict: true only when every record taken up was explained and every line read
-    /// (R-P5P9-64 I-4); `kda-compare referee` exits non-zero otherwise.
-    /// R-P5P9-86 (P, Q): a known gap is neither (as a live `known-gap` record, which the
+    /// The verdict: true only when every record taken up was explained and every line read;
+    /// `kda-compare referee` exits non-zero otherwise.
+    /// A known gap is neither (as a live `known-gap` record, which the
     /// referee does not take up); the FV gate reads its count against the entry's baseline.
     pub fn passed(&self) -> bool {
         self.unexplained == 0 && self.not_refereed == 0
@@ -101,7 +101,7 @@ impl Report {
 struct Settled {
     unexplained: Vec<DiffEntry>,
     ids: Vec<String>,
-    /// The KNOWN-GAP entries the record hit (R-P5P9-86 P, Q).
+    /// The KNOWN-GAP entries the record hit.
     known_ids: Vec<String>,
     note: Option<String>,
     /// The hits that carry evidence.
@@ -112,14 +112,14 @@ struct Settled {
 pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> {
     // The node client's own limiter paces every read.
     cfg.node_max_rps = opts.rps.max(1);
-    // R-P5P9-92 (9): ours' and the oracle's reads (the count walk's pages) are paced at the
+    // Ours' and the oracle's reads (the count walk's pages) are paced at the
     // same rate at most, and each takes one read of `max_reads`.
     for t in cfg.targets.values_mut() {
         let cap = f64::from(opts.rps.max(1));
         t.rate_rps = Some(t.rate_rps.map_or(cap, |r| r.min(cap)));
     }
     let ctx = Ctx::new(cfg).await?;
-    // `Ctx::new` read the node's chain graph: one read of the cap (R-P5P9-64 M-8).
+    // `Ctx::new` read the node's chain graph: one read of the cap.
     referee_mode(&ctx, opts.max_reads);
     let mut rep = Report {
         node_read_cap: opts.max_reads,
@@ -134,12 +134,12 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
         rep.still_unexplained.push(v);
     };
     for path in &opts.logs {
-        // R-P5P9-86: a rotated log (`.jsonl.zst`) reads as its raw lines.
+        // A rotated log (`.jsonl.zst`) reads as its raw lines.
         let mut reader = crate::report::open_log(path)?;
         let mut buf = Vec::new();
         let mut n = 0;
         loop {
-            // R-P5P9-67 m-4: lines are read as bytes; one that is not UTF-8 is listed.
+            // Lines are read as bytes; one that is not UTF-8 is listed.
             buf.clear();
             let got = reader
                 .read_until(b'\n', &mut buf)
@@ -163,7 +163,7 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
                 continue;
             }
             rep.records += 1;
-            // R-P5P9-64 I-4: a line that does not parse (a cut append, a disk that filled)
+            // A line that does not parse (a cut append, a disk that filled)
             // may be a diff record: listed, never dropped.
             let rec = match serde_json::from_str::<DiffRecord>(line) {
                 Ok(rec) => rec,
@@ -174,7 +174,7 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
                     continue;
                 }
             };
-            // R-P5P9-86 with R-P5P9-87: the REST account and /v1/txs records too.
+            // The REST account and /v1/txs records too.
             let rest = matches!(rec.route.as_str(), "account" | "v1txs");
             if rec.class != "diff" || !(rest || rec.route.starts_with("graphql:")) {
                 continue;
@@ -213,7 +213,7 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
                 }
                 continue;
             }
-            // R-P5P9-86 S′ with R-P5P9-87: a NodeBalance record against ours' native API
+            // A NodeBalance record against ours' native API
             // (labelled `node` before S′) is settled by its stored form.
             if native_op(&ctx, &rec).is_some() {
                 match settle_native(&ctx, &rec).await {
@@ -253,16 +253,16 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
                 not_refereed(&mut rep, head, class, why);
                 continue;
             }
-            // R-P5P9-67 I-A (b), m-3: a follow-page fault of ours or the merged-bytes cap is a
+            // A follow-page fault of ours or the merged-bytes cap is a
             // fact of the fetch, with no pages to re-run: it stays unexplained.
-            // R-P5P9-70 (m-3): so is a first-page fault of ours.
+            // So is a first-page fault of ours.
             let stop = rec.diff.iter().find(|e| {
                 e.path == crate::graphql::FOLLOW_PAGE_FAULT_PATH
                     || e.path == crate::graphql::FIRST_PAGE_FAULT_PATH
                     || e.path == crate::graphql::MERGED_BYTES_PATH
             });
             if let Some(e) = stop {
-                // R-P5P9-86 P: a fault on a heavy account P lists is a known gap, read with
+                // A fault on a heavy account P lists is a known gap, read with
                 // the live run's request text (`graphql:<operation> <variables>`).
                 let c = ctx.allow.classify_known(
                     &RouteKind::Other,
@@ -292,7 +292,7 @@ pub async fn run(mut cfg: CompareConfig, opts: &Opts) -> anyhow::Result<Report> 
                 rep.still_unexplained.push(v);
                 continue;
             }
-            // R-P5P9-64 M-8: once the cap is spent, every record left is unread.
+            // Once the cap is spent, every record left is unread.
             if ctx.gql.node_budget.load(Ordering::Relaxed) == 0 {
                 let why = format!("the cap of {} node reads is spent", opts.max_reads);
                 not_refereed(&mut rep, head, UNREAD, why);
@@ -370,7 +370,7 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
         .targets
         .get(&rec.a_target)
         .ok_or("ours' target is not configured")?;
-    // H7's short-page check needs the pages ours was fetched in (R-P5P9-64 I-3).
+    // The window referee's short-page check needs the pages ours was fetched in.
     let pages = rec
         .a_pages
         .ok_or("the record does not say how many pages ours was fetched in")?;
@@ -390,11 +390,11 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
         .get(&rec.b_target)
         .and_then(|t| t.max_height)
         .unwrap_or(u64::MAX);
-    // R-P5P9-87 TC: the record's height (ours' highest stored row), before the rules pair
+    // The record's height (ours' highest stored row), before the rules pair
     // the rows. Ours' rows above it are newer than the record.
     let record_height = crate::graphql_window::highest_row(&a.body).unwrap_or(max);
-    // The live compare's rules with the document (R-P5P9-65 (1)); H6 from the stored diff.
-    // R-P5P9-95 m-9: the rules and the count walk share the compare's reads and cap.
+    // The live compare's rules with the document; the harness-limit rule from the stored diff.
+    // The rules and the count walk share the compare's reads and cap.
     let mut st = crate::graphql_window::Reads::default();
     let (mut d, mut note) = ctx
         .gql_rules_st(
@@ -408,9 +408,9 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
             &mut st,
         )
         .await;
-    // R-P5P9-86 TC with R-P5P9-87: a count-only record walks ours bounded at the record's
+    // A count-only record walks ours bounded at the record's
     // height, and the oracle as it is now (frozen); ours' rows between the oracle's height
-    // and the record's are polled node-canonical (R-P5P9-92 (2)).
+    // and the record's are polled node-canonical.
     if let Some(tb) = ctx.targets.get(&rec.b_target) {
         ctx.gql_count_walk(
             ta,
@@ -425,7 +425,7 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
         )
         .await;
     }
-    // R-P5P9-86 (P, Q): the live run's request text, so the KNOWN-GAP entries scoped by
+    // The live run's request text, so the KNOWN-GAP entries scoped by
     // operation and account read as they do live.
     let c = ctx.allow.classify_known(
         &RouteKind::Other,
@@ -453,7 +453,7 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
     })
 }
 
-/// The NodeBalance operation of a stored record whose B is not an oracle (R-P5P9-86 S′).
+/// The NodeBalance operation of a stored record whose B is not an oracle.
 fn native_op<'a>(ctx: &'a Ctx, rec: &DiffRecord) -> Option<&'a crate::graphql::GqlOp> {
     let stem = rec.request.split_once(' ')?.0;
     let op = ctx.gql.ops.iter().find(|o| o.stem == stem)?;
@@ -484,7 +484,7 @@ fn ts_secs(ts: &str) -> Option<u64> {
 }
 
 /// The referee's caps on a fresh context: `max_reads` reads for the run (`Ctx::new` read the
-/// node's chain graph, one read of the cap, R-P5P9-64 M-8), and R-P5P9-97 TC's count walk of
+/// node's chain graph, one read of the cap), and TC's count walk of
 /// up to [`crate::graphql_window::REFEREE_COUNT_WALK_ROWS`] rows a side (live stays at
 /// [`crate::graphql_window::COUNT_WALK_ROWS`]).
 pub(crate) fn referee_mode(ctx: &Ctx, max_reads: usize) {
@@ -495,7 +495,7 @@ pub(crate) fn referee_mode(ctx: &Ctx, max_reads: usize) {
         crate::graphql_window::REFEREE_COUNT_WALK_ROWS,
         Ordering::Relaxed,
     );
-    // R-P5P9-105 (W #2025): up to 2,000 rows above the frozen oracle's tip, each still
+    // Up to 2,000 rows above the frozen oracle's tip, each still
     // node-canonical by `/poll` (live stays at 50).
     ctx.gql.above_tip_rows.store(
         crate::graphql_window::REFEREE_ABOVE_TIP_ROWS,
@@ -504,7 +504,7 @@ pub(crate) fn referee_mode(ctx: &Ctx, max_reads: usize) {
     ctx.gql
         .compare_reads
         .store(crate::graphql_window::REFEREE_NODE_READS, Ordering::Relaxed);
-    // R-P5P9-110 (REST floor): up to 500 oracle-only rows at ours' floor height, each still
+    // (REST floor): up to 500 oracle-only rows at ours' floor height, each still
     // node-canonical by `/poll` (live stays at 50).
     ctx.gql.floor_checks.store(
         crate::graphql_window::REFEREE_FLOOR_CHECKS,
@@ -512,7 +512,7 @@ pub(crate) fn referee_mode(ctx: &Ctx, max_reads: usize) {
     );
 }
 
-/// R-P5P9-86 S′, the stored form: every entry is a `/chain<N>/balance` gap that
+/// The stored form: every entry is a `/chain<N>/balance` gap that
 /// [`Ctx::native_skew_stored`] settles; any other entry stays unexplained. Returns the
 /// unexplained entries and the explaining ids.
 async fn settle_native(
@@ -528,7 +528,7 @@ async fn settle_native(
         .get("accountName")
         .and_then(Value::as_str)
         .ok_or("no accountName")?;
-    // R-P5P9-95 I-4: the live re-read disproved skew; nothing is settled (no read). FV day 1:
+    // The live re-read disproved skew; nothing is settled (no read). FV day 1:
     // a re-read whose every chain agrees up to f64 (a harness before the fix marked those)
     // disproved nothing; the marker is dropped and the gaps are settled as usual.
     let marker = |e: &DiffEntry| e.path == crate::graphql::NATIVE_REREAD_DIFFERS_PATH;
@@ -561,8 +561,8 @@ async fn settle_native(
             .strip_prefix("/chain")
             .and_then(|p| p.strip_suffix("/balance"))
             .and_then(|c| c.parse::<u8>().ok());
-        // R-P5P9-97 S′: the stored GraphQL balance can be a JSON number (its text kept
-        // exactly, `arbitrary_precision`); R-P5P9-98: trailing zeros ignored, never a float.
+        // The stored GraphQL balance can be a JSON number (its text kept
+        // exactly, `arbitrary_precision`): trailing zeros ignored, never a float.
         let dec = |v: &Option<Value>| v.as_ref().and_then(crate::diff::exact_decimal_text);
         let settled = match (chain, dec(&e.a), dec(&e.b)) {
             (Some(c), Some(x), Some(y)) => ctx.native_skew_stored(c, account, &x, &y, ts).await,

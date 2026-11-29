@@ -10,13 +10,13 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Body bytes kept per side in an explained diff record (R-P5P9-60 H3: 1 MiB, was 4 KB). The
+/// Body bytes kept per side in an explained diff record (1 MiB, was 4 KB). The
 /// request, the curl line and the note keep as much; each is cut by its JSON-escaped length
 /// ([`DiffRecord::bounded`]).
 pub const BODY_TRIM: usize = 1 << 20;
 /// The existing 8 MiB body limit (`[node] max_body_bytes`, the targets' response cap): an
 /// unexplained record (class `diff`) keeps both bodies whole up to this many JSON-escaped
-/// bytes for the two together (fv-checklist T-item, R-P5P9-61), and says so when it cuts.
+/// bytes for the two together (a harness checklist item), and says so when it cuts.
 pub const BODY_CAP: usize = 8 << 20;
 /// JSON-escaped bytes kept per diff entry value; a bigger value is replaced by a marked
 /// string cut to this length (the bodies still carry it, up to [`BODY_TRIM`]).
@@ -67,7 +67,7 @@ pub struct DiffRecord {
     pub diff: Vec<DiffEntry>,
     pub class: String,
     pub allowlisted: Option<String>,
-    /// R-P5P9-75: the KNOWN-GAP entries the record hit (never explained).
+    /// The KNOWN-GAP entries the record hit (never explained).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_gap: Option<String>,
     /// curl repro for A and B, relative to `$A` and `$B`.
@@ -79,14 +79,14 @@ pub struct DiffRecord {
     /// ([`DiffRecord::bounded`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_cap: Option<String>,
-    /// GraphQL oracle pairs: the pages ours' answer was fetched in, which H7's short-page
-    /// check needs when `kda-compare referee` re-runs the record (R-P5P9-64 I-3).
+    /// GraphQL oracle pairs: the pages ours' answer was fetched in, which the window referee's
+    /// short-page check needs when `kda-compare referee` re-runs the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_pages: Option<usize>,
-    /// R-P5P9-96 (2a), REST records: ours' tip height as the compare read it, and the lowest
+    /// REST records: ours' tip height as the compare read it, and the lowest
     /// height ours listed (before any rule dropped rows). The stored forms bound an
     /// oracle-only row at ours' lowest height by them, as the live form does; a record
-    /// without them (CG-5's) never explains such a row.
+    /// without them (a live run's) never explains such a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_tip_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,7 +189,7 @@ fn bound_value(v: Option<Value>) -> Option<Value> {
 }
 
 impl DiffRecord {
-    /// The record with every field bounded (R-P5P9-60 H3): its line is at most
+    /// The record with every field bounded: its line is at most
     /// [`MAX_RECORD_BYTES`] whatever the bodies and the diff hold.
     pub fn bounded(&self) -> DiffRecord {
         let long = |s: &str| trim_escaped(s, BODY_TRIM);
@@ -213,8 +213,8 @@ impl DiffRecord {
             b_status: self.b_status,
             a_body_trimmed: a_body,
             b_body_trimmed: b_body,
-            // R-P5P9-67 m-1: H6's entries (an unfinished list, a harness limit) are kept past
-            // the cap, so the referee's stored H6 still sees them.
+            // The harness-limit rule's entries (an unfinished list, a harness limit) are kept past
+            // the cap, so the referee's stored the harness-limit rule still sees them.
             diff: self
                 .diff
                 .iter()
@@ -243,7 +243,7 @@ impl DiffRecord {
 }
 
 /// A body as text, whole. The log applies its caps when it writes ([`DiffRecord::bounded`]),
-/// so a cut is always marked in `body_cap` with the original length (R-P5P9-64 M-6); a merged
+/// so a cut is always marked in `body_cap` with the original length; a merged
 /// paged answer can be above [`BODY_CAP`].
 pub fn trim_body(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -331,7 +331,7 @@ impl DiffLog {
     }
 }
 
-/// R-P5P9-86 (diff log volume): compresses every `diffs-<date>.jsonl` in `out_dir` dated
+/// (diff log volume): compresses every `diffs-<date>.jsonl` in `out_dir` dated
 /// before `today` to `diffs-<date>.jsonl.zst`, and records that day's bytes (`raw`, `zst`) in
 /// its summary file (`diff_log_bytes`). Every record is kept: the compressed file is written
 /// whole, read back and checked equal to the raw file before the raw file is removed (a
@@ -341,7 +341,7 @@ pub fn rotate_logs(out_dir: &Path, today: &str) -> anyhow::Result<Vec<(String, u
 }
 
 /// [`rotate_logs`], with `written` called on each raw file once its day's `.zst` is written
-/// and before the raw file's length is checked (R-P5P9-96 (4): a test appends there).
+/// and before the raw file's length is checked (a test appends there).
 fn rotate_logs_with(
     out_dir: &Path,
     today: &str,
@@ -370,7 +370,7 @@ fn rotate_logs_with(
         );
         let zst_path = out_dir.join(format!("diffs-{date}.jsonl.zst"));
         let tmp = out_dir.join(format!("diffs-{date}.jsonl.zst.tmp"));
-        // R-P5P9-95 m-12: a day already rotated keeps its records: the raw file that
+        // A day already rotated keeps its records: the raw file that
         // reappeared is added as a second zstd frame, never written over them.
         let old = match std::fs::read(&zst_path) {
             Ok(b) => Some(b),
@@ -396,7 +396,7 @@ fn rotate_logs_with(
             zst_path.display()
         );
         written(&raw_path);
-        // R-P5P9-95 m-12: a record appended since the read stays: the raw file is removed only
+        // A record appended since the read stays: the raw file is removed only
         // when it is the bytes compressed, else the day's `.zst` is put back as it was.
         let now = std::fs::metadata(&raw_path)?.len();
         if now != raw.len() as u64 {
@@ -459,10 +459,10 @@ pub struct DailySummary {
     pub classes: BTreeMap<String, BTreeMap<String, u64>>,
     /// allowlist id -> matched diff records.
     pub allowlist_hits: BTreeMap<String, u64>,
-    /// R-P5P9-75: KNOWN-GAP entry id -> records this day (never explained).
+    /// KNOWN-GAP entry id -> records this day (never explained).
     #[serde(default)]
     pub known_gaps: BTreeMap<String, u64>,
-    /// KNOWN-GAP entry id -> its CG-4 per-hour baseline, as the run's allowlist said.
+    /// KNOWN-GAP entry id -> its live-run per-hour baseline, as the run's allowlist said.
     #[serde(default)]
     pub known_gap_baselines: BTreeMap<String, f64>,
     /// Unexplained diff paths (normalised: array indexes replaced by `*`) -> count.
@@ -472,14 +472,14 @@ pub struct DailySummary {
     #[serde(default)]
     pub windows: BTreeMap<String, Window>,
     /// Captured GraphQL documents no pair compares: stem -> `tip`, `subscription` or
-    /// `unsupported` (R-P5P9-57 coverage list).
+    /// `unsupported` (coverage list).
     #[serde(default)]
     pub graphql_unpaired: BTreeMap<String, String>,
-    /// R-P5P9-88 (3a): each start's `assets <hash> build <sha>` line this day
+    /// Each start's `assets <hash> build <sha>` line this day
     /// ([`crate::assets::assets_line`]).
     #[serde(default)]
     pub assets: std::collections::BTreeSet<String>,
-    /// R-P5P9-86: this day's diff log bytes, `raw` and `zst`, recorded when it is rotated
+    /// This day's diff log bytes, `raw` and `zst`, recorded when it is rotated
     /// ([`rotate_logs`]).
     #[serde(default)]
     pub diff_log_bytes: BTreeMap<String, u64>,
@@ -495,7 +495,7 @@ pub struct Window {
     pub pairs: BTreeMap<String, BTreeMap<String, u64>>,
     /// `route|target` -> latency histogram (see `lat_bucket`) -> HTTP exchanges.
     pub lat: BTreeMap<String, BTreeMap<u16, u64>>,
-    /// R-P5P9-75: KNOWN-GAP entry id -> records in the bucket.
+    /// KNOWN-GAP entry id -> records in the bucket.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_gaps: BTreeMap<String, u64>,
 }
@@ -585,7 +585,7 @@ impl DailySummary {
         *self.allowlist_hits.entry(id.to_string()).or_default() += 1;
     }
 
-    /// One record hit the KNOWN-GAP entry `id` (R-P5P9-75): counted per day and per bucket,
+    /// One record hit the KNOWN-GAP entry `id`: counted per day and per bucket,
     /// with the entry's baseline.
     pub fn known_gap_hit(&mut self, id: &str, baseline: Option<f64>) {
         *self.known_gaps.entry(id.to_string()).or_default() += 1;
@@ -703,7 +703,7 @@ mod tests {
         }
     }
 
-    /// fv-checklist T-item (R-P5P9-61): an unexplained record keeps both bodies whole up to
+    /// a harness checklist item: an unexplained record keeps both bodies whole up to
     /// the 8 MiB body limit for the two together, and says so when that cap cuts them; an
     /// explained record keeps 1 MiB a side, as before, and says so too.
     #[test]
@@ -753,7 +753,7 @@ mod tests {
         assert!(got.body_cap.unwrap().contains("1 MiB"));
     }
 
-    /// R-P5P9-64 M-6: a merged body over the 8 MiB cap reaches the log whole (`trim_body` no
+    /// A merged body over the 8 MiB cap reaches the log whole (`trim_body` no
     /// longer cuts it first), so the cap is applied by `bound_bodies` and the record says so
     /// with the original length, also when the other side is empty.
     #[test]
@@ -780,12 +780,12 @@ mod tests {
         std::fs::read(p).unwrap()
     }
 
-    /// R-P5P9-60 H3: a body up to 1 MiB is kept whole (was cut at 4 KB), and the record line
+    /// A body up to 1 MiB is kept whole (was cut at 4 KB), and the record line
     /// stays bounded whatever the bodies, request and diff values hold (with full bodies,
-    /// R-P5P9-61, the bound is about 14.4 MiB).
+    /// the bound is about 14.4 MiB).
     #[test]
     fn h3_records_keep_bodies_to_1_mib_and_stay_bounded() {
-        // A 900 KB JSON body (the class CG-2 cut at 4 KB) is kept whole and parses.
+        // A 900 KB JSON body (the class an early live run cut at 4 KB) is kept whole and parses.
         let rows: Vec<String> = (0..9000)
             .map(|i| format!("{{\"node\":{{\"id\":\"{i:090}\"}}}}"))
             .collect();
@@ -823,9 +823,9 @@ mod tests {
         assert_eq!(bound_value(Some(json!(5))), Some(json!(5)));
     }
 
-    /// Log growth on a CG-sized run (fv-checklist T-item; run by hand with `--ignored
-    /// --nocapture`): 4,000 records whose bodies follow an assumed mix (72% about 3 KB a
-    /// side, 20% 40 KB, 7% 400 KB, 1% 6 MiB), written once as unexplained records (full
+    /// Log growth on a run the size of a sampled live run (a harness checklist item; run by hand
+    /// with `--ignored --nocapture`): 4,000 records whose bodies follow an assumed mix (72% about 3
+    /// KB a side, 20% 40 KB, 7% 400 KB, 1% 6 MiB), written once as unexplained records (full
     /// bodies, 8 MiB cap) and once under the 1 MiB-a-side trim they had before.
     #[test]
     #[ignore]
@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(trim_escaped("aé", 3), "aé");
     }
 
-    /// R-P5P9-95 m-12: a past day's raw log that reappears after its rotation is added to
+    /// A past day's raw log that reappears after its rotation is added to
     /// that day's `.zst`, never written over it.
     #[test]
     fn f_m12_rotation_never_drops_a_days_records() {
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(lines, vec!["{\"a\":1}", "{\"a\":2}"]);
     }
 
-    /// R-P5P9-96 (4), m-12: a record appended to the raw log while it is rotated is kept. The
+    /// A record appended to the raw log while it is rotated is kept. The
     /// raw file stays whole, the rotation fails, and the day's `.zst` is put back as it was:
     /// absent for a first rotation, its earlier records for a day rotated before.
     #[test]

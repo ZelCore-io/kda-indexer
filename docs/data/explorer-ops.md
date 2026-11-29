@@ -15,7 +15,7 @@ kadscan's source is not public; these are the documents its web app sends.
 | Operation | What it reads | check-ops | p50 (interim) | p99 (interim) | Note |
 |---|---|---|---:|---:|---|
 | `AverageGasPrice-4237b410` | recent transactions, gas prices | in-scope |  |  |  |
-| `Balance-e6a60502` | balances of a module, all holders | in-scope |  |  | without `accountName` (all holders of a module) `balance` answers `NOT_SUPPORTED`: no holders index |
+| `Balance-e6a60502` | balances of a module, all holders | in-scope |  |  | without `accountName` (all holders of a module) `balance` reads the holders table; `NOT_AVAILABLE` until it is built |
 | `Block-f6483b86` | block by hash | in-scope | <!--m:exp-block-f6483b86-p50-->4.6 ms<!--/m--> | <!--m:exp-block-f6483b86-p99-->32.7 ms<!--/m--> |  |
 | `Blocks-34be02c6` | blocks list (`blocksFromDepth`) | limit: complexity |  |  | refused only when the page variables are absent (costed at the maximum page); passes with `first` 25, refused at 50 |
 | `BlocksByHeight-7d3a4973` | blocks in a height range, with gas prices | in-scope | <!--m:exp-blocksbyheight-7d3a4973-p50-->11.8 ms<!--/m--> | <!--m:exp-blocksbyheight-7d3a4973-p99-->110.0 ms<!--/m--> |  |
@@ -34,8 +34,8 @@ kadscan's source is not public; these are the documents its web app sends.
 | `NetworkHashRate-a7d45475` | network hash rate | in-scope |  |  |  |
 | `NetworkInfo-e5e8483b` | network info | in-scope |  |  |  |
 | `NewBlocks-a61c93fc` | new blocks (subscription) | in-scope |  |  |  |
-| `NonFungibleAccount-f77b27d1` | account NFTs | in-scope | <!--m:exp-nonfungibleaccount-f77b27d1-p50-->1.1 ms<!--/m--> | <!--m:exp-nonfungibleaccount-f77b27d1-p99-->2.9 ms<!--/m--> | works, with one known issue: some early marmalade v1 tokens (ids without the `t:` prefix) are missing from `nonFungibleAccount`; fixed, waiting for release |
-| `PactContract-504515c9` | read a contract value (`pactQuery`) | in-scope |  |  | runs, but `pactQuery` answers `NOT_SUPPORTED`: the indexer never runs Pact code |
+| `NonFungibleAccount-f77b27d1` | account NFTs | in-scope | <!--m:exp-nonfungibleaccount-f77b27d1-p50-->1.1 ms<!--/m--> | <!--m:exp-nonfungibleaccount-f77b27d1-p99-->2.9 ms<!--/m--> | includes early marmalade v1 tokens (ids without the `t:` prefix) |
+| `PactContract-504515c9` | read a contract value (`pactQuery`) | in-scope |  |  | `pactQuery` runs on the node's `/local` when `[graphql.pact] enabled` is set; otherwise `NOT_SUPPORTED` |
 | `Query-3ef4ad06` | token price (`lastTokenPriceInKda`) | in-scope |  |  | works: stock's last-swap price (14 of 14 recorded stock answers matched) |
 | `Query-63662f60` | transaction status | in-scope | <!--m:exp-query-63662f60-p50-->15.8 ms<!--/m--> | <!--m:exp-query-63662f60-p99-->41.1 ms<!--/m--> |  |
 | `Query-75ee2f0a` | last block height | in-scope |  |  |  |
@@ -45,14 +45,14 @@ kadscan's source is not public; these are the documents its web app sends.
 | `Transaction-d62bf364` | transaction page | limit: complexity | <!--m:exp-transaction-d62bf364-p50-->11.7 ms<!--/m--> | <!--m:exp-transaction-d62bf364-p99-->38.1 ms<!--/m--> | refused only when the page variables are absent; passes with `first` 50; 0 refusals over 100 real variable sets |
 | `Transactions-2a9fca9d` | transactions of a token | in-scope |  |  |  |
 | `Transactions-9e58b95d` | transactions list | in-scope | <!--m:exp-transactions-9e58b95d-p50-->3.7 ms<!--/m--> | <!--m:exp-transactions-9e58b95d-p99-->41.5 ms<!--/m--> |  |
-| `Transactions-bca501b0` | account page: Transactions tab | limit: complexity | <!--m:exp-transactions-bca501b0-p50-->2,476.9 ms<!--/m--> | <!--m:exp-transactions-bca501b0-p99-->2,559.7 ms<!--/m--> | refused only when the page variables are absent; no refusal over 100 real variable sets. Slow: the `totalCount` walk, see the speed table |
+| `Transactions-bca501b0` | account page: Transactions tab | limit: complexity | <!--m:exp-transactions-bca501b0-p50-->2,476.9 ms<!--/m--> | <!--m:exp-transactions-bca501b0-p99-->2,559.7 ms<!--/m--> | refused only when the page variables are absent; no refusal over 100 real variable sets. Slow in the measured build: the `totalCount` walk, see the speed table |
 | `TransactionsByPactCode-2205c440` | search by code | in-scope |  |  |  |
 | `TransactionsByPactCode-32b094e9` | search by code | in-scope |  |  |  |
 | `Transfers-5cf774de` | transfers of a token (amounts) | in-scope |  |  |  |
-| `Transfers-825fa035` | account page: Transfers tab | in-scope | <!--m:exp-transfers-825fa035-p50-->2,474.0 ms<!--/m--> | <!--m:exp-transfers-825fa035-p99-->2,578.6 ms<!--/m--> | slow: `totalCount` walk, see the speed table |
+| `Transfers-825fa035` | account page: Transfers tab | in-scope | <!--m:exp-transfers-825fa035-p50-->2,474.0 ms<!--/m--> | <!--m:exp-transfers-825fa035-p99-->2,578.6 ms<!--/m--> | slow in the measured build: `totalCount` walk, see the speed table |
 | `Transfers-8332ebc2` | transfers of a token | in-scope |  |  |  |
 | `Transfers-8c8a0f56` | account transfers (short list) | in-scope | <!--m:exp-transfers-8c8a0f56-p50-->6.1 ms<!--/m--> | <!--m:exp-transfers-8c8a0f56-p99-->188.6 ms<!--/m--> |  |
-| `Transfers-f3be2db0` | account page: Transfers tab (fungible or NFT) | in-scope | <!--m:exp-transfers-f3be2db0-p50-->2,473.1 ms<!--/m--> | <!--m:exp-transfers-f3be2db0-p99-->2,560.7 ms<!--/m--> | slow: `totalCount` walk, see the speed table |
+| `Transfers-f3be2db0` | account page: Transfers tab (fungible or NFT) | in-scope | <!--m:exp-transfers-f3be2db0-p50-->2,473.1 ms<!--/m--> | <!--m:exp-transfers-f3be2db0-p99-->2,560.7 ms<!--/m--> | slow in the measured build: `totalCount` walk, see the speed table |
 | `blockTransactions-d6646ba8` | transactions of blocks in a height range | limit: complexity | <!--m:exp-blocktransactions-d6646ba8-p50-->23.0 ms<!--/m--> | <!--m:exp-blocktransactions-d6646ba8-p99-->195.6 ms<!--/m--> | refused only when the page variables are absent; 0 refusals over 100 real variable sets |
 | `blocksFromHeight-18247276` | block page (full header) | in-scope | <!--m:exp-blocksfromheight-18247276-p50-->12.4 ms<!--/m--> | <!--m:exp-blocksfromheight-18247276-p99-->171.4 ms<!--/m--> |  |
 

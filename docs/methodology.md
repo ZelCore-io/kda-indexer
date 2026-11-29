@@ -6,8 +6,9 @@ the GraphQL indexer and the chainweb-node. Where they disagreed, the node decide
 difference counted as explained only when there was evidence for it. This page describes that
 process; the resulting numbers are in [comparison.md](comparison.md).
 
-Status: validated against chainweb-data and the GraphQL indexer on mainnet; a 72-hour final
-validation is in progress (it ends 2026-11-19 17:05Z); not yet serving production traffic.
+Status: in production on mainnet since November 2026. It serves the compat routes
+behind a load balancer, with chainweb-data and kda-txs as the fallback, and production GraphQL
+traffic. Before that it was validated against chainweb-data, the GraphQL indexer and the node.
 
 ## From design to code
 
@@ -17,18 +18,18 @@ Each phase then had its own plan with numbered tasks. The design and plans are i
 documents and are not published; the format and API pages in this folder
 ([format.md](format.md), [api.md](api.md), [graphql.md](graphql.md)) describe the result.
 
-| Phase | What it delivered |
-|---|---|
-| P0 | Workspace skeleton and format measurements on mainnet data |
-| P1 | The comparison harness core (`kda-compare`) |
-| P2 | Storage and ingest: hot store, freezer, segments, backfill and tail |
-| P3 | The chainweb-data compatible REST API |
-| P4 | Debian packaging and the systemd unit |
-| P5 | Full mainnet backfill with payload Merkle verification |
-| P6 | Search and the remaining REST routes |
-| P7 | The GraphQL API on Kadena's schema |
-| P8 | Moving traffic: the load-balancer steps and their rollback checks |
-| P9 | Hardening: fuzzing, dependency audit, security review, the full test pass |
+The phases, in order:
+
+1. Workspace skeleton and format measurements on mainnet data.
+2. The comparison harness core (`kda-compare`).
+3. Storage and ingest: hot store, freezer, segments, backfill and tail.
+4. The chainweb-data compatible REST API.
+5. Debian packaging and the systemd unit.
+6. Full mainnet backfill with payload Merkle verification.
+7. Search and the remaining REST routes.
+8. The GraphQL API on Kadena's schema.
+9. Moving traffic: the load-balancer steps and their rollback checks.
+10. Hardening: fuzzing, dependency audit, security review, the full test pass.
 
 How each phase was run:
 
@@ -53,7 +54,7 @@ How each phase was run:
   manifest, and the request parsers (GraphQL requests, API tokens, forwarded-for headers,
   `LIKE` patterns).
 
-At the release build under final validation (0b5cb03) the Linux test run had
+At the release build of the final validation (0b5cb03) the Linux test run had
 <!--m:proc-tests-passed-->752<!--/m--> passed, <!--m:proc-tests-failed-->0<!--/m--> failed and
 <!--m:proc-tests-ignored-->81<!--/m--> ignored. The ignored tests need root, Linux-only paths or a
 snapshot store. They were run separately on an earlier validation build (83fc470) with
@@ -93,8 +94,9 @@ It is built to fail closed:
   would hide a real difference shows up as a record changing class.
 - **Real requests.** Read-only REST requests from production were collected, stripped of client
   addresses and deduplicated, giving <!--m:proc-replay-unique-->2,307<!--/m--> unique requests. They are replayed against the
-  baseline and kda-indexer at the same moment, once a day during the final validation. The
-  request contents are not published. A GraphQL replay is being prepared the same way.
+  baseline and kda-indexer at the same moment, once a day during the final validation.
+  GraphQL requests were captured and replayed the same way. The request contents are not
+  published.
 - **The explorer's own queries.** The GraphQL operation documents of a public Kadena explorer
   are compared as they are, with the variables they really send (see
   [explorer.md](explorer.md)).
@@ -124,13 +126,14 @@ flowchart TD
     J --> E
     F --> K[72-hour final validation]
     K --> L[Go / no-go review]
+    L --> M[Production, stock as fallback, hourly check]
 ```
 
-Five gates ran, CG-1 to CG-5. The early ones found real defects in kda-indexer, which were
+Five comparison gates ran. The early ones found real defects in kda-indexer, which were
 fixed before merging: for example GraphQL field formats, the request key of coinbase
 transactions, the order of block lists and the sender filter of account transactions.
 
-CG-5, the gate for the full stack, compared in its 3-hour window (2 h 58 m, counted as full) on 2026-11-15:
+The last gate, for the full stack, compared in its 3-hour window (2 h 58 m, counted as full) on 2026-11-15:
 
 - <!--m:proc-cg5-rest-pairs-->1,503<!--/m--> REST request pairs against chainweb-data and kda-txs on the required routes;
 - <!--m:proc-cg5-node-reads-->1,151<!--/m--> block, transaction and balance reads against the node;
@@ -142,11 +145,11 @@ the 228 was a defect in kda-indexer: they were harness rules that were too stric
 timing between reads, and baseline faults (orphan rows, missing blocks) that the node settled.
 The last record was accepted on node evidence: the node's data agreed with kda-indexer.
 
-## The 72-hour final validation (in progress)
+## The 72-hour final validation
 
-The release build that `main` now holds (0b5cb03) runs as the installed Debian package on the
-validation host from 2026-11-16 17:05Z to 2026-11-19 17:05Z, untouched. Fixes found during the
-window go to branches and do not restart it unless the triage says they must.
+The release build 0b5cb03 ran as the installed Debian package on the validation host from
+2026-11-16 17:05Z to 2026-11-19 17:05Z, untouched. Fixes found during the window went to
+branches and did not restart it.
 
 Before the window, integrity checks over the whole store:
 
@@ -160,20 +163,45 @@ Before the window, integrity checks over the whole store:
 
 During the window:
 
-- **Comparison:** the harness runs continuously against all four baselines, and the real-request
-  replay runs daily. The difference count is published with the final summary, after triage.
-- **Leak sampling:** the service's memory is sampled once a minute; a leak is judged on the
+- **Comparison:** the harness ran continuously against all four baselines, and the real-request
+  replay ran daily; every record was triaged with the node as referee.
+- **Leak sampling:** the service's memory was sampled once a minute; a leak was judged on the
   slope over the window, excluding the load-test hour.
 - **Freeze-cursor check:** paging cursors handed out before the freezer moves blocks from the
-  hot store into segments must continue correctly afterwards. The one freezer step so far
+  hot store into segments must continue correctly afterwards. The freezer step checked
   passed: <!--m:proc-freeze-cursors-->229<!--/m--> cursors followed, each equal to a fresh query.
 - **Load test:** one hour of REST at 50 requests/s, explorer GraphQL operations at 20 requests/s
-  and 500 websocket subscriptions; error rates, response times, tail lag and memory are
+  and 500 websocket subscriptions; error rates, response times, tail lag and memory were
   checked against limits set beforehand. Its hour is excluded from the latency figures.
 - **Replica check:** a replica built from a snapshot must serve, then tail the node, with no
   unexplained differences once it is tailing.
 
-After the window, an owner review decides go or no-go on the summary. Regressions in response
-time are judged by the absolute time they add (see "How to read these numbers" in
-[comparison.md](comparison.md)); a user-visible one is the owner's decision, with its cause and
-the size and risk of a fix stated.
+After the window, a go/no-go review of the summary approved the move to production.
+Regressions in response time are judged by the absolute time they add (see "How to read these
+numbers" in [comparison.md](comparison.md)); a user-visible one was decided case by case, with
+its cause and the size and risk of a fix stated.
+
+## In production: the 24-hour replay of real traffic
+
+On 28 November 2026 the compat routes moved to kda-indexer behind the load balancer in one step
+([load-balancer.md](load-balancer.md)), with chainweb-data and kda-txs left running as the
+fallback; GraphQL followed on 29 November. For the first 24 hours the hourly check
+([operations.md](operations.md#hourly-validation)) replayed a sample of each hour's real
+requests against the stock services and judged every difference with the node as referee:
+
+- 25 hourly checks: 7 passed, 12 passed on the coverage floor of a quiet hour (too few requests
+  to fill the sample), 6 failed. Every failed hour was triaged: two false flags of the
+  checker, a stock-format paging token that kda-indexer refused (fixed: it now accepts them),
+  two planned restarts for deploys, a client paging with a kda-indexer token that stock cannot
+  read, and a stock GraphQL reference that answered wrong while overloaded. None was wrong data
+  from kda-indexer.
+- All 20 chains were followed every hour with no block-hash mismatch, no unplanned restart and
+  no rollback.
+- 52,383 real REST requests were served. The 146 `429` and 1 `503` answers all came before a
+  deploy on the first day that queues a client's extra searches and heavy reads instead of
+  refusing them, together with a larger `api.rate_burst`; after it there were no `429`, no
+  `5xx` and no refused paging tokens.
+- Where the stock answer was disputed (13 `/txs/account` requests, 44 rows), three chainweb
+  nodes agreed on every row, and kda-indexer matched them every time.
+
+The difference catalogue of this replay is in [comparison.md](comparison.md).
