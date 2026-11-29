@@ -80,10 +80,11 @@ enum Cmd {
         #[arg(long, default_value_t = 5.0)]
         minutes: f64,
     },
-    /// Re-run the node-refereed rules (H7, H8, H9, `payload.data`) on the GraphQL
-    /// oracle-pair records a run left unexplained, from stored diff logs, with a node read
-    /// cap and rate. Prints per-class counts and every record still unexplained with its
-    /// evidence (JSON). Never asks the oracle. Exit 0 iff none is left unexplained.
+    /// Re-run the node-refereed rules (the window referee, the orderIndex check, the
+    /// creationTime-fraction rule, `payload.data`) on the GraphQL oracle-pair records a run left
+    /// unexplained, from stored diff logs, with a node read cap and rate. Prints per-class counts
+    /// and every record still unexplained with its evidence (JSON). Never asks the oracle. Exit 0
+    /// iff none is left unexplained.
     Referee {
         /// A diff log (`<out_dir>/diffs-YYYY-MM-DD.jsonl`); repeat for several days.
         #[arg(long = "log", required = true)]
@@ -134,7 +135,7 @@ enum Cmd {
         /// the routes the verdict covers.
         #[arg(long, default_value = "must")]
         routes: String,
-        /// `small` (R3E-13: every phase gate) or `full` (500/200/50, the final validation).
+        /// `small` (every phase gate) or `full` (500/200/50, the final validation).
         /// Required: the default changed from full to small, so a command line
         /// without it must not pass a weaker gate silently.
         #[arg(long)]

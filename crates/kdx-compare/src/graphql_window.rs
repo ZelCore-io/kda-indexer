@@ -1,9 +1,9 @@
-//! H7, the window referee for top-level GraphQL lists. It replaces H5
+//! The window referee for top-level GraphQL lists. It replaces the earlier page-cut rule
 //! (the page cut at a height boundary), whose conditions were narrower.
 //!
 //! The oracle orders transaction, transfer and event lists by the tx's `creationTime`; ours
 //! orders them by block height, node order inside a height (our contract: sort
-//! key, R3E-8). Two pages of one list can so hold different rows in a different order. H7
+//! key). Two pages of one list can so hold different rows in a different order. The window referee
 //! explains such a pair only when every row is accounted for:
 //!
 //! - rows on both sides match by identity: kind, request key, event or transfer index, block
@@ -19,7 +19,7 @@
 //!   read of ours, `first` = our rows + 50, no `after`, paged on by `endCursor` until it
 //!   passes our boundary height, else capped; our page must be its prefix;
 //! - an ours-only row is canonical on the node, holds the node's content on every selected
-//!   field the node's entry has (our amounts exact: M-3) and matches the
+//!   field the node's entry has (our amounts exact) and matches the
 //!   query's own filter. It is then outside the oracle's window (beyond its
 //!   last `creationTime` while its page is cut) or a node-confirmed oracle gap;
 //!   every field it selects is one the harness checks against the node (a per-kind whitelist;
@@ -27,7 +27,7 @@
 //!   more than once agree;
 //! - ours is in the list's height order: descending, or ascending for `blocksFromHeight`;
 //!   a cut page of ours shorter than `first` × the pages fetched is not a
-//!   window (I-3).
+//!   window.
 //!
 //! Every one-sided row gets a single-row node read: `/poll` for its request key (the row's
 //! block or height, and its content against the node's entry). A row `/poll` does not know
@@ -36,11 +36,11 @@
 //! block row by the node's canonical header at its height, every selected field compared.
 //! The canonical header is the one on the branch of the node's cut, read
 //! once per compare, never the `/header` range by height, which also holds
-//! orphans; above the cut there is none, and the row is unsettled. At most 300 node reads per compare,
-//! shared with H8 and the `payload.data` matcher.
+//! orphans; above the cut there is none, and the row is unsettled. At most 300 node reads per
+//! compare, shared with the orderIndex check and the `payload.data` matcher.
 //! A failed read, a spent read cap or a row whose identity cannot be decided leave the pair
-//! as it was (unexplained), with the reason in the record's note. A row H7 cannot explain
-//! gets its own entry, `/~graphql-h7-row`, which no allowlist entry matches.
+//! as it was (unexplained), with the reason in the record's note. A row the window referee cannot
+//! explain gets its own entry, `/~graphql-h7-row`, which no allowlist entry matches.
 //!
 //! The pure parts are here; the reads are in [`Ctx::gql_window_referee`].
 
@@ -54,29 +54,31 @@ use crate::report::{DiffEntry, DiffKind};
 use crate::run::Ctx;
 use crate::target::Target;
 
-/// Visible hit of H7 (allowlist id `graphql-h7-window-referee`); it carries the evidence.
+/// Visible hit of the window referee (allowlist id `graphql-h7-window-referee`); it carries the
+/// evidence.
 pub const WINDOW_PATH: &str = "/~graphql-h7-window-referee";
-/// A row H7 could not explain (never allowlisted): the row and the reason.
+/// A row the window referee could not explain (never allowlisted): the row and the reason.
 pub const ROW_PATH: &str = "/~graphql-h7-row";
 /// The tag that keeps matched rows paired through `normalize_gql`'s tie sort.
 pub const ALIGN_KEY: &str = "kdxH7";
-/// Node reads per compare at most (single-row reads, both sides together; H8, the
-/// `payload.data` matcher and H7 share it).
+/// Node reads per compare at most (single-row reads, both sides together; the orderIndex check, the
+/// `payload.data` matcher and the window referee share it).
 pub const NODE_READS: usize = 300;
 /// Rows past our page in our longer read.
 pub const PREFIX_EXTRA: usize = 50;
 /// The pages of ours the longer read takes at most to pass the boundary height.
 pub const PREFIX_PAGES: usize = 10;
-/// Visible hit of H8 (allowlist id `graphql-h8-transfer-order-index`); it carries the
-/// evidence per request key.
+/// Visible hit of the orderIndex check (allowlist id `graphql-h8-transfer-order-index`); it carries
+/// the evidence per request key.
 pub const ORDER_INDEX_PATH: &str = "/~graphql-h8-transfer-order-index";
 /// Visible hit of the `payload.data` matcher (allowlist id `graphql-r62-payload-data`).
 pub const PAYLOAD_DATA_PATH: &str = "/~graphql-r62-payload-data";
 /// A cut page of ours shorter than `first` × the pages fetched. No
 /// allowlist entry matches it.
 pub const SHORT_PAGE_PATH: &str = "/~graphql-h7-short-page";
-/// Rows H7 identified but could not settle. No allowlist
-/// entry matches it, so the pre-H7 page and tie cuts never excuse what H7 left undecided.
+/// Rows the window referee identified but could not settle. No allowlist
+/// entry matches it, so the page and tie cuts that run before the window referee never
+/// excuse what it left undecided.
 pub const UNDECIDED_PATH: &str = "/~graphql-h7-undecided";
 /// Visible hit of a totalCount-only difference the count walk settled
 /// (allowlist `graphql-count-walk`), with each side's count, walked rows and one-sided rows.
@@ -140,7 +142,8 @@ pub fn highest_row(body: &Value) -> Option<u64> {
         .max()
 }
 
-/// H7's entries that are never explained: a row it rejected, an undecided row, a short page.
+/// The window referee's entries that are never explained: a row it rejected, an undecided row, a
+/// short page.
 fn never_explained(path: &str) -> bool {
     [ROW_PATH, UNDECIDED_PATH, SHORT_PAGE_PATH].contains(&path)
 }
@@ -162,13 +165,13 @@ pub const COINBASE_FORM_PATH: &str = "/~graphql-coinbase-oracle-key-form";
 /// node's chain by E ([`NOT_IN_NODE_TX`]) or as an orphan by block (M); it lists those rows
 /// (allowlist id `graphql-r75-h7-off-chain`).
 pub const OFF_CHAIN_PATH: &str = "/~graphql-r75-h7-off-chain";
-/// O, H8 on the transfer lists nested in a transaction (allowlist id
+/// The orderIndex check on the transfer lists nested in a transaction (allowlist id
 /// `graphql-r75-nested-order-index`).
 pub const NESTED_ORDER_INDEX_PATH: &str = "/~graphql-r75-nested-order-index";
 /// K, a tx's exec `cmd.payload.data` against the node's command
 /// (allowlist id `graphql-r75-exec-payload-data`).
 pub const EXEC_PAYLOAD_DATA_PATH: &str = "/~graphql-r75-exec-payload-data";
-/// Next to [`WINDOW_PATH`] when H7 settled a one-sided row whose identity
+/// Next to [`WINDOW_PATH`] when the window referee settled a one-sided row whose identity
 /// has no index (D's node-confirmed duplicates, F's key-only rows, an oracle-only
 /// row placed outside our window): it lists those rows per side (allowlist id
 /// `graphql-r75-h7-unindexed`). E's and M's rows show under [`OFF_CHAIN_PATH`] instead.
@@ -673,7 +676,7 @@ fn sel<'a>(n: &'a Value, k: &str) -> Option<&'a Value> {
 
 /// Whether the node's event `ev` is the transfer row `n`: every field the row selects that
 /// the event holds (sender, receiver, amount, module name and hash). `oracle`:
-/// the row is the oracle's, whose f64-rounded amount is allowed (M-3).
+/// the row is the oracle's, whose f64-rounded amount is allowed.
 pub fn transfer_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
     let o = transfer_offset(ev);
     let p = |i: usize| ev.pointer(&format!("/params/{}", i + o));
@@ -778,7 +781,7 @@ fn bad_result_is(x: &Value, node: Option<&Value>) -> bool {
     if !(info(&ours) && info(node)) {
         return false;
     }
-    // CG-5's evidence is ours "" against the node's text; nothing wider.
+    // A live run's evidence is ours "" against the node's text; nothing wider.
     let oi = ours.get("info");
     if !(oi == Some(&json!("")) || oi == node.get("info")) {
         return false;
@@ -812,7 +815,7 @@ fn checked_keys(kind: Kind, path: &str) -> &'static [&'static str] {
             "height",
             "transactionId",
         ],
-        // `canonical` against H7's own verdict on the cut's branch.
+        // `canonical` against the window referee's own verdict on the cut's branch.
         (Kind::Tx, "result.block") => &["canonical", "chainId", "hash", "height"],
         (Kind::Transfer | Kind::Event, "block") => &["chainId", "hash", "height"],
         (Kind::Tx, "cmd") => &["meta", "networkId", "nonce", "payload", "signers"],
@@ -1471,8 +1474,8 @@ pub(crate) fn coinbase_paid(payload: &Value, account: &str) -> Option<i128> {
     })
 }
 
-/// The node's `meta.creationTime` in whole seconds, as ours renders it (H9: Pact's
-/// `ParsedInteger`, a fraction rounded half to even; `{"int": n}` unwrapped).
+/// The node's `meta.creationTime` in whole seconds, as ours renders it (the creationTime-fraction
+/// rule: Pact's `ParsedInteger`, a fraction rounded half to even; `{"int": n}` unwrapped).
 fn node_secs(v: &Value) -> Option<u64> {
     let v = match v {
         Value::Object(o) => o.get("int")?,
@@ -2543,10 +2546,10 @@ impl Filter {
                 };
             }
             Some(Kind::Tx) => {
-                // `transactions(accountName)` lists the txs the account sent (GQ-19: ours
+                // `transactions(accountName)` lists the txs the account sent (ours
                 // filters on `meta.sender`); the sender pays the gas, the transaction's first
-                // TRANSFER event on the node (the count-walk fix: not the last, which may be a cross-chain
-                // receive or a token transfer of the same tx). With `fungibleName`, a
+                // TRANSFER event on the node (the count-walk fix: not the last, which may be a
+                // cross-chain receive or a token transfer of the same tx). With `fungibleName`, a
                 // TRANSFER of that module names it.
                 if let Some(a) = &self.account {
                     let p = |e: &Value, i: usize| {
@@ -2618,8 +2621,8 @@ fn node_of(r: &Row) -> &Value {
 
 /// Whether ours' value `x` is the oracle's `y` at `path` (a JSON pointer from
 /// the body root), exactly or, at a leaf, by a ruled value matcher of `rules`
-/// (`oracle_f64_rounded`, H9's `creation_time_half_even`). With `dec`, an amount field
-/// ([`crate::diff::is_amount_key`]) also matches by exact decimal value; the
+/// (`oracle_f64_rounded`, the creationTime-fraction rule's `creation_time_half_even`). With `dec`,
+/// an amount field ([`crate::diff::is_amount_key`]) also matches by exact decimal value; the
 /// caller then settles ours' row on the node.
 fn same_ruled(
     x: &Value,
@@ -2901,8 +2904,8 @@ impl Prep {
     }
 }
 
-/// What H7 knows of a pair besides its rows: the oracle's ceiling, the list's direction, the
-/// query's filter and our longer read (I-1).
+/// What the window referee knows of a pair besides its rows: the oracle's ceiling, the list's
+/// direction, the query's filter and our longer read.
 pub struct Window<'a> {
     pub max: u64,
     /// The list ascends by height (`blocksFromHeight`); else it descends.
@@ -2920,7 +2923,7 @@ pub struct Longer {
     pub capped: bool,
 }
 
-/// H7's verdict on a pair.
+/// The window referee's verdict on a pair.
 #[derive(Debug, Default)]
 pub struct Decision {
     /// Why the pair cannot be settled (a failed read, a cap, a row without a height): the
@@ -2941,7 +2944,7 @@ pub struct Decision {
     /// oracle's last `creationTime` in its order.
     pub lowest: Option<u64>,
     pub oracle_lowest_ctime: Option<String>,
-    /// An oracle-only row at our boundary height waits for our longer read (I-1).
+    /// An oracle-only row at our boundary height waits for our longer read.
     pub needs_prefix: bool,
     /// Paired oracle rows whose encoded coinbase key the node confirmed.
     pub coinbase_keys: Vec<usize>,
@@ -3044,8 +3047,8 @@ fn after_our_cut(prefix: Option<&Result<Longer, String>>, p: &Prep, rb: &Row) ->
     }
 }
 
-/// H7 on prepared pages with the node's verdicts (`va` per row of ours, `vb` per row of the
-/// oracle's; `None` where none was read).
+/// The window referee on prepared pages with the node's verdicts (`va` per row of ours, `vb` per
+/// row of the oracle's; `None` where none was read).
 pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Window) -> Decision {
     let mut d = Decision::default();
     let canon = |v: &Option<Verdict>| v.as_ref().map_or(Canon::Unknown, |v| v.canon);
@@ -3275,7 +3278,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         if !settled {
             continue;
         }
-        // Ours' `result.block.canonical` is H7's own verdict on the cut's branch.
+        // Ours' `result.block.canonical` is the window referee's own verdict on the cut's branch.
         if let Some(x) = n
             .pointer("/result/block/canonical")
             .filter(|_| ra.id.kind == Some(Kind::Tx))
@@ -3526,8 +3529,9 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
     d
 }
 
-/// After `normalize_gql`: when H7 aligned a root list (its rows carry [`ALIGN_KEY`]), puts
-/// the rows back in the aligned order and drops the tag. Returns whether it did.
+/// After `normalize_gql`: when the window referee aligned a root list (its rows carry
+/// [`ALIGN_KEY`]), puts the rows back in the aligned order and drops the tag. Returns whether it
+/// did.
 pub fn realign(conn: &mut Value) -> bool {
     let Some(edges) = conn.get_mut("edges").and_then(Value::as_array_mut) else {
         return false;
@@ -3544,8 +3548,8 @@ pub fn realign(conn: &mut Value) -> bool {
     true
 }
 
-/// Node and ours reads of one compare, cached per key. H8, the `payload.data` matcher and H7
-/// share one, so [`NODE_READS`] caps the compare.
+/// Node and ours reads of one compare, cached per key. The orderIndex check, the `payload.data`
+/// matcher and the window referee share one, so [`NODE_READS`] caps the compare.
 #[derive(Default)]
 pub(crate) struct Reads {
     pub(crate) node: usize,
@@ -3605,8 +3609,9 @@ fn bare_root(body: &Value) -> Option<String> {
 }
 
 /// Gives the root list `root` of `data` (the response's `data` object) that
-/// selects `edges` but no `pageInfo` the `pageInfo` of the page-size rule for page size
-/// `first`: a next page when it holds min(`first`, ours' cap) rows. Anything else is left.
+/// selects `edges` but no `pageInfo` the `pageInfo` that the page-size rule gives for
+/// page size `first`: a next page when it holds min(`first`, ours' cap) rows. Anything else is
+/// left.
 fn bare_page_info(data: &mut Value, root: &str, first: u64) {
     if let Some(c) = data.get_mut(root) {
         if c.get("pageInfo").is_none() && c.get("edges").is_some_and(Value::is_array) {
@@ -3640,12 +3645,12 @@ fn root_name(data: &Value) -> Option<String> {
 }
 
 impl Ctx {
-    /// H7 on an oracle pair's root list (see the module docs). When every row is
+    /// The window referee on an oracle pair's root list (see the module docs). When every row is
     /// accounted for, the pages hold the matched rows, paired in ours' order, and the hit
     /// carries the evidence. When the node settles a row against ours, the matched rows are
     /// paired the same way and each such row gets a [`ROW_PATH`] entry. When anything
     /// cannot be settled, the pages stay as they were. The note says why, with the reads.
-    /// `op`: the document, for our longer read (I-1) and the filter's variables; without it
+    /// `op`: the document, for our longer read and the filter's variables; without it
     /// a boundary row is not excused.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn gql_window_referee(
@@ -3664,7 +3669,7 @@ impl Ctx {
         }
         // A root list without `pageInfo` (Transfers-8c8a0f56) is a connection
         // of page size `first`: cut when it holds min(first, ours' cap) rows, else complete.
-        // The `pageInfo` stands in for H7 only and is taken off again after it.
+        // The `pageInfo` stands in for the window referee only and is taken off again after it.
         let query = op.map(|o| o.query.as_str());
         let bare = [&*a, &*b].iter().find_map(|x| bare_root(&x.body));
         // A root list with no `first` (and no `pageInfo`) that selects a
@@ -3732,7 +3737,7 @@ impl Ctx {
         };
         let (Some(ca), Some(cb)) = (conn(a), conn(b)) else {
             // A root list without `pageInfo` (Transfers-8c8a0f56) is no window
-            // H7 can read; say so.
+            // the window referee can read; say so.
             let bare = |ans: &Answer| {
                 ans.body
                     .get("data")
@@ -3832,7 +3837,7 @@ impl Ctx {
                 p.root = root.clone().unwrap_or_default();
                 p
             }
-            // Always say why H7 did not run.
+            // Always say why the window referee did not run.
             Err(why) => return (Vec::new(), Some(format!("H7 not applied: {why}"))),
         };
         let asc = root.as_deref() == Some("blocksFromHeight");
@@ -3876,7 +3881,7 @@ impl Ctx {
             w.prefix = Some(&ext);
             d = decide(&prep, &va, &vb, &w);
         }
-        // A page cut inside one block, where H7 does not explain the pair.
+        // A page cut inside one block, where the window referee does not explain the pair.
         let mut n_note = String::new();
         if !d.explained() || !d.grouped {
             match self
@@ -4123,10 +4128,11 @@ impl Ctx {
     }
 
     /// The stored form of N on a root-scoped list (a `blockHash` root,
-    /// which H7 leaves to H6; the referee does not finish H6's lists again). The root lists
-    /// are prepared as H7 prepares them and N's arm alone is applied: ours in the node's
-    /// block order or its exact reverse, every oracle row in the node's block. `None`: N does
-    /// not explain the pair, and the pages stay as they were.
+    /// which the window referee leaves to the harness-limit rule; the referee does not finish the
+    /// harness-limit rule's lists again). The root lists are prepared as the window referee
+    /// prepares them and N's arm alone is applied: ours in the node's block order or its exact
+    /// reverse, every oracle row in the node's block. `None`: N does not explain the pair, and the
+    /// pages stay as they were.
     pub(crate) async fn gql_n_stored(
         &self,
         ta: &Target,
@@ -4419,8 +4425,9 @@ impl Ctx {
 
     /// An ours-only transfer row that the node places (`v`, its block and
     /// height) and that selects `creationTime`: ours serves its tx's `meta.creationTime` in
-    /// whole seconds (H9's rounding), and a coinbase's block time cut to whole seconds, both
-    /// as `.000Z`. Read from that block, the cut branch's at its height. Sets `v.ctime`.
+    /// whole seconds (the creationTime-fraction rule's rounding), and a coinbase's block time cut
+    /// to whole seconds, both as `.000Z`. Read from that block, the cut branch's at its height.
+    /// Sets `v.ctime`.
     async fn h7_ctime_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let Some(x) = n.get("creationTime") else {
@@ -4694,12 +4701,12 @@ impl Ctx {
     }
 
     /// A record whose only difference outside the hits is its root
-    /// `totalCount` (and no unsettled H7 row) is settled by walking both lists to their end,
-    /// [`OURS_PAGE_CAP`] rows a page, at most [`COUNT_WALK_ROWS`] rows a side, and settling
-    /// every one-sided row by the H7 rules ([`Ctx::gql_window_referee`] on the two whole
-    /// lists, `max` the oracle's height). It is explained (`/~graphql-count-walk`, with H7's
-    /// hits) only when every one-sided row is and the difference in the counts equals the
-    /// difference in one-sided rows. Past the cap the reason is `count walk capped`
+    /// `totalCount` (and no unsettled the window referee row) is settled by walking both lists to
+    /// their end, [`OURS_PAGE_CAP`] rows a page, at most [`COUNT_WALK_ROWS`] rows a side, and
+    /// settling every one-sided row by the window referee rules ([`Ctx::gql_window_referee`] on the
+    /// two whole lists, `max` the oracle's height). It is explained (`/~graphql-count-walk`, with
+    /// the window referee's hits) only when every one-sided row is and the difference in the counts
+    /// equals the difference in one-sided rows. Past the cap the reason is `count walk capped`
     /// (`/~graphql-count-walk-capped`, never allowlisted). The referee walks ours
     /// bounded at `record_height` (the record's height: rows above it are newer than the
     /// record and left out); live, `u64::MAX`. Ours' rows above the oracle's
@@ -4911,7 +4918,7 @@ impl Ctx {
                 _ => wa_below.push(e),
             }
         }
-        // The compare's reads (H7's among them), under its one cap.
+        // The compare's reads (the window referee's among them), under its one cap.
         let n_above = above.len() as i64;
         let (la, lb) = (wa_below.len() as i64, wb.len() as i64);
         // Ours' count is ours' walked rows (an overcount of ours stays a
@@ -4955,8 +4962,9 @@ impl Ctx {
             ms: vec![0],
         };
         let (mut a, mut b) = (page(wa_below, na), page(wb, nb));
-        // H8 first, as on the first page, so H7 matches the oracle's walked
-        // transfer rows at the node's indexes (its hit is the first page's to show).
+        // The orderIndex check first, as on the first page, so the window referee matches the
+        // oracle's walked transfer rows at the node's indexes (its hit is the first page's to
+        // show).
         let _ = self.gql_transfer_order(ta, &a, &mut b, st).await;
         let (h7, h7_note) = self
             .gql_window_referee(ta, Some(op), vars, &mut a, &mut b, max, false, st)
@@ -4983,7 +4991,7 @@ impl Ctx {
             json!({"count": na, "walked": la, "oneSided": one, "aboveOracleTip": n_above,
                 "bound": bounded.then_some(record_height)})
         };
-        // Every walked row is settled (H7 above); the oracle's count is the
+        // Every walked row is settled (the window referee above); the oracle's count is the
         // number of heights in the query's window, and ours' count the walked rows and the
         // node's per-height counts over it: the ACCEPTED oracle-counts-heights predicate.
         let heights_why = if na != nb && n_above == 0 {
@@ -5013,8 +5021,9 @@ impl Ctx {
             None
         };
         // The oracle's walked list holds one row more than its own count. Every
-        // one-sided row is settled (H7 above) and ours' count is ours' walked rows, so with
-        // the oracle's walked rows in place of its count the difference is the one-sided rows.
+        // one-sided row is settled (the window referee above) and ours' count is ours' walked rows,
+        // so with the oracle's walked rows in place of its count the difference is the one-sided
+        // rows.
         let over = lb - nb as i64 == 1 && na as i64 - lb == one_a - one_b;
         if pa == pb && counts != one_a - one_b && over {
             let mut out = h7;
@@ -6075,9 +6084,9 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// H8: `Transfer.orderIndex`
+// The orderIndex check: `Transfer.orderIndex`
 
-/// Request keys H8 reads (one node `/poll` each) per compare at most.
+/// Request keys the orderIndex check reads (one node `/poll` each) per compare at most.
 pub const ORDER_INDEX_READS: usize = 20;
 
 /// Whether two transfer rows hold the same transfer: every field both select is equal
@@ -6101,7 +6110,7 @@ pub fn same_transfer(x: &Value, y: &Value) -> bool {
     }
 }
 
-/// H8 on one request key against the node's events of its transaction: the
+/// The orderIndex check on one request key against the node's events of its transaction: the
 /// oracle's value r of a row is the rank of a TRANSFER event among the node's TRANSFER events
 /// (event order); that event must have the row's content, and the row must select its amount
 /// and an account (with no content selected there is no remap). Returns (the oracle's value,
@@ -6166,13 +6175,13 @@ pub fn reindex_transfer(node: &mut Value, i: i64) {
 }
 
 impl Ctx {
-    /// H8 on the root list of an oracle pair: for each request key with an oracle
+    /// The orderIndex check on the root list of an oracle pair: for each request key with an oracle
     /// transfer row that ours does not hold at the same identity with the same content (at
     /// most [`ORDER_INDEX_READS`]), one node `/poll`. When every oracle value
     /// of that key is the rank of the node's TRANSFER event with its content, the oracle's
     /// rows take that event's index (`orderIndex` and the relay id), which is ours' numbering;
-    /// H7 or the diff then checks ours against it. The hit lists each key's indexes. Anything
-    /// else leaves the rows as they were.
+    /// The window referee or the diff then checks ours against it. The hit lists each key's
+    /// indexes. Anything else leaves the rows as they were.
     pub(crate) async fn gql_transfer_order(
         &self,
         ta: &Target,
@@ -6184,9 +6193,9 @@ impl Ctx {
             .await
     }
 
-    /// [`Ctx::gql_transfer_order`] over at most `cap` request keys. (H8 in H7):
-    /// H7's window pass maps every oracle row (`usize::MAX`), each read within the
-    /// compare's node cap and the run's budget.
+    /// [`Ctx::gql_transfer_order`] over at most `cap` request keys. (the orderIndex check in the
+    /// window referee): the window referee's window pass maps every oracle row (`usize::MAX`), each
+    /// read within the compare's node cap and the run's budget.
     pub(crate) async fn gql_transfer_order_keys(
         &self,
         ta: &Target,
@@ -6541,7 +6550,7 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Transaction fields against the node's command; O: H8 on nested lists
+// Transaction fields against the node's command; O: the orderIndex check on nested lists
 
 /// Visible hit of J (`payload.rollback`, allowlist id `graphql-r75-payload-rollback`).
 pub const ROLLBACK_PATH: &str = "/~graphql-r75-payload-rollback";
@@ -6730,7 +6739,7 @@ impl Ctx {
             .collect()
     }
 
-    /// H8 on the transfer lists nested in a transaction (QTransactionByKey's
+    /// The orderIndex check on the transfer lists nested in a transaction (QTransactionByKey's
     /// `result.transfers`). For each nested list of the oracle's whose rows ours does not hold
     /// at the same place with the same `orderIndex` and content (at most
     /// [`ORDER_INDEX_READS`] keys), one node `/poll` of the parent tx's request key: when every
@@ -6840,10 +6849,10 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
 
-    /// The count-walk fix (H7, run0b5 triage): under `transactions(accountName)` the gas payer is the
-    /// node's FIRST TRANSFER event (the gas transfer), not the last: a tx that pays gas, then
-    /// receives a cross-chain transfer or moves a token, is inside the account's filter; a tx
-    /// whose first TRANSFER is someone else's is outside it.
+    /// The count-walk fix (the window referee): under `transactions(accountName)`
+    /// the gas payer is the node's FIRST TRANSFER event (the gas transfer), not the last: a tx that
+    /// pays gas, then receives a cross-chain transfer or moves a token, is inside the account's
+    /// filter; a tx whose first TRANSFER is someone else's is outside it.
     #[test]
     fn fix3_h7_gas_payer_is_the_first_transfer() {
         let q = "query Q($accountName: String, $first: Int) { transactions(accountName: \
@@ -6968,7 +6977,7 @@ mod tests {
     }
     use super::*;
 
-    /// H9: the node's `meta.creationTime` as ours renders it,
+    /// The creationTime-fraction rule: the node's `meta.creationTime` as ours renders it,
     /// whole seconds with a fraction rounded half to even.
     #[test]
     fn node_secs_rounds_as_ours_does() {
@@ -7168,7 +7177,7 @@ mod tests {
     }
 
     /// At depth 1, an identifier that directly follows `:` is a field name,
-    /// never a response key. In review-fvh-i's probe document the root `transfers` is the
+    /// never a response key. In a review's probe document the root `transfers` is the
     /// alias of `events`, not x's field, in both `root_selection` and `root_args`.
     #[test]
     fn root_lookups_skip_the_field_half_of_an_alias() {

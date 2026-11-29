@@ -1,4 +1,4 @@
-//! (the leak line), FVH-E2.8: the FV memory criterion over jemalloc `allocated`
+//! (the leak line): the FV memory criterion over jemalloc `allocated`
 //! samples. The first hour after the process start is warm-up. From start + 60 min to the
 //! close, the line is at most +100 MB, and FV fails on any step over 100 MB after the
 //! warm-up: a sample more than 100 MB above the lowest sample before it (from the first
@@ -186,8 +186,8 @@ mod tests {
             .collect()
     }
 
-    /// CG-5's shape (a +241 MB step 47 min after the start, flat afterwards over
-    /// a 3 h soak) and CG-4's (the step at +2 min) fall in the warm-up: PASS. A second step
+    /// A later live run's shape (a +241 MB step 47 min after the start, flat afterwards over
+    /// a 3 h soak) and an earlier one's (the step at +2 min) fall in the warm-up: PASS. A second step
     /// of +120 MB after the warm-up fails, so does a slow rise of 101 MB, and a run with no
     /// sample after start + 60 min fails as not measured. A rise of exactly 100 MB passes.
     #[test]

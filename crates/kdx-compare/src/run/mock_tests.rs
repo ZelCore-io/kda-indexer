@@ -952,7 +952,7 @@ max_height = 6400000
     assert_eq!(after, calls.len(), "no node read past the cap");
 }
 
-/// N2: the one-block skew accepts a coinbase only from the canonical block at the height. A
+/// The one-block skew accepts a coinbase only from the canonical block at the height. A
 /// fork the cut's branch does not settle (the mock's branch answers no header where two are
 /// stored and none is `canon`) leaves the diff.
 #[tokio::test]
@@ -977,7 +977,7 @@ async fn n2_mined_at_needs_a_single_header_at_the_height() {
     assert!(!ctx.mined_at(1, 100, "k:miner", &mut Reads::default()).await);
 }
 
-/// N2's `mined_at` takes the canonical block from the cut's branch (the H7
+/// `mined_at` takes the canonical block from the cut's branch (the window referee
 /// helper), never the `/header` range by height, which holds orphans too.
 #[tokio::test]
 async fn c4_mined_at_takes_the_canonical_block_from_the_cuts_branch() {
@@ -1106,17 +1106,17 @@ max_height = 100
     assert_eq!(kept["edges"].as_array().unwrap().len(), 2);
 }
 
-/// A GraphQL server of whole block lists for the harness's list query (H2): it
-/// pages `lists[<block hash>]` two rows at a time (whatever `first` asks), the cursor being
-/// the next index, and counts its calls.
+/// A GraphQL server of whole block lists for the harness's list query (the bounded-list set
+/// compare): it pages `lists[<block hash>]` two rows at a time (whatever `first` asks), the cursor
+/// being the next index, and counts its calls.
 async fn list_server(lists: Value, calls: Arc<Mutex<usize>>) -> String {
     keyed_list_server(lists, calls, 2, None, false).await
 }
 
 /// [`list_server`] with `per` rows a page and, with `fail`, a 500 for that (block, page).
-/// Each edge also answers the harness's key read (`kdxKey`, H6): a list entry is
-/// a node (its key is its `hash`) or a `[key, node]` pair. A read whose `first` is not the
-/// harness's page size (I-5's one-page retry) answers that many rows. With `oracle_cursor`,
+/// Each edge also answers the harness's key read (`kdxKey`, the harness-limit rule): a list entry
+/// is a node (its key is its `hash`) or a `[key, node]` pair. A read whose `first` is not the
+/// harness's page size (the one-page retry) answers that many rows. With `oracle_cursor`,
 /// a block named `CUR…` fails every cursor page (`after` set), as the oracle's
 /// `Block.events` does, and `DEAD…` also fails the one-page retry.
 async fn keyed_list_server(
@@ -1178,9 +1178,9 @@ async fn keyed_list_server(
     format!("{}graphql", serve(app).await)
 }
 
-/// H2: a nested block list cut on either side is read to its end on both sides at
-/// each target's rate, and the full sets compare: the same rows in another order and cut at
-/// other members are not a diff; a row only one side's full list has stays a diff; a list
+/// The bounded-list set compare: a nested block list cut on either side is read to its end on both
+/// sides at each target's rate, and the full sets compare: the same rows in another order and cut
+/// at other members are not a diff; a row only one side's full list has stays a diff; a list
 /// past `MAX_PAGES` pages, or with no parent hash in the answer, is left as it was.
 #[tokio::test]
 async fn h2_cut_block_lists_are_finished_and_compared_as_sets() {
@@ -1429,10 +1429,10 @@ fn h7_page(root: &str, more: bool, edges: Vec<Value>) -> crate::graphql::Answer 
     }
 }
 
-/// H7, the window referee (it replaces H5, whose cases stay below as H7
-/// cases). Rows match by identity (request key, index, block, chain); each side's window is
-/// its own sort key (ours by height, the oracle's by `creationTime`); every one-sided row
-/// gets a single-row node read. The CG-3T sort-key shape, an oracle orphan and a
+/// The window referee (it replaces the earlier page-cut rule, whose cases stay below as the
+/// window referee's cases). Rows match by identity (request key, index, block, chain); each side's
+/// window is its own sort key (ours by height, the oracle's by `creationTime`); every one-sided row
+/// gets a single-row node read. The sort-key shape seen live, an oracle orphan and a
 /// node-confirmed oracle gap are explained; the page-join shape, an ours-only row the node
 /// rejects, two rows equal in value under different request keys and a node failure stay
 /// diffs. The node reads per compare are in the record.
@@ -1445,7 +1445,7 @@ async fn h7_window_referee_accounts_for_every_row_with_node_evidence() {
         tip: 7_000_000,
         ..NodeMock::default()
     };
-    // H5's transfers: request key -> (block, height, receiver).
+    // The earlier page-cut rule's transfers: request key -> (block, height, receiver).
     let canon = [
         ("t1", "B1", 101, "r"),
         ("t2", "B2", 100, "r"),
@@ -1527,7 +1527,7 @@ async fn h7_window_referee_accounts_for_every_row_with_node_evidence() {
     let t = |m: &str| format!("2024-01-01T10:{m}Z");
     let (t05, t01, t04, t03, t02) = (t("05:00"), t("01:00"), t("04:00"), t("03:00"), t("02:00"));
 
-    // 1. The CG-3T sort-key shape: ours the top 3 by height, the oracle the top 3 by
+    // 1. The sort-key shape seen live: ours the top 3 by height, the oracle the top 3 by
     //    creationTime. r104 (ours only) sits below the oracle's lowest creationTime; r100
     //    (oracle only) below our lowest height. Both canonical: explained, 2 single-row reads.
     let before = polls();
@@ -1712,8 +1712,9 @@ async fn h7_window_referee_accounts_for_every_row_with_node_evidence() {
     .await;
     assert!(stays_diff(&d), "{d:?}");
 
-    // H5's cases, now H7 cases. QTransfersByAccount's rows: a block hash, no height (the
-    // node gives it). Transfers-825fa035's rows: a height, no block hash.
+    // The earlier page-cut rule's cases, now the window referee's. QTransfersByAccount's rows: a
+    // block hash, no height (the node gives it). Transfers-825fa035's rows: a height, no block
+    // hash.
     let by_block = |rk: &str, b: &str| {
         // No relay id: cross-checks a selected `id` with the row's fields.
         json!({"cursor": "c", "node": {"amount": "1.5", "senderAccount": "s",
@@ -1747,10 +1748,10 @@ async fn h7_window_referee_accounts_for_every_row_with_node_evidence() {
             .await
         }
     };
-    // The CG-3 shape: each side a different canonical subset of the boundary height; one
+    // The shape seen live: each side a different canonical subset of the boundary height; one
     // single-row /poll per (chain, request key): ours' heights (t1, t2, t3) and t4.
     // t4 sits at our boundary height: excused only because our longer read lists it after
-    // our page (I-1). Without the document there is no such read: not explained.
+    // our page. Without the document there is no such read: not explained.
     let cg3 = || {
         (
             page(vec![
@@ -1915,7 +1916,7 @@ async fn h7_window_referee_accounts_for_every_row_with_node_evidence() {
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(calls.lock().unwrap().len(), before);
 
-    // 7. A node failure: the CG-3T shape stays a diff, with the reason in the note.
+    // 7. A node failure: the shape seen live stays a diff, with the reason in the note.
     let failing = gql_ctx(
         NodeMock {
             poll_fail: true,
@@ -1984,7 +1985,7 @@ fn longer_reply(root: &str, rows: &[Value]) -> impl Fn(&Value) -> Value + Clone 
     }
 }
 
-/// A list document over `root` with the arguments H7's filter reads.
+/// A list document over `root` with the arguments the window referee's filter reads.
 fn h7_op(root: &str) -> crate::graphql::GqlOp {
     let q = format!(
         "query QH7($accountName: String, $first: Int, $after: String) {{ {root}(accountName: \
@@ -2324,7 +2325,7 @@ async fn h7_coinbase_rows_by_block_hash_read_the_header_by_hash() {
     assert!(!only_hits(&d), "{d:?}");
 }
 
-/// H7 covers ascending lists (`blocksFromHeight`) symmetrically: our boundary
+/// The window referee covers ascending lists (`blocksFromHeight`) symmetrically: our boundary
 /// is our highest height, an oracle-only row above it is outside our window. A row skipped
 /// inside our window and ours in descending order stay diffs.
 #[tokio::test]
@@ -2478,7 +2479,7 @@ async fn h7_failed_or_short_follow_pages_are_not_windows() {
         format!("{err:#}").contains("follow page 2 failed"),
         "{err:#}"
     );
-    // A short cut page: the CG-3T sort-key shape, but ours fetched 2 pages of first 5.
+    // A short cut page: the sort-key shape seen live, but ours fetched 2 pages of first 5.
     let mut node = NodeMock::default();
     for (rk, h) in [("r100", 100), ("r104", 104)] {
         let (k, v) = h7_poll(rk, &format!("B{h}"), h, json!([]));
@@ -2562,7 +2563,7 @@ async fn h7_amounts_of_ours_are_exact() {
     assert!(only_hits(&d) && !d.is_empty(), "{d:?} {note:?}");
 }
 
-/// H8 (`Transfer.orderIndex`) on the node: ours numbers a transfer
+/// The orderIndex check (`Transfer.orderIndex`) on the node: ours numbers a transfer
 /// by its TRANSFER event's index in the transaction, the oracle by its rank among the
 /// transaction's TRANSFER events. One node `/poll` per request key gives both: the oracle's
 /// value r must be the rank of the node's TRANSFER event with the row's content, and the
@@ -2670,7 +2671,7 @@ async fn h8_transfer_order_index_is_the_rank_of_ours() {
     assert!(d.iter().all(|e| e.path != ORDER_INDEX_PATH), "{d:?}");
 }
 
-/// H7 paths that had no test. An oracle duplicate of a canonical row of ours
+/// The window referee paths that had no test. An oracle duplicate of a canonical row of ours
 /// is explained, and stays a diff when the node rejects ours; ours listing a row twice, and
 /// a row whose identity cannot be decided, stay diffs; rows above the oracle's ceiling are
 /// set aside with the stall hit.
@@ -2747,7 +2748,8 @@ async fn h7_duplicates_twice_ceiling_and_undecidable_rows() {
     .await;
     assert!(only_hits(&d), "{d:?}");
     assert!(d.iter().any(|e| e.path == ORACLE_STALL_PATH), "{d:?}");
-    // A transfer row without a request key: H7 is not applied; the pages stay a diff.
+    // A transfer row without a request key: the window referee is not applied; the pages stay a
+    // diff.
     let bad = || {
         h7_page(
             "transfers",
@@ -2851,10 +2853,10 @@ async fn r62_payload_data_null_only_where_the_node_cont_data_is_null() {
 }
 
 /// `kda-compare referee` on a stored record log and a mock node: the GraphQL
-/// oracle-pair records still unexplained are re-refereed with H7, H8, H9 and `payload.data`
-/// (single-row node reads under the run's cap and rate). The output counts the classes and
-/// lists every record still unexplained with its evidence; a spent cap leaves a record
-/// unexplained, and records of other pairs are left alone.
+/// oracle-pair records still unexplained are re-refereed with the window referee, the orderIndex
+/// check, the creationTime-fraction rule and `payload.data` (single-row node reads under the run's
+/// cap and rate). The output counts the classes and lists every record still unexplained with its
+/// evidence; a spent cap leaves a record unexplained, and records of other pairs are left alone.
 #[tokio::test]
 async fn referee_reruns_the_node_verdicts_on_a_stored_log() {
     use crate::referee::{run, Opts};
@@ -2945,7 +2947,7 @@ max_height = 7000000
         r["a_pages"] = json!(1);
         r.to_string()
     };
-    // The same with its stored diff holding H6's entry `path`, or with no
+    // The same with its stored diff holding the harness-limit rule's entry `path`, or with no
     // page count.
     let with = |line: String, f: &dyn Fn(&mut Value)| {
         let mut v: Value = serde_json::from_str(&line).unwrap();
@@ -2960,7 +2962,7 @@ max_height = 7000000
     };
     let acct = json!({"accountName": "k:x", "first": 3});
     let lines = [
-        // The CG-3T sort-key shape: explained by H7 (2 node reads).
+        // The sort-key shape seen live: explained by the window referee (2 node reads).
         rec(
             "QTransactionsByAccount",
             acct.clone(),
@@ -2994,7 +2996,7 @@ max_height = 7000000
             ]),
             false,
         ),
-        // A creationTime fraction: explained by H9, no node read.
+        // A creationTime fraction: explained by the creationTime-fraction rule, no node read.
         rec(
             "QTransfersByRequestKey",
             json!({"requestKey": "u1"}),
@@ -3018,8 +3020,9 @@ max_height = 7000000
         rec("QBlock", json!({}), "c", "{}".into(), "{}".into(), false),
         //    A line cut part way (a crash during an append, a full disk): listed with its line.
         r#"{"ts": "2026-11-14T20:00:00Z", "route": "graphql:QTransac"#.to_string(),
-        // H9's record with a list the live run did not finish (the oracle's
-        // cursor) or left for its budget: H6's entries keep it unexplained, by class.
+        // The creationTime-fraction rule's record with a list the live run did not finish (the
+        // oracle's cursor) or left for its budget: the harness-limit rule's entries keep it
+        // unexplained, by class.
         with(
             rec(
                 "QTransfersByRequestKey",
@@ -3042,7 +3045,7 @@ max_height = 7000000
             ),
             &h6(crate::graphql_scope::HARNESS_LIMIT_PATH),
         ),
-        //    A record with no page count of ours (H7's short-page check needs it).
+        //    A record with no page count of ours (the window referee's short-page check needs it).
         with(
             rec(
                 "QTransactionsByAccount",
@@ -3112,8 +3115,8 @@ max_height = 7000000
         "{rep:?}"
     );
     assert_eq!(rep.by_class.get("unexplained: h7-row"), Some(&1), "{rep:?}");
-    // The node's chain graph, then two reads per H7 record, and three more (the cut, the
-    // branch header, the payload) for each of the two records whose ours-only row has its
+    // The node's chain graph, then two reads per the window referee record, and three more (the
+    // cut, the branch header, the payload) for each of the two records whose ours-only row has its
     // `cmd` checked.
     assert_eq!(rep.node_reads, 11, "{rep:?}");
     let still = serde_json::to_string(&rep.still_unexplained).unwrap();
@@ -3122,8 +3125,8 @@ max_height = 7000000
         "{still}"
     );
     // A cap of two node reads (the chain graph and one): the sort-key record
-    // cannot be settled and says so; every record after it is unread, never passed, the H9
-    // record (no node read) among them.
+    // cannot be settled and says so; every record after it is unread, never passed, the
+    // creationTime-fraction rule record (no node read) among them.
     let rep = run(
         cfg,
         &Opts {
@@ -3145,8 +3148,8 @@ max_height = 7000000
     assert!(still.contains("node read cap"), "{still}");
 }
 
-/// H6 (ruling (3)): the nested `transactions` of large blocks (BlocksByHeight: no
-/// key selected, only `gasPrice`) are paged to the end on both sides within the page budget
+/// The harness-limit rule (ruling (3)): the nested `transactions` of large blocks (BlocksByHeight:
+/// no key selected, only `gasPrice`) are paged to the end on both sides within the page budget
 /// and compared as one multiset per block with its totalCount. The 147-tx shape (equal sets,
 /// different page subsets, five cut blocks in one answer) is explained; one changed field, a
 /// list one row short (unequal lengths), a page that fails part way, a key twice on one side
@@ -3177,7 +3180,7 @@ async fn h6_large_block_lists_are_paged_to_the_end_within_the_budget() {
         "DEAD": big, "HUGE": huge, "REP": big});
     let calls = Arc::new(Mutex::new(0));
     let au = keyed_list_server(ours.clone(), calls.clone(), 50, Some(("FAIL", 1)), false).await;
-    // The oracle as CG-3T found it: its `Block.events` cursor fails past the first page.
+    // The oracle as a live run found it: its `Block.events` cursor fails past the first page.
     let bu = keyed_list_server(oracle.clone(), calls.clone(), 50, None, true).await;
     let allow =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
@@ -3265,7 +3268,7 @@ rate_rps = 1000.0
             n,
             entries.into_iter().map(|e| e.path).collect(),
             // Review M1: G's `cutBoth` entry (`b: None` at the unfinished path) is named, so
-            // a test can tell it from H6's own entry at the same path.
+            // a test can tell it from the harness-limit rule's own entry at the same path.
             d.into_iter()
                 .map(|e| match e.path.as_str() {
                     UNFINISHED_PATH
@@ -3316,7 +3319,8 @@ rate_rps = 1000.0
         let (n, limit, d) = run(&ctx, &op, src, &[(h, 147)]).await;
         assert_eq!((n, limit), (0, vec![UNFINISHED_PATH.to_string()]), "{h}");
         // Both cut pages (no `pageInfo`) are now G's `cutBoth` candidate, an
-        // unfinished entry until the node settles it; H6's own unfinished entry stays.
+        // unfinished entry until the node settles it; the harness-limit rule's own unfinished entry
+        // stays.
         assert!(d.iter().any(|p| p == CUT_BOTH), "{h}: {d:?}");
     }
     // The oracle cannot be paged to its end (DEAD: the retry fails too), or its paging gives
@@ -3344,7 +3348,7 @@ rate_rps = 1000.0
     assert!(!d.is_empty());
 }
 
-/// fv-checklist T-item (R3E-8): `/txs/search?search=` rows within one height
+/// a harness checklist item: `/txs/search?search=` rows within one height
 /// compare as a set against chainweb-data (its query leaves the order inside a height to
 /// Postgres), with the visible hit `/~search-tie-order`; across heights the order still
 /// counts, and a row listed twice stays a diff.
@@ -3393,7 +3397,7 @@ async fn search_ties_within_a_height_compare_as_a_set() {
     assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
 }
 
-/// The referee runs the live compare's rules with the document, so I-1's
+/// The referee runs the live compare's rules with the document, so the
 /// longer read of ours runs there too. An oracle-only row at our boundary height that our
 /// longer read lists after our page is explained, and a row we skipped stays a diff, in the
 /// live run and in the referee alike.
@@ -3528,7 +3532,7 @@ max_height = 7000000
     }
 }
 
-/// H7's header-by-hash reads (their own client, 1 r/s, one in flight) and the
+/// The window referee's header-by-hash reads (their own client, 1 r/s, one in flight) and the
 /// node client (at `node_max_rps` − 1) together stay within `node_max_rps` on the node.
 #[tokio::test]
 async fn header_reads_and_the_node_client_stay_within_node_max_rps() {
@@ -3595,7 +3599,7 @@ kind = "graphql_oracle"
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C3: the re-review's findings I-A to I-D and m-1 to m-6.
+// A re-review's findings.
 
 /// A config with ours at `au`, the oracle at `bu`, the documents of `ops`, and `extra` lines
 /// at the top level.
@@ -3657,7 +3661,8 @@ fn c3_ops(dir: &std::path::Path) -> std::path::PathBuf {
 
 /// A cut page of ours shorter than `first` × the pages fetched is a diff
 /// (`/~graphql-h7-short-page`), never the allowlisted common prefix. The one exception is
-/// ours' Q10 cap, a page of exactly min(first, 100) × pages, which H7 takes as a window.
+/// ours' page cap, a page of exactly min(first, 100) × pages, which the window referee takes as a
+/// window.
 #[tokio::test]
 async fn c3_a_short_page_of_ours_is_not_explained() {
     let dir = tempfile::tempdir().unwrap();
@@ -3691,7 +3696,7 @@ async fn c3_a_short_page_of_ours_is_not_explained() {
         "{un:?} {note:?}"
     );
     // Ours' cap: first 150, one page of 100 rows. The oracle's 101st row lies below our
-    // window: explained by H7.
+    // window: explained by the window referee.
     let mut a = page((1..=100).map(t).collect(), 1);
     let mut rows: Vec<Value> = (1..=100).map(t).collect();
     rows.push(h7_tx("x", 10, "B10", "2024-01-01T09:00:00Z"));
@@ -3888,7 +3893,7 @@ async fn c3_root_filters_the_harness_does_not_check_refuse_the_excuse() {
     let tx = |rk: &str, h: u64| {
         let id = crate::graphql::base64_std(format!("Transaction:[\"B{h}\",\"{rk}\"]").as_bytes());
         // The rows our QTransactionsByPublicKey document selects (the block's
-        // height, chain and hash), so H7 places them.
+        // height, chain and hash), so the window referee places them.
         json!({"cursor": "c", "node": {"id": id, "hash": rk, "result": {"height": h,
             "block": {"hash": format!("B{h}"), "height": h, "chainId": 0}}}})
     };
@@ -3961,7 +3966,7 @@ async fn c3_root_filters_the_harness_does_not_check_refuse_the_excuse() {
     assert!(un.is_empty(), "{un:?} {note}");
 }
 
-/// H6's entries survive the record's 50-entry cap, so the referee keeps a
+/// The harness-limit rule's entries survive the record's 50-entry cap, so the referee keeps a
 /// record with an unfinished list unexplained even behind 60 field diffs.
 #[tokio::test]
 async fn c3_the_referee_keeps_h6_past_the_records_entry_cap() {
@@ -4154,7 +4159,7 @@ async fn c3_the_referee_lists_a_line_that_is_not_utf8_and_goes_on() {
     );
 }
 
-/// H7 decides canonicity through the node's cut branch, not the `/header`
+/// The window referee decides canonicity through the node's cut branch, not the `/header`
 /// range by height (which holds orphans, and above the cut can lack the canonical block).
 #[tokio::test]
 async fn c3_h7_canonicity_comes_through_the_cuts_branch() {
@@ -4317,7 +4322,7 @@ async fn c3_a_row_absent_from_our_capped_longer_read_is_undecided() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C4: `/v1/txs` answers over the body cap (T-items)
+// `/v1/txs` answers over the body cap
 
 /// `/v1/txs` rows of `pad` bytes of code each.
 fn v1_rows(n: usize, pad: usize) -> Vec<Value> {
@@ -4489,7 +4494,7 @@ async fn c4_a_12_mib_v1txs_pair_keeps_its_rules() {
     assert!(o.record.is_some_and(|r| r.class == "allowlisted"));
 }
 
-/// Item 3 (the I-6 residual of run 6E): ours' 250-row page over the 32 MiB cap (`/v1/txs/
+/// Item 3 (a live-run residual): ours' 250-row page over the 32 MiB cap (`/v1/txs/
 /// 669bd564…/coin/250`, an a-error at the body cap) goes through the same streamed path while
 /// kda-txs's answer is under the cap and read as usual: the same rows pass; kda-txs lacking a
 /// row is a diff naming it (no limit-edge or lag rule applies to a streamed compare).
@@ -4967,7 +4972,7 @@ async fn c5_a_literal_null_or_absent_first_keeps_the_short_page_check() {
     }
 }
 
-/// N2 reads the cut per attempt, and a height above the cached cut (the tip
+/// `mined_at` reads the cut per attempt, and a height above the cached cut (the tip
 /// moved since it was read) drops the cut and that height's entry once and reads again. Here
 /// the second read is one block past the first cut: the coinbase there is found.
 #[tokio::test]
@@ -5008,7 +5013,7 @@ async fn c5_mined_at_rereads_the_cut_once_when_the_tip_moved() {
     assert_eq!(*cut.lock().unwrap(), 3, "one re-read per height, no loop");
 }
 
-/// N2's one-block skew is excused only when ours' tip on the chain is
+/// The one-block skew is excused only when ours' tip on the chain is
 /// `node_h - 1` (one read of ours) and the node stores exactly one header at `node_h`, the cut
 /// branch's, whose coinbase paid the account.
 #[tokio::test]
@@ -5057,7 +5062,7 @@ async fn c5_n2_skew_needs_ours_one_below_and_a_single_header() {
     let skew = |c: u8| {
         let ctx = &ctx;
         async move {
-            // Replaced N2's coinbase-only check: the same cases hold under it.
+            // Replaced the coinbase-only check: the same cases hold under it.
             ctx.s_skew(ta, c, 100, "k:miner", 10.0, "10.9", &mut Reads::default())
                 .await
                 .is_ok()
@@ -5144,7 +5149,7 @@ async fn c5_the_limit_edge_needs_the_oracle_one_short_at_the_limit() {
         let a = serde_json::to_vec(a).unwrap();
         let b = serde_json::to_vec(b).unwrap();
         let ctx = v1_setup(a, b, dir.path()).await;
-        // Every row below the oracle-lag window (R3E-11), so the limit edge alone decides.
+        // Every row below the oracle-lag window, so the limit edge alone decides.
         ctx.tips.set_a_tip(7_000_000 + 2 * super::ORACLE_HORIZON);
         let o = v1_compare(&ctx, "/v1/txs/k:big/coin/10").await;
         assert_eq!(
@@ -5157,7 +5162,7 @@ async fn c5_the_limit_edge_needs_the_oracle_one_short_at_the_limit() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C5b: the oracle-lag rule (R3E-11) explained rows ours lacks
+// The oracle-lag rule explained rows ours lacks
 
 /// In the oracle-lag window a row only kda-txs lists is no lag. Ours short by
 /// one there is a diff; kda-txs lacking recent rows (the rule's case) and a kda-txs row the
@@ -5264,7 +5269,7 @@ async fn c5b_the_lag_cut_keeps_a_row_only_the_limiting_side_has() {
     }
 }
 
-/// The node-confirmed rule (R3E-14) cuts two full sides at the higher lowest
+/// The node-confirmed rule cuts two full sides at the higher lowest
 /// height. kda-txs's row there that ours lacks (ours holding one more row below) stays a diff.
 #[tokio::test]
 async fn c5b_the_node_gap_cut_keeps_a_row_only_the_limiting_side_has() {
@@ -5283,9 +5288,9 @@ async fn c5b_the_node_gap_cut_keeps_a_row_only_the_limiting_side_has() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C5b: memory bounds
+// Memory bounds
 
-/// H6's nested pages count per side against `MERGED_BYTES_CAP`. A cut list
+/// The harness-limit rule's nested pages count per side against `MERGED_BYTES_CAP`. A cut list
 /// whose pages pass it (300 rows of about 120 KiB, 6 MiB pages) is left unread, with the
 /// `/~harness-limit/` merged-bytes entry, and its cut page stays a diff.
 #[tokio::test]
@@ -5399,9 +5404,9 @@ async fn c5b_the_semaphore_serialises_large_v1txs_answers() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C6: the oracle-lag window's floor and cut
+// The oracle-lag window's floor and cut
 
-/// Review-fvh-e I-1: when ours holds its limit, a row only kda-txs lists at
+/// When ours holds its limit, a row only kda-txs lists at
 /// or below ours' lowest height is ours' limit, not evidence, and goes with the window: the
 /// oracle one block behind and tie order at ours' lowest height stay explained. The cut is
 /// taken from both sides' lowest heights before the window drops rows, so kda-txs's rows
@@ -5478,7 +5483,7 @@ async fn c6_the_lag_window_floor_is_ours_lowest_height_at_its_limit() {
     }
 }
 
-/// Review-fvh-e m-1: `/txs/events` carries no limit, so neither side is cut
+/// `/txs/events` carries no limit, so neither side is cut
 /// at its lowest height: ours lacking the lowest row of an otherwise equal answer is a diff,
 /// with rows in the oracle-lag window or not.
 #[tokio::test]
@@ -5511,7 +5516,7 @@ async fn c6_an_unknown_limit_is_not_full_in_the_lag_cut() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C6: the first-page fault is ours only
+// The first-page fault is ours only
 
 /// A GraphQL server answering every request with HTTP 400 and a JSON `errors` body.
 async fn gql_400_server() -> String {
@@ -5529,7 +5534,7 @@ async fn gql_400_server() -> String {
     format!("{}graphql", serve(app).await)
 }
 
-/// Review-fvh-e m-2: the oracle's first page keeps the plain parse, so its
+/// The oracle's first page keeps the plain parse, so its
 /// HTTP 400 JSON answer against ours' 200 is compared (a diff), not a `b-error`.
 #[tokio::test]
 async fn c6_an_oracle_first_page_client_error_is_compared() {
@@ -5549,7 +5554,7 @@ async fn c6_an_oracle_first_page_client_error_is_compared() {
     assert_eq!(o.class, "diff", "{o:?}");
 }
 
-/// Review-fvh-e m-2: ours' first-page fault (here HTTP 400 JSON) is the
+/// Ours' first-page fault (here HTTP 400 JSON) is the
 /// `/~graphql-first-page-fault` diff in the NOT_SUPPORTED lane and in a node lane, not an
 /// `a-error`.
 #[tokio::test]
@@ -5601,9 +5606,9 @@ async fn c6_ours_first_page_fault_is_a_diff_in_the_node_lanes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C6: a null leaf is not an unselected field
+// A null leaf is not an unselected field
 
-/// Review-fvh-e m-3: an ours-only event row whose `parameters` is null is not
+/// An ours-only event row whose `parameters` is null is not
 /// excused (the checks read a null as "not selected"): it stays a diff. The same row with
 /// the node's parameters is explained.
 #[tokio::test]
@@ -5654,7 +5659,7 @@ async fn c6_an_ours_only_event_with_null_parameters_stays_a_diff() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-C7: the lag-window floor is for the single-page route only
+// The lag-window floor is for the single-page route only
 
 /// A server answering `rows` in pages of `size`: no `next` is page 0, `next=n` is page n. Each
 /// page with a successor sets `Chainweb-Next`; with `pending` the last page sets one too, as
@@ -5706,7 +5711,7 @@ async fn paged_compare(
     (o.class.to_string(), note)
 }
 
-/// P1: ours answers 8 rows on one page and says it is complete; the oracle is cut after four
+/// Case: ours answers 8 rows on one page and says it is complete; the oracle is cut after four
 /// pages of three. Ours lacks the 3 rows at 6_999_992 to 6_999_990: a diff, not lag.
 #[tokio::test]
 async fn c7_a_page_cut_does_not_explain_rows_ours_lacks() {
@@ -5720,7 +5725,7 @@ async fn c7_a_page_cut_does_not_explain_rows_ours_lacks() {
     assert_eq!(class, "diff", "{note}");
 }
 
-/// P2: `&limit=3`, both complete over merged pages (ours 8 rows in 3 pages, the oracle 11 in
+/// Case: `&limit=3`, both complete over merged pages (ours 8 rows in 3 pages, the oracle 11 in
 /// 4). Ours lacks the lowest 3 rows: a diff, not ours' limit edge.
 #[tokio::test]
 async fn c7_a_known_limit_over_merged_pages_does_not_floor_the_window() {
@@ -5734,7 +5739,7 @@ async fn c7_a_known_limit_over_merged_pages_does_not_floor_the_window() {
     assert_eq!(class, "diff", "{note}");
 }
 
-/// P3: the oracle one block behind (it lacks the newest row), both cut after four pages.
+/// Case: the oracle one block behind (it lacks the newest row), both cut after four pages.
 #[tokio::test]
 async fn c7_oracle_one_block_behind_both_truncated_is_allowlisted() {
     let rows = v1_rows(16, 10);
@@ -5747,7 +5752,7 @@ async fn c7_oracle_one_block_behind_both_truncated_is_allowlisted() {
     assert_eq!(class, "allowlisted", "{note}");
 }
 
-/// P4: the oracle one block behind, both complete at `limit=3`.
+/// Case: the oracle one block behind, both complete at `limit=3`.
 #[tokio::test]
 async fn c7_oracle_one_block_behind_both_complete_is_allowlisted() {
     let rows = v1_rows(16, 10);
@@ -5760,7 +5765,7 @@ async fn c7_oracle_one_block_behind_both_complete_is_allowlisted() {
     assert_eq!(class, "allowlisted", "{note}");
 }
 
-/// P5: ours cut after four pages, the oracle complete.
+/// Case: ours cut after four pages, the oracle complete.
 #[tokio::test]
 async fn c7_ours_truncated_oracle_complete_is_allowlisted() {
     let rows = v1_rows(16, 10);
@@ -5773,7 +5778,7 @@ async fn c7_ours_truncated_oracle_complete_is_allowlisted() {
     assert_eq!(class, "allowlisted", "{note}");
 }
 
-/// P0: equal answers, both cut after four pages (the page cut alone is allowlisted).
+/// Case: equal answers, both cut after four pages (the page cut alone is allowlisted).
 #[tokio::test]
 async fn c7_equal_page_cut_answers_are_allowlisted() {
     let rows = v1_rows(16, 10);
@@ -5868,7 +5873,7 @@ async fn r74_account_oracle_cut_with_every_page_above_the_clamp_is_no_diff() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Harness round D1 (CG-4's identity and structure classes)
+// A live run's identity and structure classes
 
 /// A 43-character coinbase key (a parent block hash) from a short tag.
 fn d1_key(tag: &str) -> String {
@@ -5991,7 +5996,7 @@ async fn e1_c_coinbase_keys_in_both_node_eras_and_both_oracle_forms() {
     assert!(!only_hits(&d) && !form(&d), "{d:?}");
 }
 
-/// Runs H7 and the diff on one pair of `transfers` pages (no variables).
+/// Runs the window referee and the diff on one pair of `transfers` pages (no variables).
 async fn d1_settle(
     ctx: &Ctx,
     a: Vec<Value>,
@@ -6071,8 +6076,8 @@ async fn d1_a_cross_chain_transfer_is_checked_against_the_nodes_xchain_event() {
 }
 
 /// An ours-only tx row's `result.block.canonical` is accepted when it equals
-/// H7's own verdict: the node places the row in the block that is the canonical one at its
-/// height on the cut's branch. `false` against that verdict, or `true` for a block the cut's
+/// the window referee's own verdict: the node places the row in the block that is the canonical one
+/// at its height on the cut's branch. `false` against that verdict, or `true` for a block the cut's
 /// branch does not hold at the height, stays a diff.
 #[tokio::test]
 async fn d1_b_result_block_canonical_is_h7s_own_verdict() {
@@ -6124,7 +6129,7 @@ async fn d1_b_result_block_canonical_is_h7s_own_verdict() {
     let (d, note) = run(node(None), tx("t1", json!(false))).await;
     assert!(!only_hits(&d), "{d:?}");
     assert!(note.unwrap_or_default().contains("canonical"));
-    // The cut's branch holds another block at 100: ours' true is not H7's verdict.
+    // The cut's branch holds another block at 100: ours' true is not the window referee's verdict.
     let (d, _) = run(node(Some("X100")), tx("t1", json!(true))).await;
     assert!(!only_hits(&d), "{d:?}");
 }
@@ -6161,7 +6166,7 @@ max_height = 7000000
 
 /// Rows without an index match as a multiset after the ruled field matchers
 /// (here `oracle_f64_rounded`): ours' exact amount pairs with the oracle's f64-rounded one
-/// (CG-4 #136, #348). The node-confirmed duplicate excuse applies to rows without an index:
+/// (live records #136, #348). The node-confirmed duplicate excuse applies to rows without an index:
 /// the oracle lists a transfer twice that the node's transaction and ours hold once (#84).
 /// An amount that is not the f64 rounding, and an oracle copy the node also holds, stay diffs.
 #[tokio::test]
@@ -6214,8 +6219,8 @@ async fn d1_d_multiset_identity_runs_the_ruled_matchers_and_the_duplicate_excuse
 
 /// Transfer rows that select a `requestKey` but no `orderIndex`, block or
 /// transfer field (Transfers-8c8a0f56) get their identity by request-key multiset under the
-/// `transfers` root, so H7 runs; a row ours lacks stays a diff. When `prepare` fails, the
-/// record always says "H7 not applied" with why.
+/// `transfers` root, so the window referee runs; a row ours lacks stays a diff. When `prepare`
+/// fails, the record always says why the window referee was not applied.
 #[tokio::test]
 async fn d1_f_key_only_transfer_rows_get_a_request_key_identity_and_a_note() {
     let dir = tempfile::tempdir().unwrap();
@@ -6243,7 +6248,7 @@ async fn d1_f_key_only_transfer_rows_get_a_request_key_identity_and_a_note() {
     )
     .await;
     assert!(!only_hits(&d), "{d:?}");
-    // A row whose identity cannot be decided: H7 says so.
+    // A row whose identity cannot be decided: the window referee says so.
     let bare = json!({"cursor": "c", "node": {"amountText": "1"}});
     let (_, note) = d1_settle(&ctx, vec![bare, r("u")], vec![r("u")], (false, false)).await;
     assert!(note.unwrap_or_default().starts_with("H7 not applied"));
@@ -6307,10 +6312,10 @@ fn d1_g_unkeyed_nested_lists_compare_as_multisets_only_when_complete() {
 
 /// And M. E: an oracle-only transfer row whose request key's canonical
 /// transaction on the node holds no TRANSFER with its (sender, receiver, amount) is off the
-/// node's chain (CG-4 #23: another miner's gas row): explained as `oracle-row-not-in-node-tx`.
-/// The node holding the transfer, or no canonical transaction for the key, stays a diff.
-/// M: an oracle row whose block is not the node's for the key, at another height, is an
-/// orphan by block; ours must place the row at the node's block.
+/// node's chain (live record #23: another miner's gas row): explained as
+/// `oracle-row-not-in-node-tx`. The node holding the transfer, or no canonical transaction for the
+/// key, stays a diff. M: an oracle row whose block is not the node's for the key, at another
+/// height, is an orphan by block; ours must place the row at the node's block.
 #[tokio::test]
 async fn d1_e_m_oracle_rows_off_the_nodes_tx_or_block() {
     let dir = tempfile::tempdir().unwrap();
@@ -6380,7 +6385,7 @@ async fn d1_e_m_oracle_rows_off_the_nodes_tx_or_block() {
 }
 
 /// Our own QTransactionsByPublicKey selects each row's block height, chain and
-/// hash, so H7 can place its rows (CG-4: 6 records had only `id hash`).
+/// hash, so the window referee can place its rows (seen live: 6 records had only `id hash`).
 #[test]
 fn d1_h_transactions_by_public_key_selects_the_block_to_place_rows() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/graphql");
@@ -6402,7 +6407,7 @@ fn d1_h_transactions_by_public_key_selects_the_block_to_place_rows() {
 }
 
 // ---------------------------------------------------------------------------------------
-// FVH-D2 (the "Harness, FVH-D2" part)
+// An earlier cleanup's harness part
 // ---------------------------------------------------------------------------------------
 
 /// (E's leak, the ~06:25Z ruling): E's node match runs the ruled amount
@@ -6652,7 +6657,7 @@ async fn d2_j_k_l_tx_fields_against_the_nodes_command() {
     assert!(!only_hits(&d), "{d:?}");
 }
 
-/// H8 on a transfer list nested in a transaction (QTransactionByKey): the
+/// The orderIndex check on a transfer list nested in a transaction (QTransactionByKey): the
 /// oracle's rank among the node's TRANSFER events takes the node's event index, ours'
 /// numbering. Ours with another index stays a diff.
 #[tokio::test]
@@ -6785,7 +6790,7 @@ async fn d2_rest_allowlisted_records_are_logged_with_the_entry_id() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-D3: (a page cut inside one block) and S (the NodeBalance skew)
+// A page cut inside one block, and the NodeBalance skew
 
 /// A block of the node at (chain 0, `h`): its header (the only one at the height, so the
 /// cut's branch holds it) and a payload whose transactions are `rks` in that order.
@@ -6855,7 +6860,7 @@ async fn d3_n_run(
 
 /// A page cut inside one block is explained iff ours' rows are the node's block
 /// transactions in the node's order from ours' cursor position, and every oracle row is in
-/// that node block (one cached payload read per block). CG-4 #612's shape: 233 node txs, two
+/// that node block (one cached payload read per block). Live record #612's shape: 233 node txs, two
 /// 200-row pages in different orders, ours in node order. Ours in another order, a row of
 /// ours or of the oracle's outside the block, or a request that starts after a cursor (ours'
 /// position unknown) stay diffs.
@@ -6962,7 +6967,8 @@ fn d3_xfer(from: &str, to: &str, amount: &str) -> Value {
         "params": [from, to, serde_json::from_str::<Value>(amount).unwrap()]})
 }
 
-/// Ours answering N2's tip read: chain `c`'s blocks from `h`, at most `first`, to its tip.
+/// Ours answering the skew check's tip read: chain `c`'s blocks from `h`, at most `first`, to its
+/// tip.
 async fn d3_ours_tips(tips: &'static [(u8, u64)]) -> String {
     ours_fn_server(move |req: &Value| {
         let v = &req["variables"];
@@ -6989,7 +6995,7 @@ async fn d3_ours_tips(tips: &'static [(u8, u64)]) -> String {
 /// The NodeBalance skew is allowed when ours' tip is 1 or 2 blocks below
 /// `node_h`, with exactly one header per height on the cut branch, and the node's balance less
 /// ours is exactly the net of the coin TRANSFER events touching the account in the node's
-/// blocks above ours' tip (gas fees and coinbase included). CG-4 #77's shape (a miner one
+/// blocks above ours' tip (gas fees and coinbase included). Live record #77's shape (a miner one
 /// block behind) and two blocks behind with a fee-paying tx are explained; a net one unit off,
 /// three blocks behind, a fork at a skipped height and ours at `node_h` are diffs.
 #[tokio::test]
@@ -7003,7 +7009,7 @@ async fn d3_s_node_balance_skew_is_the_event_net_of_one_or_two_blocks() {
     };
     let cb_miner = || d3_payload(json!([d3_xfer("", "k:miner", "0.904046")]), &[]);
     let cb_other = |txs: &[Value]| d3_payload(json!([d3_xfer("", "k:m2", "0.904046")]), txs);
-    // Chain 0 (CG-4 #77): ours one block behind; the node's block 100 paid the miner.
+    // Chain 0 (live record #77): ours one block behind; the node's block 100 paid the miner.
     block(&mut node, 0, 100, "a100", cb_miner());
     // Chain 1: two behind; at 99 the account pays 1.5 and its gas (0.0000123 to the miner of
     // that block), and a non-coin TRANSFER that does not move its coin balance; at 100 a
@@ -7064,7 +7070,7 @@ async fn d3_s_node_balance_skew_is_the_event_net_of_one_or_two_blocks() {
         }
     };
     let ok = skew(0, 10.0, "10.904046").await;
-    assert!(ok.is_ok(), "CG-4 #77's shape: {ok:?}");
+    assert!(ok.is_ok(), "live record #77's shape: {ok:?}");
     let ok = skew(1, 6.5000123, "5.0").await;
     assert!(ok.is_ok(), "two behind with a fee-paying tx: {ok:?}");
     assert!(
@@ -7097,7 +7103,7 @@ async fn d3_s_node_balance_skew_is_the_event_net_of_one_or_two_blocks() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The harness findings of review-fvh-h1 and review-fvh-h2 (FVH-D4a).
+// The harness findings of two reviews.
 
 /// A transfer row at height 100 with sender, receiver, amount and the index `i`.
 fn d4a_irow(rk: &str, to: &str, amount: f64, i: i64) -> Value {
@@ -7340,8 +7346,8 @@ async fn d4a_settle(
 }
 
 /// E and F read the selection's field names, never the aliases. A row
-/// selection with an alias (`senderAccount: receiverAccount`) makes H7 refuse, so E cannot
-/// read a swapped pair as off the node's chain; a root aliased `transfers: events(...)` is
+/// selection with an alias (`senderAccount: receiverAccount`) makes the window referee refuse, so E
+/// cannot read a swapped pair as off the node's chain; a root aliased `transfers: events(...)` is
 /// not F's `transfers`. The harness's own `kdxKey` alias and plain names stay explained.
 #[tokio::test]
 async fn d4a_h1_m3_e_and_f_read_field_names_not_aliases() {
@@ -7561,9 +7567,11 @@ async fn d4a_h2_i2_e_m_o_k_have_their_own_visible_hits_and_proposed_entries() {
         );
         assert!(un.is_empty() && ids == [id], "{path}: {un:?} {ids:?}");
         let e = allow.entries.iter().find(|e| e.id == id).unwrap();
-        // Flipped K and O to ACCEPTED on CG-5's node checks.
+        // Flipped K and O to ACCEPTED on a live run's node checks.
         let flipped = e.status == crate::allowlist::Status::Accepted
-            && e.ruling.contains("the CG-5 acceptance review")
+            && e.ruling.contains("after a sampled review")
+            && e.owner_note
+                .starts_with("ACCEPTED after a sampled review (node")
             && [
                 "graphql-r75-exec-payload-data",
                 "graphql-r75-nested-order-index",
@@ -7572,15 +7580,15 @@ async fn d4a_h2_i2_e_m_o_k_have_their_own_visible_hits_and_proposed_entries() {
         assert!(
             (flipped
                 || e.status == crate::allowlist::Status::Proposed
-                    && e.owner_note.starts_with("PROPOSED"))
-                && e.ruling.starts_with("Controller ruling"),
+                    && e.owner_note.starts_with("PROPOSED")
+                    && e.ruling.starts_with("Added after review")),
             "{id}: {e:?}"
         );
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// The findings of review-fvh-i (FVH-D5).
+// The findings of a later review.
 
 /// The settle counts in the window hit's evidence, on ours' side or the oracle's.
 fn d5_settled(d: &[crate::report::DiffEntry], ours: bool) -> Value {
@@ -7613,7 +7621,7 @@ fn d5_unindexed(d: &[crate::report::DiffEntry], path: &str) -> Option<(usize, us
     Some((n(&e.a), n(&e.b)))
 }
 
-/// Rows H7 settles without an index, D's node-confirmed duplicates and F's
+/// Rows the window referee settles without an index, D's node-confirmed duplicates and F's
 /// key-only rows, emit their own visible hit next to the window hit, which only its own
 /// PROPOSED entry explains; an indexed canonical row does not. The window hit's evidence
 /// counts each side's one-sided rows per settle class.
@@ -7671,18 +7679,18 @@ async fn d5_m1_rows_settled_without_an_index_have_their_own_visible_hit() {
     assert!(
         e.status == crate::allowlist::Status::Proposed
             && e.owner_note.starts_with("PROPOSED")
-            && e.ruling.starts_with("Controller ruling")
+            && e.ruling.starts_with("Added after review")
             && !e.reason.is_empty(),
         "{e:?}"
     );
 }
 
 // ---------------------------------------------------------------------------------------------
-// FVH-E1 (the harness round after CG-5)
+// The harness changes after a sampled run
 
 /// (widened): `/poll` puts the key in B100 and the node does not hold the oracle
 /// row's block X9 (a header-by-hash 404, read twice): the oracle row is an orphan by block
-/// (CG-5 #226). A row with only a height, at another height than the node's for the key, is
+/// (live record #226). A row with only a height, at another height than the node's for the key, is
 /// an orphan by height only when ours has the row at the node's block (#1997); otherwise it
 /// stays a diff.
 #[tokio::test]
@@ -7749,8 +7757,8 @@ async fn e1_m_orphans_by_an_unknown_block_and_by_height() {
 }
 
 /// A single-block cut where ours lists the node's block in exactly its reverse
-/// order (CG-5 #178: 219 node txs, ours' 200 are the node's 218..19) is explained; a shuffled
-/// order of the same rows is not.
+/// order (live record #178: 219 node txs, ours' 200 are the node's 218..19) is explained; a
+/// shuffled order of the same rows is not.
 #[tokio::test]
 async fn e1_n_ours_in_the_nodes_block_order_reversed() {
     use crate::graphql_window::SINGLE_BLOCK_PATH;
@@ -7788,7 +7796,7 @@ async fn e1_n_ours_in_the_nodes_block_order_reversed() {
 
 /// An ours-only failed tx whose `badResult` differs from the node's error only
 /// in `info` (ours "", the node "<toplevel>:0": the ACCEPTED `failed-tx-error-info` class) is
-/// judged after that equivalence (CG-5 #1010): canonical, an oracle gap. A `badResult` that
+/// judged after that equivalence (live record #1010): canonical, an oracle gap. A `badResult` that
 /// differs in another field stays a diff, and is never called "not canonical" when the
 /// node's block for the key is the row's.
 #[tokio::test]
@@ -7835,7 +7843,7 @@ async fn e1_nc_failed_tx_error_info_before_judging_the_row() {
 }
 
 /// Ours' longer read pages on by `endCursor` until it passes our boundary
-/// height. CG-5 #25: ours lists 312 rows at one height; the oracle-only row sits at ours'
+/// height. Live record #25: ours lists 312 rows at one height; the oracle-only row sits at ours'
 /// position 200, past `first` + 50: found after our cut, explained. A tie set too long for
 /// the read's page budget is "our longer read was capped", never "a row we skipped".
 #[tokio::test]
@@ -7924,10 +7932,10 @@ async fn e1_sk_the_longer_read_pages_past_the_boundary_height() {
     }
 }
 
-/// Transfers-8c8a0f56 selects no `pageInfo` (CG-5 #28, #58, #78), so its root
-/// list is not a connection H7 can window: the record says "H7 not applied: the root list
-/// selects no pageInfo" and stays a diff. Its rows (`requestKey`, `block { height chainId }`,
-/// no hash, no `orderIndex`) get an identity by request-key multiset.
+/// Transfers-8c8a0f56 selects no `pageInfo` (live records #28, #58, #78), so its root
+/// list is not a connection the window referee can window: the record says the window referee
+/// was not applied because the root list selects no pageInfo, and stays a diff. Its rows (`requestKey`, `block {
+/// height chainId }`, no hash, no `orderIndex`) get an identity by request-key multiset.
 #[tokio::test]
 async fn e1_f_a_root_list_without_page_info_gets_the_note() {
     let dir = tempfile::tempdir().unwrap();
@@ -7982,7 +7990,7 @@ async fn e1_f_a_root_list_without_page_info_gets_the_note() {
 }
 
 /// BlocksByHeight's root rows at one height pair by block (chainId, height,
-/// hash), not by position after the tie sort (CG-5 #70: the oracle's c0 list is cut, so the
+/// hash), not by position after the tie sort (live record #70: the oracle's c0 list is cut, so the
 /// text sort put c0 and c19 in another order on each side). c19's lists, complete on both
 /// sides, compare as a multiset; c0's cut list is `/~graphql-h6-unfinished` with why.
 #[test]
@@ -8659,7 +8667,7 @@ async fn k_s_more_than_half_an_ulp_from_the_exact_f64_stays_unexplained() {
     }
 }
 
-/// Stored: a CG-5 NodeBalance record (labelled `node`) is miner
+/// Stored: a live NodeBalance record (labelled `node`) is miner
 /// skew only when its gap is k (1 to 3) coinbases of one amount that the node's canonical
 /// blocks in the record's height window pay the account. Here the node pays k:m at heights
 /// 100 and 101 (the record's time is height 100's): a gap of one coinbase is explained; three

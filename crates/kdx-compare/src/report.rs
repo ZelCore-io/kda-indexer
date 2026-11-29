@@ -10,13 +10,13 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Body bytes kept per side in an explained diff record (H3: 1 MiB, was 4 KB). The
+/// Body bytes kept per side in an explained diff record (1 MiB, was 4 KB). The
 /// request, the curl line and the note keep as much; each is cut by its JSON-escaped length
 /// ([`DiffRecord::bounded`]).
 pub const BODY_TRIM: usize = 1 << 20;
 /// The existing 8 MiB body limit (`[node] max_body_bytes`, the targets' response cap): an
 /// unexplained record (class `diff`) keeps both bodies whole up to this many JSON-escaped
-/// bytes for the two together (fv-checklist T-item), and says so when it cuts.
+/// bytes for the two together (a harness checklist item), and says so when it cuts.
 pub const BODY_CAP: usize = 8 << 20;
 /// JSON-escaped bytes kept per diff entry value; a bigger value is replaced by a marked
 /// string cut to this length (the bodies still carry it, up to [`BODY_TRIM`]).
@@ -79,14 +79,14 @@ pub struct DiffRecord {
     /// ([`DiffRecord::bounded`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_cap: Option<String>,
-    /// GraphQL oracle pairs: the pages ours' answer was fetched in, which H7's short-page
-    /// check needs when `kda-compare referee` re-runs the record.
+    /// GraphQL oracle pairs: the pages ours' answer was fetched in, which the window referee's
+    /// short-page check needs when `kda-compare referee` re-runs the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_pages: Option<usize>,
     /// REST records: ours' tip height as the compare read it, and the lowest
     /// height ours listed (before any rule dropped rows). The stored forms bound an
     /// oracle-only row at ours' lowest height by them, as the live form does; a record
-    /// without them (CG-5's) never explains such a row.
+    /// without them (a live run's) never explains such a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_tip_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,7 +189,7 @@ fn bound_value(v: Option<Value>) -> Option<Value> {
 }
 
 impl DiffRecord {
-    /// The record with every field bounded (H3): its line is at most
+    /// The record with every field bounded: its line is at most
     /// [`MAX_RECORD_BYTES`] whatever the bodies and the diff hold.
     pub fn bounded(&self) -> DiffRecord {
         let long = |s: &str| trim_escaped(s, BODY_TRIM);
@@ -213,8 +213,8 @@ impl DiffRecord {
             b_status: self.b_status,
             a_body_trimmed: a_body,
             b_body_trimmed: b_body,
-            // H6's entries (an unfinished list, a harness limit) are kept past
-            // the cap, so the referee's stored H6 still sees them.
+            // The harness-limit rule's entries (an unfinished list, a harness limit) are kept past
+            // the cap, so the referee's stored the harness-limit rule still sees them.
             diff: self
                 .diff
                 .iter()
@@ -462,7 +462,7 @@ pub struct DailySummary {
     /// KNOWN-GAP entry id -> records this day (never explained).
     #[serde(default)]
     pub known_gaps: BTreeMap<String, u64>,
-    /// KNOWN-GAP entry id -> its CG-4 per-hour baseline, as the run's allowlist said.
+    /// KNOWN-GAP entry id -> its live-run per-hour baseline, as the run's allowlist said.
     #[serde(default)]
     pub known_gap_baselines: BTreeMap<String, f64>,
     /// Unexplained diff paths (normalised: array indexes replaced by `*`) -> count.
@@ -703,7 +703,7 @@ mod tests {
         }
     }
 
-    /// fv-checklist T-item: an unexplained record keeps both bodies whole up to
+    /// a harness checklist item: an unexplained record keeps both bodies whole up to
     /// the 8 MiB body limit for the two together, and says so when that cap cuts them; an
     /// explained record keeps 1 MiB a side, as before, and says so too.
     #[test]
@@ -780,12 +780,12 @@ mod tests {
         std::fs::read(p).unwrap()
     }
 
-    /// H3: a body up to 1 MiB is kept whole (was cut at 4 KB), and the record line
+    /// A body up to 1 MiB is kept whole (was cut at 4 KB), and the record line
     /// stays bounded whatever the bodies, request and diff values hold (with full bodies,
-    /// The bound is about 14.4 MiB).
+    /// the bound is about 14.4 MiB).
     #[test]
     fn h3_records_keep_bodies_to_1_mib_and_stay_bounded() {
-        // A 900 KB JSON body (the class CG-2 cut at 4 KB) is kept whole and parses.
+        // A 900 KB JSON body (the class an early live run cut at 4 KB) is kept whole and parses.
         let rows: Vec<String> = (0..9000)
             .map(|i| format!("{{\"node\":{{\"id\":\"{i:090}\"}}}}"))
             .collect();
@@ -823,9 +823,9 @@ mod tests {
         assert_eq!(bound_value(Some(json!(5))), Some(json!(5)));
     }
 
-    /// Log growth on a CG-sized run (fv-checklist T-item; run by hand with `--ignored
-    /// --nocapture`): 4,000 records whose bodies follow an assumed mix (72% about 3 KB a
-    /// side, 20% 40 KB, 7% 400 KB, 1% 6 MiB), written once as unexplained records (full
+    /// Log growth on a run the size of a sampled live run (a harness checklist item; run by hand
+    /// with `--ignored --nocapture`): 4,000 records whose bodies follow an assumed mix (72% about 3
+    /// KB a side, 20% 40 KB, 7% 400 KB, 1% 6 MiB), written once as unexplained records (full
     /// bodies, 8 MiB cap) and once under the 1 MiB-a-side trim they had before.
     #[test]
     #[ignore]

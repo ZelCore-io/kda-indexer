@@ -1,4 +1,4 @@
-//! FVH-E3.4: the harness's `compare/` assets and build. At start the harness
+//! The harness's `compare/` assets and build. At start the harness
 //! logs a hash of the allowlist and the GraphQL documents it loads, with its build sha;
 //! each day's summary keeps them and `kda-compare summary` prints them, so the FV setup can
 //! check that the host runs F's assets and build.
@@ -55,7 +55,7 @@ pub fn assets_hash_with(
     h.update(b"\0field_rules\0");
     h.update(serde_json::to_vec(rules)?);
     if let Some(r) = replay.filter(|r| !r.exists()) {
-        // (start hash): recorded as absent, not a refusal to start.
+        // A missing replay file is recorded as absent, not a refusal to start.
         h.update(b"\0replay-absent\0");
         h.update(
             r.file_name()
@@ -93,7 +93,7 @@ pub fn assets_line_with(
     rules: &[crate::config::FieldRule],
     replay: Option<&Path>,
 ) -> anyhow::Result<String> {
-    // (start hash): a configured replay file that is not there is named absent.
+    // A configured replay file that is not there is named absent.
     let absent = if replay.is_some_and(|r| !r.exists()) {
         " replay absent"
     } else {

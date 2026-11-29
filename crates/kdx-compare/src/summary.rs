@@ -25,7 +25,7 @@ pub const MUST: &[(&str, u64)] = &[
     ("stats", 50),
 ];
 
-/// Must routes at the small gate (R3E-13): what a phase gate asks for.
+/// Must routes at the small gate: what a phase gate asks for.
 pub const MUST_SMALL: &[(&str, u64)] = &[
     ("account", 100),
     ("events", 100),
@@ -40,7 +40,7 @@ pub const MUST_SMALL: &[(&str, u64)] = &[
 /// gate sizes.
 pub const SHOULD: &[(&str, u64)] = &[("search", 50), ("coins", 20), ("balances", 200)];
 
-/// Gate size: `small` (R3E-13, every phase) or `full` (the final validation).
+/// Gate size: `small` (every phase) or `full` (the final validation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateSize {
     Small,
@@ -393,7 +393,7 @@ fn node_checked(rows: &[Row], size: GateSize) -> Vec<Row> {
         .collect()
 }
 
-/// The GraphQL gate (plan Task 7): every operation seen in the window has at least its minimum
+/// The GraphQL gate: every operation seen in the window has at least its minimum
 /// compared, the node pairs reach theirs, the total is reached, and nothing is unexplained.
 pub fn graphql_gate(rows: &[Row], size: GateSize) -> (bool, Vec<String>) {
     let rows = &node_checked(rows, size)[..];
@@ -612,7 +612,7 @@ pub fn load_known_gaps(out_dir: &Path, since_secs: u64) -> anyhow::Result<KnownG
 }
 
 /// The KNOWN-GAP lines of `summary` and the FV daily read: each entry's records per day and
-/// in the window, never counted as explained, against its limit (the CG-4 per-hour baseline
+/// in the window, never counted as explained, against its limit (the live-run per-hour baseline
 /// × 1.5 × the compared hours), over the window and over each UTC day,
 /// that day with its own baseline. An entry over a limit, or with no baseline, fails.
 pub fn render_known_gaps(kg: &KnownGaps) -> (String, bool) {
@@ -628,7 +628,7 @@ pub fn render_known_gaps(kg: &KnownGaps) -> (String, bool) {
     }
     let mut ok = true;
     let mut s = format!(
-        "known gaps (never explained; gate: at most the CG-4 baseline per hour x 1.5 over \
+        "known gaps (never explained; gate: at most the live-run baseline per hour x 1.5 over \
          {hours:.1} h, and over each UTC day's compared hours):\n"
     );
     let judge = |n: u64, b: Option<f64>, h: f64| -> (String, bool) {
@@ -1507,7 +1507,7 @@ mod tests {
 
     /// Known-gap records count neither as explained nor as unexplained, and
     /// not as compared either; the summary lists them per entry and day
-    /// and gates each against its CG-4 baseline per hour x 1.5 over the window (one bucket:
+    /// and gates each against its live-run baseline per hour x 1.5 over the window (one bucket:
     /// 1/6 h). Over it, or without a baseline: RED.
     #[test]
     fn known_gaps_are_reported_apart_and_gated_by_their_baseline() {

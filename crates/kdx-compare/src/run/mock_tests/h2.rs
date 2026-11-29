@@ -1,4 +1,4 @@
-//! FVH-H part 2: the CG-5 re-referee's leftovers M #1997 / T #2005,
+//! A live re-referee's leftovers, part 2: M #1997 / T #2005,
 //! W #567, T #332, U, Q #37 and N #178. Each case is the record's shape, live and stored, and
 //! each is RED without its fix.
 
@@ -140,11 +140,11 @@ fn w_page(rows: Vec<Value>, count: u64) -> Value {
         "pageInfo": {"hasNextPage": false}, "edges": rows}}})
 }
 
-/// The count walk takes H8's mapped index. The oracle numbers w's
+/// The count walk takes the orderIndex check's mapped index. The oracle numbers w's
 /// transfer 2 (its rank among the node's TRANSFER events), ours 4 (the node's event index).
-/// H8 maps the first page's row, and now the walk's rows too, so the walk's one-sided rows
-/// are the oracle's orphan alone and the counts differ by it. When the oracle's rank does not
-/// hold the row's content on the node, the row stays unmapped and the record unexplained.
+/// The orderIndex check maps the first page's row, and now the walk's rows too, so the walk's
+/// one-sided rows are the oracle's orphan alone and the counts differ by it. When the oracle's rank
+/// does not hold the row's content on the node, the row stays unmapped and the record unexplained.
 #[tokio::test]
 async fn h2_w_the_count_walk_takes_h8s_mapped_index() {
     for (rank, explained) in [(2, true), (3, false)] {
@@ -175,12 +175,12 @@ async fn h2_w_the_count_walk_takes_h8s_mapped_index() {
     }
 }
 
-/// (H8 in H7, #567's shape): H8's mapping applies to every oracle row of H7's
-/// window pass, not only to the keys H8's first pass reads ([`ORDER_INDEX_READS`] of them).
-/// 21 keys, each with the node's TRANSFER indexes [0, 1, 4, 5]: ours numbers each row 4,
-/// the oracle 2 (its rank). Every row is mapped 2 → 4 → explained. When the last key's
-/// oracle rank (3) is not the node's TRANSFER with the row's content, it stays unmapped →
-/// unexplained.
+/// (the orderIndex check in the window referee, #567's shape): the orderIndex check's mapping
+/// applies to every oracle row of the window referee's window pass, not only to the keys the
+/// orderIndex check's first pass reads ([`ORDER_INDEX_READS`] of them). 21 keys, each with the
+/// node's TRANSFER indexes [0, 1, 4, 5]: ours numbers each row 4, the oracle 2 (its rank). Every
+/// row is mapped 2 → 4 → explained. When the last key's oracle rank (3) is not the node's TRANSFER
+/// with the row's content, it stays unmapped → unexplained.
 ///
 /// [`ORDER_INDEX_READS`]: crate::graphql_window::ORDER_INDEX_READS
 #[tokio::test]
@@ -476,7 +476,7 @@ async fn q_referee_node(
     e2_referee_capped(cfg, dir.path(), &[rec], max_reads).await
 }
 
-/// Review B1: the node reads of the repeated rows are the run's reads. Ours
+/// The node reads of the repeated rows are the run's reads. Ours
 /// lists chains 8 and 9 once and the oracle repeats both, so each takes one `get-balance`
 /// (the chain graph is the run's first read). A cap of three reads leaves one for each and
 /// the record is explained, the reads counted. A cap of two spends the budget on chain 8's
@@ -652,7 +652,7 @@ async fn h2_n_the_stored_records_reverse_order_arm() {
 // ---------------------------------------------------------------------------------------------
 // Part 1's F and P #977, through their calling paths
 
-/// Through H7 and our longer read (part 1 tested the helper alone): the stored
+/// Through the window referee and our longer read (part 1 tested the helper alone): the stored
 /// Transfers-8c8a0f56 shape, a root list without `pageInfo` and `first` 2. The oracle's w
 /// sits at our boundary height; our longer read (also without `pageInfo`) lists it after our
 /// page → explained. When our longer read lacks w, it stays unexplained.

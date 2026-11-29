@@ -118,7 +118,7 @@ note = "recent tx with 13 events"
 [[seed]]
 kind = "height"
 value = "TODO-owner"
-note = "first block with events (B3)"
+note = "first block with events"
 
 [[seed]]
 kind = "request_key"
@@ -184,8 +184,8 @@ token = "free.wiz-arena"
 note = "the NFT id of a WIZ_TRANSFER: no transfer row, no acct posting, in both implementations"
 
 # --- Cross-chain pact ids (the starter's request key) for /txs/search?pactid. The route is
-# a should route (allowlist search-route-p6 until then); the `pact` postings were checked
-# against chainweb-data for these five in run 5B. ---
+# a should-route (allowlist search-route-p6 until then); the `pact` postings were checked
+# against chainweb-data for these five in a live run. ---
 [[seed]]
 kind = "pact_id"
 value = "-SIVsJMn4kCVznZKkBBmEPUbsbMBTO9oTP69jd03v9g"

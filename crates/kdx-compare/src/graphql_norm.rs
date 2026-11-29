@@ -3,19 +3,19 @@
 //! `/~graphql-r57-*` path) so the summary counts it. None of them hides a value difference
 //! the node confirms:
 //!
-//! - F2: `Float`/`Decimal` fields and numbers above 2^53 compare at f64 precision (the oracle
+//! - `Float`/`Decimal` fields and numbers above 2^53 compare at f64 precision (the oracle
 //!   computes them as JavaScript floats; ours are exact).
-//! - F7: JSON texts that hold objects compare as objects (key order). Numbers keep their text,
-//!   so a decimal format difference inside (F9) is not hidden.
-//! - M2b/M2c: list rows within one height compare as a set (`sort_ties` in `graphql.rs`), and
+//! - JSON texts that hold objects compare as objects (key order). Numbers keep their text,
+//!   so a decimal format difference inside is not hidden.
+//! - List rows within one height compare as a set (`sort_ties` in `graphql.rs`), and
 //!   a set cut by the page end on both sides is left out ([`cut_trailing_ties`]).
-//! - Per-field rules (`[graphql] field_rules`): rule (a) and (b) fields the controller sets
-//!   after the node referee (F5, F6, F8, F9, F10, `Transfer.amount`).
+//! - Per-field rules (`[graphql] field_rules`): rule (a) and (b) fields, set after the
+//!   node referee (`Transfer.amount` among them).
 //! - NodeBalance: a one-block coinbase skew against `/local` ([`one_block_skew`]).
-//! - kinds: `oracle_empty`, `count_lower_bound` (leaf rules) and the row rules
+//! - Kinds: `oracle_empty`, `count_lower_bound` (leaf rules) and the row rules
 //!   `oracle_orphan_dupes` and `by_key_extra_row` (node-checked, applied before the diff; the
 //!   pure parts are here, the node reads in `graphql.rs`). Each has its own visible hit.
-//! - kinds (rule (a), node = ours): `oracle_strips_quotes` (`cmd.nonce` with inner
+//! - Kinds under rule (a), node = ours: `oracle_strips_quotes` (`cmd.nonce` with inner
 //!   quotes) and `count_self_consistent` (a root count the oracle's own complete list
 //!   contradicts). Decimal text in `result.continuation` and `result.goodResult` uses the
 //!   existing `json_numbers_by_value`. `payload.rollback` has no rule.
@@ -25,9 +25,9 @@ use serde_json::Value;
 use crate::config::{FieldRule, FieldRuleKind};
 use crate::diff::decimal_canon;
 
-/// Visible hit of the F2 rule (allowlist id `graphql-r57-float`).
+/// Visible hit of the f64 rule (allowlist id `graphql-r57-float`).
 pub const F2_PATH: &str = "/~graphql-r57-float";
-/// Visible hit of the F7 rule (allowlist id `graphql-r57-json-object`).
+/// Visible hit of the JSON-object rule (allowlist id `graphql-r57-json-object`).
 pub const F7_PATH: &str = "/~graphql-r57-json-object";
 /// Visible hit of a per-field rule (allowlist id `graphql-r57-field`).
 pub const FIELD_PATH: &str = "/~graphql-r57-field";
@@ -102,7 +102,7 @@ pub const H9_PATH: &str = "/~graphql-h9-creation-time-fraction";
 /// (`crates/kdx-graphql/schema/kadena-graph.graphql`): `FungibleChainAccount.balance`,
 /// `FungibleAccount.totalBalance`, `NetworkInfo.coinsInCirculation`, `networkHashRate`,
 /// `totalDifficulty` and `TransactionMeta.gasPrice`. `Transfer.amount` is left out: its
-/// trailing zeros are a rule (b) field (P7F), and `Block.nonce`/`flags` are whole numbers.
+/// trailing zeros are a rule (b) field, and `Block.nonce`/`flags` are whole numbers.
 pub const FLOAT_FIELDS: &[&str] = &[
     "balance",
     "totalBalance",
@@ -249,7 +249,7 @@ pub fn rule_explains(
         return None;
     }
     let ok = match r.rule {
-        // F5: ours is the oracle's string JSON-encoded once more, never the other way.
+        // Ours is the oracle's string JSON-encoded once more, never the other way.
         FieldRuleKind::JsonUnquote => {
             matches!((a, b), (Value::String(s), Value::String(t))
                 if serde_json::from_str::<String>(s).is_ok_and(|u| &u == t))
@@ -301,7 +301,8 @@ pub fn rule_explains(
             }
             _ => false,
         },
-        // H9: ours is the oracle's time rounded half to even to whole seconds.
+        // The creationTime-fraction rule: ours is the oracle's time rounded half to even to whole
+        // seconds.
         FieldRuleKind::CreationTimeHalfEven => {
             let t = |v: &Value| v.as_str().and_then(crate::graphql_window::parse_utc);
             match (t(a), t(b)) {
@@ -327,7 +328,7 @@ pub fn rule_explains(
     })
 }
 
-/// Whether our raw response's count flag may explain a count (N1): `totalCountLowerBound` is
+/// Whether our raw response's count flag may explain a count: `totalCountLowerBound` is
 /// true and our `data` holds exactly one `totalCount` outside any `edges` subtree. With two
 /// such counts the flag cannot say which one it is about, so the diff stays for triage.
 pub fn count_flag_applies(raw: &Value) -> bool {
@@ -366,8 +367,8 @@ fn page_whole(c: &Value) -> bool {
 /// oracle's): for each `count_self_consistent` rule `<root>.totalCount`, the oracle's count
 /// takes ours only when neither page is cut (`pageInfo.hasNextPage` false and
 /// `hasPreviousPage` not true on both), the two edge sets match, ours' count equals its own
-/// edge count and the oracle's count is below its own edge count (the refereed direction:
-/// CG-A2's node = ours 4/4 against the oracle's 1). An oracle count above its edges stays a
+/// edge count and the oracle's count is below its own edge count (the refereed direction,
+/// seen live: node = ours 4/4 against the oracle's 1). An oracle count above its edges stays a
 /// diff, since ours may be the one that undercounts. Returns whether any count was explained.
 pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
     let edges = |c: &Value| {
@@ -635,9 +636,9 @@ pub fn oracle_counts_window_heights(
     Ok(())
 }
 
-/// The explainer of one oracle pair diff: per-field rules first, then F2 and F7. Returns the
-/// visible hit path of the rule that explains `a` (ours) against `b` (the oracle) at `path`.
-/// `lower_bound`: our raw response flagged `totalCountLowerBound` (read before
+/// The explainer of one oracle pair diff: per-field rules first, then the f64 and JSON-object
+/// rules. Returns the visible hit path of the rule that explains `a` (ours) against `b` (the
+/// oracle) at `path`. `lower_bound`: our raw response flagged `totalCountLowerBound` (read before
 /// `normalize_gql` strips `extensions`).
 pub fn explain<'r>(
     rules: &'r [FieldRule],
@@ -687,7 +688,7 @@ pub fn edge_height_key(e: &Value) -> Option<String> {
     .map(Value::to_string)
 }
 
-/// M2b/M2c at the page end: when both sides still have a next page and their last rows are
+/// Height ties at the page end: when both sides still have a next page and their last rows are
 /// at the same height but differ as sets, the page size cut that height's tie set at
 /// different rows. Those trailing rows are dropped from both sides (the rows before them
 /// still compare). A page whose rows all share that height is never cut: it compares in full
@@ -1058,7 +1059,7 @@ mod tests {
     #[test]
     fn f2_floats_and_big_numbers_at_f64_precision_only() {
         let ex = explain(&[], false);
-        // CG-A: difficulty above 2^53 (the oracle's JS rounding), totalBalance float sum.
+        // Seen live: difficulty above 2^53 (the oracle's JS rounding), totalBalance float sum.
         let d = ("/data/block/difficulty", json!("#1308071046363245969e0"));
         assert_eq!(ex(d.0, &d.1, &json!("#1308071046363246e3")), Some(F2_PATH));
         assert_eq!(
@@ -1083,7 +1084,7 @@ mod tests {
             ex("/data/block/height", &json!("#5e0"), &json!("#6e0")),
             None
         );
-        // Transfer.amount trailing zeros is not F2 (rule (b), P7F).
+        // Transfer.amount trailing zeros is not the f64 rule (rule (b)).
         assert_eq!(
             ex(
                 "/data/transfers/edges/7/node/amount",
@@ -1121,7 +1122,7 @@ mod tests {
         ];
         let ex = explain(&rules, false);
         let hit = |p: &str, a: Value, b: Value| ex(p, &a, &b);
-        // F8 present scheme: the oracle's "" against ours; never our null or a value of the
+        // A present scheme: the oracle's "" against ours; never our null or a value of the
         // oracle's.
         let s = "/data/transaction/cmd/signers/0/scheme";
         assert_eq!(hit(s, json!("ED25519"), json!("")), Some(ORACLE_EMPTY_PATH));
@@ -1197,7 +1198,7 @@ mod tests {
         // A value change inside the object stays a diff.
         let c = json!(r#"[{"token":"runonflux.flux","amount":3.05449976}]"#);
         assert_eq!(ex(g, &a, &c), None);
-        // F9: same value in another number form inside a JSON array is not F7.
+        // The same value in another number form inside a JSON array is not the JSON-object rule.
         let e = "/data/events/edges/0/node/parameters";
         let a = json!(r#"["k:a","k:b",1.1e-5]"#);
         let b = json!(r#"["k:a","k:b",0.000011]"#);
@@ -1206,7 +1207,7 @@ mod tests {
         let a = json!(r#"{"amount":1.1e-5}"#);
         let b = json!(r#"{"amount":0.000011}"#);
         assert_eq!(ex(p, &a, &b), None);
-        // F6: a JSON-quoted string is not an object.
+        // A JSON-quoted string is not an object.
         let code = "/data/transaction/cmd/payload/code";
         assert_eq!(ex(code, &json!("(coin.x)"), &json!("\"(coin.x)\"")), None);
     }
@@ -1246,7 +1247,7 @@ mod tests {
         ];
         let ex = explain(&rules, false);
         let hit = |p: &str, a: Value, b: Value| ex(p, &a, &b);
-        // F5: ours double-encoded.
+        // Ours double-encoded.
         let n = "/data/transaction/cmd/nonce";
         assert_eq!(
             hit(
@@ -1261,11 +1262,11 @@ mod tests {
         let c = "/data/transaction/cmd/payload/code";
         assert_eq!(hit(c, json!("(coin.x)"), json!("\"(coin.x)\"")), None);
         assert_eq!(hit(n, json!("2025-07-15"), json!("\"2025-07-15\"")), None);
-        // F8.
+        // An empty signer scheme.
         let s = "/data/transaction/cmd/signers/0/scheme";
         assert_eq!(hit(s, Value::Null, json!("")), Some(FIELD_PATH));
         assert_eq!(hit(s, Value::Null, json!("ED25519")), None);
-        // F9: numbers by value inside the parameters text, nothing else.
+        // Numbers by value inside the parameters text, nothing else.
         let e = "/data/events/edges/0/node/parameters";
         assert_eq!(
             hit(e, json!(r#"["k:a",1.1e-5]"#), json!(r#"["k:a",0.000011]"#)),
@@ -1275,7 +1276,7 @@ mod tests {
             hit(e, json!(r#"["k:a",1.1e-5]"#), json!(r#"["k:b",0.000011]"#)),
             None
         );
-        // Transfer.amount trailing zeros; F10 number against string.
+        // Transfer.amount trailing zeros; a number against a string.
         let a = "/data/transfers/edges/7/node/amount";
         assert_eq!(
             hit(a, json!("26.57382000000000000000000000"), json!("26.57382")),
@@ -1341,7 +1342,7 @@ mod tests {
 
     #[test]
     fn one_block_skew_is_one_coinbase_at_f64_precision() {
-        let r = 904_046_000_000; // 0.904046 KDA, CG-A's chain 2 record
+        let r = 904_046_000_000; // 0.904046 KDA, a chain 2 record seen live
         assert!(one_block_skew(173.644202255336, "174.548248255336", r));
         // A large balance whose Float is rounded in the last place.
         assert!(one_block_skew(77474.7172621827, "77475.621308182711", r));
@@ -1508,14 +1509,14 @@ mod tests {
     }
 
     /// `cmd.nonce` inner quotes: ours decodes to a string with `"` in it and the
-    /// oracle's is it with every `"` removed (CG-2 QTransactionByKey, node = ours 3/3).
+    /// oracle's is it with every `"` removed (seen live on QTransactionByKey, node = ours 3/3).
     #[test]
     fn r60_oracle_strips_quotes_explains_only_the_stripped_nonce() {
         let r = [rule("cmd.nonce", FieldRuleKind::OracleStripsQuotes)];
         let e = explain(&r, false);
         let p = "/data/transaction/cmd/nonce";
         let s = |x: &str| Value::String(x.into());
-        // The ruled class, both CG-2 shapes.
+        // The ruled class, both shapes seen live.
         let ours = s(r#""\"2024-07-30T00:14:10.646Z\"""#);
         assert_eq!(
             e(p, &ours, &s("2024-07-30T00:14:10.646Z")),
@@ -1527,7 +1528,7 @@ mod tests {
             Some(STRIPS_QUOTES_PATH)
         );
         // Neighbours stay diffs: another value once stripped, quotes kept or partly
-        // stripped, ours with no inner quote (that is F5's json_unquote), ours not JSON
+        // stripped, ours with no inner quote (that is json_unquote's), ours not JSON
         // encoded, a non-string side, and another field.
         assert_eq!(e(p, &ours, &s("2024-07-30T00:14:10.647Z")), None);
         assert_eq!(e(p, &ours, &s(r#""2024-07-30T00:14:10.646Z""#)), None);
@@ -1547,8 +1548,8 @@ mod tests {
         assert_eq!(e(p, &s("2024-07-30T00:14:10.646Z"), &ours), None);
     }
 
-    /// Decimal text in `result.continuation` and `result.goodResult` (CG-2
-    /// GetRelatedTransaction and QTransactionByKey): numbers by value, objects as objects;
+    /// Decimal text in `result.continuation` and `result.goodResult` (seen live
+    /// on GetRelatedTransaction and QTransactionByKey): numbers by value, objects as objects;
     /// `goodResult` keeps its exact `oracle_null` rule too.
     #[test]
     fn r60_continuation_and_good_result_numbers_by_value() {
@@ -1614,7 +1615,7 @@ mod tests {
             (hit, b["data"]["transactions"]["totalCount"].clone())
         };
         let ids = ["g", "p", "e", "P"];
-        // The CG-2 class: ours 4 of 4 against the oracle's 1 over the same 4 rows (the node
+        // The class seen live: ours 4 of 4 against the oracle's 1 over the same 4 rows (the node
         // agrees with ours), where the oracle's count is below its own edge count.
         assert_eq!(
             run(conn(4, &ids, false), conn(1, &ids, false)),
@@ -1763,8 +1764,8 @@ mod tests {
         );
     }
 
-    /// H9: ours is the oracle's `creationTime` rounded half to even to whole
-    /// seconds, and only then.
+    /// The creationTime-fraction rule: ours is the oracle's `creationTime` rounded half to even to
+    /// whole seconds, and only then.
     #[test]
     fn h9_creation_time_is_the_oracles_rounded_half_to_even() {
         let r = FieldRule::new(

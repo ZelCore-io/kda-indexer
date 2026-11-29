@@ -20,7 +20,7 @@ const MAX_DRAWS: u32 = 30;
 const WINDOW: u64 = 20;
 /// At most this many accounts and event kinds per sampled tx. One each: chainweb-data answers
 /// account and event pages in up to 90 s, and one sample must not hold the single in-flight
-/// slot for minutes (run 3E-b throughput).
+/// slot for minutes (the full-store run throughput).
 const MAX_ACCOUNTS: usize = 1;
 const MAX_EVENTS: usize = 1;
 /// `/txs/events` requests are bounded to `height +- EVENTS_WINDOW` so chainweb-data does not
@@ -292,7 +292,7 @@ pub fn tx_requests(
     if rng.random_bool(COINS_SHARE) {
         out.push(Request::new("/coins".into(), origin, None));
     }
-    // Balances pair (H-1): a fungible TRANSFER party and its module on this chain; `coin`
+    // Balances pair: a fungible TRANSFER party and its module on this chain; `coin`
     // weight 3, any other token weight 1.
     for (acct, token) in &balance_keys {
         if token == "coin" || rng.random_range(0..3) == 0 {

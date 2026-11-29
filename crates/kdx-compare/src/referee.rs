@@ -1,14 +1,14 @@
-//! `kda-compare referee`, the CG-3T method as a harness subcommand, so the FV
+//! `kda-compare referee`, the node re-referee method as a harness subcommand, so the FV
 //! daily read needs no ad hoc scripts.
 //!
 //! It reads stored diff logs (`diffs-YYYY-MM-DD.jsonl`) after a run and takes every GraphQL
 //! record the run left unexplained (class `diff`). For each oracle-pair record it re-runs, on
 //! the stored answers, the live compare's own rules ([`Ctx::gql_rules`], with the document):
-//! the row rules, H8, the `payload.data` matcher, H7 and the diff with the ruled field
-//! matchers (H9 among them), then classifies with the allowlist as the run does. It does
-//! not finish cut nested lists: H6's stored entries (a harness limit, an unfinished list)
-//! are carried into the result and keep the record unexplained. The one
-//! oracle read is TC's count walk over the frozen oracle.
+//! the row rules, the orderIndex check, the `payload.data` matcher, the window referee and the diff
+//! with the ruled field matchers (the creationTime-fraction rule among them), then classifies with
+//! the allowlist as the run does. It does not finish cut nested lists: the harness-limit rule's
+//! stored entries (a harness limit, an unfinished list) are carried into the result and keep the
+//! record unexplained. The one oracle read is TC's count walk over the frozen oracle.
 //!
 //! The REST records: an `account` record against chainweb-data
 //! and a `v1txs` record against kda-txs are settled by their stored forms
@@ -16,15 +16,15 @@
 //!
 //! Nothing is dropped from the verdict: a line that is not a diff record,
 //! a GraphQL diff record whose B target this config does not know as an oracle, a record
-//! that cannot be re-run and every record after the read cap is spent (M-8) are listed as
+//! that cannot be re-run and every record after the read cap is spent are listed as
 //! not refereed with the reason, and count in the exit code.
 //!
 //! Node reads are single-row, paced by the node client's limiter at `rps` reads a second
 //! (header-by-hash reads included), and capped at `max_reads` for the whole
-//! run (plus H7's cap per compare): the node's chain graph at the start, the row rules', H8's,
-//! the `payload.data` matcher's and H7's. A record the cap leaves unsettled stays
-//! unexplained and says so. The output counts the classes and lists every record still
-//! unexplained with its evidence.
+//! run (plus the window referee's cap per compare): the node's chain graph at the start, the row
+//! rules', the orderIndex check's, the `payload.data` matcher's and the window referee's. A record
+//! the cap leaves unsettled stays unexplained and says so. The output counts the classes and lists
+//! every record still unexplained with its evidence.
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -370,7 +370,7 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
         .targets
         .get(&rec.a_target)
         .ok_or("ours' target is not configured")?;
-    // H7's short-page check needs the pages ours was fetched in.
+    // The window referee's short-page check needs the pages ours was fetched in.
     let pages = rec
         .a_pages
         .ok_or("the record does not say how many pages ours was fetched in")?;
@@ -393,7 +393,7 @@ async fn settle(ctx: &Ctx, rec: &DiffRecord) -> Result<Settled, String> {
     // The record's height (ours' highest stored row), before the rules pair
     // the rows. Ours' rows above it are newer than the record.
     let record_height = crate::graphql_window::highest_row(&a.body).unwrap_or(max);
-    // The live compare's rules with the document; H6 from the stored diff.
+    // The live compare's rules with the document; the harness-limit rule from the stored diff.
     // The rules and the count walk share the compare's reads and cap.
     let mut st = crate::graphql_window::Reads::default();
     let (mut d, mut note) = ctx

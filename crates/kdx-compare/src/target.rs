@@ -129,7 +129,7 @@ pub struct ClientOpts {
     pub timeout: Duration,
     /// Accept a self-signed certificate (an internal `graphql_oracle` only).
     pub insecure_tls: bool,
-    /// Local address the client binds (`[targets.<n>] source_addr`, H4).
+    /// Local address the client binds (`[targets.<n>] source_addr`).
     pub source_addr: Option<std::net::IpAddr>,
 }
 
@@ -350,7 +350,7 @@ impl Target {
         self.limiter.acquire().await;
         let t0 = Instant::now();
         let url = self.full_url(path_and_query);
-        // chainweb-data scans without a bound unless asked (plan Task 12): `search=` goes out
+        // chainweb-data scans without a bound unless asked: `search=` goes out
         // with `Chainweb-Execution-Strategy: Bounded`, inside the request's height window.
         let bounded = self.kind == TargetKind::ChainwebData
             && path_and_query.starts_with("/txs/search?search=");
@@ -568,7 +568,7 @@ max_height = 6000000
         Target::all(&cfg).unwrap().remove(0)
     }
 
-    /// H4: `[targets.<n>] source_addr` reaches the target's client builder: the
+    /// `[targets.<n>] source_addr` reaches the target's client builder: the
     /// server sees that source, and an address the host does not own fails the bind.
     #[tokio::test]
     async fn h4_source_addr_reaches_the_client_builder() {

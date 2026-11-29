@@ -1,5 +1,5 @@
 //! `/v1/txs` answers over the body cap (harness T-items; the
-//! 250-row page over 8 MB of run 6E, the I-6 residual).
+//! 250-row page over 8 MB in a live run).
 //!
 //! Such an answer is never cut and passed, and never set aside as an error. Each side is read
 //! as a stream of rows. Every row is normalized as the in-memory compare normalizes it

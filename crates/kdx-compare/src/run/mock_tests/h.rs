@@ -1,4 +1,4 @@
-//! FVH-H: the CG-5 re-referee's harness leftovers and the owner's
+//! A live re-referee's harness leftovers and the owner's
 //! exact-decimal rule. Each case is the record's shape; each is RED without its fix.
 
 use super::*;
@@ -95,8 +95,8 @@ fn r98_row(rk: &str, amount: &str, index: Option<u64>) -> Value {
 
 /// Live: ours "14988", the oracle "14988.000000000000" and the node
 /// `{"decimal":"14988.000000000000"}` are equal as exact decimals → explained, on the X path
-/// (an indexed row, #744) and in H7's row identity (a row without an index, T #531). A node
-/// value that differs (14989) leaves both unexplained.
+/// (an indexed row, #744) and in the window referee's row identity (a row without an index, T
+/// #531). A node value that differs (14989) leaves both unexplained.
 #[tokio::test]
 async fn h_r98_exact_decimal_equality_live() {
     let dir = tempfile::tempdir().unwrap();

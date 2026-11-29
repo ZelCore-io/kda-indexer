@@ -1,18 +1,18 @@
-//! H2: lists bounded by one block or one transaction compare as sets.
+//! The bounded-list set compare: lists bounded by one block or one transaction compare as sets.
 //!
 //! The lists in scope are a Block's `transactions` and `events` (under `block`,
 //! `blocksFromHeight` or `blocksFromDepth`, or a transaction's `result.block`), a
 //! TransactionResult's `transfers` and `events`, and a root connection scoped to one block or
 //! one transaction by a non-null `blockHash` or `requestKey` variable. Their order is a
-//! contract choice (M2c, R3E-8), so their edges compare as sets. When either side's page of
+//! contract choice, so their edges compare as sets. When either side's page of
 //! such a list is cut, the harness pages both sides to the end of that list, each at its own
 //! target's rate and for at most [`MAX_PAGES`] pages, and compares the full sets. A list it
 //! cannot finish (no parent identity in the answer, a selection it cannot re-issue, an error,
 //! more than [`MAX_PAGES`] pages, or a first page that is not a part of that side's own full
 //! list) is left as it was, so its difference stays a diff.
 //!
-//! H6 (ruling (3)): every cut list of a compare is tried (no per-compare list cap)
-//! within `[graphql] list_page_budget` pages per side; a list the budget leaves unread stays a
+//! The harness-limit rule (ruling (3)): every cut list of a compare is tried (no per-compare list
+//! cap) within `[graphql] list_page_budget` pages per side; a list the budget leaves unread stays a
 //! diff marked [`HARNESS_LIMIT_PATH`]. Each read also selects the row's key under
 //! [`KEY_ALIAS`] (`hash`, or `requestKey orderIndex`), and a key seen twice on one side leaves
 //! the list unfinished, so a paging repeat is not taken for a row of equal value.
@@ -35,26 +35,27 @@ pub const MAX_PAGES: usize = 20;
 /// Page size of the harness's own list reads.
 pub const PAGE_SIZE: u32 = 50;
 /// Diff entry of a cut list the harness did not read to its end within its page budget
-/// (H6): no allowlist entry, so the record stays a diff, marked as a harness limit.
+/// (the harness-limit rule): no allowlist entry, so the record stays a diff, marked as a harness
+/// limit.
 pub const HARNESS_LIMIT_PATH: &str = "/~harness-limit/graphql-scoped-list-budget";
 /// Diff entry of a cut list past [`MAX_PAGES`] pages: a harness limit, no
 /// allowlist entry.
 pub const MAX_PAGES_PATH: &str = "/~harness-limit/graphql-scoped-list-max-pages";
-/// Diff entry of a cut list H6 could not finish for any other reason, per side and list with
-/// the reason: no allowlist entry, so the record stays unexplained.
+/// Diff entry of a cut list the harness-limit rule could not finish for any other reason, per side
+/// and list with the reason: no allowlist entry, so the record stays unexplained.
 pub const UNFINISHED_PATH: &str = "/~graphql-h6-unfinished";
 /// Nested lists whose rows select no key compared as multisets per parent.
 pub const NESTED_MULTISET_PATH: &str = "/~graphql-r75-nested-multiset";
 /// Response key of the row key in the harness's list reads.
 pub const KEY_ALIAS: &str = "kdxKey";
 
-/// Whether a diff entry is H6's: a harness limit or an unfinished list. The referee carries
-/// these from the stored record, since H6 needs both servers.
+/// Whether a diff entry is the harness-limit rule's: a harness limit or an unfinished list. The
+/// referee carries these from the stored record, since the harness-limit rule needs both servers.
 pub fn is_h6_entry(path: &str) -> bool {
     path.starts_with("/~harness-limit/") || path == UNFINISHED_PATH
 }
 
-/// A list query of [`list_query`] reissued as one page of `first` rows (I-5's retry).
+/// A list query of [`list_query`] reissued as one page of `first` rows (the one-page retry).
 pub fn one_page(query: &str, first: u64) -> String {
     query.replacen(
         &format!("(first: {PAGE_SIZE}, after: $after)"),
@@ -210,7 +211,7 @@ fn parent_id(e: &Value) -> Option<[String; 3]> {
 
 /// The tie sort orders a run of root rows at one height by their whole text, so
 /// rows whose nested lists differ (one side's cut) can land in another order on each side
-/// (CG-5 #70: BlocksByHeight's 20 blocks at one height). When every root row selects
+/// (live record #70: BlocksByHeight's 20 blocks at one height). When every root row selects
 /// (height, chainId, hash), each run of one height is ordered by (chainId, hash) on both
 /// sides instead, so the rows (and their nested lists) pair by block. Heights keep their
 /// order; the rows themselves are unchanged.
@@ -367,7 +368,7 @@ fn prefix_candidate(
 /// (G, #70's shape): both sides cut the block's nested `transactions` (which
 /// selects no `pageInfo`) at the same length, under the same `totalCount`, and every row
 /// selects only its `cmd` (and `__typename`). A row that selects `hash` or `requestKey` is no
-/// candidate (review B1): this arm checks no keys on the node, so such a list stays with the
+/// candidate: this arm checks no keys on the node, so such a list stays with the
 /// prefix arm, which does. The candidate (`cutBoth`) is settled on the node by
 /// [`crate::graphql_window`]'s prefix check: the block holds `totalCount` txs, ours' rows are
 /// the first rows of the node's payload in reverse order (or forward), and the oracle's rows
@@ -384,8 +385,9 @@ fn both_cut_candidate(
         c.get("totalCount")
             .and_then(crate::graphql_norm::decimal_value)
     };
-    // Only a list that selects no `pageInfo` (#70's shape): a list with a cursor is H6's to
-    // page to its end, and a page of ours that fails there stays a defect of ours.
+    // Only a list that selects no `pageInfo` (#70's shape): a list with a cursor is the
+    // harness-limit rule's to page to its end, and a page of ours that fails there stays a defect
+    // of ours.
     if ca.get("pageInfo").is_some() || cb.get("pageInfo").is_some() {
         return None;
     }
@@ -461,10 +463,11 @@ fn raw_list<'v>(
 }
 
 /// The nested lists of two normalized bodies (below a root list's rows, at the
-/// same pointer on both sides, outside H2's scope) whose rows select no key and differ. Each
-/// is sorted as a multiset of its rows' selected values (per parent) when both sides' lists
-/// are complete (no next page, `totalCount` equal to the rows) with equal `totalCount`;
-/// otherwise it is listed with why. Returns whether any was sorted, and the lists left.
+/// same pointer on both sides, outside the bounded-list set compare's scope) whose rows select no
+/// key and differ. Each is sorted as a multiset of its rows' selected values (per parent) when both
+/// sides' lists are complete (no next page, `totalCount` equal to the rows) with equal
+/// `totalCount`; otherwise it is listed with why. Returns whether any was sorted, and the lists
+/// left.
 pub fn unkeyed_nested(a: &mut Value, b: &mut Value) -> (bool, Vec<Value>) {
     unkeyed_nested_with(a, b, None, &[])
 }
@@ -523,7 +526,7 @@ pub fn unkeyed_nested_with(
     let (mut sorted, mut left) = (false, Vec::new());
     // Deepest first, so a sort never moves a list still to visit.
     for p in lists.iter().rev() {
-        // An H2-scoped block list (under `blocksFromHeight`) is a set, except
+        // A block list in the bounded-list scope (under `blocksFromHeight`) is a set, except
         // when both sides cut it at the same length: then the G arm settles it on the node.
         let in_scope = scoped.contains(p);
         let (Some(ca), Some(cb)) = (a.pointer(p), b.pointer(p)) else {
@@ -903,7 +906,7 @@ pub fn list_query(doc: &str, list: &ScopedList) -> Option<(String, Value, &'stat
         return None;
     }
     let sel = &doc[t[no].1..t[nc].2];
-    // H6: each row's key under an alias of its own, so a row the paging returns
+    // The harness-limit rule: each row's key under an alias of its own, so a row the paging returns
     // twice shows even when the document selects no key (BlocksByHeight: `gasPrice` only).
     let key = if field == "transactions" {
         "hash"
@@ -1317,7 +1320,7 @@ mod tests {
         assert!(put_hashes(&mut body, "blocksFromHeight", &short).is_empty());
     }
 
-    /// Review B1: `cutBoth` takes only rows that select neither `hash` nor
+    /// `cutBoth` takes only rows that select neither `hash` nor
     /// `requestKey` (#70's `cmd.meta.gasPrice`). A row that selects a key is not a candidate,
     /// since the arm checks no keys on the node.
     #[test]

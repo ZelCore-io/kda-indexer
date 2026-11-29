@@ -1,4 +1,4 @@
-//! FVH-E2b (REST composition, v1txs; stored forms).
+//! REST composition, v1txs, and their stored forms.
 
 use super::*;
 use crate::graphql::H6;
@@ -566,8 +566,8 @@ async fn e2b_the_referee_settles_stored_rest_records() {
 }
 
 /// Transfers-8c8a0f56's root list selects no `pageInfo`. With `first` set it
-/// is a connection of that page size, and H7 settles it: ours' full page (2 of first 2) is
-/// cut, the oracle's 1 row is complete, and ours' extra row is canonical on the node.
+/// is a connection of that page size, and the window referee settles it: ours' full page (2 of
+/// first 2) is cut, the oracle's 1 row is complete, and ours' extra row is canonical on the node.
 /// The stand-in `pageInfo` is taken off the bodies again. Without `first` the note stays.
 #[tokio::test]
 async fn e3_f_a_root_list_without_page_info_is_a_connection_of_first() {
@@ -599,8 +599,9 @@ async fn e3_f_a_root_list_without_page_info_is_a_connection_of_first() {
     assert!(b.body.pointer("/data/transfers/pageInfo").is_none());
 }
 
-/// BlocksByHeight's page (as E1's #70 test, `completedBlockHeights`) of blocks at height 58 (c0 and c19), each with a nested
-/// `transactions` list without a key: `(chain, totalCount, cut, gas prices)`.
+/// BlocksByHeight's page (as E1's #70 test, `completedBlockHeights`) of blocks at height 58 (c0 and
+/// c19), each with a nested `transactions` list without a key: `(chain, totalCount, cut, gas
+/// prices)`.
 fn g_page(blocks: &[(u64, u64, bool, Vec<String>)]) -> Value {
     let edges: Vec<Value> = blocks
         .iter()
@@ -723,7 +724,7 @@ async fn e3_g_a_cut_nested_list_is_settled_by_prefix() {
         "{d:?}"
     );
 
-    // The stored record, with the positional diff CG-5 logged.
+    // The stored record, with the positional diff a live run logged.
     let dir = tempfile::tempdir().unwrap();
     let nu = node_server(g_node(126)).await;
     let ops = dir.path().join("ops");
@@ -817,9 +818,10 @@ async fn i_g_a_height_range_root_without_first_runs_the_g_arm() {
     }
 }
 
-/// #70's stored shape with H6's own unfinished entry (`b: Some`, as a
+/// #70's stored shape with the harness-limit rule's own unfinished entry (`b: Some`, as a
 /// live run records it when a list read failed) is not explained: G's `cutBoth` settles only
-/// its own entry (`b: None`), never H6's. The same record without H6's entry is explained.
+/// its own entry (`b: None`), never the harness-limit rule's. The same record without the
+/// harness-limit rule's entry is explained.
 #[tokio::test]
 async fn j_m1_a_stored_h6_entry_stays_unexplained_beside_a_cut_both_hit() {
     let page = |prices: &[String]| {
@@ -902,9 +904,10 @@ async fn j_live_server(first: Value, list: Option<Vec<String>>) -> String {
 /// #70's shape in the live compare (`gql_rules` with `H6::Live`): a root
 /// `blocksFromHeight(startHeight, endHeight)` with no `first` and no `pageInfo`, each block's
 /// nested `transactions` cut at 20 of 126 on both sides.
-/// - H6 reads both lists to the end: ours' 126 rows against the oracle's, in another order:
+/// - the harness-limit rule reads both lists to the end: ours' 126 rows against the oracle's, in
+/// another order:
 ///   explained.
-/// - The oracle's list read fails: H6's own unfinished entry stays (1), so the
+/// - The oracle's list read fails: the harness-limit rule's own unfinished entry stays (1), so the
 ///   record stays unexplained, and the G arm still ran live: its prefix hit is in the diff,
 ///   made from the node's block through counted reads (live caps unchanged).
 /// - The oracle's full list holds a row not in ours': unexplained.
@@ -923,7 +926,8 @@ async fn j_m3_the_live_compare_runs_the_g_range_arm() {
     let rev: Vec<String> = fwd.iter().rev().cloned().collect();
     let mut stray = fwd.clone();
     stray[7] = "999e-8".into();
-    // (the oracle's first page, its list read, explained, H6's entry, the G hit)
+    // (the oracle's first page, its list read, explained, the harness-limit rule's entry, the G
+    // hit)
     for (case, first, oracle_list, explained, h6_entry) in [
         ("both listed", fwd.clone(), Some(fwd.clone()), true, false),
         ("oracle's read fails", fwd.clone(), None, false, true),
@@ -975,7 +979,7 @@ async fn j_m3_the_live_compare_runs_the_g_range_arm() {
     }
 }
 
-/// Review B1: the `cutBoth` arm explains only rows that select neither `hash`
+/// The `cutBoth` arm explains only rows that select neither `hash`
 /// nor `requestKey`. #70's shape with `requestKey` selected and ours' keys wrong (the node's
 /// block holds `rk{i}`) is not explained by it: it carries no node check of the keys. The
 /// keys sort as ours' rows are ordered, so the row order is the node's either way.
@@ -1131,7 +1135,7 @@ pub(super) async fn paths_server(v1: Value, acct: Value) -> String {
 
 /// Live, "ours full" is read from ours' own page, never from the oracle's
 /// cut. Ours is complete (80 rows of limit 100, no Chainweb-Next): 79 shared rows and a
-/// coinbase row the node pays (so R3E-14's node-gap rule does not take the record and the
+/// coinbase row the node pays (so the node-gap rule does not take the record and the
 /// rows are combined row by row). Chainweb-data lists the 79 and 19 older rows ours lacks,
 /// and its page is cut at its depth: a diff, though the older rows lie below ours' lowest.
 #[tokio::test]
@@ -1687,8 +1691,8 @@ async fn h_tc_the_referee_walks_up_to_20000_rows_a_side() {
     assert!(note.contains("lists more than 20000 rows"), "{note}");
 }
 
-/// The count-walk fix: ours refusing pages above `max_first` with a complexity `LIMIT` (as ours does
-/// for a document priced past 2,000), else `walk_reply`; every `first` asked is logged.
+/// The count-walk fix: ours refusing pages above `max_first` with a complexity `LIMIT` (as ours
+/// does for a document priced past 2,000), else `walk_reply`; every `first` asked is logged.
 fn limit_reply(
     rows: Vec<Value>,
     count: u64,

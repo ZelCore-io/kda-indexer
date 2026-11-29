@@ -46,7 +46,7 @@ const GAP_CHECKS: usize = 5;
 /// `/v1/txs/k:7fb0d75f.../coin/250` answer; a 250-row page needs at most 250 lookups.
 const ORPHAN_CHECKS: usize = 300;
 /// JSON path of the visible allowlist hit for a genesis request key that A answers 404 on
-/// `/txs/tx` because it is stored on several chains (F4, chainweb-data does the same).
+/// `/txs/tx` because it is stored on several chains (chainweb-data does the same).
 const GENESIS_MULTI_PATH: &str = "/~genesis-multi-chain";
 /// JSON path of the visible allowlist hit for kda-txs event lists the node contradicts.
 const KDATXS_EVENTS_NODE_PATH: &str = "/~kdatxs-events-node";
@@ -57,17 +57,17 @@ const EVENT_NODE_CHECKS: usize = 25;
 /// JSON path of the visible allowlist hit for rows missing from chainweb-data's transfers.
 const CWD_TRANSFERS_GAP_PATH: &str = "/~cwd-transfers-gap";
 /// Visible hit of `/txs/search?search=` rows chainweb-data matched through a `cont` tx's
-/// initial code (S-3).
+/// initial code.
 const SEARCH_CONT_HISTORY_PATH: &str = "/~search-cont-history";
 /// Visible hit of `/txs/search?pactid=` rows compared with ties sorted by request key.
 const PACTID_TIE_ORDER_PATH: &str = "/~pactid-tie-order";
 /// Visible hit of `/txs/search?search=` rows of one height in another order (allowlist id
-/// `search-tie-order`; fv-checklist T-item, R3E-8).
+/// `search-tie-order`; a harness checklist item).
 const SEARCH_TIE_ORDER_PATH: &str = "/~search-tie-order";
 
 /// JSON path of the visible allowlist hit for [`events_as_multiset`].
 const EVENT_ORDER_PATH: &str = "/~event-order";
-/// JSON path of the visible allowlist hit for rows above a lagging oracle's tip (ruling R3E-11).
+/// JSON path of the visible allowlist hit for rows above a lagging oracle's tip.
 const ORACLE_LAG_PATH: &str = "/~oracle-lag";
 /// JSON path of the diff for ours' `/stats` count older than [`STATS_COUNT_AGE_CAP`] (or an
 /// `x-count-age` that is no age), and, under it, of the visible allowlist hit for ours' supply
@@ -89,7 +89,7 @@ const ORACLE_HORIZON: u64 = 1440;
 const CWD_CURSOR_SKIP_PATH: &str = "/~cwd-cursor-skip";
 /// JSON path of the visible allowlist hit for /v1/txs rows kda-txs leaves out.
 const KDATXS_GAP_PATH: &str = "/~kdatxs-gap";
-/// JSON paths of the visible allowlist hits for A-only rows the node confirms (ruling R3E-14).
+/// JSON paths of the visible allowlist hits for A-only rows the node confirms.
 const CWD_MISSING_NODE_PATH: &str = "/~cwd-missing-node";
 const KDATXS_MISSING_NODE_PATH: &str = "/~kdatxs-missing-node";
 /// At most this many A-only rows per compare are polled on the node for that rule.
@@ -422,7 +422,7 @@ fn query_account(req: &Request) -> String {
 /// Seconds per block height on every chain (Kadena's block time).
 const SECS_PER_HEIGHT: f64 = 30.0;
 
-/// Heights produced in ours' `x-count-age` (STATS-FIX): the age over the
+/// Heights produced in ours' `x-count-age`: the age over the
 /// block time, rounded up; no header (or one that is no number), no widening. An age above
 /// [`STATS_COUNT_AGE_CAP`] gives no widening either.
 fn count_age_heights(age_secs: Option<f64>) -> f64 {
@@ -449,7 +449,7 @@ fn stats_count_age_diff(header: Option<&str>) -> Option<DiffEntry> {
 }
 
 /// `/stats.coinsInCirculation` against chainweb-data, ours `x`, chainweb-data's `y`, past the
-/// relative 1e-6 (R3E-11): ours above by at most the supply minted in the tip gap (at least
+/// relative 1e-6: ours above by at most the supply minted in the tip gap (at least
 /// 240 heights: chainweb-data fills recent heights late), or, since STATS-FIX serves a count
 /// up to `x-count-age` old, ours below by at most the supply minted in the heights of that
 /// age (the same per-height maximum). Without the header ours may not be below.
@@ -468,7 +468,7 @@ fn stats_supply_lag(x: f64, y: f64, a_tip: u64, b_tip: u64, age_secs: Option<f64
 /// `/coins` against chainweb-data: a difference past the relative 1e-6 of
 /// `coins-supply-tolerance` is the tip gap when the side with the higher tip has the higher
 /// supply and the difference is at most the coinbase minted between the two tips, plus that
-/// relative tolerance (seen live in run 6E-3: 2,621.7 KDA with chainweb-data about 145
+/// relative tolerance (seen live: 2,621.7 KDA with chainweb-data about 145
 /// heights behind). Tips are A's and chainweb-data's `/txs/recent`; no gap, no allowance.
 /// Returns the visible hit.
 fn coins_tip_lag(a: &Value, b: &Value, a_tip: u64, b_tip: u64) -> Option<DiffEntry> {
@@ -644,7 +644,7 @@ impl Outcome {
 
 impl Ctx {
     pub async fn new(cfg: CompareConfig) -> anyhow::Result<Ctx> {
-        // H7's header-by-hash reads (1 r/s, their own
+        // The window referee's header-by-hash reads (1 r/s, their own
         // client) and the node client (`node_max_rps` − 1) stay within `node_max_rps` only
         // from 2 up; with an oracle target (header reads on) a lower one is refused, here so
         // that `referee --rps 1` is refused too. 0 (no limit) is refused as well: it keeps
@@ -1046,7 +1046,7 @@ impl Ctx {
                 cursor_skip = before - (len_of(&va) + len_of(&vb));
             }
         }
-        // Ruling R3E-11: the oracles lag A and fill recent heights late. Account, event and
+        // The oracles lag A and fill recent heights late. Account, event and
         // /v1/txs rows are compared only below A's tip minus ORACLE_HORIZON; when that drops
         // rows, a side that held its full limit (the oracle also when cut at a page) is cut at
         // its lowest height on both sides.
@@ -1177,7 +1177,7 @@ impl Ctx {
             .filter(|_| req.route == RouteKind::Stats && sa == 200);
         let count_age_diff = stats_count_age_diff(count_age);
         // /stats against a lagging chainweb-data: the supply differs by what was minted in
-        // the heights between the two tips (R3E-11), or, ours below, by what the heights of
+        // the heights between the two tips, or, ours below, by what the heights of
         // ours' honoured count age minted (reported at `/~stats-count-age/coinsInCirculation`).
         let mut supply_lag: Option<(bool, Value, Value)> = None;
         if req.route == RouteKind::Stats
@@ -1340,7 +1340,7 @@ impl Ctx {
         // height above B's lowest where B lists no row at all are checked on the node: a user
         // tx in A's block with the row's event (/poll), a coinbase row in the node's canonical
         // block. When all agree they leave the diff as the visible hit /~cwd-events-missing-node
-        // and, both pages full, both sides are cut at the higher of their lowest heights (R3E-14).
+        // and, both pages full, both sides are cut at the higher of their lowest heights.
         let mut ev_gap: Vec<Value> = Vec::new();
         if req.route == RouteKind::Events
             && tb.kind == crate::config::TargetKind::ChainwebData
@@ -1380,7 +1380,7 @@ impl Ctx {
                 ev_gap = gap;
             }
         }
-        // Ruling R3E-14 (owner): where the node agrees with A, an oracle that differs is at
+        // Where the node agrees with A, an oracle that differs is at
         // fault. Seen live: chainweb-data answers short account pages without a Chainweb-Next
         // (7590fd61... chain 0: 7 rows of 50; 6d87fd6e... heights 1151496-1153496: no rows, A
         // 35 rows in node block 6tpjetrL), and kda-txs answers a varying subset of /v1/txs
@@ -1404,8 +1404,8 @@ impl Ctx {
                     cut_at_limit(&mut ca, &mut cb, x.max(y), x >= y, y >= x);
                 }
             }
-            // Rows match by (requestKey, blockHash, idx): value diffs of a shared row (F1, F2,
-            // ...) stay diffs of their own and do not block this rule.
+            // Rows match by (requestKey, blockHash, idx): value diffs of a shared row
+            // stay diffs of their own and do not block this rule.
             let only_a = only_keys_in_first(&ca, &cb);
             let only_b = only_keys_in_first(&cb, &ca);
             let cut_rows = (len_of(&va) + len_of(&vb)) - (len_of(&ca) + len_of(&cb));
@@ -1466,7 +1466,7 @@ impl Ctx {
         // A's row must be one of B's (the node pair checks that A's block is canonical); B's
         // other rows go under /orphans (allowlist `orphan-rows-txs`, whose `request_any` names
         // /txs/txs too).
-        // A B row in the node's canonical block is no orphan: it stays a row A lacks (F4, seen
+        // A B row in the node's canonical block is no orphan: it stays a row A lacks (seen
         // live: genesis request keys on every chain, chainweb-data listing all 20 rows and
         // compat one).
         if req.route == RouteKind::Txs && sa == 200 && sb == 200 {
@@ -1498,7 +1498,7 @@ impl Ctx {
             None
         };
         // Genesis txs: compat serves them on /txs/tx and /txs/txs as chainweb-data does (the
-        // genesis-txs gap, F4), so a status difference there is a diff like any other.
+        // genesis-txs gap), so a status difference there is a diff like any other.
         // The status difference is part of the explained orphan case.
         let status_explained = orphan_tx.is_some();
         // kda-txs writes decimals as JSON doubles (seen live: kdswap-gas-payer event amounts
@@ -1512,7 +1512,7 @@ impl Ctx {
         // d763d377.../coin/50, e4f0a329.../coin/50, the gas and main TRANSFER from/to and
         // amounts, gone on a refetch). Rows both sides list whose events differ are polled
         // on the node: when the node's events in A's block equal A's for every such row,
-        // B's events are replaced by A's under the visible hit /~kdatxs-events-node (R3E-15).
+        // B's events are replaced by A's under the visible hit /~kdatxs-events-node.
         let mut ev_node: Vec<Value> = Vec::new();
         if req.route == RouteKind::V1Txs
             && tb.kind == crate::config::TargetKind::KdaTxs
@@ -1583,9 +1583,9 @@ impl Ctx {
             && tb.kind == crate::config::TargetKind::ChainwebData
             && req.path_and_query.contains("search=")
         {
-            // S-3: chainweb-data also matches `cont` txs through their initial tx's code
-            // (`code` null, `initialCode` set there); kda-indexer matches a tx's own exec code only. Drop those
-            // rows, cut our page to the rows left, and report the visible hit.
+            // chainweb-data also matches `cont` txs through their initial tx's code
+            // (`code` null, `initialCode` set there); kda-indexer matches a tx's own exec code
+            // only. Drop those rows, cut our page to the rows left, and report the visible hit.
             let mut dropped = 0usize;
             if let Value::Array(xb) = &mut vb {
                 let before = xb.len();
@@ -1602,7 +1602,7 @@ impl Ctx {
                 }
             }
             // chainweb-data orders `search=` rows by height only and leaves the rows of one
-            // height to Postgres (R3E-8): those compare as a set; across heights the order
+            // height to Postgres: those compare as a set; across heights the order
             // counts, and a row listed twice changes the set.
             let differed = va != vb;
             let mut reordered = false;
@@ -1839,7 +1839,7 @@ impl Ctx {
     }
 
     /// A `/v1/txs` compare where a side's answer is over the body cap
-    /// (the 250-row page over 8 MB of run 6E): both sides are hashed row by row
+    /// (the 250-row page over 8 MB of a live run): both sides are hashed row by row
     /// ([`crate::streamed`]). Equal row sets pass; anything else is a diff with
     /// `/~v1txs-streamed-hash`, and the first differing row, when a bounded second read finds
     /// it, under `/~v1txs-streamed-row/<request key>`. No row rule of [`Ctx::vs_target`]
@@ -2194,7 +2194,7 @@ impl Ctx {
         }
     }
 
-    /// The balances pair (plan Task 12, H-1): A is `/api/v1/accounts/{a}/balances?token&chain`
+    /// The balances pair: A is `/api/v1/accounts/{a}/balances?token&chain`
     /// on kda-indexer native, B is `({token}.details (read-msg "a"))` on the node's `/local`
     /// (the same read `kdx_node::local` makes). Balances compare as decimal values, guards as
     /// JSON. A difference on a row that is `stale`, or whose `as_of_height` is more than 2 below
@@ -2466,7 +2466,7 @@ impl Ctx {
         let mut vb = oracle::from_poll(&entry, &header, tx.as_ref());
         let block_hash = vb.get("blockHash").cloned().unwrap_or(Value::Null);
         // A side: the canonical row (for /txs/txs, other rows go under /orphans; copies of a
-        // genesis tx in other chains' genesis blocks are not orphans, F4).
+        // genesis tx in other chains' genesis blocks are not orphans).
         let mut va = match (&req.route, a_body) {
             (RouteKind::Txs, Value::Array(rows)) => {
                 let (canon, orphans): (Vec<&Value>, Vec<&Value>) = rows
@@ -2496,7 +2496,7 @@ impl Ctx {
         normalize(&req.route, &mut vb);
         let d = if va.is_null() {
             // A does not have the tx (or only orphan rows). A genesis tx whose request key A
-            // stores on several chains is a 404 on /txs/tx, as in chainweb-data (F4): checked
+            // stores on several chains is a 404 on /txs/tx, as in chainweb-data: checked
             // on A's /txs/txs, it gets its own path so the allowlist can name it.
             let genesis = height == 0 || !self.graph.chains_at(height - 1).contains(&chain);
             let multi = genesis
@@ -2602,7 +2602,7 @@ impl Ctx {
     }
 
     /// Whether the node's `/poll` puts every row's request key in the row's block, with an
-    /// event whose params name `account` (ruling R3E-14). Coinbase rows are not confirmed.
+    /// event whose params name `account`. Coinbase rows are not confirmed.
     async fn node_confirms(&self, req: &Request, rows: &[Value], account: &str) -> bool {
         let mut by_chain: HashMap<u8, Vec<(String, String)>> = HashMap::new();
         for r in rows {
@@ -2887,10 +2887,10 @@ impl Ctx {
     /// its last row's place in the answer order leave both sides (the next rows of that side
     /// were not fetched). Then:
     /// - a chainweb-data row leaves `vb` as an orphan when the node's canonical block at its
-    ///   (chain, height), on the cut's branch, is another one (seen live in run 6E-3: 23
+    ///   (chain, height), on the cut's branch, is another one (seen live: 23
     ///   records, e.g. chain 2 height 7399318, chainweb-data block oC2lnmOL, canonical
     ///   OHz-ZmnP). `search=` rows chainweb-data matched through a `cont` tx's initial code
-    ///   are left to S-3.
+    ///   are left to the search route design.
     /// - an A row above chainweb-data's tip is oracle lag (seen live: 5unn... chain 0, B's
     ///   newest row 60-150 heights below A's); below it, oracle gap when the node's `/poll`
     ///   puts the tx in A's block and that block is canonical (the 2026-11-10 hole).
@@ -3056,7 +3056,7 @@ impl Ctx {
         ok
     }
 
-    /// The oracle-lag window (R3E-11) narrowed: rows above `clamp` that only
+    /// The oracle-lag window narrowed: rows above `clamp` that only
     /// the oracle (`vb`) lists, by (requestKey, blockHash, idx), are taken out of `vb` and
     /// returned to stay in the compare. Lag explains rows the oracle lacks, not rows it has
     /// and A lacks. Left in `vb` (to be dropped with the window) are only rows within
@@ -3150,13 +3150,13 @@ impl Ctx {
     }
 
     /// A row of another chain's genesis block: a copy of a genesis tx whose request key
-    /// repeats across chains (F4), not an orphan of `chain`.
+    /// repeats across chains, not an orphan of `chain`.
     fn genesis_copy(&self, r: &Value, chain: u8) -> bool {
         r.get("chain").and_then(Value::as_u64) != Some(u64::from(chain)) && self.is_genesis_row(r)
     }
 
     /// A's `/txs/txs` lists `rk` in the canonical genesis block of `chain` and in at least
-    /// one other chain's genesis block (F4: then its `/txs/tx` answers 404, as
+    /// one other chain's genesis block (then its `/txs/tx` answers 404, as
     /// chainweb-data's does for a request key with several rows).
     async fn a_genesis_multi(
         &self,
@@ -3182,7 +3182,7 @@ impl Ctx {
             })
     }
 
-    /// Node tie-break of per-row events against kda-txs (R3E-15). Rows both sides list (by
+    /// Node tie-break of per-row events against kda-txs. Rows both sides list (by
     /// request key, block and idx) whose `events` differ are polled on the node (at most
     /// EVENT_NODE_CHECKS rows). When for every such row the node has the tx in A's block
     /// with A's events, B's events are set to A's and `[chain, height, requestKey]` of each
@@ -3398,7 +3398,7 @@ impl Ctx {
         if mine.is_empty() || other.is_empty() {
             return None;
         }
-        // A row in the node's canonical block is no orphan: A should list it too (F4).
+        // A row in the node's canonical block is no orphan: A should list it too.
         let (orph, canon) = self.split_by_node(other).await;
         canon.is_empty().then_some(orph)
     }
@@ -3880,7 +3880,7 @@ const COINBASE_SKEW_HEIGHTS: u64 = 20;
 /// Whether two coin balances of one account, read at heights `ours_h` and `theirs_h`, differ
 /// by the coinbase of some of the blocks between them: a miner's balance grows by
 /// one block reward per block it mines, so the read at the higher height is higher by k
-/// rewards of those heights (1 <= k <= the gap). Seen live in run 6E-3: k:e7f7130f...
+/// rewards of those heights (1 <= k <= the gap). Seen live: k:e7f7130f...
 /// chain 12, 32186.381987524380 at 7400410 against the node's 32187.286033524380 at
 /// 7400412, one coinbase of 0.904046.
 fn coinbase_skew(
@@ -4029,7 +4029,7 @@ mod tests {
 
     /// /coins past the relative 1e-6 is chainweb-data's tip lag only within
     /// the coinbase minted between the two tips (18.08092 KDA per height at 7.40M).
-    /// (STATS-FIX): ours' /stats supply below chainweb-data's by what the
+    /// Ours' /stats supply below chainweb-data's by what the
     /// heights of its `x-count-age` minted is explained; by more, or with no header, a diff.
     /// Ours above keeps the tip-gap rule.
     #[test]
@@ -4141,7 +4141,7 @@ mod tests {
 
     #[test]
     fn coins_tolerance_scales_with_the_tip_gap() {
-        // Run 6E-3, 04:43:29Z: A - B = 2,621.7 KDA, chainweb-data ~145 heights behind.
+        // A live run, 04:43:29Z: A - B = 2,621.7 KDA, chainweb-data ~145 heights behind.
         let a: Value = serde_json::from_str("379699987.13176").unwrap();
         let b: Value = serde_json::from_str("379697365.43176").unwrap();
         let hit = coins_tip_lag(&a, &b, 7_400_100, 7_399_955).expect("145 heights");
@@ -4169,7 +4169,7 @@ mod tests {
     }
 
     /// A balance diff equal to coinbases of the heights between A's read
-    /// and the node's is tip skew (the run 6E-3 record: 0.904046 over 2 heights).
+    /// and the node's is tip skew (a live-run record: 0.904046 over 2 heights).
     #[test]
     fn balances_coinbase_skew() {
         use kdx_node::{Details, Local};
@@ -4413,7 +4413,7 @@ mod tests {
         assert_eq!(row_chain(&f), Some(7));
         assert_eq!(row_chain(&json!({"chain": 19})), Some(19));
         assert_eq!(row_chain(&json!({"chain": 1.5})), None);
-        // Numeric meta strings project as numbers (F3 tx -rSHnkpP...).
+        // Numeric meta strings project as numbers (tx -rSHnkpP...).
         assert_eq!(crate::oracle::meta_num(json!("0.00000001")), json!(1e-8));
         assert_eq!(crate::oracle::meta_num(json!("600")), json!(600));
         assert_eq!(crate::oracle::meta_num(json!(1e-8)), json!(1e-8));

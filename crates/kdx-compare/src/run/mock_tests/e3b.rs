@@ -1,4 +1,4 @@
-//! FVH-E3b (stored forms).
+//! Stored forms.
 
 use super::*;
 use crate::graphql::H6;
