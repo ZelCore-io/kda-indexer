@@ -398,7 +398,7 @@ async fn sizes(ws: &mut Ws, n: usize, field: &str) -> BTreeMap<String, Vec<Vec<i
 }
 
 /// I-1, M3: a message carries at most its priced blocks: one per subscribed chain without
-/// `quantity`, and the newest `quantity` with it (FIX-3 part D: `max_page` no longer clamps
+/// `quantity`, and the newest `quantity` with it (`max_page` no longer clamps
 /// it; the safety cap is 1,000).
 #[tokio::test]
 async fn messages_carry_at_most_their_priced_blocks() {
@@ -651,7 +651,7 @@ async fn quiet(ws: &mut Ws, ms: u64) -> bool {
         .is_err()
 }
 
-/// R-P5P9-57, the CG soak shape with the production burst (40): one client opens two
+/// The soak shape with the production burst (40): one client opens two
 /// connections and fills each to `ws_subs_per_conn` (20) in one burst, 42 messages in all.
 /// Both stay open with all 40 subscriptions (before the fix one was closed 4429).
 #[tokio::test]
@@ -670,7 +670,7 @@ async fn two_opening_bursts_fill_the_client_cap_without_a_close() {
     assert_eq!(active_subscriptions(&s.schema), 40);
 }
 
-/// R-P5P9-57 on a bucket another connection of the client just drained: a burst of
+/// The opening borrow on a bucket another connection of the client just drained: a burst of
 /// `connection_init` and exactly `ws_subs_per_conn` subscribes is accepted; subscribe
 /// `cap + 1` is refused by the cap (LIMIT `ws_subscriptions_per_connection`) and the
 /// connection stays and delivers; a flood after the opening burst is still closed 4429.
@@ -748,7 +748,7 @@ async fn opening_burst_on_a_drained_bucket_then_cap_then_flood() {
     assert!(wait_for(|| active_subscriptions(&s.schema) == 0).await);
 }
 
-/// R-P5P9-57: a fresh client's flood on one connection is closed 4429 with the production
+/// A fresh client's flood on one connection is closed 4429 with the production
 /// burst, as is a flood spread over the client's connections (the borrow is one floor per
 /// client, not a grant per connection).
 #[tokio::test]
@@ -838,7 +838,7 @@ async fn flood_from_a_full_bucket_is_closed_at_message_rate_burst_plus_one() {
     assert_eq!(accepted, BURST, "messages answered before the close");
 }
 
-/// FIX-3 part C: stock's `onSubscribe` refuses a subscription over 4,000 by its formula with
+/// Stock's `onSubscribe` refuses a subscription over 4,000 by its formula with
 /// its websocket text (no `[ERROR]` prefix).
 #[tokio::test]
 async fn complexity_over_4000_is_refused_with_stock_s_socket_text() {
@@ -865,7 +865,7 @@ async fn complexity_over_4000_is_refused_with_stock_s_socket_text() {
     assert_eq!(errors[0]["extensions"]["limit"], "complexity", "{m}");
 }
 
-/// FIX-3 part D (S3, P4): a subscription `quantity` is served up to the 1,000-row safety cap
+/// A subscription `quantity` is served up to the 1,000-row safety cap
 /// (stock has no cap); above it the subscription is refused with a `LIMIT` named `page`.
 #[tokio::test]
 async fn quantity_above_the_safety_cap_is_refused() {
@@ -896,7 +896,7 @@ async fn quantity_above_the_safety_cap_is_refused() {
     assert_eq!(errors[0]["extensions"]["limit"], "page", "{m}");
 }
 
-/// Audit F-07 (option B): the depth rule runs over the socket too (stock runs none there), so
+/// The depth rule runs over the socket too (stock runs none there), so
 /// a subscription deeper than 9 is refused with the depth error; a shallow one still opens.
 #[tokio::test]
 async fn depth_over_9_is_refused_over_the_socket() {
@@ -950,7 +950,7 @@ async fn connect_with_protocol(s: &Server, proto: &str) -> Result<(Ws, Option<St
     }
 }
 
-/// Audit F-26: the subprotocol is chosen once, in the server's order and exact case, over
+/// The subprotocol is chosen once, in the server's order and exact case, over
 /// every offered value, so the wire and the session agree in both offer orders; an
 /// upper-case offer is refused with 400.
 #[tokio::test]
@@ -991,7 +991,7 @@ fn pinging() -> GraphqlSettings {
     }
 }
 
-/// Audit F-25: a peer that stops answering (sends no frame, not even a pong) is closed after
+/// A peer that stops answering (sends no frame, not even a pong) is closed after
 /// `ws_silence` although its subscription is active, and its slots return.
 #[tokio::test]
 async fn a_silent_peer_is_closed_and_its_slots_return() {
@@ -1019,7 +1019,7 @@ async fn a_silent_peer_is_closed_and_its_slots_return() {
     drop(a);
 }
 
-/// Audit F-25: a peer that answers the server's pings stays open with an active
+/// A peer that answers the server's pings stays open with an active
 /// subscription, past `ws_silence` and `ws_idle`.
 #[tokio::test]
 async fn a_peer_answering_pings_stays_open() {
@@ -1048,7 +1048,7 @@ async fn a_peer_answering_pings_stays_open() {
     assert_eq!(active_subscriptions(&s.schema), 1);
 }
 
-/// Audit F-25 (controller ruling): a client Ping makes the server queue a Pong, so client
+/// A client Ping makes the server queue a Pong, so client
 /// Pings (and Pongs no server ping asked for) are charged: a flood of them is closed 4429.
 #[tokio::test]
 async fn a_client_ping_or_pong_flood_is_closed_for_rate() {

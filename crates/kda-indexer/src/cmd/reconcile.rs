@@ -134,7 +134,7 @@ pub async fn run(cfg: &Config, data_dir: &Path, mode: Mode) -> anyhow::Result<()
 /// written. `coin` queues only its history walk from the events fork (rule 2c: accounts
 /// `coin.create-account` made, never funded, that no event names; zero rows gap Q); its
 /// posting holders are not marked (N-6: millions; the tail and `--seed`/`--all` keep them).
-/// The walk reads only tracked tokens not marked not fungible (N-11): a module with no
+/// The walk reads only tracked tokens not marked not fungible: a module with no
 /// `Tokens` row is refused before anything is written, and one marked not fungible is made
 /// active again (listed as `reactivated`; failing answers mark it again).
 /// Returns the JSON report the command prints.
@@ -249,7 +249,7 @@ fn receivers(
     Ok(())
 }
 
-/// F-14 status: the non-coin module with the most `Balances` rows (`coin` has no cap) and the modules flagged at
+/// Row-cap status: the non-coin module with the most `Balances` rows (`coin` has no cap) and the modules flagged at
 /// their row cap (`Tokens` rows, read in chunks of short txns).
 #[derive(Default)]
 struct ModuleCaps {
@@ -327,7 +327,7 @@ fn eta_secs(dirty: u64, stats: &Value) -> Option<u64> {
 }
 
 fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
-    // F-46: no read txn spans the Balances scan (it pins MDBX pages while `run` writes).
+    // No read txn spans the Balances scan (it pins MDBX pages while `run` writes).
     // The first short txn reads the progress counters, the scan pages in its own short txns,
     // and a second short txn reads the rest.
     let (dirty, stats, rows) = {
@@ -411,7 +411,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "seed_token_receivers_errors": txn
             .meta(meta::BALANCES_SEED_TOKEN_RECEIVERS_ERRORS)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
-        // F-14: row caps per module and over-size guards (stored as null).
+        // Row caps per module and over-size guards (stored as null).
         "fungible_module_rows_cap": cfg.balances.fungible_module_rows,
         "untrusted_module_rows_cap": cfg.balances.module_rows,
         "largest_module_rows": caps.largest,

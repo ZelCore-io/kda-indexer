@@ -2,7 +2,7 @@
 //! of `<TypeName>:<key>`. The key is the natural key of the type: the block hash for
 //! `Block`, the account name for `NonFungibleAccount`, else a compact JSON array of the key
 //! fields in Kadena graph's order. The deployed oracle writes the numeric elements (order
-//! index, chain) as JSON strings (`["hash","1","rk"]`, R-P5P9-19), so ids are encoded that
+//! index, chain) as JSON strings (`["hash","1","rk"]`), so ids are encoded that
 //! way; decoding takes a number or a numeric string.
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};

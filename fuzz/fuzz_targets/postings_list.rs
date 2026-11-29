@@ -2,8 +2,8 @@
 //! Posting lists: the list decoder, the Roaring view and the lazy walk, and a whole postings
 //! file. Input: `u64 range_txs | u32 bound | bytes`.
 //!
-//! A crash inside `sucds` (`Vec::with_capacity` on a damaged Elias-Fano length) is the known
-//! finding for the P9 fix round (R-P5P9-25); it aborts with an allocation failure.
+//! A crash inside `sucds` (`Vec::with_capacity` on a damaged Elias-Fano length) is a known
+//! finding; it aborts with an allocation failure.
 
 use std::sync::Arc;
 

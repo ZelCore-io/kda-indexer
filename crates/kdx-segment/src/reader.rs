@@ -53,16 +53,16 @@ pub struct RangeReader {
     pub bh: Index,
     /// By `Family as usize`, the required families only (`Family::REQUIRED`).
     pub postings: Vec<Postings>,
-    /// `sndr.pst` (FIX-2): `None` when `range.toml` does not list it, or lists it but the
+    /// `sndr.pst`: `None` when `range.toml` does not list it, or lists it but the
     /// file is missing (a WARN and `kdx_segment_optional_missing`).
     pub sndr: Option<Postings>,
-    /// `kf.fil` (FIX-2), in owned memory: `None` when not listed, missing, or not trusted
+    /// `kf.fil`, in owned memory: `None` when not listed, missing, or not trusted
     /// (size, blake3, header or key counts disagree with `range.toml`). Without it every
     /// lookup probes the range's index, as before the filter existed.
     pub filter: Option<KeyFilters>,
     /// Set bits of `blocks.present` before each 64-bit word.
     rank: Vec<u32>,
-    /// Identity of the `range.toml` this reader opened (F-16): a swap renames a new one into
+    /// Identity of the `range.toml` this reader opened: a swap renames a new one into
     /// place, so a different identity means the files on disk are no longer these.
     toml_id: Option<FileId>,
 }
@@ -401,7 +401,7 @@ impl Segments {
         Self::open_opts(dir, dict, true)
     }
 
-    /// [`Self::open`] without the key filters (FIX-2 fix 3): for readers that never look a
+    /// [`Self::open`] without the key filters: for readers that never look a
     /// request key or block hash up, or can afford to probe (code search, nft-fill, seed,
     /// inspect, verify). The API store holds the process's one copy (~0.4 GB on mainnet).
     pub fn open_without_filters(dir: &Path, dict: Arc<dyn Dict + Send + Sync>) -> Result<Segments> {
@@ -429,8 +429,8 @@ impl Segments {
     }
 
     /// Ranges whose `range.toml` on disk is no longer the one their reader opened: swapped by
-    /// `rebuild-range` or rewritten by `segments add-index` after this process opened them
-    /// (F-16). Such a reader still serves the old files, possibly paired with new ones opened
+    /// `rebuild-range` or rewritten by `segments add-index` after this process opened them.
+    /// Such a reader still serves the old files, possibly paired with new ones opened
     /// later, so the process should be restarted. One `stat` per range.
     pub fn swapped_ranges(&self) -> Vec<(u32, u32)> {
         self.ranges
@@ -568,7 +568,7 @@ impl Segments {
 
     /// TxNums of `(f, entity)` at `min_height` or above, **oldest first** across ranges.
     /// The range holding `min_height` is entered at its first TxNum of that height (a seek,
-    /// not a walk of the entries below it: N-01), and each list is walked lazily. Each
+    /// not a walk of the entries below it), and each list is walked lazily. Each
     /// range's list is opened only when the walk gets to it. Stops with an error item when a
     /// list does not decode.
     pub fn postings_oldest_memo<'a>(

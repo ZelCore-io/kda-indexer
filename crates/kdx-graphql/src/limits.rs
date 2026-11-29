@@ -1,4 +1,4 @@
-//! Query limits (GQ-9; FIX-3 parts C to E), run on every parsed document before validation
+//! Query limits, run on every parsed document before validation
 //! and execution (HTTP and websocket alike), as an async-graphql extension. See
 //! docs/graphql.md "Limits".
 //!
@@ -27,7 +27,7 @@
 //! at `default_page`. `nodes(ids)` multiplies by the number of ids, per-chain account lists by
 //! the chain count (20 for an absent or empty `chainIds`, else its length), NFT holdings by
 //! [`crate::MAX_NFT_HOLDINGS`] times their selection, each row at least 1 (one read per row,
-//! whatever is selected; audit F-05).
+//! whatever is selected).
 //!
 //! [`analyze`] runs the same walk as the legacy model, which also refuses on `max_depth`,
 //! `introspection_depth` and `max_complexity`, with pages clamped at `max_page`. It is not
@@ -103,7 +103,7 @@ fn dex_list(name: &str, parent: Option<&str>) -> Option<DexList> {
 }
 
 /// Lists that clamp at `wide_page` instead of `max_page`: the block lists and account
-/// balances (R-P5P9-20).
+/// balances.
 const WIDE: &[&str] = &[
     "blocksFromDepth",
     "blocksFromHeight",
@@ -211,7 +211,7 @@ struct Walk<'a> {
     /// `Pool.transactions` serves when that field gives none of its own.
     pool: Option<&'a Field>,
     /// Refuse on this model's depth, complexity and count limits ([`analyze`]); off for the
-    /// served gate ([`budget`]), where stock's limits refuse instead (FIX-3 part C).
+    /// served gate ([`budget`]), where stock's limits refuse instead.
     enforce: bool,
 }
 
@@ -374,7 +374,7 @@ impl<'a> Walk<'a> {
                             crate::MAX_NFT_HOLDINGS as u64
                         }
                         "node" | "nodes" if ty == Some("Query") => self.node_reads(f),
-                        // A LIKE scan of up to `LIKE_SCAN_ROWS` swap rows (N-06).
+                        // A LIKE scan of up to `LIKE_SCAN_ROWS` swap rows.
                         "lastTokenPriceInKda" if ty == Some("Query") => {
                             kdx_hot::prices::LIKE_SCAN_ROWS as u64
                         }
@@ -403,7 +403,7 @@ impl<'a> Walk<'a> {
                         "totalCount" if !(wrap == Wrap::Conn && ty.is_some_and(cheap_count)) => {
                             // A count walk (GQ-10): a fixed cost, and few per operation.
                             self.counts = self.counts.saturating_add(self.outer);
-                            // Enforced in the served budget too (FIX-3 part D, S4): a
+                            // Enforced in the served budget too: a
                             // resource bound, not one of stock's limits.
                             if self.counts > MAX_COUNTS {
                                 return Err(limit(
@@ -466,7 +466,7 @@ impl<'a> Walk<'a> {
                     } else if name == NFT_HOLDINGS {
                         // One details read per holding, made whatever the selection (S1);
                         // the resolver work and response size grow with holdings x the
-                        // selection, so each holding is priced at least 1 (audit F-05).
+                        // selection, so each holding is priced at least 1.
                         own.saturating_add(mult.saturating_mul(all.max(1)))
                     } else if mult > 1 {
                         own.saturating_add(mult.saturating_mul(all.max(1)))
@@ -630,7 +630,7 @@ impl<'a> Walk<'a> {
 
     fn multiplier(&mut self, f: &'a Field, parent: Option<&str>) -> u64 {
         let s = self.s;
-        // The wide lists clamp at `wide_page` (R-P5P9-20), everything else at `max_page`.
+        // The wide lists clamp at `wide_page`, everything else at `max_page`.
         let name = f.name.node.as_str();
         // `Pool.transactions` without arguments of its own serves the page asked of
         // `Query.pool`: priced from there.
@@ -642,7 +642,7 @@ impl<'a> Walk<'a> {
             }
             _ => f,
         };
-        // The served budget (FIX-3 part D, S5) prices a page as the resolver serves it: as
+        // The served budget prices a page as the resolver serves it: as
         // asked up to the safety cap (above it the resolver refuses), and an absent
         // `first`/`last` at `default_page`. The legacy model keeps its clamps.
         let cap = if !self.enforce {
@@ -718,7 +718,7 @@ impl<'a> Walk<'a> {
         match name {
             "nodes" => list_len("ids", 1, unbound),
             // `chainIds: []` serves every chain, as an absent list does (`chain_set`), so it
-            // is priced at every chain, not at none (FIX-4 part C, B-1).
+            // is priced at every chain, not at none.
             "fungibleChainAccounts" | "newBlocks" | "newBlocksFromDepth" => {
                 match list_len("chainIds", CHAINS, CHAINS) {
                     0 => CHAINS,
@@ -749,7 +749,7 @@ pub fn analyze(
     walk(doc, vars, s, true)
 }
 
-/// Safety ceiling of the read budget (FIX-3 part E, B1): a request (a batch: the sum of its
+/// Safety ceiling of the read budget: a request (a batch: the sum of its
 /// operations) the budget prices above it is refused with `LIMIT`,
 /// `extensions.limit = "budget"`. Safety, not parity: stock's gate prices `first: 0` at 0
 /// while 20 rows are served, so stock's limits alone leave aliased zero-cost pages
@@ -777,7 +777,7 @@ pub fn request_budget(query: &str, vars: &Variables, s: &GraphqlSettings) -> Opt
     budget(&doc, vars, s).ok().map(|c| c.complexity)
 }
 
-/// The served pass of this model (FIX-3 part C): a read budget only. It refuses nothing
+/// The served pass of this model: a read budget only. It refuses nothing
 /// stock's limits ([`crate::stock_limits`]) would serve on depth, complexity or counts; it
 /// keeps only the bounds of the walk itself ([`MAX_VISITS`] fields after fragment expansion,
 /// [`MAX_DIRECTIVES`]) and the introspection cost cap ([`MAX_INTROSPECTION_COST`]).
@@ -895,9 +895,9 @@ struct StockVerdict {
     /// Over the socket (stock's HTTP codes do not apply).
     ws: bool,
     /// Positions of the arguments whose value holds a variable: async-graphql reports a
-    /// variable value that does not coerce at them, during validation (FIX-4 part B item 5).
+    /// variable value that does not coerce at them, during validation.
     var_args: Vec<async_graphql::Pos>,
-    /// Depth-limit messages (stock's validation rule; over the socket too, audit F-07).
+    /// Depth-limit messages (stock's validation rule; over the socket too).
     depth: Vec<String>,
     /// Over stock's complexity; the message to answer.
     complexity: Option<&'static str>,
@@ -923,7 +923,7 @@ impl Extension for LimitsExt {
         let op = request.operation_name.clone();
         let ws = ctx.data_opt::<crate::ws::ConnSubs>().is_some();
         // Over HTTP a document that does not parse is Apollo Server 4's
-        // `GRAPHQL_PARSE_FAILED` (HTTP 400), as stock answers it (FIX-4 part B item 5).
+        // `GRAPHQL_PARSE_FAILED` (HTTP 400), as stock answers it.
         let doc = request.parsed_query().map_err(|e| {
             if ws {
                 e
@@ -932,13 +932,13 @@ impl Extension for LimitsExt {
             }
         })?;
         budget(doc, &vars, s)?;
-        // Stock's limits (FIX-3 part C). Over the socket stock words the complexity refusal
+        // Stock's limits. Over the socket stock words the complexity refusal
         // without its HTTP prefix; over HTTP it skips the complexity check for an operation
         // named `IntrospectionQuery`. Stock runs no depth rule over the socket; this indexer
-        // does (audit F-07 option B: a subscription re-runs per block, real ones are shallow).
+        // does (a subscription re-runs per block, real ones are shallow).
         let reg = type_registry();
         let depth = stock_limits::depth_errors(reg, doc);
-        // FIX-3 part D (S1): the operation priced is the one the executor runs (none: the
+        // The operation priced is the one the executor runs (none: the
         // executor refuses the request itself), and the skip needs both stock's name and an
         // operation of introspection fields alone, so a spoofed name carrying real fields is
         // priced.
@@ -1022,14 +1022,14 @@ fn with_code(mut e: ServerError, code: &'static str) -> ServerError {
     e
 }
 
-/// Apollo Server 4's answer to async-graphql's validation errors (FIX-4 part B item 5).
+/// Apollo Server 4's answer to async-graphql's validation errors.
 /// Apollo validates the document first, with `GRAPHQL_VALIDATION_FAILED` (HTTP 400), and
 /// coerces variable values only after that. async-graphql checks both in one pass: an
 /// "Invalid value" error at an argument that holds a variable is a coercion error. So: when
 /// the document itself has errors they are answered alone, coded; when only variable values
-/// fail, those stay codeless (500 `INTERNAL_SERVER_ERROR`, as FIX-4 item 3 decided). Coded
+/// fail, those stay codeless (500 `INTERNAL_SERVER_ERROR`, as stock answers them). Coded
 /// errors (the depth rule, `check-ops`' marker) are left alone. A depth refusal (`deep`) is a
-/// document error too: the coercion errors are dropped beside it (FIX-4 part C, M-1).
+/// document error too: the coercion errors are dropped beside it.
 ///
 /// A coercion is told by async-graphql's message prefix at an argument that holds a
 /// variable (pinned by a test in `tests/http.rs`). An argument mixing a variable with a bad
@@ -1306,7 +1306,7 @@ mod tests {
             c("{ fungibleChainAccounts(accountName: \"a\") { transactions { totalCount } } }"),
             Err("\"counts\"".into())
         );
-        // FIX-4 part C (B-1): `chainIds: []` serves every chain, so it is priced like no
+        // `chainIds: []` serves every chain, so it is priced like no
         // `chainIds` (20 chains), not as a list of none: refused the same way.
         assert_eq!(
             c("{ fungibleChainAccounts(accountName: \"a\", chainIds: []) { transactions { totalCount } } }"),
@@ -1346,7 +1346,7 @@ mod tests {
         assert!(c("{ blocksFromDepth(minimumDepth: 0, first: 25) { totalCount edges { node { transactions { totalCount edges { node { cmd { meta { gasPrice } } } } } } } } }").unwrap() < 2000);
     }
 
-    /// Audit F-05: the selection under `nonFungibleTokenBalances` is priced per holding
+    /// The selection under `nonFungibleTokenBalances` is priced per holding
     /// (resolver work and response size grow with holdings x fields), so 200 aliased
     /// `guard { raw }` per holding is over the ceiling; an explorer selection passes.
     #[test]
@@ -1371,7 +1371,7 @@ mod tests {
         assert!(b(normal).is_ok(), "{:?}", b(normal));
     }
 
-    /// FIX-3 part D (S4, S5): the served read budget still refuses more than [`MAX_COUNTS`]
+    /// The served read budget still refuses more than [`MAX_COUNTS`]
     /// count walks (resource protection, as before part C), and prices a page as it is
     /// served: an absent `first`/`last` at `default_page`, a given one as asked, up to the
     /// safety cap.
@@ -1401,7 +1401,7 @@ mod tests {
             b("{ fungibleChainAccounts(accountName: \"a\") { transactions { totalCount } } }"),
             Err(refused.clone())
         );
-        // FIX-4 part C (B-1): `chainIds: []` is every chain, refused like the form without it.
+        // `chainIds: []` is every chain, refused like the form without it.
         assert_eq!(
             b("{ fungibleChainAccounts(accountName: \"a\", chainIds: []) { transactions { totalCount } } }"),
             Err(refused.clone())
@@ -1444,7 +1444,7 @@ mod tests {
             .map_err(|e| format!("{:?}", e.extensions.unwrap().get("limit")))
     }
 
-    /// FIX-3 part E (B1): `first: 0` / `last: 0` without a cursor is served as the default
+    /// `first: 0` / `last: 0` without a cursor is served as the default
     /// page, so the read budget prices it so, at every nesting level; with a cursor it serves
     /// (and costs) 0 rows. Stock's gate still prices it at 0 (parity unchanged).
     #[test]
@@ -1578,7 +1578,7 @@ mod tests {
         assert_eq!(own, pool(", first: 1"));
     }
 
-    /// N-06: `lastTokenPriceInKda` costs its scan's rows, so aliases of it reach the
+    /// `lastTokenPriceInKda` costs its scan's rows, so aliases of it reach the
     /// ceiling; one, or a few, are served (stock's answer for normal documents).
     #[test]
     fn last_token_price_costs_its_scan() {

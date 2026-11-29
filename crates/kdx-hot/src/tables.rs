@@ -15,9 +15,9 @@
 //! | `Undo` | chain u8, height u32 | encoded `Vec<UndoOp>` (`undo.rs`) |
 //! | `Counters` | name (utf-8) | u64 |
 //!
-//! Additive tables (rule A-1, P6; layouts in `balances.rs` and `nft.rs`): `Balances`,
+//! Additive tables (layouts in `balances.rs` and `nft.rs`): `Balances`,
 //! `BalanceDirty`, `BalanceSeed`, `Guards`, `KeyAccounts`, `Tokens`, `NftBalances`, `NftDirty`,
-//! `NftDetails` (P7, GQ-15), `TokenSwaps` (`prices.rs`), `RowCounts` (`rowcount.rs`), `ChainCounters`
+//! `NftDetails`, `TokenSwaps` (`prices.rs`), `RowCounts` (`rowcount.rs`), `ChainCounters`
 //! (`chaincount.rs`), the Sushi DEX tables `DexPairs`, `DexEvents`, `DexByTx`, `DexLp`, `DexAgg`,
 //! `DexUsd` (`dex.rs`) and `Holders`, `HolderFirst`, `HolderByTx` (`holders.rs`), `TokenChains` (`token_chains.rs`).
 //! `HotStore::open` creates them;

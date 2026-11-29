@@ -126,7 +126,7 @@ impl Ring {
     /// Room for `need` more bytes: pads until the oldest held blocks leave the ring (the
     /// channel overwrites position `p` when it sends `p + CAPACITY`). At most [`CAPACITY`]
     /// pads in all, with the block's own send evicting the last block that must go, so a
-    /// receiver that has read every block sent so far never lags (audit F-29); a block over
+    /// receiver that has read every block sent so far never lags; a block over
     /// the whole budget leaves the ring holding only itself.
     fn make_room(&mut self, tx: &broadcast::Sender<FeedItem>, need: usize) {
         loop {
@@ -137,7 +137,7 @@ impl Ring {
             let Some(&(oldest, _, n)) = self.held.front() else {
                 return;
             };
-            // Audit F-29: the block's own send, which follows, overwrites position
+            // The block's own send, which follows, overwrites position
             // `sent - CAPACITY`. When `oldest` is the last block that must go, pad only up to
             // it and let that send evict it; one pad more would make a receiver that has read
             // everything lag.
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(feed.ring_bytes(), 0);
     }
 
-    /// Audit F-29: when the one held block is the newest and it plus the next block exceed
+    /// When the one held block is the newest and it plus the next block exceed
     /// the budget, the next block's own send evicts it, so a caught-up receiver never lags.
     #[test]
     fn a_caught_up_receiver_never_lags_on_over_budget_blocks() {

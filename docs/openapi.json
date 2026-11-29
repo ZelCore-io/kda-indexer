@@ -1049,7 +1049,7 @@
         "tags": [
           "tokens"
         ],
-        "summary": "Fungible tokens by module name, paged (M-5): `limit` 1..=100 (default 20), `cursor` =\n`next_cursor`. Modules marked not fungible (R-P5P9-8 #2) are left out.",
+        "summary": "Fungible tokens by module name, paged (M-5): `limit` 1..=100 (default 20), `cursor` =\n`next_cursor`. Modules marked not fungible are left out.",
         "operationId": "list",
         "parameters": [
           {

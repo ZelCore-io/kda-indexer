@@ -12,7 +12,7 @@
 //! Pk: signer `pubKey` (interned here). Code: blake2b-128 of `exec.code`.
 //! Pact (format v2): `pact_entity` of the tx's defpact id, so an exec that starts a pact and
 //! every `cont` step of it share one posting list.
-//! Sndr (FIX-2): the AccountId of `meta.sender` ([`sender_of`]), pushed exactly where the
+//! Sndr: the AccountId of `meta.sender` ([`sender_of`]), pushed exactly where the
 //! sender's `acct` posting is (same `account_ok`), so `sndr(A) ⊆ acct(A)` for every account.
 //! Txs with `cmd_unparsed` get only output-derived postings (events, transfers, defpact).
 
@@ -39,7 +39,7 @@ pub enum Family {
     Code = 4,
     /// Defpact history (store format v2): the pact's starting exec and every `cont` step.
     Pact = 5,
-    /// Txs sent by the account (`meta.sender`; FIX-2). Always a subset of `acct`.
+    /// Txs sent by the account (`meta.sender`). Always a subset of `acct`.
     Sndr = 6,
 }
 
@@ -136,8 +136,8 @@ pub struct TxIndex {
     pub pact_id: Option<Hash32>,
     /// blake2b-128 of `exec.code`.
     pub code_hash: Option<[u8; 16]>,
-    /// D3 raw candidates (receivers no TRANSFER names), for the tail's marks (ruling
-    /// R-P5P9-192); empty for the coinbase and wherever the tail does not apply the block.
+    /// D3 raw candidates (receivers no TRANSFER names), for the tail's marks; empty
+    /// for the coinbase and wherever the tail does not apply the block.
     pub d3: crate::receivers::D3Candidates,
     /// Sorted, deduplicated `(AccountId, ModuleId)` sides this tx adds to the module holders
     /// lists (`build::holder_sides`; coinbase miners included). Not stored: the tail and

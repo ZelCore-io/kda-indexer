@@ -1,4 +1,4 @@
-//! The `sndr` posting family (FIX-2): one posting per user tx whose cmd parses and whose
+//! The `sndr` posting family: one posting per user tx whose cmd parses and whose
 //! `meta.sender` is an indexable account, exactly where that sender gets its `acct` posting.
 
 use kdx_decode::index::{indexed_sender, sender_of};

@@ -1,7 +1,7 @@
 //! Hidden `hot stats`: open the hot store read-only and print `Meta`, table row counts,
 //! dictionary sizes, counters and the MDBX geometry.
 //!
-//! Hidden `hot drop-family sndr` (FIX-2): offline (takes the data-dir lock), one write txn;
+//! Hidden `hot drop-family sndr`: offline (takes the data-dir lock), one write txn;
 //! removes the `sndr` family's `TailPostings` rows, its undo ops and `Meta sndr_hot`, so an
 //! older binary (whose freezer rejects family 6) can run on the store.
 

@@ -1,4 +1,4 @@
-//! R-P5P9-62 (FIX-PJ): joining the cursor pages of a tx-keyed list gives the rows of one big
+//! Joining the cursor pages of a tx-keyed list gives the rows of one big
 //! page, in the same order, with none lost and none repeated, also when a page ends inside a
 //! transaction that has more rows.
 //!
@@ -50,7 +50,7 @@ enum Shape {
     /// One coin transfer.
     One,
     /// One `coin.NOTE` event whose only param is Carol's name: not a principal and not a
-    /// transfer side, so the tx has no `acct` posting of Carol's (audit F-27).
+    /// transfer side, so the tx has no `acct` posting of Carol's.
     Note,
     /// One coin transfer from Alice to herself (only in a reorg fork, never in [`BLOCKS`]).
     SelfXfer,
@@ -69,7 +69,7 @@ const BLOCKS: &[(u8, u32, &[Shape])] = &[
     (0, 11, &[Shape::Many, Shape::Nft]),
     (0, 12, &[Shape::Many]),
     (1, 12, &[Shape::One, Shape::Many]),
-    // Hot: a tx naming Carol in a non-transfer event only (audit F-27).
+    // Hot: a tx naming Carol in a non-transfer event only.
     (1, 11, &[Shape::Note]),
 ];
 
@@ -351,7 +351,7 @@ fn fixture_big(gs: GraphqlSettings, extra: u32) -> Fx {
     }
     kdx_hot::nft::upsert_event(&mut t, alice, "t:2", 0, ledger, 12, "1.0").unwrap();
     // Every tx carries its `sndr` posting (the tail wrote them, the steps hold `sndr.pst`):
-    // sender lists read the sender index (FIX-2).
+    // sender lists read the sender index.
     t.set_meta_u64(kdx_hot::env::meta::SNDR_HOT, 1).unwrap();
     t.commit().unwrap();
 
@@ -588,7 +588,7 @@ async fn joins(s: &KdxSchema, l: &List, ks: &[usize], back: bool) -> Vec<String>
     fails
 }
 
-/// The RED of R-P5P9-62: Alice's transfers paged by 1, 2 and 3 lose no row of a frozen tx
+/// The original failure: Alice's transfers paged by 1, 2 and 3 lose no row of a frozen tx
 /// whose rows straddle a page boundary (the live `k:d665bcfe…` c2 case).
 #[tokio::test]
 async fn account_transfers_keep_a_tx_s_rows_across_a_page_boundary() {
@@ -603,7 +603,7 @@ async fn account_transfers_keep_a_tx_s_rows_across_a_page_boundary() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Every cursor-paged tx-keyed list of the schema (the FIX-PJ sweep), at every page size and
+/// Every cursor-paged tx-keyed list of the schema, at every page size and
 /// both directions. Lists of one row per tx are in the sweep too: they pass unchanged.
 #[tokio::test]
 async fn every_tx_list_joins_its_pages_at_every_size() {
@@ -706,7 +706,7 @@ async fn every_tx_list_joins_its_pages_at_every_size() {
         ),
         root("transactions", &by("requestKey", frozen_rk), TX, true),
         root("transactions", "", TX, true),
-        // `isCoinbase: true` adds the coinbases to the same lists (G4 class 1).
+        // `isCoinbase: true` adds the coinbases to the same lists.
         root("transactions", "isCoinbase: true", TX, true),
         root(
             "transactions",
@@ -763,7 +763,7 @@ async fn every_tx_list_joins_its_pages_at_every_size() {
     );
 }
 
-/// The big page keeps the list order (R3E-8, R-P5P9-19): height descending, then node order
+/// The big page keeps the list order: height descending, then node order
 /// inside a height (chain, then position in the block, descending), then the row's position
 /// in the tx, descending.
 #[tokio::test]
@@ -1265,7 +1265,7 @@ mod exact_count {
     }
 }
 
-/// FIX-3 part C: no page cap (stock has none; its complexity gate bounds `first`): a page of
+/// No page cap (stock has none; its complexity gate bounds `first`): a page of
 /// 500 answers 500 rows, and an absent `first`/`last` is stock's 20.
 #[tokio::test]
 async fn pages_are_served_in_full_and_default_to_20() {
@@ -1321,7 +1321,7 @@ fn chain_ids_of(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// FIX-4 item 1: `fungibleChainAccounts` with `chainIds` absent (a declared variable sent
+/// `fungibleChainAccounts` with `chainIds` absent (a declared variable sent
 /// without a value) or `[]` lists every chain's row, and no rows is `[]`, never `null`.
 #[tokio::test]
 async fn fungible_chain_accounts_list_every_chain_and_never_null() {
@@ -1692,7 +1692,7 @@ async fn balance_zero_rows_follow_stocks_transfer_rule() {
     assert!(rows.contains(&"kaddex.kdx:2=0".to_owned()), "{v}");
 }
 
-/// N-12: `balance(...)` honours the request deadline in its row walk and its transfer
+/// `balance(...)` honours the request deadline in its row walk and its transfer
 /// probes: spent before the read, the answer is a deadline error, not rows computed past it.
 #[tokio::test]
 async fn balance_honours_the_request_deadline() {
@@ -1899,7 +1899,7 @@ async fn parameters_filter_forms_we_do_not_serve_are_ignored_as_stock() {
     }
 }
 
-/// FIX-4 item 2: `chainIds: []` on the block lists means every chain, as no `chainIds` does.
+/// `chainIds: []` on the block lists means every chain, as no `chainIds` does.
 #[tokio::test]
 async fn empty_chain_ids_on_block_lists_mean_every_chain() {
     let fx = fixture();
@@ -1953,7 +1953,7 @@ fn node_order(
     out
 }
 
-/// FIX-4 item 6: a list of one block (`Block.events`, `Block.transactions`, a root list with
+/// A list of one block (`Block.events`, `Block.transactions`, a root list with
 /// `blockHash`) is in the node's order: the coinbase (first leaf of the payload's
 /// `outputsHash`, executed first) and then the user txs in payload order, rows of a tx by
 /// ascending position. Backward pages hold the same order.
@@ -2064,7 +2064,7 @@ async fn one_block_lists_are_in_node_order() {
     }
 }
 
-/// FIX-4 item 5: an id that cannot be read is `null` (stock's answer), not an error; `nodes`
+/// An id that cannot be read is `null` (stock's answer), not an error; `nodes`
 /// answers `null` in its place and resolves the others.
 #[tokio::test]
 async fn unreadable_node_ids_are_null() {
@@ -2088,7 +2088,7 @@ async fn unreadable_node_ids_are_null() {
     assert_eq!(v, json!({"nodes": [{"id": good, "height": 6}, null, null]}),);
 }
 
-/// FIX-4 item 4: `gasLimitEstimate(input: [])` runs no Pact: an empty list, as stock answers.
+/// `gasLimitEstimate(input: [])` runs no Pact: an empty list, as stock answers.
 /// Any input is still `NOT_SUPPORTED`.
 #[tokio::test]
 async fn gas_limit_estimate_of_no_input_is_an_empty_list() {
@@ -2107,7 +2107,7 @@ async fn gas_limit_estimate_of_no_input_is_an_empty_list() {
     assert_eq!(code, Some(async_graphql::Value::from("NOT_SUPPORTED")));
 }
 
-/// FIX-4 part B (B3): a `fungibleName` with surrounding spaces names the same module, as in
+/// A `fungibleName` with surrounding spaces names the same module, as in
 /// stock (`"coin "` answered the `coin` row there, `null` here); a name of spaces alone is
 /// still `BAD_USER_INPUT`.
 #[tokio::test]
@@ -2122,7 +2122,7 @@ async fn fungible_name_is_trimmed() {
         format!("transfers(accountName: \"{ALICE}\", FN, first: 50) {{ totalCount edges {{ node {{ requestKey orderIndex amount }} }} }}"),
         "transfers(FN, first: 50) { edges { node { requestKey orderIndex } } }".to_owned(),
     ];
-    // FIX-4 part C (M-4): with `blockHash` or `requestKey` too, a name of spaces alone is
+    // With `blockHash` or `requestKey` too, a name of spaces alone is
     // still refused, not an empty list.
     let rk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     for src in [
@@ -2267,8 +2267,8 @@ async fn blocks_from_height_with_an_inverted_range_is_empty() {
     );
 }
 
-/// Audit PR-3: GraphQL resolver fixes (F-27, F-28, F-30, F-50, F-51).
-mod audit_pr3 {
+/// GraphQL resolver fixes.
+mod resolver_fixes {
     use super::*;
 
     fn code(r: &async_graphql::Response) -> Option<async_graphql::Value> {
@@ -2285,7 +2285,7 @@ mod audit_pr3 {
         v[field]["edges"].as_array().unwrap()
     }
 
-    /// F-27: `events(parametersFilter)` whose first value is a string in the account
+    /// `events(parametersFilter)` whose first value is a string in the account
     /// dictionary but not a principal finds a non-`TRANSFER` event naming it, although the
     /// tx has no `acct` posting of that string. A `TRANSFER` filter on the same name keeps
     /// the account's postings (option B) and still lists its transfers.
@@ -2308,7 +2308,7 @@ mod audit_pr3 {
         assert!(!edges(&v, "events").is_empty(), "{v}");
     }
 
-    /// F-30 (stock ANDs every supplied filter): `requestKey` with `blockHash` lists the key's
+    /// Stock ANDs every supplied filter: `requestKey` with `blockHash` lists the key's
     /// copy in that block only; another block's hash lists nothing, and a malformed one is
     /// `BAD_USER_INPUT`, on `transactions`, `transfers` and `events`.
     #[tokio::test]
@@ -2361,7 +2361,7 @@ mod audit_pr3 {
         hs
     }
 
-    /// F-30: `transactions(fungibleName)` beside `requestKey` or `blockHash` keeps only the
+    /// `transactions(fungibleName)` beside `requestKey` or `blockHash` keeps only the
     /// txs with an event of that module (stock: `EXISTS` an event with `module` = the name).
     #[tokio::test]
     async fn fungible_name_filters_transactions_of_a_key_or_a_block() {
@@ -2384,7 +2384,7 @@ mod audit_pr3 {
         assert!(hashes(&fx.schema, bh, "nobody.token").await.is_empty());
     }
 
-    /// PR-4 (a), stock parity: `transactions(accountName | chainId, fungibleName)` keeps the
+    /// Stock parity: `transactions(accountName | chainId, fungibleName)` keeps the
     /// txs with ANY event of that module (stock: `EXISTS` an event with `module` = the name),
     /// not only those with a transfer of it: block (1, 11)'s tx, sent by Alice, emits only
     /// `coin.NOTE`.
@@ -2417,7 +2417,7 @@ mod audit_pr3 {
         assert!(hs.contains(&note), "{hs:?}");
     }
 
-    /// PR-4 (a), controller ruling: `transactions(fungibleName)` without an account, key or
+    /// `transactions(fungibleName)` without an account, key or
     /// block reads the full-history `<module>.TRANSFER` postings, so a transfer more than
     /// `MAX_HEIGHTS` below the chain's tip is still listed (a heights walk would stop above
     /// it).
@@ -2438,7 +2438,7 @@ mod audit_pr3 {
         assert!(hs.contains(&old.as_str()), "{v}");
     }
 
-    /// F-30: the `isNFT` account path checks `fungibleName` as every other path does.
+    /// The `isNFT` account path checks `fungibleName` as every other path does.
     #[tokio::test]
     async fn nft_transfers_check_the_fungible_name() {
         let fx = fixture();
@@ -2452,7 +2452,7 @@ mod audit_pr3 {
         assert_eq!(code(&r), bad_input(), "{:?}", r.errors);
     }
 
-    /// F-50, GQ-10: a block's `totalCount` (counted with the page) that the deadline cuts is
+    /// A block's `totalCount` (counted with the page) that the deadline cuts is
     /// a `COUNT_TIMEOUT` error, as a deferred count is, not a partial number or an exact 0.
     #[tokio::test]
     async fn a_bounded_count_cut_by_the_deadline_is_an_error() {
@@ -2472,7 +2472,7 @@ mod audit_pr3 {
         assert!(v["transfers"]["totalCount"].as_i64().unwrap() > 0);
     }
 
-    /// F-51: the id of a `transfers(isNFT: true)` node resolves through `node(id)` to the
+    /// The id of a `transfers(isNFT: true)` node resolves through `node(id)` to the
     /// same transfer.
     #[tokio::test]
     async fn nft_transfer_ids_resolve_through_node() {
@@ -2501,7 +2501,7 @@ mod audit_pr3 {
         }
     }
 
-    /// F-28: `balance(chainIds: [])` lists every chain (as `fungibleChainAccounts` does), more
+    /// `balance(chainIds: [])` lists every chain (as `fungibleChainAccounts` does), more
     /// than 100 chain ids are refused, and the page follows the cursor rules of every other
     /// connection (`after` with `first: 0` serves no row).
     #[tokio::test]
@@ -2538,7 +2538,7 @@ mod audit_pr3 {
     }
 }
 
-/// The real-traffic `Transactions` operation (G4 replay corpus, case gql.transactions:1000002,
+/// The real-traffic `Transactions` operation (traffic replay corpus, case gql.transactions:1000002,
 /// 45,584 requests in two days), verbatim: one chain at one height, `isCoinbase: true`.
 const COINBASE_OP: &str = r#"
   query Transactions(
@@ -2568,10 +2568,10 @@ const COINBASE_OP: &str = r#"
   }
 "#;
 
-/// G4 class 1: `transactions(isCoinbase: true)` lists the coinbase as a `Transaction`
+/// `transactions(isCoinbase: true)` lists the coinbase as a `Transaction`
 /// beside the user txs, as stock answers it: first in its block (stock orders by creation
 /// time, and the coinbase has the block's), then the user txs in the list's existing order
-/// (R-P5P9-151: reverse node order). The coinbase row is as stock's: the node's coinbase
+/// (reverse node order). The coinbase row is as stock's: the node's coinbase
 /// `reqKey` as `hash`, sender `coinbase`, gas limit, price and gas 0, code `{}`, the block's
 /// time in whole seconds. `false` keeps user txs only.
 #[tokio::test]
@@ -2644,14 +2644,14 @@ async fn a_listed_coinbase_has_stock_s_command_defaults() {
     );
 }
 
-/// A coinbase row's `cmd.meta` as stock recorded it (G4 replay run 2, `gql.transactions:1000002`,
+/// A coinbase row's `cmd.meta` as stock recorded it (second replay run, `gql.transactions:1000002`,
 /// all 5,193 `isCoinbase: true` answers have the same types). Stock sends the coinbase
 /// `gasLimit` as the JSON number `0`, while every user tx's is a string. `gasPrice` is the
 /// string `"0"` and `chainId` a number, like user rows.
 const STOCK_COINBASE_META: &str = r#"{"gasLimit": 0, "chainId": 1,
     "creationTime": "2021-12-09T03:03:45.000Z", "gasPrice": "0", "sender": "coinbase"}"#;
 
-/// G4 run 2: a coinbase row's meta has the JSON types of stock's recorded answer (`gasLimit` is
+/// Second replay run: a coinbase row's meta has the JSON types of stock's recorded answer (`gasLimit` is
 /// the number `0`), and user rows keep the string `gasLimit`.
 #[tokio::test]
 async fn a_listed_coinbase_meta_has_stock_s_json_types() {
@@ -2675,7 +2675,7 @@ async fn a_listed_coinbase_meta_has_stock_s_json_types() {
     }
 }
 
-/// Request keys of the G4 replay corpus (gql.transaction:1000002 and :1000003): the
+/// Request keys of the traffic replay corpus (gql.transaction:1000002 and :1000003): the
 /// base64-wrapped coinbase keys stock lists as `hash` (60 characters: a JSON-quoted hash
 /// text; 58: a bare one). Neither decodes to a 32-byte hash.
 const WRAPPED_RKS: [&str; 2] = [
@@ -2683,7 +2683,7 @@ const WRAPPED_RKS: [&str; 2] = [
     "NHloUkNldlQ2TDQxX01oY2k1VWhHWVRxRmxOWFpWR1VycXQyR2VYcGJEYw",
 ];
 
-/// G4 class 2: a request key that is no hash finds nothing, as in stock (its lookups compare
+/// A request key that is no hash finds nothing, as in stock (its lookups compare
 /// the text with the stored key): `transaction` answers `null` and the lists by request key
 /// answer no rows, all without an error (stock: `{"transaction": null}`, 17,227 real
 /// requests). Other argument checks still refuse.
@@ -3602,7 +3602,7 @@ mod stored_count {
             assert_eq!(total_spent(&fx.schema, l).await, None, "{l}");
         }
         // The lists with no selective argument answer from the stored counters too, equal
-        // to their walk (G4 11-27: unfiltered `transfers { totalCount }` was cut at 4.9 s).
+        // to their walk (replay of 11-27: unfiltered `transfers { totalCount }` was cut at 4.9 s).
         for l in ALL_HISTORY {
             assert_eq!(
                 total_spent(&fx.schema, l).await,

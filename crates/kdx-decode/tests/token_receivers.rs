@@ -579,14 +579,14 @@ fn a_deploy_tx_counts_as_calling_its_own_module() {
     assert!(r.exec_pairs.is_empty(), "{:?}", r.exec_pairs);
 }
 
-/// D3 gap group 6 / G4 rows #4–#7: the Hyperlane bridge tokens (`kb-ETH`, `kb-USDC`,
+/// The Hyperlane bridge tokens (`kb-ETH`, `kb-USDC`,
 /// `kb-TONCOIN`, chain 4) finish a bridge-in on another chain with the defpact
 /// `(transfer-create-to-crosschain receiver receiver-guard amount target-chain)`
 /// (Kadena-ISS `syn-template.pact`): step 1 credits `args[0]`, not `args[1]` (the guard).
 /// Step 0 runs inside the mailbox's `process` and debits nobody.
 #[test]
 fn a_bridge_token_transfer_create_to_crosschain_finish_names_its_receiver() {
-    // Namespace hash replaced; the shape is the real `n_e595….kb-ETH` (G4 row #4, 5,706,420).
+    // Namespace hash replaced; the shape is the real `n_e595….kb-ETH` (height 5,706,420).
     const KB: &str = "n_e5950000000000000000000000000000000000ab.kb-ETH";
     let tokens = |m: &str| m == KB;
     let cmd = json!({"payload": {"cont": {"pactId": "p", "step": 1, "rollback": false,
@@ -650,7 +650,7 @@ fn only_the_exact_defpact_names_are_cross_chain_transfers() {
 
 const KBNS: &str = "n_e5950000000000000000000000000000000000ab";
 
-/// G4 row #1 (chain 2, 7,432,682): `(n_e595….mailbox.dispatch n_e595….kb-USDC 1
+/// A mainnet tx (chain 2, 7,432,682): `(n_e595….mailbox.dispatch n_e595….kb-USDC 1
 /// "<remote recipient>" 97.841352)` burns the sender's kb-USDC (`transfer-remote` debits
 /// `(at "sender" (chain-data))`). The token is a bare module reference, never called, and emits
 /// no event; the sender is only `meta.sender`. Rule 2b marks (sender, kb-USDC) and the call's
@@ -871,7 +871,7 @@ fn dropped_references_and_rows_are_each_counted_once() {
     assert_eq!(r.modref_capped, 16);
 }
 
-/// G4 rows #2–#3 (`kb-USDT`, chain 2): the bridge-in `handle` emits
+/// `kb-USDT` (chain 2): the bridge-in `handle` emits
 /// `RECEIVED_TRANSFER_REMOTE [origin, recipient, amount]` and no TRANSFER. Rule 3 names the
 /// recipient once the token is tracked (the pending history walk).
 #[test]

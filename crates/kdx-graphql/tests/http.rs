@@ -85,7 +85,7 @@ async fn limits_answer_limit_fast() {
         "parent { ".repeat(7),
         "}".repeat(7)
     );
-    // Stock's limits (FIX-3 part C): `parent` nested 7 times is over graphile's limits (a
+    // Stock's limits: `parent` nested 7 times is over graphile's limits (a
     // coordinate nests at most twice), 41 aliased pages of 100 cost 4,100 by stock's formula.
     let aliases: String = (0..41)
         .map(|i| format!("t{i}: transactions(blockHash: \"x\", first: 100) {{ edges {{ node {{ hash }} }} }} "))
@@ -396,7 +396,7 @@ async fn parallel_fragment_bombs_leave_other_listeners_answering() {
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
 
-/// FIX-3 part C: the stock indexer's refusals, with stock's text, code and HTTP status.
+/// The stock indexer's refusals, with stock's text, code and HTTP status.
 mod stock_limits {
     use super::*;
 
@@ -428,7 +428,7 @@ mod stock_limits {
             e.get("locations").is_none() && e.get("path").is_none(),
             "{v}"
         );
-        // FIX-4 part B (B2): a request refused before it ran has no `data` key, as stock's.
+        // A request refused before it ran has no `data` key, as stock's.
         assert!(v.get("data").is_none(), "{v}");
         // The explorer's transactions-by-account document at first: 100 costs 300.
         let doc = include_str!("../../../compare/graphql/QTransactionsByAccount.graphql");
@@ -439,7 +439,7 @@ mod stock_limits {
         .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert!(v.get("errors").is_none(), "{v}");
-        // FIX-3 part D (S1): stock skips the check for any operation named
+        // Stock skips the check for any operation named
         // IntrospectionQuery; ours only for one of introspection fields alone, so a spoofed
         // name carrying real fields is priced (a documented safety difference).
         let named = page(5000).replacen('{', "query IntrospectionQuery {", 1);
@@ -482,7 +482,7 @@ mod stock_limits {
         assert_ne!(v["errors"][0]["message"], COMPLEXITY, "{v}");
     }
 
-    /// FIX-3 part D (S3): a page over the 1,000-row safety cap that stock's gate passes is
+    /// A page over the 1,000-row safety cap that stock's gate passes is
     /// refused by ours with a `LIMIT` named `page` (stock answers it slowly or times out).
     #[tokio::test]
     async fn pages_over_the_safety_cap_are_refused() {
@@ -530,7 +530,7 @@ mod stock_limits {
     }
 }
 
-/// FIX-3 part E (B1): the read budget's safety ceiling. Stock's gate prices `first: 0` at 0
+/// The read budget's safety ceiling. Stock's gate prices `first: 0` at 0
 /// while 20 rows are served; ours prices it as served and refuses a request (a batch: the
 /// sum of its operations) above `BUDGET_CEILING` with `LIMIT` named `budget`.
 mod budget_ceiling {
@@ -660,7 +660,7 @@ mod budget_ceiling {
     }
 }
 
-/// FIX-4 item 3: an error async-graphql raises for the request itself (a variable that is
+/// An error async-graphql raises for the request itself (a variable that is
 /// missing or of the wrong type) carries a code like every other error, and the status is
 /// stock's: HTTP 500 `INTERNAL_SERVER_ERROR`. Resolver errors keep their code and 200; a
 /// batch keeps 200.
@@ -706,7 +706,7 @@ async fn request_level_errors_carry_a_code_and_stock_s_status() {
     assert!(v[1].get("errors").is_none(), "{v}");
 }
 
-/// FIX-4 part B (B2): a request refused before anything ran answers without a `data` key, as
+/// A request refused before anything ran answers without a `data` key, as
 /// stock (Apollo) does and the GraphQL spec says. A resolver's error keeps `data`.
 #[tokio::test]
 async fn request_level_refusals_carry_no_data_key() {
@@ -753,10 +753,10 @@ async fn request_level_refusals_carry_no_data_key() {
     assert!(v[1].get("data").is_some(), "{v}");
 }
 
-/// FIX-4 part B item 5: stock runs Apollo Server 4.11.0, which answers a document that does
+/// Stock runs Apollo Server 4.11.0, which answers a document that does
 /// not parse with HTTP 400 `GRAPHQL_PARSE_FAILED` and one that fails validation with HTTP 400
 /// `GRAPHQL_VALIDATION_FAILED`, both without `data`. A variable whose value does not coerce
-/// stays as FIX-4 item 3 decided (stock observed 500 `INTERNAL_SERVER_ERROR`).
+/// stays as before (stock observed 500 `INTERNAL_SERVER_ERROR`).
 #[tokio::test]
 async fn parse_and_validation_errors_answer_as_apollo_server_4() {
     let f = fixture();
@@ -807,7 +807,7 @@ async fn parse_and_validation_errors_answer_as_apollo_server_4() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     check(&v, "GRAPHQL_VALIDATION_FAILED");
     assert_eq!(v["errors"].as_array().map(Vec::len), Some(1), "{v}");
-    // FIX-4 part C (M-1): the same for a document over the depth limit: the depth refusal
+    // The same for a document over the depth limit: the depth refusal
     // alone, not mixed with the coercion error of a variable.
     let deep = format!(
         "query($id: ID!) {{ node(id: $id) {{ id }} blocksFromHeight(startHeight: 0, first: 1) {{ edges {{ node {{ {} hash {} }} }} }} }}",
@@ -823,7 +823,7 @@ async fn parse_and_validation_errors_answer_as_apollo_server_4() {
     check(&v, "GRAPHQL_VALIDATION_FAILED");
     assert_eq!(v["errors"][0]["extensions"]["limit"], "depth", "{v}");
     assert_eq!(v["errors"].as_array().map(Vec::len), Some(1), "{v}");
-    // FIX-4 part C (M-2): a coercion error is told from a document error by async-graphql's
+    // A coercion error is told from a document error by async-graphql's
     // message prefix (`limits.rs`, `apollo_validation`). Pinned here against the locked
     // async-graphql: an upgrade that rewords it fails this test instead of silently turning
     // every coercion into a 400.
@@ -848,7 +848,7 @@ async fn parse_and_validation_errors_answer_as_apollo_server_4() {
     assert_eq!(v[1]["errors"][0]["code"], "GRAPHQL_PARSE_FAILED", "{v}");
 }
 
-/// FIX-4 part B item 4: `transaction(minimumDepth:)` outside stock's 1..=100 is refused with
+/// `transaction(minimumDepth:)` outside stock's 1..=100 is refused with
 /// stock's resolver error: its message, `INTERNAL_SERVER_ERROR`, `data.transaction` null and
 /// HTTP 200 (stock indexer-kadena `transaction-query-resolver.ts`).
 #[tokio::test]

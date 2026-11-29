@@ -29,7 +29,7 @@ cut_poll_secs = 10
 [api]
 native = "127.0.0.1:31361"     # internal only: loopback or a private address
 compat = "127.0.0.1:31362"
-graphql = "127.0.0.1:31363"    # GraphQL; loopback until the G4 host config
+graphql = "127.0.0.1:31363"    # GraphQL; loopback until the cutover host config
 admin = "127.0.0.1:31369"      # /healthz /readyz /status /metrics; loopback or private only
 trusted_proxies = []           # proxy IPs or CIDRs whose X-Forwarded-For is trusted
 rate_per_ip = 20

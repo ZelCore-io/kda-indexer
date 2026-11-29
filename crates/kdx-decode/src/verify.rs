@@ -154,7 +154,7 @@ pub fn verify_linkage(prev: &Header, next: &Header) -> Result<(), VerifyError> {
             prev.chain_id, next.chain_id
         )));
     }
-    // F-39: checked; a node height of `u64::MAX` must not wrap to 0.
+    // Checked; a node height of `u64::MAX` must not wrap to 0.
     if prev.height.checked_add(1) != Some(next.height) {
         return Err(VerifyError::Linkage(format!(
             "chain {}: height {} does not follow {}",
@@ -193,7 +193,7 @@ mod tests {
         }
     }
 
-    /// F-39: a height of `u64::MAX` does not wrap to 0 and pass as linked.
+    /// A height of `u64::MAX` does not wrap to 0 and pass as linked.
     #[test]
     fn linkage_at_the_height_limit() {
         assert!(verify_linkage(&header(5, 1, 0), &header(6, 2, 1)).is_ok());

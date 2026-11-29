@@ -43,7 +43,7 @@ pub fn default_chain_ids() -> Option<Vec<String>> {
 }
 
 /// A union or interface value that answers `{}`, not `null`, when the query's fragments
-/// select none of its fields (R-P5P9-57 rule b). graphql-js, and so the oracle that kadscan
+/// select none of its fields. graphql-js, and so the oracle that kadscan
 /// reads, keeps the empty object: `payload { ... on ExecutionPayload { code } }` on a
 /// continuation is `{}`. async-graphql folds an empty selection to `null`. The schema is
 /// unchanged: the type, its name and `__typename` are the wrapped value's.

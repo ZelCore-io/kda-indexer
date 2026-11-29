@@ -577,7 +577,7 @@ impl FungibleChainAccount {
         last: Option<i32>,
     ) -> Result<FungibleChainAccountTransactionsConnection> {
         let spec = ListSpec {
-            // The `sndr` postings on a sender-ready view (FIX-2), else `acct` + the filter.
+            // The `sndr` postings on a sender-ready view, else `acct` + the filter.
             source: SourceSpec::Sndr(self.account.clone()),
             filter: KeyFilter {
                 chain: Some(self.row.chain),
@@ -688,7 +688,7 @@ pub async fn fungible_chain_account_node(
 }
 
 /// `fungibleChainAccounts` (and `fungibleChainAccount` with one chain). `chain_ids` absent
-/// or empty means every chain (FIX-4 item 1: an undefined `$chainIds` reaches the resolver
+/// or empty means every chain (an undefined `$chainIds` reaches the resolver
 /// as absent, and stock reads `[]` as every chain too). The answer is always a list, `[]`
 /// when there are no rows, as stock answers.
 pub async fn fungible_chain_accounts(
@@ -762,7 +762,7 @@ pub async fn accounts_by_public_key(
 }
 
 // ---------------------------------------------------------------------------------------
-// ZelCore extension: Query.balance (R-P5P9-16)
+// ZelCore extension: Query.balance
 
 /// Fungible rows `balance(accountName)` reads for one account at most (all modules and
 /// chains); an account with more answers `LIMIT`.
@@ -815,15 +815,15 @@ pub const BALANCE_TOUCH_KEYS: usize = 10_000;
 
 /// Transfer keys one `balance(...)` request reads in all its zero-row probes, as a multiple
 /// of the per-module cap (`balance_touch_keys`): an account with thousands of zero rows in
-/// distinct modules does not read thousands of full per-module budgets on a normal read slot
-/// (N-12). A module probed after the total is spent is capped (its unresolved rows are kept).
+/// distinct modules does not read thousands of full per-module budgets on a normal read slot.
+/// A module probed after the total is spent is capped (its unresolved rows are kept).
 pub const BALANCE_TOUCH_MODULES: usize = 4;
 
 /// Chains among `want` on which the `xfer` posting list of `(a, m)` has a key, newest first,
 /// reading at most `cap` keys, and at most `*budget` (decreased by the keys read). Stops early
 /// once every wanted chain is found. The flag is true when a cap ended the walk with some
 /// wanted chain still unfound. `check` is the request's deadline, checked every 64 keys; a
-/// passed deadline (the walk's own or the request's) is an error, never a cap (N-12).
+/// passed deadline (the walk's own or the request's) is an error, never a cap.
 fn xfer_touched(
     view: &View,
     (a, m): (u32, u32),
@@ -891,15 +891,14 @@ pub async fn query_balance(
         .as_deref()
         .map(|m| crate::txlist::name_arg("module", m).map(str::to_owned))
         .transpose()?;
-    // At most 100 chain ids, each once; `[]` is every chain, as on the other chain lists
-    // (audit F-28).
+    // At most 100 chain ids, each once; `[]` is every chain, as on the other chain lists.
     let chains: Option<Vec<u8>> = chain_ids
         .as_deref()
         .map(|cs| super::block::chain_set(Some(cs)))
         .transpose()?;
     let g = gql(ctx);
     // The count and cursor rules of every connection (`PageArgs::parse`, with the real
-    // `after`/`before` flags; audit F-28); the cursor is our own.
+    // `after`/`before` flags); the cursor is our own.
     if first.is_some_and(|n| n < 0) || last.is_some_and(|n| n < 0) {
         return Err(bad_input("first and last must not be negative"));
     }
@@ -932,7 +931,7 @@ pub async fn query_balance(
         .transpose()?;
     let acct = account.clone();
     let touch_keys = g.settings.balance_touch_keys;
-    // The request's deadline as well as the read slot's (N-12).
+    // The request's deadline as well as the read slot's.
     let dl = crate::deadline(ctx);
     let check = move || -> ApiResult<()> {
         if std::time::Instant::now() >= dl {
@@ -1340,7 +1339,7 @@ mod tests {
         }
     }
 
-    /// Stored (ours, stock) text pairs of equal value from the G4 replay's `balance(...)`
+    /// Stored (ours, stock) text pairs of equal value from the traffic replay's `balance(...)`
     /// records: ours' stored text now renders as stock's.
     #[test]
     fn balance_text_matches_stored_stock_pairs() {

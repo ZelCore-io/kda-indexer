@@ -82,7 +82,7 @@ pub struct Store {
     dict_reload_failed: std::sync::Mutex<Option<Instant>>,
     /// Network and genesis heights from `Meta` (empty until ingest writes the chain graph).
     genesis: ArcSwap<Genesis>,
-    /// `[graphql] sender_index` (FIX-2): serve sender lists from the `sndr` postings when
+    /// `[graphql] sender_index`: serve sender lists from the `sndr` postings when
     /// the view is sender-ready. `false` forces the old path (the on-host equivalence check).
     sender_index: AtomicBool,
 }
@@ -181,8 +181,8 @@ impl Store {
     }
 
     /// Set `kdx_sender_index_ready` from the current segments and the hot store: at open and
-    /// after every segment refresh, so the gauge is right before the first sender list runs
-    /// (FIX-2 fix 4). The hot side only changes offline (add-index, drop-family).
+    /// after every segment refresh, so the gauge is right before the first sender list runs.
+    /// The hot side only changes offline (add-index, drop-family).
     fn publish_sender_ready(&self) -> anyhow::Result<()> {
         let ready = self.seg.load().sender_ready() && kdx_hot::sndr::hot_ready(&self.hot.ro()?)?;
         kdx_metrics::get().sender_index_ready.set(i64::from(ready));
@@ -319,7 +319,7 @@ impl Store {
         let me = self.clone();
         let base = (!ahead).then(|| snap.mem.clone());
         std::thread::spawn(move || {
-            // Cleared however the worker ends, a panic included (F-49).
+            // Cleared however the worker ends, a panic included.
             let _running = crate::ClearOnDrop(&me.dict_reloading);
             let t = Instant::now();
             match load_names(&me.hot, base.as_deref()) {
@@ -444,7 +444,7 @@ impl View {
         h >= self.hot_floor()
     }
 
-    /// Whether sender lists can read the `sndr` postings (FIX-2): the switch is on, every
+    /// Whether sender lists can read the `sndr` postings: the switch is on, every
     /// open range has its `sndr.pst` and every hot tx carries its `sndr` posting
     /// (`Meta sndr_hot = 1`). Otherwise a sender list is the account's `acct` (or `xfer`)
     /// postings filtered on the record's `meta.sender`. Sets `kdx_sender_index_ready`.
@@ -533,7 +533,7 @@ impl View {
     pub fn txs_by_rk(&self, rk: &Hash32) -> ApiResult<Vec<(TxKey, TxRecord)>> {
         let mut out: Vec<(TxKey, TxRecord)> = self.tx_by_rk(rk)?.into_iter().collect();
         // Copies exist only of a genesis tx, and the index holds one of its locations: any
-        // other lookup skips the genesis scan (F-24: uncached while genesis is incomplete).
+        // other lookup skips the genesis scan (uncached while genesis is incomplete).
         if !out.iter().any(|(k, _)| self.genesis.is_genesis(*k)) {
             return Ok(out);
         }
@@ -708,7 +708,7 @@ impl View {
     /// started it (`cont` false) and each `cont` step (`cont` true). Candidates come from the
     /// `pact` postings (an 8-byte entity); each record is checked to hold this exact pactId,
     /// as the cmd's `payload.cont.pactId` or the output's `continuation.pactId`. At most `max`
-    /// txs, the newest ones; the flag is true when the walk stopped there (R-P5P9-3).
+    /// txs, the newest ones; the flag is true when the walk stopped there.
     pub fn pact_txs(&self, pact: &Hash32, max: usize) -> ApiResult<(Vec<(TxKey, bool)>, bool)> {
         let (steps, capped) = self.pact_steps(pact, max)?;
         Ok((steps.into_iter().map(|s| (s.key, s.cont)).collect(), capped))
@@ -743,7 +743,7 @@ impl View {
     /// The steps of the defpact `pact` at `min_height` or above (the start tx's height),
     /// **oldest first**, read lazily: each item costs one posting and one record read, so a
     /// caller that stops at the first succeeded `cont` reads only up to it, however many
-    /// failed retries follow (FIX-3, O2). Same records and checks as [`View::pact_steps`].
+    /// failed retries follow. Same records and checks as [`View::pact_steps`].
     pub fn pact_steps_oldest<'v>(
         &'v self,
         pact: &Hash32,
@@ -907,8 +907,7 @@ impl View {
                     Some(u) if u.height() < self.seg_frontier => {
                         // `txnum_of` reads only a key's (height, chain, position). A bound
                         // between two tx keys (above the tx at its position, such as a page
-                        // cursor + 1) keeps that tx; a tx's own key stops below it
-                        // (R-P5P9-62).
+                        // cursor + 1) keeps that tx; a tx's own key stops below it.
                         let at = TxKey::new(u.height(), u.chain(), u.pos());
                         match seg.txnum_of(at) {
                             Some(t) if at == u => t.checked_sub(1),
@@ -933,7 +932,7 @@ impl View {
                 }
             };
         // The deadline counts keys read, not keys kept: a `keep` that drops most keys
-        // must not walk past it (N-01).
+        // must not walk past it.
         let frozen = with_deadline(frozen, self.deadline).filter(move |r| {
             r.as_ref()
                 .map_or(true, |k| keep(k) && upper.is_none_or(|u| *k < u))
@@ -967,7 +966,7 @@ impl View {
                     .take_while(move |r| r.as_ref().map_or(true, |k| k.height() < frontier)),
             )
         };
-        // The deadline is checked on every key read, before any filter (N-01): the segment
+        // The deadline is checked on every key read, before any filter: the segment
         // walk seeks to `min_height`, and this filter only guards that seek.
         let frozen = with_deadline(frozen, self.deadline)
             .filter(move |r| r.as_ref().map_or(true, |k| k.height() >= min_height));
@@ -1295,7 +1294,7 @@ mod genesis_rk_tests {
         assert!(view.genesis.shared_rks.get().is_some());
     }
 
-    /// F-24: while the genesis blocks are incomplete, a lookup of a non-genesis tx does not
+    /// While the genesis blocks are incomplete, a lookup of a non-genesis tx does not
     /// scan them, and a genesis lookup's scan honours the deadline.
     #[test]
     fn incomplete_genesis_is_scanned_only_for_genesis_txs() {
@@ -1375,7 +1374,7 @@ mod code_search_tests {
         }
     }
 
-    /// R-P5P9-9 #4 and #3: walks start in hit order until their budget, the rest are dropped
+    /// Walks start in hit order until their budget, the rest are dropped
     /// (a truncated answer, not a deadline error); keys come newest first and are verified
     /// on the record the route decodes.
     #[test]
@@ -1541,7 +1540,7 @@ mod pact_steps_tests {
         (d, store)
     }
 
-    /// N-01: the posting walks count the request deadline on every key read, before a
+    /// The posting walks count the request deadline on every key read, before a
     /// filter drops it: a chain filter that keeps nothing ends in a deadline error, not in a
     /// silent walk of the whole list past the deadline. The oldest-first walk seeks to its
     /// minimum height and lists the same keys as the newest-first one, reversed.
@@ -1626,7 +1625,7 @@ mod pact_steps_tests {
         assert_eq!(steps[0], step(5, 2, false));
     }
 
-    /// FIX-3 (O2): `pact_steps_oldest` walks the same steps oldest first, frozen then hot,
+    /// `pact_steps_oldest` walks the same steps oldest first, frozen then hot,
     /// lazily, from `min_height` on.
     #[test]
     fn pact_steps_oldest_walks_oldest_first_from_a_height() {
@@ -1714,7 +1713,7 @@ mod pact_steps_tests {
         assert_eq!(first_ok.map(|s| s.key), Some(TxKey::new(20, 0, 300)));
     }
 
-    /// R-P5P9-62: `before` keeps only keys strictly below it, frozen and hot alike, also when
+    /// `before` keeps only keys strictly below it, frozen and hot alike, also when
     /// it is not a tx key (a page cursor + 1 keeps the cursor's tx, which may have rows left).
     #[test]
     fn postings_before_is_exact_between_tx_keys() {
@@ -1753,7 +1752,7 @@ mod reload_pause_tests {
 
     use super::{reload_paused, DICT_RELOAD_RETRY};
 
-    /// F-49: a failed dictionary reload is not retried for `DICT_RELOAD_RETRY`.
+    /// A failed dictionary reload is not retried for `DICT_RELOAD_RETRY`.
     #[test]
     fn a_failed_reload_pauses_retries() {
         let now = Instant::now() + Duration::from_secs(60);

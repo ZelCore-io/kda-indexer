@@ -36,7 +36,7 @@ pub struct IngestOpts {
     pub cut_poll_secs: u64,
     /// Dev: followers stop at this height (bounded tail runs and replay checks).
     pub until: Option<u32>,
-    /// Test fixtures only: write segments the way a build before FIX-2 did (no `sndr.pst`,
+    /// Test fixtures only: write segments the way a build before the sender index did (no `sndr.pst`,
     /// no `kf.fil`), the input of `segments add-index` tests. Always false in production.
     pub legacy_segments: bool,
 }
@@ -137,14 +137,14 @@ impl Ctx {
     /// Replace the in-memory dictionary with the persisted one. Called after a write txn that
     /// may have run `HotDict::persist` failed: the names it drained from `pending` never
     /// reached MDBX, so ids must not be handed out from memory (review M3). A failed reload is
-    /// an error the caller returns (F-52): going on with the drained in-memory dictionary
+    /// an error the caller returns: going on with the drained in-memory dictionary
     /// would hand out ids that are not in `DictRev`.
     pub fn reload_dict(&self, dict: &mut HotDict) -> Result<()> {
         reload_dict(&self.hot, dict)
     }
 }
 
-/// A failed reload of the dictionary after a failed write txn (F-52): the in-memory
+/// A failed reload of the dictionary after a failed write txn: the in-memory
 /// dictionary may hand out ids that are not in `DictRev`, so the process must stop.
 #[derive(Debug)]
 pub struct DictReloadFailed(anyhow::Error);
@@ -189,7 +189,7 @@ pub fn reload_dict(hot: &HotStore, dict: &mut HotDict) -> Result<()> {
     }
 }
 
-/// The first failed dictionary reload of the process (F-52), recorded so the command that
+/// The first failed dictionary reload of the process, recorded so the command that
 /// ran the writer ends with an error and a non-zero exit, and systemd restarts it.
 static RELOAD_FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -202,12 +202,12 @@ pub fn reload_failure() -> Option<&'static str> {
     RELOAD_FAILED.get().map(String::as_str)
 }
 
-/// `res`, or an error when a dictionary reload failed during the command (F-52): a command
+/// `res`, or an error when a dictionary reload failed during the command: a command
 /// whose writer stopped after a failed reload must not end "ok" (exit 0).
 pub fn fail_on_reload_failure<T>(res: Result<T>, failed: Option<&str>) -> Result<T> {
     match (res, failed) {
         (Ok(_), Some(why)) => Err(anyhow::anyhow!(
-            "stopped: dictionary reload failed after a failed write txn (F-52): {why}"
+            "stopped: dictionary reload failed after a failed write txn: {why}"
         )),
         (r, _) => r,
     }
@@ -228,8 +228,8 @@ pub fn set_process_stop(token: tokio_util::sync::CancellationToken) {
     let _ = PROCESS_STOP.set(token);
 }
 
-/// For a background writer that logs its errors and goes on: when `e` is a failed reload
-/// (F-52), log it at ERROR and stop the process (the registered token, else `fallback`), and
+/// For a background writer that logs its errors and goes on: when `e` is a failed reload,
+/// log it at ERROR and stop the process (the registered token, else `fallback`), and
 /// answer `true`, so the writer stops too.
 pub fn stop_on_reload_failure(
     e: &anyhow::Error,
@@ -241,7 +241,7 @@ pub fn stop_on_reload_failure(
     record_reload_failure(e);
     tracing::error!(
         error = format!("{e:#}"),
-        "dictionary reload failed after a failed write txn; stopping the process (F-52)"
+        "dictionary reload failed after a failed write txn; stopping the process"
     );
     PROCESS_STOP.get().unwrap_or(fallback).cancel();
     fallback.cancel();

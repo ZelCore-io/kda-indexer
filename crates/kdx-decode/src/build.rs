@@ -833,7 +833,7 @@ mod transfer_rule_tests {
         assert!(!holder_account_ok(""));
     }
 
-    /// F-01: a cross-chain event's chain id is a string in `p[3]`; those arms must still run,
+    /// A cross-chain event's chain id is a string in `p[3]`; those arms must still run,
     /// and only when `p[2]` is an amount.
     #[test]
     fn xchain_sides_need_an_amount_and_a_string_chain() {

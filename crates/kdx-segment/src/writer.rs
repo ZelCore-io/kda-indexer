@@ -50,7 +50,7 @@ pub struct WriteOpts {
     /// [`ETL_MEM_ENTRIES`]). Backfill lowers it under its memory cap.
     pub postings_mem_entries: usize,
     /// Write the optional files (`sndr.pst`, `kf.fil`) and list them in `range.toml`
-    /// (default). `false` writes a range the way a build before FIX-2 did: test fixtures of
+    /// (default). `false` writes a range the way a build before the sender index did: test fixtures of
     /// `segments add-index` only.
     pub optional_files: bool,
     /// Make the key filter build fail (tests of the no-`kf.fil` fallback only).
@@ -127,7 +127,7 @@ impl RangeInfo {
                 format_refusal(u64::from(r.format_version))
             );
         }
-        // F-31: `files` keys are joined to the segments dir by `segments check` (stat and
+        // `files` keys are joined to the segments dir by `segments check` (stat and
         // blake3) and by the rebuild swap: only the range's own file names are allowed.
         crate::manifest::check_network(&r.network)
             .with_context(|| format!("{}", path.display()))?;
@@ -486,8 +486,8 @@ impl RangeWriter {
         write_keys(&tmp.join(fname(FileKind::Keys)), SLOT_WIDTH, &counts)?;
         let (rk_keys, bh_keys) = (rk.len() as u64, bh.len() as u64);
         // kf.fil: the filters over the same keys the indexes get. A filter that cannot be
-        // built only costs speed: the range is written without it (lookups probe, as before
-        // FIX-2; `segments add-index` can add it later), never a stalled freeze or merge.
+        // built only costs speed: the range is written without it (lookups probe, as before the
+        // sender index; `segments add-index` can add it later), never a stalled freeze or merge.
         let mut with_filter = false;
         if opts.optional_files {
             let built = if opts.fail_key_filter {
@@ -553,7 +553,7 @@ impl RangeWriter {
         }
 
         // Every file but range.toml: the required set and both optional files (unless a test
-        // fixture asked for the layout before FIX-2).
+        // fixture asked for the layout before the sender index).
         let mut written = range_file_names(&network, start, end);
         written.retain(|n| *n != fname(FileKind::Range));
         if opts.optional_files {

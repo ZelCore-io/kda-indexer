@@ -71,7 +71,7 @@ fn frozen_per_chain(seg: &Arc<Segments>) -> Option<PerChain> {
         if !c.running.swap(true, Ordering::AcqRel) {
             let seg = seg.clone();
             std::thread::spawn(move || {
-                // Cleared however the pass ends, a panic included (F-49).
+                // Cleared however the pass ends, a panic included.
                 let _running = crate::ClearOnDrop(&cache().running);
                 for r in &seg.ranges {
                     let k = key_of(r);
@@ -178,7 +178,7 @@ mod prune_tests {
 
     use super::{prune_done, PerChain};
 
-    /// F-49: counts of ranges no longer in the segment set are dropped after a pass.
+    /// Counts of ranges no longer in the segment set are dropped after a pass.
     #[test]
     fn counts_of_gone_ranges_are_dropped() {
         let mut done: HashMap<(u32, u32, u64), PerChain> = HashMap::new();

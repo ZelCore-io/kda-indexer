@@ -1,5 +1,5 @@
 //! Interning dictionaries (spec §3.2). `MemDict` is the in-memory version used
-//! by P0; P2 replaces it with the MDBX interner behind the same traits.
+//! by tests and tools; the MDBX interner replaces it behind the same traits.
 
 use std::collections::{BTreeMap, HashMap};
 

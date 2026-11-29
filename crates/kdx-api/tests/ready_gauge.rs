@@ -1,4 +1,4 @@
-//! FIX-2 fix 4: `kdx_sender_index_ready` is set when the store opens (and on every segment
+//! `kdx_sender_index_ready` is set when the store opens (and on every segment
 //! refresh), not only once a sender list runs: install step 4 reads it right after start.
 //! Its own test binary, since the gauge is process-global.
 

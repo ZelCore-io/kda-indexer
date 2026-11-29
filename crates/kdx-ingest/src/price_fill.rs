@@ -14,7 +14,7 @@
 //! - New tail blocks update the table themselves (`kdx_hot::tail::apply`), with an undo log.
 //!   Rows the fill writes from hot blocks carry none: a reorg of a block the fill read from the
 //!   tail (blocks applied by a binary without this table) keeps its swap until a newer one.
-//! - **Beside the live tail (N-14):** a hot tx is read in the write txn that stores its swap,
+//! - **Beside the live tail:** a hot tx is read in the write txn that stores its swap,
 //!   so an unwind cannot fall between the two; and every tail block above the fill's row whose
 //!   undo log would restore an older row (or none) for its token is made to restore the fill's
 //!   row (`kdx_hot::prices::upsert_fill`), so an unwind leaves the newest remaining swap, not
@@ -95,8 +95,8 @@ fn apply_batch(
     txn.commit()
 }
 
-/// The hot pass's batch: each tail tx is read inside the write txn that stores its swap
-/// (N-14). Write txns are serialized, so a tail unwind runs wholly before or after: a tx it
+/// The hot pass's batch: each tail tx is read inside the write txn that stores its swap.
+/// Write txns are serialized, so a tail unwind runs wholly before or after: a tx it
 /// removed is not read, and one still there cannot be removed before its row is written.
 fn apply_hot(hot: &HotStore, dict: &dyn Dict, keys: &[TxKey], rep: &mut FillReport) -> Result<()> {
     let mut txn = hot.rw()?;
@@ -306,7 +306,7 @@ mod tests {
         }
     }
 
-    /// N-14 (segment pass): a tail block applied during the fill stored the first row of a
+    /// Segment pass: a tail block applied during the fill stored the first row of a
     /// token, logging "no row before". The fill's older swap of the token is not stored (the
     /// tail's is newer), but unwinding that block must leave the fill's swap, not delete the
     /// token's price.
@@ -339,7 +339,7 @@ mod tests {
         );
     }
 
-    /// N-14 (hot pass): a tail tx unwound between the fill's read and its write is not stored.
+    /// Hot pass: a tail tx unwound between the fill's read and its write is not stored.
     #[test]
     fn a_hot_tx_unwound_before_the_write_is_not_stored() {
         let d = tempfile::tempdir().unwrap();

@@ -288,7 +288,7 @@ impl Query {
     }
 
     /// Node `/local` passthrough ([`crate::pact`]). No input runs no Pact: an empty list, as
-    /// stock answers (FIX-4 item 4).
+    /// stock answers.
     async fn gas_limit_estimate(
         &self,
         ctx: &Context<'_>,
@@ -417,7 +417,7 @@ impl Query {
         .await
     }
 
-    /// ZelCore extension: txs whose exec code contains `pactCode`, on the P6 bounded search.
+    /// ZelCore extension: txs whose exec code contains `pactCode`, on the bounded code search.
     async fn transactions_by_pact_code(
         &self,
         ctx: &Context<'_>,
@@ -472,7 +472,7 @@ impl Query {
         if module_name.len() > kdx_hot::prices::MAX_LIKE_PATTERN {
             return Ok(None);
         }
-        // The request's deadline, not only the slot's (N-06): a read that waited for its
+        // The request's deadline, not only the slot's: a read that waited for its
         // heavy slot must not scan past the time the client was promised.
         let dl = crate::deadline(ctx);
         let spent = move |view: &kdx_api::View| -> kdx_api::ApiResult<()> {

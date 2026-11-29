@@ -1,5 +1,5 @@
 //! The stock indexer's query limits, ported so that ours accepts and refuses exactly the
-//! documents stock does (FIX-3 part C). Stock (hack-a-chain-software/indexer-kadena @
+//! documents stock does. Stock (hack-a-chain-software/indexer-kadena @
 //! 90a4be1, `indexer/src/kadena-server/server.ts`) runs two checks:
 //!
 //! - **Depth** (HTTP only, a validation rule): `@graphile/depth-limit` 0.3.1 with
@@ -14,7 +14,7 @@
 //!   argument's number or list length, ignored when absent or null (no page-size default);
 //!   every other field costs its children. Over an interface or union, the most expensive
 //!   possible type counts. HTTP skips it for an operation named `IntrospectionQuery`; ours
-//!   only when that operation selects introspection fields alone (FIX-3 part D, S1).
+//!   only when that operation selects introspection fields alone.
 //!
 //! The directive values are stock's, from [`crate::stock_schema`]. A field stock does not
 //! have (a ZelCore extension) is priced as if it carried `@complexity(value: 1,
@@ -152,12 +152,12 @@ impl<'a> Cx<'a> {
 
     /// The directive estimator; `None` when it gives no number (then `simpleEstimator`).
     fn directive(&self, d: &CxDirective, f: &Field, sf: Option<&StockField>, child: f64) -> f64 {
-        // FIX-3 part D (S2): a negative multiplier counts as 0 and the field's cost is never
+        // A negative multiplier counts as 0 and the field's cost is never
         // below 0, so a negative `first` cannot cancel an expensive sibling (stock's library
         // multiplies the negative in). A number that is not finite falls back to the
         // children, as the library's NaN check does.
         //
-        // Audit F-04 (option A): a zero multiplier is ignored when a sibling multiplier of
+        // A zero multiplier is ignored when a sibling multiplier of
         // the same directive is non-zero, so `first: 1000, last: 0` is priced as the 1000
         // rows it serves (stock gives 0). Zero alone, or all zero, still gives 0, as stock.
         let factors: Vec<f64> = d
@@ -304,7 +304,7 @@ pub fn selected_operation<'a>(
 }
 
 /// Whether `op` selects introspection fields alone (`__schema`, `__type`, `__typename`),
-/// through fragments too (FIX-3 part D, S1). Only such an operation may skip the complexity
+/// through fragments too. Only such an operation may skip the complexity
 /// check; stock skips any operation *named* `IntrospectionQuery`.
 pub fn pure_introspection(doc: &ExecutableDocument, op: &Positioned<OperationDefinition>) -> bool {
     fn set(doc: &ExecutableDocument, s: &SelectionSet, seen: &mut Vec<String>) -> bool {
@@ -783,7 +783,7 @@ mod tests {
         );
     }
 
-    /// FIX-3 part D (S2): a negative multiplier counts as 0 and no field costs less than 0,
+    /// A negative multiplier counts as 0 and no field costs less than 0,
     /// so a negative `first` next to an expensive field cannot lower the total.
     #[test]
     fn a_negative_multiplier_cannot_lower_the_cost() {
@@ -799,7 +799,7 @@ mod tests {
         assert!(cx(q, serde_json::json!({"n": 1e300})) > MAX_COMPLEXITY);
     }
 
-    /// Audit F-04 (option A): a zero multiplier next to a non-zero sibling of the same
+    /// A zero multiplier next to a non-zero sibling of the same
     /// directive is ignored, so `first: N, last: 0` is priced as the N rows it serves.
     /// `first: 0` alone stays 0, as stock prices it.
     #[test]
@@ -830,7 +830,7 @@ mod tests {
         );
     }
 
-    /// FIX-3 part D (S1): the gate prices the operation the executor runs, and is skipped
+    /// The gate prices the operation the executor runs, and is skipped
     /// only for an operation of introspection fields alone.
     #[test]
     fn the_priced_operation_is_the_one_that_runs() {
@@ -932,7 +932,7 @@ mod tests {
     }
 }
 
-/// `scripts/stock-schema/cases.json` (FIX-3 part E, M7): the synthetic cross-check documents
+/// `scripts/stock-schema/cases.json`: the synthetic cross-check documents
 /// `scripts/stock-schema/oracle.js` runs through stock's own libraries. Each case records the
 /// verdict of this port (`depth`: refused by the depth rule; `cx`: stock's complexity), so
 /// the oracle's output can be compared line by line, and this test keeps the file true to

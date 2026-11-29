@@ -422,7 +422,7 @@ fn not_available(field: &str, status: Option<u8>) -> async_graphql::Error {
 
 /// `nonFungibleAccount` / `nonFungibleChainAccount` (`chain`): `null` when the account holds
 /// no token there. Every holding, as stock returns them, up to the safety cap
-/// [`crate::MAX_NFT_HOLDINGS`] (FIX-3 part D, P4; part E, S1), and whether they were cut
+/// [`crate::MAX_NFT_HOLDINGS`], and whether they were cut
 /// there ([`holdings_cut`] says so on the list field).
 pub async fn non_fungible(
     ctx: &Context<'_>,

@@ -1,4 +1,4 @@
-//! FIX-2 T3: the optional range files `sndr.pst` and `kf.fil`. A store read with its key
+//! The optional range files `sndr.pst` and `kf.fil`. A store read with its key
 //! filters answers every request-key and block-hash lookup exactly as the same store read
 //! without them (removed, damaged, or with a bad header), so a filter can only skip work and
 //! never turn a stored key into a miss.
@@ -110,7 +110,7 @@ fn kf_path(seg: &Path, e: &RangeEntry) -> std::path::PathBuf {
     seg.join(file_name(NET, FileKind::KeyFilter, e.start, e.end))
 }
 
-/// The range as written before FIX-2: both optional files gone from disk and `range.toml`.
+/// The range as written before the sender index: both optional files gone from disk and `range.toml`.
 fn strip(seg: &Path, e: &RangeEntry) {
     let mut info = RangeInfo::load(&toml_path(seg, e)).unwrap();
     for n in optional_file_names(NET, e.start, e.end) {
@@ -278,7 +278,7 @@ proptest! {
             prop_assert_eq!(answers(&s, &rks, &bhs), want.clone(), "{:?}", dmg);
             let rep = kdx_segment::check(&seg2, true).unwrap();
             match dmg {
-                // A range from before FIX-2 is a healthy range, it just lacks the sender view.
+                // A range from before the sender index is a healthy range, it just lacks the sender view.
                 Damage::Stripped => {
                     prop_assert!(rep.ok(), "{:?}", rep);
                     prop_assert!(!s.sender_ready());
@@ -337,7 +337,7 @@ fn a_listed_sndr_file_with_a_bad_header_fails_the_open() {
     assert!(s.ranges[0].filter.is_some());
 }
 
-/// FIX-2 fix 2: the deep check proves the sender index complete, not only `sndr ⊆ acct`.
+/// The deep check proves the sender index complete, not only `sndr ⊆ acct`.
 /// Txs 1 and 2 of a block are sent by accounts 0 and 1 (`k:a`, `k:b`). A store whose `sndr`
 /// postings match passes; one where the writer dropped tx 2's posting (as a freeze of hot
 /// rows with a gap would) fails with or without the dictionary; one that posts tx 2 under
@@ -411,7 +411,7 @@ fn the_deep_check_finds_a_missing_or_wrong_sender_posting() {
     );
 }
 
-/// FIX-2 fix 3: readers that never look keys up (code search, nft-fill, inspect, verify)
+/// Readers that never look keys up (code search, nft-fill, inspect, verify)
 /// open the store without its key filters: no filter bytes in memory (nor published to the
 /// API store's `kdx_key_filter_bytes` gauge), and every lookup still answered (by probing).
 #[test]
@@ -459,7 +459,7 @@ fn segments_opened_without_filters_hold_none_and_answer_the_same() {
 
 /// filter.rs:249: a key filter that cannot be built never stalls a freeze or merge. The
 /// writer leaves `kf.fil` out (WARN) and the range is written, listed without it, and read
-/// with every lookup probing, as a range from before FIX-2; `sndr.pst` is still there.
+/// with every lookup probing, as a range from before the sender index; `sndr.pst` is still there.
 #[test]
 fn a_filter_build_failure_writes_the_range_without_kf() {
     let d = tempfile::tempdir().unwrap();
@@ -502,7 +502,7 @@ fn a_filter_build_failure_writes_the_range_without_kf() {
     assert!(kdx_segment::check(&seg, true).unwrap().ok());
 }
 
-/// F-31: `range.toml` is checked on load. A `files` key that is not one of the range's own
+/// `range.toml` is checked on load. A `files` key that is not one of the range's own
 /// file names (a path such as `../x`, or another range's file) and a network that is not a
 /// plain name are refused, so `segments check` never resolves, stats or hashes a file
 /// outside the range.
@@ -538,7 +538,7 @@ fn range_toml_with_a_foreign_file_name_or_network_is_refused() {
     assert!(kdx_segment::check(&seg, false).unwrap().ok());
 }
 
-/// F-31: the shallow `segments check` compares `range.toml` with the manifest entry and
+/// The shallow `segments check` compares `range.toml` with the manifest entry and
 /// network, and requires every required file to be listed.
 #[test]
 fn shallow_check_finds_a_range_toml_that_disagrees_with_the_manifest() {

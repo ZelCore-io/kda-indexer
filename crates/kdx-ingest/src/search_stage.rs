@@ -10,7 +10,7 @@
 //! - A reorg is noticed by the hash of the last blocks read (a ring per chain): the chain is
 //!   re-read from the first block that changed. Docs are never deleted; a body of a reorged
 //!   block is harmless (expansion finds no tx).
-//! - Periodic rebuild (`rebuild_every_secs`, `rebuild_window_heights`; R-P5P9-9 #5): a full
+//! - Periodic rebuild (`rebuild_every_secs`, `rebuild_window_heights`): a full
 //!   rebuild into `search.new/` on its own thread while the stage keeps tailing the live
 //!   index, in the live index's mode (or the configured explicit one), with the configured
 //!   writer heap. Its swap takes the swap lock, so it never lands inside a stage commit, and
@@ -272,7 +272,7 @@ fn tail_loop(
 struct ChainState {
     next: u32,
     ring: VecDeque<(u32, Hash32)>,
-    /// The chain had a Tail checkpoint in the last `step` (F-38: chains the network does not
+    /// The chain had a Tail checkpoint in the last `step` (chains the network does not
     /// have never do, and must not hold `built_through_height` back).
     seen: bool,
 }
@@ -347,7 +347,7 @@ impl StageState {
             None => Segments::open_without_filters(&self.segdir, Arc::new(MemDict::new()))?,
         };
         // The search stage never looks keys up: no second copy of the API store's key
-        // filters in the `run` process (FIX-2 fix 3).
+        // filters in the `run` process.
         debug_assert_eq!(fresh.key_filter_bytes(), 0);
         anyhow::ensure!(
             fresh.frontier() > h,
@@ -517,7 +517,7 @@ mod through_tests {
         }
     }
 
-    /// F-38: chains without a Tail checkpoint (a network with fewer than 20 chains) do not
+    /// Chains without a Tail checkpoint (a network with fewer than 20 chains) do not
     /// hold `built_through_height` at the start height.
     #[test]
     fn through_ignores_chains_without_a_checkpoint() {

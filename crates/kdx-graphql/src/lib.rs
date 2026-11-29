@@ -51,8 +51,8 @@ pub struct GraphqlSettings {
     /// Page size when a connection gets neither `first` nor `last`.
     pub default_page: usize,
     /// Page size of the legacy cost model ([`limits::analyze`]) only. Served pages, a
-    /// subscription's `quantity` and NFT holdings are bounded by [`MAX_PAGE_ROWS`] (FIX-3
-    /// part D).
+    /// subscription's `quantity` and NFT holdings are bounded by
+    /// [`MAX_PAGE_ROWS`].
     pub max_page: usize,
     /// Depth of the read-budget model ([`limits::analyze`]); not enforced: stock's depth
     /// limit is ([`stock_limits`]).
@@ -83,10 +83,10 @@ pub struct GraphqlSettings {
     pub ws_conns_max: usize,
     pub ws_init: Duration,
     pub ws_idle: Duration,
-    /// How often the server pings a websocket peer (audit F-25), [`ws::WS_PING`].
+    /// How often the server pings a websocket peer, [`ws::WS_PING`].
     pub ws_ping: Duration,
-    /// A websocket peer that sends no frame (not even a pong) this long is closed (audit
-    /// F-25), [`ws::WS_SILENCE`].
+    /// A websocket peer that sends no frame (not even a pong) this long is closed,
+    /// [`ws::WS_SILENCE`].
     pub ws_silence: Duration,
     pub ws_tx_wait: Duration,
     pub feed_poll: Duration,
@@ -116,12 +116,12 @@ pub struct GraphqlSettings {
 }
 
 /// Hard safety cap of the rows of one list page (`first`/`last`), of a subscription's
-/// `quantity` and of an account's NFT holdings (FIX-3 part D, S3). It applies after stock's
+/// `quantity` and of an account's NFT holdings. It applies after stock's
 /// complexity gate: a page above it is refused (`LIMIT`, `extensions.limit = "page"`), where
 /// stock answers it slowly or times out; holdings are cut at it.
 pub const MAX_PAGE_ROWS: usize = 1000;
 
-/// Most NFT holdings of one account served (FIX-3 part E, S1). Above it the first
+/// Most NFT holdings of one account served. Above it the first
 /// `MAX_NFT_HOLDINGS` are served with a partial-data `LIMIT` error
 /// (`extensions.limit = "nft_holdings"`), never cut silently.
 pub const MAX_NFT_HOLDINGS: usize = 10_000;
@@ -174,7 +174,7 @@ pub struct Gql {
     pub settings: GraphqlSettings,
     pub feed: Option<BlockFeed>,
     pub ws: ws::WsState,
-    /// The P6 search context (code index and gate) `transactionsByPactCode` runs on; `None`
+    /// The code search context (code index and gate) `transactionsByPactCode` runs on; `None`
     /// answers that field `NOT_SUPPORTED`.
     pub search: Option<Arc<kdx_api::search::SearchCtx>>,
     /// The node `/local` passthrough; `None` answers `pactQuery` / `gasLimitEstimate`
@@ -239,7 +239,7 @@ pub fn build_schema(
     build(Some(state), settings, feed, None, None, None, false)
 }
 
-/// The schema over a store, with the P6 search context for `transactionsByPactCode`.
+/// The schema over a store, with the code search context for `transactionsByPactCode`.
 pub fn build_schema_with_search(
     state: Arc<ApiState>,
     settings: GraphqlSettings,

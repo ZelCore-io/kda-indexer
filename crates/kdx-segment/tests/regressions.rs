@@ -172,7 +172,7 @@ fn patch_header_u64(p: &std::path::Path, from: u64, to: u64) {
     std::fs::write(&conf, &b).unwrap();
 }
 
-/// F-32: a damaged header is refused by `open`: a `max_raw_row` far above any real row
+/// A damaged header is refused by `open`: a `max_raw_row` far above any real row
 /// (each `row()` reserves that much) and a record count the rows cannot hold.
 #[test]
 fn block_file_with_a_damaged_header_is_refused_by_open() {
@@ -201,7 +201,7 @@ fn block_file_with_a_damaged_header_is_refused_by_open() {
     assert!(format!("{e:#}").contains("records"), "{e:#}");
 }
 
-/// F-33: with a universe of 2^63 or more and one value, `low_len` is 63, so a high part of 2
+/// With a universe of 2^63 or more and one value, `low_len` is 63, so a high part of 2
 /// shifted left would drop its top bit and decode to a small, in-universe value. Such
 /// damaged high bits are refused.
 #[test]

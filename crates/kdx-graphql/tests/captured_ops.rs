@@ -1,4 +1,4 @@
-//! kadscan's captured operation documents (P7 exit, R-P5P9-16): every one parses, passes the
+//! kadscan's captured operation documents: every one parses, passes the
 //! limits and validates against our schema (Kadena's plus the ZelCore extensions).
 //!
 //! The captures are not in the repo. Point `KDX_KADSCAN_CAPTURE` at a directory holding

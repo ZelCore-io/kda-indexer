@@ -288,7 +288,7 @@ fn entries(
     limit: usize,
     cap: usize,
 ) -> ApiResult<Vec<u8>> {
-    // The kept records share one budget of the body cap (F-21).
+    // The kept records share one budget of the body cap.
     entries_in(view, account, namespace, limit, cap, KeepBudget::new(cap))
 }
 

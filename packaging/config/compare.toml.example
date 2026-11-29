@@ -37,7 +37,7 @@ kind = "chainweb_data"
 # url = "http://127.0.0.1:31362"
 # kind = "kda_indexer_compat"
 
-# P6 balances pair: kda-indexer native API (A) against the node's /local (`details` reads only,
+# Balances pair: kda-indexer native API (A) against the node's /local (`details` reads only,
 # at node_max_rps; the node_local url is ignored, [node] is used).
 # pairs = [..., ["native", "node_local"]]
 # [targets.native]
@@ -58,7 +58,7 @@ kind = "chainweb_data"
 # url = "http://127.0.0.1:31352"
 # kind = "kda_txs_via_cwd"
 
-# GraphQL (P7). A is the adapter (a `run` instance, `api.graphql`), B is the reference server
+# GraphQL. A is the adapter (a `run` instance, `api.graphql`), B is the reference server
 # (`graphql_oracle`: HTTP POST only, its own limiter of at most 1 r/s with one request in
 # flight, heights up to max_height), the node ("node": tx fields vs /poll, block fields vs
 # /header, balances and guards vs /local details) or the native balances API (the internal pair).

@@ -16,7 +16,7 @@
 //!   the connection (4429). A connection's first `ws_subs_per_conn + 2` messages
 //!   (`connection_init`, a full set of subscribes and one more) may borrow up to that many
 //!   tokens of the client's refill, so filling the per-connection cap in one burst is never
-//!   closed for rate (R-P5P9-57);
+//!   closed for rate;
 //! - a client that does not read for [`SEND_TIMEOUT`] is closed, and a subscriber that falls
 //!   behind the feed's buffer gets an error (memory stays bounded).
 //!
@@ -57,10 +57,10 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Client messages buffered between the socket reader and the protocol handler.
 const INBOX: usize = 16;
-/// The server pings each websocket peer this often (audit F-25), each Ping sent under
+/// The server pings each websocket peer this often, each Ping sent under
 /// [`SEND_TIMEOUT`].
 pub const WS_PING: Duration = Duration::from_secs(30);
-/// A peer that sends no frame for this long (three missed pings) is closed (audit F-25).
+/// A peer that sends no frame for this long (three missed pings) is closed.
 pub const WS_SILENCE: Duration = Duration::from_secs(90);
 
 /// Process-wide websocket state (in [`Gql`]).
@@ -176,7 +176,7 @@ impl Extension for WsOpsExt {
         data.insert(Arc::new(crate::txlist::XchainBudget::default()));
         // And its own account-miss read budget and memo, as an HTTP request has (a request
         // that brings one keeps it; a subscription stream has none of its own).
-        // N-22 (M-3): a budget kept here must be the message's own. One in schema or
+        // A budget kept here must be the message's own. One in schema or
         // connection data would be shared by every message of every subscription.
         debug_assert!(
             !holds_miss_budget(&ctx.schema_env.data) && !holds_miss_budget(ctx.session_data),
@@ -201,7 +201,7 @@ fn holds_miss_budget(d: &Data) -> bool {
 }
 
 /// The data of one websocket connection, shared by every message on it: never a
-/// [`crate::miss::MissBudget`] (each message gets its own, N-22).
+/// [`crate::miss::MissBudget`] (each message gets its own).
 fn connection_data(per_conn: Arc<Semaphore>, ip: std::net::IpAddr) -> Data {
     let mut data = Data::default();
     data.insert(ConnSubs(per_conn));
@@ -285,7 +285,7 @@ fn refuse(status: StatusCode, code: Code, msg: &str) -> Response {
 /// The subprotocols served, in the server's order of preference.
 const PROTOCOLS: [&str; 2] = ["graphql-transport-ws", "graphql-ws"];
 
-/// The subprotocol, chosen once (audit F-26): the first of [`PROTOCOLS`], in the server's
+/// The subprotocol, chosen once: the first of [`PROTOCOLS`], in the server's
 /// order and exact case, that any `Sec-WebSocket-Protocol` value offers. axum's
 /// `WebSocketUpgrade::protocols` chooses by the same rule; it is given only this name, so
 /// the name on the wire is the one the session speaks.
@@ -363,7 +363,7 @@ pub async fn upgrade(schema: Arc<KdxSchema>, st: Arc<ApiState>, req: HttpRequest
 }
 
 /// Run a socket session as a request of client `ip`, so the heavy reads of every operation
-/// over it count against that client's share, as an HTTP request's do (audit F-06).
+/// over it count against that client's share, as an HTTP request's do.
 async fn in_session<F: std::future::Future>(ip: IpAddr, f: F) -> F::Output {
     kdx_api::server::as_client(ip, f).await
 }
@@ -390,7 +390,7 @@ async fn drive(
     // reader keeps draining what the client still sends, so the connection is closed with
     // a frame (1009, 1002, 4429) and not reset under unread data.
     //
-    // The opening burst (R-P5P9-57): the connection's first `ws_subs_per_conn + 2` messages
+    // The opening burst: the connection's first `ws_subs_per_conn + 2` messages
     // (`connection_init`, a full set of subscribes and one more, which the cap refuses with
     // LIMIT) may borrow up to that many tokens of the client's refill. A client that fills
     // its per-connection cap at once is then not closed when its other connections or HTTP
@@ -402,7 +402,7 @@ async fn drive(
         .saturating_add(2);
     let rate = over_rate.clone();
     let stop = stop_code.clone();
-    // Audit F-25: the time of the last inbound frame, in ms since `started`.
+    // The time of the last inbound frame, in ms since `started`.
     let started = Instant::now();
     let last_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let heard = last_in.clone();
@@ -419,7 +419,7 @@ async fn drive(
             }
             let msg = match msg {
                 Ok(Message::Close(_)) => break,
-                // Audit F-25: the pong answering a server ping takes no rate token. A
+                // The pong answering a server ping takes no rate token. A
                 // client Ping (the server queues a Pong for it) and any extra Pong are
                 // charged like any message, so a flood of them is closed 4429.
                 Ok(Message::Pong(_))
@@ -512,7 +512,7 @@ async fn drive(
                 }
             },
             _ = ping.tick() => {
-                // Audit F-25: a ping under the same send timeout as any server message.
+                // A ping under the same send timeout as any server message.
                 // Counted before the send, so a quick pong is never charged.
                 outstanding.fetch_add(1, Ordering::AcqRel);
                 match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Ping(Default::default()))).await {
@@ -570,7 +570,7 @@ mod tests {
 
     use super::*;
 
-    /// N-22 (M-3): the data every message of a connection shares holds no miss budget, so
+    /// The data every message of a connection shares holds no miss budget, so
     /// the per-message one is never shared across messages.
     #[test]
     fn connection_data_holds_no_miss_budget() {
@@ -655,7 +655,7 @@ mod tests {
     }
 
     /// I-2: every subscription message runs under one deadline of its own.
-    /// Audit F-06: heavy reads inside a socket session take the client's own heavy slot
+    /// Heavy reads inside a socket session take the client's own heavy slot
     /// first: with that client's queue full (one running, the rest waiting), a heavy read
     /// in its session is refused at once instead of taking a shared heavy slot.
     #[tokio::test]

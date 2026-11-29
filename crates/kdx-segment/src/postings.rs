@@ -250,7 +250,7 @@ impl PostingIter {
     /// The entries `>= base + min` (None = all), oldest (smallest) first, read lazily: a
     /// decoded (Delta or Elias-Fano) list is cut at `min` and walked forwards; a Roaring list
     /// seeks its first container at `min` and walks up one value at a time, in O(1) memory,
-    /// so a caller that stops after a page touches about a page of entries (N-01). Call it on
+    /// so a caller that stops after a page touches about a page of entries. Call it on
     /// a fresh iterator (before `next`).
     pub fn oldest_from(self, min: Option<u32>) -> Box<dyn Iterator<Item = u64>> {
         let base = self.base;
@@ -778,7 +778,7 @@ enum FwdCursor {
 }
 
 /// Ascending walk over a `RoaringView` from a minimum value up to an inclusive bound, one
-/// value at a time: no container is decoded into memory (N-01).
+/// value at a time: no container is decoded into memory.
 struct RoaringFwd {
     view: Arc<RoaringView>,
     /// Index of the container `cur` walks; containers above it are not entered yet.
@@ -1127,7 +1127,7 @@ mod list_tests {
                     want,
                     "runs {runs} big {big} #{n} max {max:?}"
                 );
-                // N-01: the lazy ascending walk, from container edges and random minimums.
+                // The lazy ascending walk, from container edges and random minimums.
                 let mut mins = vec![None, Some(0), Some(last), Some(last + 1)];
                 for k in [0u32, 1, 2, 3, 33, 40] {
                     mins.extend([

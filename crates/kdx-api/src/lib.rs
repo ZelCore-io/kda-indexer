@@ -1,5 +1,5 @@
 //! kdx-api: the read layer over the hot store and the frozen segments (spec §4.4–§4.5, §5),
-//! cursor tokens and (from P3 Task 2) the HTTP server, limits and admin endpoints.
+//! cursor tokens and the HTTP server, limits and admin endpoints.
 
 pub mod admin;
 pub mod compat;
@@ -121,7 +121,7 @@ mod clear_on_drop_tests {
 
     use crate::ClearOnDrop;
 
-    /// F-49: the flag clears when the worker ends, a panic included.
+    /// The flag clears when the worker ends, a panic included.
     #[test]
     fn clears_on_panic_and_on_return() {
         let f = AtomicBool::new(true);

@@ -107,9 +107,9 @@ impl Transfer {
     async fn chain_id(&self) -> BigInt {
         BigInt::new(i128::from(self.d.key().chain()))
     }
-    /// The tx's `meta.creationTime` (whole seconds), as the oracle sends it (R-P5P9-57 F3);
+    /// The tx's `meta.creationTime` (whole seconds), as the oracle sends it;
     /// a coinbase transfer (no command) has its block's time cut to whole seconds, as the
-    /// oracle sends it (.916 and .004 both give .000; R-P5P9-60 D3).
+    /// oracle sends it (.916 and .004 both give .000).
     async fn creation_time(&self) -> DateTime {
         self.d.meta_creation_time().unwrap_or_else(|| {
             let micros = self.d.block.creation_time as i64;

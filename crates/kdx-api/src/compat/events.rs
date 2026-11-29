@@ -52,7 +52,7 @@ impl Filter {
         }
     }
 
-    /// Heavy (F-20): the request may walk without a selective posting list, so it runs on
+    /// Heavy: the request may walk without a selective posting list, so it runs on
     /// the heavy pool under the per-client gate. Without `modulename` it may take the
     /// scan; with it, a `param`, `search` or pattern `name` filter walks every event of the
     /// module, rejecting rows until the deadline when nothing matches.
@@ -300,7 +300,7 @@ fn check_patterns(p: &Params, s: &SearchSettings) -> Result<(), String> {
         let Some(v) = p.get(k) else { continue };
         check_pattern(k, v)?;
     }
-    // `search` has no minimum length: chainweb-data answers `search=T` (G2). A short
+    // `search` has no minimum length: chainweb-data answers `search=T`. A short
     // search matches often, so it fills a page fast; the scan stays bounded by
     // `max_scan_heights` and `timeout_ms` either way.
     // Without modulename a selective name/param can take the bounded scan of every block:
@@ -414,7 +414,7 @@ mod tests {
         Filter::from_params(&params(q))
     }
 
-    /// F-20: a request is heavy when it may walk without a selective posting list: no
+    /// A request is heavy when it may walk without a selective posting list: no
     /// `modulename`, or a `param`, `search` or pattern `name` filtering the module's events.
     #[test]
     fn heavy_request_rule() {
@@ -428,7 +428,7 @@ mod tests {
         assert!(filter(&[("modulename", "coin"), ("name", "TRANSFER_XCHAIN")]).heavy());
     }
 
-    /// G2: a one-character `search` is accepted, as chainweb-data does.
+    /// A one-character `search` is accepted, as chainweb-data does.
     #[test]
     fn short_search_accepted() {
         let st = SearchSettings::default();

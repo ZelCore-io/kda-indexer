@@ -43,7 +43,7 @@ use crate::{ApiError, ApiResult};
 
 /// Genesis-block txs are not served by the compat list routes (`/txs/account`,
 /// `/txs/events`, `/txs/recent`, `/v1/txs`). `/txs/tx`, `/txs/txs` and `/txs/search` serve
-/// them, as chainweb-data does (rulings R3E-1, G1, and R-P5P9-47 for search). The native
+/// them, as chainweb-data does. The native
 /// API serves them everywhere.
 pub const COMPAT_HIDE_GENESIS: bool = true;
 
@@ -418,7 +418,7 @@ pub fn store_floor(view: &View) -> u32 {
 
 /// Rows of `offset` a height-done token `c` still owes (its key's pos, R7). Only a cut
 /// scan mints such a token, and only with at most `MAX_OFFSET` owed: anything else is
-/// forged (F-19), a 400.
+/// forged, a 400.
 fn owed_offset(c: &Cursor, scan: Option<ScanLimits>) -> ApiResult<u64> {
     let owed = u64::from(c.key.pos());
     if scan.is_none() || owed > MAX_OFFSET {
@@ -530,7 +530,7 @@ pub fn collect_page(
                         if scanned == 0 {
                             // Out of time before the first height: a cursor here would name
                             // the page's own start (or drop a row cursor's place inside its
-                            // height), so paging would repeat it forever (N-02). No token,
+                            // height), so paging would repeat it forever. No token,
                             // like an index query that timed out.
                             return Ok(Page {
                                 rows: out,
@@ -670,7 +670,7 @@ mod tests {
         assert!(!Like::new("_").matches(""));
     }
 
-    /// F-19: a height-done token owes at most `MAX_OFFSET` rows and only resumes a route
+    /// A height-done token owes at most `MAX_OFFSET` rows and only resumes a route
     /// that cuts scans (only such a route mints one).
     #[test]
     fn height_done_owed_offset_is_bounded() {

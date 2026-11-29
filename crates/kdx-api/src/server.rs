@@ -53,7 +53,7 @@ pub struct ApiSettings {
 pub struct Binds {
     pub native: Vec<SocketAddr>,
     pub compat: Vec<SocketAddr>,
-    /// GraphQL (P7; spec §5.3).
+    /// GraphQL (spec §5.3).
     pub graphql: Vec<SocketAddr>,
     pub admin: Vec<SocketAddr>,
 }
@@ -135,7 +135,7 @@ pub struct ApiState {
     heavy: Arc<Semaphore>,
     /// `/v1/txs` reads (up to `v1txs_deadline` each) take one of these instead of a `heavy`
     /// slot: [`v1txs_slots`] of the pool, so a long one never holds a slot of the GraphQL
-    /// or compat lists (FIX-4 part C, S-1).
+    /// or compat lists.
     v1txs: Arc<Semaphore>,
     /// Heavy reads per client key (H-1): one runs, `heavy_waiting_per_client` wait.
     heavy_clients: Arc<HeavyClients>,
@@ -291,7 +291,7 @@ impl ApiState {
         (Instant::now() + self.settings.deadline).min(deadline)
     }
 
-    /// A `/v1/txs` read (FIX-4 part C, S-1): the client's heavy slot, then a slot of the
+    /// A `/v1/txs` read: the client's heavy slot, then a slot of the
     /// `/v1/txs` pool (not a shared `heavy` one), then a read slot. Waiting for the slots is
     /// bounded by `settings.deadline` and answers 503 past it; the read itself has
     /// `settings.v1txs_deadline` (kda-txs' own 30 s).
@@ -335,7 +335,7 @@ impl ApiState {
 
     /// As [`ApiState::allow_ip`], but the client's bucket may go as low as `-borrow`
     /// ([`crate::limits::RateLimiter::allow_n_borrowing`]): a websocket connection's opening
-    /// burst (R-P5P9-57).
+    /// burst.
     pub fn allow_ip_borrowing(&self, ip: std::net::IpAddr, n: u32, borrow: u32) -> bool {
         self.limiter.allow_n_borrowing(ip, n, borrow)
     }
@@ -700,7 +700,7 @@ pub async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) ->
     // frame (handlers build one frame) into its write buffer, or drops the body. That is
     // not when the client has read it: a client that stops reading holds no slot (checked
     // by `a_stalled_client_holds_no_in_flight_slot`), only buffered bytes, and the
-    // listener's write-idle timeout cuts it (F-08).
+    // listener's write-idle timeout cuts it.
     resp.map(|b| {
         Body::new(HoldSlot {
             inner: b,
@@ -709,7 +709,7 @@ pub async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) ->
     })
 }
 
-/// A listener whose connections are cut when a write makes no progress for `idle` (F-08):
+/// A listener whose connections are cut when a write makes no progress for `idle`:
 /// a client that stops reading cannot pin its buffered response for longer. TCP keepalive
 /// is on, so a peer that vanished is found too.
 struct IdleCutListener {
@@ -922,7 +922,7 @@ pub struct Api {
     write_idle: Duration,
 }
 
-/// Default write-idle timeout of a connection (F-08): a client that reads nothing of a
+/// Default write-idle timeout of a connection: a client that reads nothing of a
 /// response for this long is disconnected, so it cannot pin the buffered response.
 pub const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1012,7 +1012,7 @@ impl Api {
         self
     }
 
-    /// Add the GraphQL routes (P7): same guard and tracking as compat, CORS `Any`.
+    /// Add the GraphQL routes: same guard and tracking as compat, CORS `Any`.
     pub fn graphql_routes(mut self, r: Router<Arc<ApiState>>) -> Api {
         self.graphql = self.graphql.merge(r);
         self
@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// F-08 (triage check): a client that stops reading a whole-body response does not hold
+    /// A client that stops reading a whole-body response does not hold
     /// an in-flight slot: hyper takes the single frame into its write buffer and drops the
     /// body (and the slot) at once; only the bytes stay buffered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// F-08: a client that stops reading is disconnected once writes make no progress for
+    /// A client that stops reading is disconnected once writes make no progress for
     /// the write-idle timeout; a slow client that keeps reading is not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_client_is_cut_after_the_write_idle_timeout() {
@@ -1846,7 +1846,7 @@ pub(crate) mod tests {
         assert_eq!(st.reads.available_permits(), reads);
     }
 
-    /// FIX-4 part B (B1), part C (S-1): `read_v1txs` reads within `v1txs_deadline` (the
+    /// `read_v1txs` reads within `v1txs_deadline` (the
     /// view's deadline), not `settings.deadline`.
     #[tokio::test]
     async fn read_v1txs_reads_with_its_own_budget() {
@@ -1866,7 +1866,7 @@ pub(crate) mod tests {
         assert!(matches!(st.read_v1txs(slow).await, Err(ApiError::Deadline)));
     }
 
-    /// FIX-4 part C (S-1): `/v1/txs` reads have their own pool, `max(1, read_threads / 4)`,
+    /// `/v1/txs` reads have their own pool, `max(1, read_threads / 4)`,
     /// not the shared heavy slots: two long `/v1/txs` reads of two clients leave every heavy
     /// slot to the GraphQL and compat lists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1925,7 +1925,7 @@ pub(crate) mod tests {
         assert_eq!(st.v1txs.available_permits(), 1);
     }
 
-    /// FIX-4 part C (S-1): waiting for a `/v1/txs` slot is bounded by the normal deadline,
+    /// Waiting for a `/v1/txs` slot is bounded by the normal deadline,
     /// past which the answer is 503 (the overload answer), not the 30 s read budget.
     #[tokio::test]
     async fn v1txs_slot_wait_is_capped_at_the_normal_deadline() {
@@ -2044,7 +2044,7 @@ pub(crate) mod tests {
         (d, store)
     }
 
-    /// F-21 (PR-2 review note 7): past the keep budget the walk keeps only keys and the
+    /// Past the keep budget the walk keeps only keys and the
     /// writer reads those rows again; the `/v1/txs` body is the same as with every row kept.
     #[test]
     fn v1txs_body_is_the_same_past_the_keep_budget() {
@@ -2082,7 +2082,7 @@ pub(crate) mod tests {
         assert!(part == full, "the body changed past the keep budget");
     }
 
-    /// FIX-4 part B (B1): `/v1/txs` reads within `v1txs_deadline` (kda-txs' own 30 s), not
+    /// `/v1/txs` reads within `v1txs_deadline` (kda-txs' own 30 s), not
     /// the per-request deadline, so `limit=10000` on a big account answers; the other routes
     /// keep the per-request deadline.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2124,8 +2124,8 @@ pub(crate) mod tests {
             .acquire_many_owned(st.settings.read_threads as u32)
             .await
             .unwrap();
-        // Within the per-request deadline, not the 30 s `/v1/txs` one (audit-pr5-review note
-        // 1): a route wrongly on `v1txs_deadline` would also answer 504, but after 30 s.
+        // Within the per-request deadline, not the 30 s `/v1/txs` one: a route
+        // wrongly on `v1txs_deadline` would also answer 504, but after 30 s.
         let t = Instant::now();
         let resp = get("/txs/account/k:alice?limit=10000").await.unwrap();
         assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);

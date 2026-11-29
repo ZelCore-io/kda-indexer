@@ -52,7 +52,7 @@ pub struct FillReport {
     pub effects: u64,
     pub filled_height: Option<u32>,
     /// Events whose module or event name was not in the dictionary snapshot, so they could not
-    /// be classified (F-56). Expected 0; otherwise rerun the fill.
+    /// be classified. Expected 0; otherwise rerun the fill.
     pub unresolved_events: u64,
     pub stopped: bool,
     pub secs: f64,
@@ -190,7 +190,7 @@ pub fn run(
         }
     }
 
-    // Segment pass, oldest first (TxNum order). Fresh snapshot (F-56): names the tail
+    // Segment pass, oldest first (TxNum order). Fresh snapshot: names the tail
     // interned during the hot pass resolve too.
     let dict: Arc<MemDict> = Arc::new(HotDict::load(&hot.ro()?)?.mem().clone());
     let segs = Segments::open_without_filters(segdir, dict.clone())?;
@@ -427,7 +427,7 @@ mod tests {
 
     use super::*;
 
-    /// F-56: an event whose module or event name is not in the dictionary snapshot is
+    /// An event whose module or event name is not in the dictionary snapshot is
     /// counted, so a fill that missed names shows it.
     #[test]
     fn unresolved_event_names_are_counted() {

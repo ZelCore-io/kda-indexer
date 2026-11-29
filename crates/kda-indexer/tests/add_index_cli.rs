@@ -1,5 +1,5 @@
-//! `segments add-index` (FIX-2 T4). A fixture store is written twice from the same blocks:
-//! once by today's writer, once the way a build before FIX-2 wrote it (writer flag
+//! `segments add-index`. A fixture store is written twice from the same blocks:
+//! once by today's writer, once the way a build before the sender index wrote it (writer flag
 //! `legacy_segments`: no `sndr.pst`, no `kf.fil`; hot tail without family-6 rows or
 //! `Meta sndr_hot`). add-index must turn the second into the first byte for byte, survive a
 //! kill at each commit point (the next writer start recovers, a rerun completes), do nothing
@@ -29,7 +29,7 @@ fn fixture(dir: &Path, legacy: bool) {
     );
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     if legacy {
-        // The tail of a build before FIX-2: no family-6 rows, no `Meta sndr_hot`.
+        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`.
         let mut txn = c.hot.rw().unwrap();
         kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Sndr).unwrap();
         txn.commit().unwrap();
@@ -154,7 +154,7 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
     assert!(ready(&b));
 }
 
-/// FIX-2 fix 2, the rollback that skipped `hot drop-family sndr`: an older binary extended
+/// The rollback that skipped `hot drop-family sndr`: an older binary extended
 /// the tail without family-6 rows while `Meta sndr_hot` stayed 1. After the re-upgrade the
 /// freezer derives every step's `sndr` postings from the records (not from the gappy hot
 /// rows) and add-index runs the hot backfill although `sndr_hot` already says 1: the store

@@ -274,7 +274,7 @@ pub fn is_dirty(
 }
 
 // ---------------------------------------------------------------------------------------
-// Holding guards and token info (GQ-15, P7): `NftDetails`
+// Holding guards and token info: `NftDetails`
 
 /// `NftDetails` key tag of a holding's guard: `1 ‖ nft_key` (26 bytes).
 pub const DETAIL_HOLDER: u8 = 1;
@@ -373,7 +373,7 @@ impl TokenDetails {
         }
     }
 
-    /// The stored form; None when the supply text does not fit its u16 length (F-13).
+    /// The stored form; None when the supply text does not fit its u16 length.
     pub fn encode(&self) -> Option<Vec<u8>> {
         let s = self.supply.as_bytes();
         let n = u16::try_from(s.len()).ok()?;
@@ -432,7 +432,7 @@ pub fn put_holder_details(txn: &mut RwTxn<'_>, key: &[u8; 25], d: &HolderDetails
 }
 
 /// Store a token answer unless the stored one is newer. One whose supply text is over the
-/// row's u16 length is stored as a failed answer (F-13).
+/// row's u16 length is stored as a failed answer.
 pub fn put_token_details(txn: &mut RwTxn<'_>, key: &[u8; 22], d: &TokenDetails) -> Result<()> {
     if let Some(old) = txn
         .get(Table::NftDetails, key)?
@@ -442,7 +442,7 @@ pub fn put_token_details(txn: &mut RwTxn<'_>, key: &[u8; 22], d: &TokenDetails) 
             return Ok(());
         }
     }
-    // F-13: an answer that does not fit the row is refused and kept as a failed answer.
+    // An answer that does not fit the row is refused and kept as a failed answer.
     let v = match d.encode() {
         Some(v) => v,
         None => TokenDetails::empty(DETAIL_FAILED, d.as_of)
@@ -817,7 +817,7 @@ mod tests {
         }
     }
 
-    /// F-13: a supply text longer than the u16 length field is refused, never truncated
+    /// A supply text longer than the u16 length field is refused, never truncated
     /// into a row that decodes as something else; the store keeps a failed answer instead.
     #[test]
     fn an_over_long_supply_is_refused() {
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     /// GQ-15: `NftDetails` codecs and keys, an answer never replaced by an older one, and a
-    /// P6 store (every table but `NftDetails`) opens read-only and reads it as empty (A-1).
+    /// A store from before `NftDetails` (every other table) opens read-only and reads it as empty.
     #[test]
     fn nft_details_rows() {
         use crate::{Geometry, HotStore};
@@ -1157,7 +1157,7 @@ mod tests {
 
         let d = tempfile::tempdir().unwrap();
         {
-            // A P6 store: every table but `NftDetails`.
+            // A store from before `NftDetails`: every other table.
             let env = reth_libmdbx::Environment::builder()
                 .set_max_dbs(crate::env::MAX_DBS)
                 .open(d.path())

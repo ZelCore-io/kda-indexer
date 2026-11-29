@@ -172,7 +172,7 @@ pub fn write_aeson(v: &Value, out: &mut Vec<u8>) {
 }
 
 /// [`write_aeson`] with each number's text rendered by `num` (the GraphQL adapter renders
-/// numbers as the oracle does, R-P5P9-57 F9).
+/// numbers as the oracle does).
 pub fn write_aeson_with(v: &Value, out: &mut Vec<u8>, num: &dyn Fn(&str) -> String) {
     match v {
         Value::Null => out.extend_from_slice(b"null"),
@@ -372,7 +372,7 @@ pub fn transfer_detail(r: &TxRecord, b: &BlockRecord, evs: &[Ev], t: &Transfer) 
 // ---------------------------------------------------------------------------------------
 // TxDetail
 
-/// The continuation of a payload. A JSON-null `cont` is absent (R-P5P9-60 D4):
+/// The continuation of a payload. A JSON-null `cont` is absent:
 /// an exec payload that also carries `"cont": null` is still an exec.
 pub(crate) fn cont_of(payload: &Value) -> Option<&Value> {
     payload.get("cont").filter(|c| !c.is_null())
@@ -424,7 +424,7 @@ fn continuation_history(view: &View, pact: &Hash32) -> ApiResult<(Option<String>
     let mut cur = Some(*pact);
     for _ in 0..8 {
         let Some(rk) = cur.take() else { break };
-        // Genesis txs count: chainweb-data's join sees them (G1).
+        // Genesis txs count: chainweb-data's join sees them.
         let Some((_, r)) = view.tx_by_rk(&rk)? else {
             break;
         };
@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(parsed_decimal_text(&json!(1e-8)).as_deref(), Some("1e-8"));
     }
 
-    /// R-P5P9-60 D4: an exec payload that also carries `"cont": null` keeps its
+    /// An exec payload that also carries `"cont": null` keeps its
     /// exec data; a real continuation still wins.
     #[test]
     fn null_cont_is_absent() {

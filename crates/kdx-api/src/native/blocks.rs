@@ -281,7 +281,7 @@ fn list_in(view: &View, q: &Q) -> ApiResult<Response> {
     }
     // Walk (height, chain) positions in order, from the cursor. The cursor names the last
     // position emitted (or, after a walk cap, chain 0 or 19 of the last height walked); the
-    // walk resumes strictly past it (F-03: the strict test below does the skipping).
+    // walk resumes strictly past it (the strict test below does the skipping).
     let desc = lp.order == Order::Desc;
     let start = match (&lp.cursor, desc) {
         (Some(c), _) => (c.key.height(), i32::from(c.key.chain())),
@@ -441,7 +441,7 @@ mod tests {
         }
     }
 
-    /// F-03: pages concatenate to the full list with no gap and no duplicate, both orders,
+    /// Pages concatenate to the full list with no gap and no duplicate, both orders,
     /// with and without a `chains=` subset.
     #[test]
     fn pages_cover_every_block_once() {
@@ -485,7 +485,7 @@ mod tests {
         }
     }
 
-    /// F-03: a page that ends through the walk cap resumes after the walked heights.
+    /// A page that ends through the walk cap resumes after the walked heights.
     #[test]
     fn a_page_cut_by_the_walk_cap_resumes() {
         let (_d, store) = crate::testutil::store();

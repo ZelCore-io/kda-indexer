@@ -591,7 +591,7 @@ pub struct GraphqlConfig {
     /// Page size when a connection gets neither `first` nor `last`.
     pub default_page: u32,
     /// Page size of the legacy cost model (`check-ops`) only; served pages, subscription
-    /// `quantity` and NFT holdings have the fixed 1,000-row safety cap (FIX-3 part D).
+    /// `quantity` and NFT holdings have the fixed 1,000-row safety cap.
     pub max_page: u32,
     /// Read-budget model only; stock's depth limit (9) is what refuses.
     pub max_depth: u32,
@@ -628,8 +628,8 @@ pub struct GraphqlConfig {
     /// at most one). Unset: half the heavy read slots, at least two.
     pub count_walk_slots: Option<u32>,
     /// Serve sender lists (`transactions(accountName)`, `FungibleChainAccount.transactions`,
-    /// REST `role=sender`) from the `sndr` postings once the sender index is complete
-    /// (FIX-2). `false` forces the old path (the account's postings filtered on
+    /// REST `role=sender`) from the `sndr` postings once the sender index is complete.
+    /// `false` forces the old path (the account's postings filtered on
     /// `meta.sender`, bounded by the 1 s scan window); kept for the on-host equivalence check.
     pub sender_index: bool,
     /// `networkInfo.networkHost`: a public name for clients, never the node URL.
@@ -1061,8 +1061,8 @@ pub struct BalancesConfig {
     pub module_share: u32,
     /// Most `Balances` rows of one non-coin module (I-7).
     pub module_rows: u32,
-    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin` (F-14:
-    /// anyone can deploy one). `reconcile-balances --status` shows it, the largest module's
+    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin`
+    /// (anyone can deploy one). `reconcile-balances --status` shows it, the largest module's
     /// row count and the capped modules.
     pub fungible_module_rows: u32,
     /// Most `Balances` rows of one account (I-7; `coin` rows are always kept).
@@ -1259,7 +1259,7 @@ impl Config {
             "backfill.step_heights must be at least 10 (got {})",
             b.step_heights
         );
-        // F-45: 0 is a multiple of every step (plan_units looped forever on it), and the
+        // 0 is a multiple of every step (plan_units looped forever on it), and the
         // backfill plans ranges in u32 heights.
         anyhow::ensure!(
             b.range_heights >= b.step_heights && u32::try_from(b.range_heights).is_ok(),
@@ -1274,7 +1274,7 @@ impl Config {
             self.ingest.node_concurrency > 0,
             "ingest.node_concurrency must be > 0"
         );
-        // Owner ruling (audit F-45): 0 is refused, not taken as "no limit".
+        // Owner ruling: 0 is refused, not taken as "no limit".
         anyhow::ensure!(self.ingest.max_rps > 0, "ingest.max_rps must be > 0");
         kdx_segment::manifest::check_network(&self.network).context("network")?;
         if let Some(pin) = &self.node.p2p_cert_sha256 {
@@ -1349,7 +1349,7 @@ impl Config {
             g.ws_subs_per_conn <= g.ws_subs_per_ip.min(100)
                 && g.ws_subs_per_conn.saturating_add(2) <= a.rate_burst,
             "graphql.ws_subs_per_conn must be <= ws_subs_per_ip (max 100), and \
-             ws_subs_per_conn + 2 (the ws opening borrow, R-P5P9-57) <= api.rate_burst"
+             ws_subs_per_conn + 2 (the ws opening borrow) <= api.rate_burst"
         );
         anyhow::ensure!(
             g.ws_subs_per_ip <= g.ws_subs_per_48 && g.ws_subs_per_48 <= g.ws_subs_max,
@@ -1763,7 +1763,7 @@ mod ws_bound_tests {
         toml::from_str::<Config>(&text)?.validate()
     }
 
-    /// FIX-4 part B (B1): `api.v1txs_deadline_ms` defaults to 30,000 (kda-txs' own ceiling),
+    /// `api.v1txs_deadline_ms` defaults to 30,000 (kda-txs' own ceiling),
     /// reaches the settings, and below 100 is refused as `deadline_ms` is.
     #[test]
     fn v1txs_deadline_ms_defaults_reaches_settings_and_is_bounded() {
@@ -1849,7 +1849,7 @@ mod ws_bound_tests {
         }
     }
 
-    /// `graphql.sender_index` (FIX-2) defaults to true and parses `false`.
+    /// `graphql.sender_index` defaults to true and parses `false`.
     #[test]
     fn sender_index_parses_and_defaults() {
         let parse = |g: &str| {
@@ -1945,7 +1945,7 @@ mod ws_bound_tests {
         }
     }
 
-    /// The ws opening borrow is `ws_subs_per_conn + 2` (R-P5P9-57): the bound keeps it inside
+    /// The ws opening borrow is `ws_subs_per_conn + 2`: the bound keeps it inside
     /// `api.rate_burst`, and a connection never holds more than its client may.
     #[test]
     fn ws_subs_per_conn_is_bounded_by_the_burst_and_the_client_cap() {
@@ -1953,7 +1953,7 @@ mod ws_bound_tests {
         let burst = "rate_burst = 40";
         cfg(burst, "ws_subs_per_conn = 38").expect("38 + 2 = rate_burst passes");
         let e = cfg(burst, "ws_subs_per_conn = 39").expect_err("39 + 2 > rate_burst");
-        assert!(format!("{e:#}").contains("R-P5P9-57"), "{e:#}");
+        assert!(format!("{e:#}").contains("opening borrow"), "{e:#}");
         let e = cfg(burst, "ws_subs_per_conn = 41\nws_subs_per_ip = 40")
             .expect_err("more than the client's cap");
         assert!(format!("{e:#}").contains("ws_subs_per_conn"), "{e:#}");
@@ -2018,7 +2018,7 @@ mod validate_tests {
         );
     }
 
-    /// F-45: values that `config check` passed but that hang or fail at run time.
+    /// Values that `config check` passed but that hang or fail at run time.
     #[test]
     fn zero_and_out_of_range_values_are_refused() {
         check("", "", "").expect("defaults pass");

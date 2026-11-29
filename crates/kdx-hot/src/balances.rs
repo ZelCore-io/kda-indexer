@@ -16,7 +16,7 @@
 //!   reports the pending block's height); `reconciled_at` is unix seconds.
 //! - Dirty marks (B-3): tail apply and tail undo mark every `xfer` posting's `(account, module,
 //!   chain)` and every `acct` posting's `(account, coin, chain)` in the same txn as the block.
-//!   They also mark the D3 rows of each tx (receivers no TRANSFER names, ruling R-P5P9-192)
+//!   They also mark the D3 rows of each tx (receivers no TRANSFER names)
 //!   through [`mark_row`], the same path the seed pass uses.
 //!   A mark keeps the highest height and takes the writing txn's id as its `seq`; the
 //!   reconciler deletes it only when it is still the exact mark it read and not above the
@@ -37,7 +37,7 @@ use crate::tables::Table;
 
 /// `Meta` keys of the balance seed (B-2).
 pub mod meta {
-    /// u64: `details` answers whose guard was over the size cap and stored as null (F-14).
+    /// u64: `details` answers whose guard was over the size cap and stored as null.
     pub const GUARDS_CAPPED: &str = "balances_guards_capped";
     /// u32: the max tail height when the seed finished.
     pub const BALANCES_SEEDED: &str = "balances_seeded";
@@ -360,7 +360,7 @@ pub fn unqueue_discovered(txn: &mut RwTxn<'_>, module: &str, chain: u8) -> Resul
 }
 
 /// `Meta` key of the D3 rows the tail marked for block (chain, height): account u32 ‖ module
-/// u32 ‖ TxKey per row; a reorg's undo marks them again (ruling R-P5P9-192).
+/// u32 ‖ TxKey per row; a reorg's undo marks them again.
 pub fn d3_undo_key(chain: u8, height: u32) -> String {
     format!("{}{chain:02}/{height:010}", meta::D3_UNDO)
 }
@@ -501,7 +501,7 @@ pub fn note_marked(txn: &mut RwTxn<'_>, chain: u8, height: u32) -> Result<()> {
 
 /// `Tokens.kind`: a module seen as the module of a `TRANSFER` event (an `xfer` posting).
 pub const KIND_FUNGIBLE: u8 = 0;
-/// `Tokens.kind`: its `details` calls kept failing (R-P5P9-8 #2). The tail does not mark it,
+/// `Tokens.kind`: its `details` calls kept failing. The tail does not mark it,
 /// the reconciler drops its dirty keys without a call, `/tokens` hides it; the reconciler
 /// makes it [`KIND_FUNGIBLE`] again after its re-check interval.
 pub const KIND_NOT_FUNGIBLE: u8 = 1;
@@ -639,7 +639,7 @@ pub fn mark_dirty(
         seq: txn.txn_id()?,
     };
     txn.put(Table::BalanceDirty, &k, &m.encode())?;
-    // A tail mark takes the key out of the seed backlog (R-P5P9-8 #1).
+    // A tail mark takes the key out of the seed backlog.
     txn.del(Table::BalanceSeed, &k)?;
     Ok(m)
 }
@@ -720,7 +720,7 @@ pub fn mark_posting(
 }
 
 /// Mark `(account, module, chain)` dirty at `height` (B-3), the one mark path of postings and
-/// D3 rows (tail and seed pass): no mark for a not-fungible module (R-P5P9-8 #2), nor for a
+/// D3 rows (tail and seed pass): no mark for a not-fungible module, nor for a
 /// new key of a module at its row cap (I-7). Returns whether it marked.
 pub fn mark_row(
     txn: &mut RwTxn<'_>,
@@ -903,9 +903,9 @@ pub enum GuardKeys {
     Other,
 }
 
-/// Most keys of an inline keyset that `KeyAccounts` indexes (F-14); a larger one is `Other`.
+/// Most keys of an inline keyset that `KeyAccounts` indexes; a larger one is `Other`.
 pub const MAX_KEYSET_KEYS: usize = 64;
-/// Longest key, in bytes, of an indexed keyset (F-14); a keyset with a longer one is `Other`.
+/// Longest key, in bytes, of an indexed keyset; a keyset with a longer one is `Other`.
 /// Not 128: mainnet holds 9,372 guards with `WEBAUTHN-` keys of 160 to 191 bytes (KDA-03 hot
 /// store scan, 2026-11-22), and those must stay in the key index.
 pub const MAX_KEY_LEN: usize = 256;
@@ -913,7 +913,7 @@ pub const MAX_KEY_LEN: usize = 256;
 /// Classify a guard as the node returns it (Pact 4 and Pact 5 JSON forms).
 pub fn guard_keys(g: &Value) -> GuardKeys {
     if let (Some(Value::Array(keys)), true) = (g.get("keys"), g.get("pred").is_some()) {
-        // F-14: a keyset too large to be a real one gives no rows (it would write one
+        // A keyset too large to be a real one gives no rows (it would write one
         // `KeyAccounts` row per key).
         if keys.len() > MAX_KEYSET_KEYS
             || keys
@@ -991,7 +991,7 @@ mod tests {
     use super::*;
     use crate::{Geometry, HotStore};
 
-    /// F-14: a keyset of more than [`MAX_KEYSET_KEYS`] keys, or with a key longer than
+    /// A keyset of more than [`MAX_KEYSET_KEYS`] keys, or with a key longer than
     /// [`MAX_KEY_LEN`] bytes, indexes nothing.
     #[test]
     fn oversize_keysets_index_nothing() {
@@ -1139,7 +1139,7 @@ mod tests {
     fn read_only_without_additive_tables() {
         let d = tempfile::tempdir().unwrap();
         {
-            // A v2 store as P5 wrote it: base tables only.
+            // A v2 store as older builds wrote it: base tables only.
             let env = reth_libmdbx::Environment::builder()
                 .set_max_dbs(crate::env::MAX_DBS)
                 .open(d.path())

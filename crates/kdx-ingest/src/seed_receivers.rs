@@ -30,7 +30,7 @@
 //!
 //! D3 ([`Rules::D3`], its own flag `balances_seed_token_receivers`, cursor and error count):
 //! the same walk over **all** stored heights (no coin v3 cap), with the rules of
-//! `kdx_decode::receivers::d3_filter` (the tail marks the same rows live, ruling R-P5P9-192):
+//! `kdx_decode::receivers::d3_filter` (the tail marks the same rows live):
 //! cross-chain defpacts of any module, pre-event execs for coin and the tokens their code calls
 //! (incl. receivers only in `result.data`), token execs that emitted nothing of the token,
 //! non-TRANSFER events of tracked tokens and `fungible-v2` module references, capped per tx and
@@ -1929,7 +1929,7 @@ impl ReceiversReport {
     }
 }
 
-/// Review M1: check up to `n` queued discovered modules with `check(chain, module)` (the
+/// Check up to `n` queued discovered modules with `check(chain, module)` (the
 /// node's `describe-module` lists `fungible-v2`: `Some(true)`; not a fungible module or no
 /// such module: `Some(false)`; node unreachable: `None`, kept for later). A confirmed module
 /// becomes a tracked token (`note_token` at the lowest height that named it, which also queues
@@ -1964,7 +1964,7 @@ pub fn check_discovered(
         Ok((tracked, rejected))
     })();
     if r.is_err() {
-        // F-52: `persist` drained the queue inside a txn that aborted or failed to commit, so
+        // `persist` drained the queue inside a txn that aborted or failed to commit, so
         // names interned here never reached MDBX: forget them.
         crate::ctx::reload_dict(hot, &mut d)?;
     }

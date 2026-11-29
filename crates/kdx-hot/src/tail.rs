@@ -118,7 +118,7 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
         for &(a, m) in &x.holders {
             holders::touch(txn, a, m, r.key)?;
         }
-        // Ruling R-P5P9-192: credits no TRANSFER names, marked like postings (no hourly lag).
+        // Credits no TRANSFER names, marked like postings (no hourly lag).
         if marking && !x.d3.is_empty() {
             mark_d3(txn, dict, x, r.key, coin, &mut d3)?;
         }
@@ -280,7 +280,7 @@ fn mark_d3(
     Ok(())
 }
 
-/// Ruling R-P5P9-192: an undone block's D3 rows are marked again, like undone postings.
+/// An undone block's D3 rows are marked again, like undone postings.
 fn undo_d3(txn: &mut RwTxn<'_>, chain: u8, height: u32, coin: Option<u32>) -> Result<()> {
     let k = balances::d3_undo_key(chain, height);
     let Some(v) = txn.meta(&k)? else {
@@ -648,7 +648,7 @@ mod balance_mark_tests {
         txn.commit().unwrap();
     }
 
-    /// FIX-2: a `sndr` posting (family 6) marks no balance row, on apply or on undo; the
+    /// A `sndr` posting (family 6) marks no balance row, on apply or on undo; the
     /// sender's balance is covered by its `acct` posting.
     #[test]
     fn sndr_postings_mark_nothing() {

@@ -53,13 +53,13 @@ const WRITER_BASE_MB: u64 = 1024;
 /// Bytes per buffered posting entry: 16 B of key plus Vec growth headroom.
 const POSTING_ENTRY_BYTES: u64 = 32;
 /// Posting families buffered by the writer: one buffer per family of `Family::ALL` (`pact`
-/// since format v2, `sndr` since FIX-2), as `RangeWriter::create` allocates them.
+/// since format v2, `sndr` since the sender index), as `RangeWriter::create` allocates them.
 const POSTING_FAMILIES: u64 = kdx_decode::Family::ALL.len() as u64;
 /// How often the RSS guard samples while backfill runs.
 const RSS_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Fetch tasks in flight, oldest first. Dropping the queue (an early `?` in `run`) aborts
-/// the tasks still in it, so none outlives the run (F-40).
+/// the tasks still in it, so none outlives the run.
 struct InFlight<T>(VecDeque<(Unit, tokio::task::JoinHandle<T>)>);
 
 impl<T> Default for InFlight<T> {
@@ -101,7 +101,7 @@ pub struct Unit {
 /// Ranges aligned to `range` heights; steps of `step` heights where a full range does not
 /// fit (unaligned start or the tail end). A partial step is never written.
 pub fn plan_units(start: u32, end: u32, range: u32, step: u32) -> Result<Vec<Unit>> {
-    // F-45: a zero range or step would plan empty units forever.
+    // A zero range or step would plan empty units forever.
     anyhow::ensure!(
         range > 0 && step > 0,
         "backfill.range_heights ({range}) and step_heights ({step}) must be > 0"
@@ -152,7 +152,7 @@ pub fn remove_unlisted(ctx: &Ctx, m: &Manifest) -> Result<Vec<String>> {
     let mut keep: BTreeSet<String> = BTreeSet::new();
     keep.insert(MANIFEST.to_string());
     for e in &m.entries {
-        // The required set plus the optional files the range lists (FIX-2: an older list
+        // The required set plus the optional files the range lists (an older list
         // here deleted `sndr.pst` and `kf.fil`).
         keep.extend(entry_files(&ctx.segdir, net, e.start, e.end));
     }
@@ -1085,7 +1085,7 @@ mod mem_tests {
         assert!(small.postings_mem_entries < big.postings_mem_entries);
     }
 
-    /// F-45: a zero range or step is refused (it planned empty units forever). Not seen red:
+    /// A zero range or step is refused (it planned empty units forever). Not seen red:
     /// on the old code this call does not return.
     #[test]
     fn plan_units_refuses_zero_sizes() {
@@ -1108,7 +1108,7 @@ mod merkle_spool_tests {
         pipeline::prepare_value(0, 3_125_000, &v[0]["header"], &v[0]["payload"]).unwrap()
     }
 
-    /// Review M4 (P5): mismatch lines are spooled in `etl/` during the build, reach
+    /// Mismatch lines are spooled in `etl/` during the build, reach
     /// `merkle-unverified.jsonl` only at `commit` (after the manifest commit), are appended
     /// after the earlier lines, and the spool is removed. A clean range writes nothing.
     #[test]
@@ -1156,7 +1156,7 @@ mod abort_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    /// F-40: dropping the in-flight queue (an early `?` in `run`) aborts its fetch tasks.
+    /// Dropping the in-flight queue (an early `?` in `run`) aborts its fetch tasks.
     #[tokio::test]
     async fn dropping_the_queue_aborts_its_tasks() {
         let done = Arc::new(AtomicBool::new(false));

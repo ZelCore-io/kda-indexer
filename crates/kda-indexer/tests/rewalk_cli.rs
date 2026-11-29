@@ -123,7 +123,7 @@ fn rewalk_marks_queues_and_refuses_unknown_and_a_held_lock() {
     assert!(balances::rewalk_pending(&txn).unwrap().contains(&coin));
 }
 
-/// N-11: the history walk only walks tracked tokens that are not marked not fungible, so the
+/// The history walk only walks tracked tokens that are not marked not fungible, so the
 /// command refuses an untracked module (nothing written) and makes a not-fungible one active
 /// again (saying so) instead of reporting a walk that would end at once with nothing read.
 #[test]

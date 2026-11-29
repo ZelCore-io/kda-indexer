@@ -4,7 +4,7 @@
 //!   heights walked down from the tip), key-level filters (chain, heights, `minimumDepth`)
 //!   and a row rule that turns each tx into zero or more items.
 //! - List order is TxKey descending (height, then chain, then position in the block) and,
-//!   inside one tx, descending by event position (the oracle's order, R-P5P9-19: order
+//!   inside one tx, descending by event position (the oracle's order: order
 //!   index 1 before 0). `transactions(isCoinbase: true)` puts each block's coinbase before
 //!   the block's user txs, as stock orders it ([`coinbase_first`]). Cursors are
 //!   `kdx_api::Cursor` (TxKey +
@@ -12,7 +12,7 @@
 //!   a reorg of their block.
 //! - A cursor names a row: its tx and the row's position in the tx (`sub`: the event
 //!   position of an event or transfer, 0 for a tx row). The next page resumes at the row after
-//!   it, inside the same tx when the tx has more rows (R-P5P9-62, `through_tx`). The cursor
+//!   it, inside the same tx when the tx has more rows (`through_tx`). The cursor
 //!   format (version 1) did not change with that fix, only the resume: a cursor issued before
 //!   it decodes as before and now resumes at its row (before, a frozen tx's remaining rows were
 //!   skipped); a damaged cursor or a block-list cursor is refused with `invalid cursor`, one
@@ -21,7 +21,7 @@
 //!   operation selects it, the other half of each cross-chain transfer are loaded in that
 //!   read; nested fields then answer from owned data. No `View` crosses an `.await`. A list
 //!   is a heavy read (`ApiState::read_heavy`, H-1), except a list of one block
-//!   ([`block_list`], R-P5P9-60 D1): nested in the block or a root list with `blockHash`,
+//!   ([`block_list`]): nested in the block or a root list with `blockHash`,
 //!   which reads that block by key on a plain read slot.
 //! - `first`/`after` walks newest first. `last`/`before` on a plain posting list (an account,
 //!   an account's transfers of one module, an event name, a public key, a sender) reads the
@@ -129,7 +129,7 @@ impl TxData {
         self.rec.key
     }
     /// Request key text. A coinbase has the node's coinbase `reqKey` from its stored output,
-    /// as the oracle sends it (R-P5P9-57 F4); compat's `<coinbase>` only when the output has
+    /// as the oracle sends it; compat's `<coinbase>` only when the output has
     /// none.
     pub fn rk(&self) -> String {
         if self.is_coinbase() {
@@ -183,8 +183,8 @@ impl Blocks {
 
 /// A command's `meta.creationTime` in whole seconds, as the oracle sends it: a Pact
 /// `ParsedInteger` (a number, a numeric string or `{"int": n}`), a fraction rounded as Pact
-/// rounds it. One parser for `Transfer.creationTime` and `TransactionMeta.creationTime`
-/// (R-P5P9-57 F3), so the two never disagree on a tx.
+/// rounds it. One parser for `Transfer.creationTime` and `TransactionMeta.creationTime`,
+/// so the two never disagree on a tx.
 pub fn creation_time(cmd: &Value) -> Option<crate::scalars::DateTime> {
     let secs = shapes::parsed_integer(cmd.pointer("/meta/creationTime")?)?;
     Some(crate::scalars::DateTime(secs.checked_mul(1_000_000)?))
@@ -244,7 +244,7 @@ pub enum SourceSpec {
     /// Txs with a transfer of `module` on the account's side (`xfer` postings).
     Xfer { account: String, module: String },
     /// Txs the account sent (`meta.sender`): its `sndr` postings when the view is
-    /// sender-ready (FIX-2), else its `acct` postings (the rows keep the sender filter).
+    /// sender-ready, else its `acct` postings (the rows keep the sender filter).
     Sndr(String),
     /// Txs the account sent with a transfer of `module` on its side: the intersection of its
     /// `sndr` and `xfer` postings when the view is sender-ready, else the `xfer` postings.
@@ -257,7 +257,7 @@ pub enum SourceSpec {
     /// of the event name (an `events.parametersFilter` whose first value is a string).
     AcctOrEvt { account: String, qual: String },
     /// Every stored copy of a request key; with `block`, only the copy in that block (stock
-    /// ANDs `requestKey` and `blockHash`; audit F-30). `rk` is `None` for a key that is no
+    /// ANDs `requestKey` and `blockHash`). `rk` is `None` for a key that is no
     /// hash: no copies ([`rk_arg`]).
     Rk {
         rk: Option<Hash32>,
@@ -457,7 +457,7 @@ impl ParamFilter {
 pub enum Rows {
     /// The tx itself; `sender` keeps only txs whose `meta.sender` is it; `nft` keeps only txs
     /// with an event of an NFT ledger; `module` keeps only txs with an event of that module
-    /// (stock's `fungibleName` rule beside `requestKey` or `blockHash`; audit F-30).
+    /// (stock's `fungibleName` rule beside `requestKey` or `blockHash`).
     Txs {
         sender: Option<String>,
         nft: bool,
@@ -845,7 +845,7 @@ fn opt_min(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 /// The exclusive posting bound of a walk that lists keys up to and including `upto`: the next
 /// tx position after it (a TxKey keeps the position in bits 8..24), as the native walk bounds
 /// a cursor (`kdx_api::native`). A page that ended inside a tx resumes at that tx's next row,
-/// so the tx itself must stay in the walk (R-P5P9-62). The bound was `upto + 1`, which is not a
+/// so the tx itself must stay in the walk. The bound was `upto + 1`, which is not a
 /// tx key: the frozen half of `View::postings` looked it up by its (height, chain, position),
 /// found the cursor's own tx and stopped below it, so the rest of a frozen tx was dropped and
 /// the page resumed at the next tx. `View::postings` now keeps that tx for such a bound too.
@@ -1135,7 +1135,7 @@ fn past(deadline: Instant, i: usize) -> ApiResult<()> {
 /// One page of `spec`, as `(cursor, item)` edges in list order.
 ///
 /// A list of one block (`Block.events`, `Block.transactions`, a root list with `blockHash`)
-/// is in the node's order (FIX-4 item 6): the coinbase first (the first leaf of the
+/// is in the node's order: the coinbase first (the first leaf of the
 /// payload's `outputsHash`, executed before the user txs), then the user txs in payload
 /// order, each tx's rows by ascending position. That is the newest-first walk read from
 /// the other end: a forward page is the backward page of the walk, reversed, with
@@ -1864,8 +1864,8 @@ pub async fn list(
 }
 
 /// `list` for a list of one block: a connection nested in it (`Block.transactions`,
-/// `Block.events`; R-P5P9-60 D1) or a root list with `blockHash` and no `requestKey`
-/// (`transactions`, `events`, `transfers`; R-P5P9-60 round 2). A plain read, not a per-client
+/// `Block.events`) or a root list with `blockHash` and no `requestKey`
+/// (`transactions`, `events`, `transfers`). A plain read, not a per-client
 /// heavy one, so one request over many blocks gets every block's page. Such a page reads only
 /// its own block, by key: the block's location by hash, the block's txs (`block_txs` at that
 /// chain and height; `chainId`, `minHeight` and `maxHeight` only filter those keys in memory),
@@ -1920,8 +1920,8 @@ async fn list_as(
     let sp = spec.clone();
     let window = g.settings.count_window;
     let (edges, info, exact) = read_list(&state, one_block, move |view| {
-        // The count runs to the request deadline; a cut one is an error, not a number (audit
-        // F-50, GQ-10). It is carried out of the read so the page is still served. A bounded
+        // The count runs to the request deadline; a cut one is an error, not a number.
+        // It is carried out of the read so the page is still served. A bounded
         // count is never gated (`slotted`), so it always walks.
         let exact = bounded.then(|| {
             count(view, &sp, dl, window, true)
@@ -2045,7 +2045,7 @@ pub fn height_arg(name: &str, v: Option<i32>) -> async_graphql::Result<Option<u3
 
 /// A request key argument used as a lookup: `None` when it is no hash, which finds nothing.
 /// Stock compares the text with its stored keys, so such a key (a base64-wrapped coinbase key
-/// from its own lists, any other text) answers `null` or no rows, never an error (G4 class 2).
+/// from its own lists, any other text) answers `null` or no rows, never an error.
 pub fn rk_arg(s: &str) -> Option<Hash32> {
     hash_arg("requestKey", s).ok()
 }
@@ -2058,8 +2058,8 @@ pub fn hash_arg(name: &str, s: &str) -> async_graphql::Result<Hash32> {
     Hash32::from_b64url(s).map_err(|_| bad_input(format!("{name} is not a hash")))
 }
 
-/// A `fungibleName` argument: trimmed first, as stock reads it (`"coin "` is `coin`, FIX-4
-/// part B); a name of spaces alone is refused as an empty one.
+/// A `fungibleName` argument: trimmed first, as stock reads it (`"coin "` is
+/// `coin`); a name of spaces alone is refused as an empty one.
 pub fn fungible_arg(s: &str) -> async_graphql::Result<&str> {
     name_arg("fungibleName", s.trim())
 }
@@ -2244,7 +2244,7 @@ mod intersect_tests {
             .collect()
     }
 
-    /// FIX-2: the `sndr` ∩ `xfer` walk keeps the shared keys, newest first, and stops at the
+    /// The `sndr` ∩ `xfer` walk keeps the shared keys, newest first, and stops at the
     /// end of either stream or at the first error.
     #[test]
     fn intersection_of_descending_streams() {
@@ -2262,7 +2262,7 @@ mod intersect_tests {
         assert!(r[1].is_err());
     }
 
-    /// FIX-2 fix 1: an account with a huge `xfer` list and few sends (a pool's account) must
+    /// An account with a huge `xfer` list and few sends (a pool's account) must
     /// not walk the whole list inside one `next()`: the walk reads the clock every
     /// [`INTERSECT_CHECK`] input keys and ends with `Deadline` once `until` has passed.
     #[test]
@@ -2380,7 +2380,7 @@ mod xchain_tests {
         })
     }
 
-    /// R-P5P9-57 and O2: the step that succeeded is found however many later retries of the
+    /// The step that succeeded is found however many later retries of the
     /// continuation follow it, and the walk stops there; failed retries are never decoded.
     #[test]
     fn successful_step_before_many_retries_is_found() {
@@ -2530,7 +2530,7 @@ mod xchain_tests {
     }
 }
 
-/// FIX-3 (O2): the outgoing half of a cross-chain transfer, read from a real store.
+/// The outgoing half of a cross-chain transfer, read from a real store.
 #[cfg(test)]
 mod xchain_store_tests {
     use std::cell::Cell;

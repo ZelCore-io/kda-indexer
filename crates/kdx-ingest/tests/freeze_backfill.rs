@@ -119,7 +119,7 @@ fn deep_check(c: &kdx_ingest::Ctx) {
     assert!(rep.ok(), "{rep:?}");
 }
 
-/// 9B-2, as ruled (R-P5P9-29): two chains, the same blocks, committed per height chain 0
+/// 9B-2, as ruled: two chains, the same blocks, committed per height chain 0
 /// first in one store and chain 1 first in the other. Names get ids in commit order and the
 /// freezer copies the hot bytes, so the step bytes may differ (accepted); the content of
 /// every step is equal, and equal to a backfill of the same heights from the node.
@@ -187,7 +187,7 @@ async fn rebuild_of_a_frozen_step_is_byte_equal_on_one_chain() {
 }
 
 /// Multi-chain step committed in non-backfill order: the rebuild is content-equal (bytes
-/// may differ, R-P5P9-29), both blake3 sets are reported, `--dry-run` swaps nothing.
+/// may differ), both blake3 sets are reported, `--dry-run` swaps nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_on_two_chains_is_content_equal() {
     let pool = pool();
@@ -572,7 +572,7 @@ async fn rebuild_with_changed_content_marks_both_versions_dirty_and_search_stale
     assert_eq!(m.stale_from_height, Some(e.start));
 }
 
-/// Turns a range into one written before FIX-2: `sndr.pst` and `kf.fil` leave the disk and
+/// Turns a range into one written before the sender index: `sndr.pst` and `kf.fil` leave the disk and
 /// its `range.toml` (`files` and `postings.sndr`).
 fn strip_optional(segdir: &Path, net: &str, e: &kdx_segment::RangeEntry) {
     use kdx_segment::files::{file_name, optional_file_names, FileKind};
@@ -597,7 +597,7 @@ fn ten_steps() -> tempfile::TempDir {
     d
 }
 
-/// FIX-2 T3: a merge of steps without `sndr.pst` (some or all) derives the sender postings
+/// A merge of steps without `sndr.pst` (some or all) derives the sender postings
 /// from the records and writes byte-for-byte the range a merge of complete steps writes;
 /// stripped steps open and pass `segments check --deep` before the merge.
 #[test]
@@ -635,7 +635,7 @@ fn a_merge_of_steps_with_and_without_sndr_gives_the_same_bytes() {
     assert_eq!(merged[2], merged[0], "every step stripped");
 }
 
-/// FIX-2 T3: `rebuild-range` of a step written before FIX-2 adds `sndr.pst` and `kf.fil`
+/// `rebuild-range` of a step written before the sender index adds `sndr.pst` and `kf.fil`
 /// (listed, swapped in), keeps the content, and leaves a store that passes the deep check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_of_a_step_without_optional_files_adds_them() {
@@ -672,7 +672,7 @@ async fn rebuild_of_a_step_without_optional_files_adds_them() {
     assert_eq!(content(&c), before);
 }
 
-/// FIX-2 T3: the startup cleanup (`remove_unlisted`, run by `freezer::reconcile`) keeps the
+/// The startup cleanup (`remove_unlisted`, run by `freezer::reconcile`) keeps the
 /// optional files a range lists and removes optional files of a range that is not listed.
 #[test]
 fn startup_cleanup_keeps_listed_optional_files() {

@@ -2,7 +2,7 @@
 //! the tail writer from the captured mainnet blocks (`tests/fixtures/chain0_3125000.json.zst`),
 //! then asked over the compat and native routers.
 //!
-//! - G1: a genesis-block tx is served by `/txs/tx` and `/txs/txs` but not listed by
+//! - A genesis-block tx is served by `/txs/tx` and `/txs/txs` but not listed by
 //!   `/txs/recent` (ruling R3E-1).
 //! - R3E-8: within a height our order is the node's payload order (the native block tx list),
 //!   whatever order chainweb-data happens to return.
@@ -118,7 +118,7 @@ fn payload_keys(pool: &[Value], i: usize) -> Vec<String> {
         .collect()
 }
 
-/// G1: the genesis block of chain 0 holds user txs. `/txs/tx` and `/txs/txs` serve them (as
+/// The genesis block of chain 0 holds user txs. `/txs/tx` and `/txs/txs` serve them (as
 /// chainweb-data does); the list routes do not show them.
 #[tokio::test]
 async fn g1_genesis_txs_are_served_by_txs_txs_and_hidden_from_lists() {
@@ -483,7 +483,7 @@ fn exec_pattern(pool: &[Value], ids: std::ops::Range<usize>) -> (usize, String, 
     .expect("a pool block with an exec tx")
 }
 
-/// P6 I-1 and I-2 end to end, through the tail, the freezer, the search stage and the routes.
+/// Search indexing end to end, through the tail, the freezer, the search stage and the routes.
 ///
 /// - I-1: a body recurs in a hot block between the rebuild's census and its pass 1, so its
 ///   doc keeps the census `last_h`. After freezes move the hot floor above the recurrence,

@@ -1,4 +1,4 @@
-//! The `sndr` posting family in the hot store (FIX-2): backfill over an existing tail and the
+//! The `sndr` posting family in the hot store: backfill over an existing tail and the
 //! rollback that removes it.
 //!
 //! New tail blocks get their `TailPostings` family-6 rows and `UndoOp::Posting{family: 6}`

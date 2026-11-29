@@ -194,7 +194,6 @@ pub fn router(search: Arc<crate::search::SearchCtx>) -> Router<Arc<ApiState>> {
         .route("/accounts/{account}/txs", get(accounts::txs))
         .route("/keys/{pubkey}/txs", get(accounts::key_txs))
         .route("/events", get(events::list))
-        // P6.
         .route("/txs/{request_key}/defpact", get(txs::defpact))
         .route(
             "/accounts/{account}/balances",

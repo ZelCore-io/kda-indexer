@@ -1,4 +1,4 @@
-# ZelCore extensions to Kadena's schema (R-P5P9-16), one normalised parity line each.
+# ZelCore extensions to Kadena's schema, one normalised parity line each.
 arg NonFungibleAccount.transfers(after): String = -
 arg NonFungibleAccount.transfers(before): String = -
 arg NonFungibleAccount.transfers(first): Int = -

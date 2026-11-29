@@ -1,4 +1,4 @@
-//! F-16: a long-running reader (`serve`) keeps the files it opened. A range swapped on disk
+//! A long-running reader (`serve`) keeps the files it opened. A range swapped on disk
 //! after that (`rebuild-range`, `segments add-index`) is detectable, so `serve` can log that
 //! it needs a restart.
 

@@ -73,7 +73,7 @@ pub enum Local<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Details {
     pub balance: String,
-    /// The guard, or null when its JSON is over [`MAX_GUARD_JSON`] bytes (F-14).
+    /// The guard, or null when its JSON is over [`MAX_GUARD_JSON`] bytes.
     pub guard: Value,
     /// The node's guard was over [`MAX_GUARD_JSON`] bytes and is replaced by null.
     pub guard_capped: bool,
@@ -188,7 +188,7 @@ pub fn is_no_member_message(msg: &str, module: &str, member: &str) -> bool {
 /// Longest guard JSON and token uri accepted from an NFT ledger answer (bytes, GQ-15).
 pub const MAX_NFT_TEXT: usize = 4096;
 /// Largest serialized guard or keyset stored from a `details` / `describe-keyset` answer
-/// (F-14, the limit NFT guards use); a larger one is stored as null.
+/// (the limit NFT guards use); a larger one is stored as null.
 pub const MAX_GUARD_JSON: usize = MAX_NFT_TEXT;
 
 /// `{ledger}.get-token-info` of one token (GQ-15): `precision`, `supply` (decimal text) and `uri`.
@@ -230,7 +230,7 @@ pub fn is_decimal(s: &str) -> bool {
 /// A string must be a decimal text ([`is_decimal`]); anything else is no decimal.
 pub fn decimal_text(v: &Value) -> Option<String> {
     match v {
-        // F-13: a bare number's text gets the same check as a string's.
+        // A bare number's text gets the same check as a string's.
         Value::Number(n) => Some(n.to_string()).filter(|t| is_decimal(t)),
         Value::String(s) => is_decimal(s).then(|| s.clone()),
         Value::Object(o) => o
@@ -387,7 +387,7 @@ fn classify(r: &Value) -> LocalResult<Value> {
             if is_absent_message(msg) {
                 Ok(Local::Absent)
             } else if is_no_table_message(msg) && msg.len() <= MAX_NO_TABLE_MESSAGE {
-                // N-09: kept whole, so `table_keys` still sees the end of a message whose
+                // Kept whole, so `table_keys` still sees the end of a message whose
                 // table name is longer than the 200 characters any other failure keeps.
                 Err(LocalError::Failure(msg.to_owned()))
             } else {
@@ -664,7 +664,7 @@ impl LocalClient {
     }
 
     /// `(describe-keyset (read-msg "k"))` with `data {"k": name}`: the keyset JSON, or null
-    /// when it is over [`MAX_GUARD_JSON`] bytes (F-14).
+    /// when it is over [`MAX_GUARD_JSON`] bytes.
     pub async fn describe_keyset(&self, chain: u8, name: &str) -> LocalResult<Value> {
         check_name("keyset", name)?;
         let r = self
@@ -798,7 +798,7 @@ fn keys_of(r: Local<Value>, max: usize) -> LocalResult<Vec<String>> {
     })
 }
 
-/// F-14: a guard whose JSON is over [`MAX_GUARD_JSON`] bytes becomes null; true when it did.
+/// A guard whose JSON is over [`MAX_GUARD_JSON`] bytes becomes null; true when it did.
 fn capped_guard(g: Value) -> (Value, bool) {
     if g.to_string().len() > MAX_GUARD_JSON {
         (Value::Null, true)
@@ -807,7 +807,7 @@ fn capped_guard(g: Value) -> (Value, bool) {
     }
 }
 
-/// A `describe-keyset` answer, null when over [`MAX_GUARD_JSON`] bytes (F-14).
+/// A `describe-keyset` answer, null when over [`MAX_GUARD_JSON`] bytes.
 fn keyset_of(r: Local<Value>) -> LocalResult<Value> {
     Ok(match r {
         Local::Found {
@@ -1110,7 +1110,7 @@ mod tests {
         assert!(matches!(r, Err(LocalError::Invalid(_))), "{r:?}");
     }
 
-    /// F-13: a bare JSON number is checked like a decimal string (a hostile node could send
+    /// A bare JSON number is checked like a decimal string (a hostile node could send
     /// one of any length).
     #[test]
     fn a_long_bare_number_is_no_decimal() {
@@ -1121,7 +1121,7 @@ mod tests {
         assert_eq!(decimal_text(&json!(12)), Some("12".into()));
     }
 
-    /// F-14: a guard over [`MAX_GUARD_JSON`] bytes is stored as null and flagged; the balance
+    /// A guard over [`MAX_GUARD_JSON`] bytes is stored as null and flagged; the balance
     /// still reads. One at the cap is kept.
     #[test]
     fn an_over_size_guard_reads_as_null() {
@@ -1264,7 +1264,7 @@ mod tests {
         assert!(!is_no_table_message("Module admin necessary for operation"));
     }
 
-    /// N-09: a long `{module}_{table}` (a principal namespace is 42 bytes) pushes the message
+    /// A long `{module}_{table}` (a principal namespace is 42 bytes) pushes the message
     /// past the 200 characters a failure keeps; the no-table check must still see its end.
     #[test]
     fn a_long_missing_table_name_still_reads_as_no_table() {

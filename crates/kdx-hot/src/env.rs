@@ -19,7 +19,7 @@ use crate::tables::{Table, Tables};
 /// (`pact` postings, chainweb-data's transfer rule) and opens with `MAX_DBS` 64.
 pub const FORMAT_VERSION: u64 = 2;
 
-/// MDBX named-database slots (27 tables in use with the additive P6 tables; room for P7).
+/// MDBX named-database slots (27 tables in use, the additive tables included; room for more).
 pub const MAX_DBS: usize = 64;
 
 /// The error for a hot store in another format version.
@@ -60,7 +60,7 @@ pub mod meta {
     pub const FROZEN_FRONTIER: &str = "frozen_frontier";
     pub const NEXT_TXNUM: &str = "next_txnum";
     pub const GEOMETRY: &str = "geometry";
-    /// u64 1 when every hot tx carries its `sndr` posting (FIX-2, `sndr::backfill`).
+    /// u64 1 when every hot tx carries its `sndr` posting (`sndr::backfill`).
     pub const SNDR_HOT: &str = "sndr_hot";
     /// The first height of a store started with `run --start-height` (dev): a partial store,
     /// with no all-time counters.

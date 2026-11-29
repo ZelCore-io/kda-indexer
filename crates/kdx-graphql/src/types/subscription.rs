@@ -286,7 +286,7 @@ fn feed_stream(
 }
 
 /// A `quantity` argument: absent is 20, served as asked up to the safety cap
-/// [`crate::MAX_PAGE_ROWS`] (stock has no cap; FIX-3 part D), above it the page refusal.
+/// [`crate::MAX_PAGE_ROWS`] (stock has no cap), above it the page refusal.
 /// Below 1 is `BAD_USER_INPUT`.
 fn quantity_arg(v: Option<i32>) -> Result<usize> {
     match v.unwrap_or(20) {

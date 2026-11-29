@@ -1,4 +1,4 @@
-//! FIX-2 T5: `transactions(accountName)` (with and without `fungibleName`) and REST
+//! `transactions(accountName)` (with and without `fungibleName`) and REST
 //! `/accounts/{a}/txs?role=sender` read the `sndr` postings when the view is sender-ready, and
 //! answer exactly what the old path (the account's `acct`/`xfer` postings filtered on the
 //! record's `meta.sender`) answers: edges, cursors, `pageInfo`, `totalCount`, REST items and
@@ -206,7 +206,7 @@ enum Layout {
     Merged,
     /// `Split`, then chain 0 rolled back above `REORG_FROM` and fork 1 applied there.
     Reorg,
-    /// `Split` with one step written before FIX-2 (no `sndr.pst`): not ready, old path.
+    /// `Split` with one step written before the sender index (no `sndr.pst`): not ready, old path.
     StepWithoutSndr,
     /// `Split` with a hot store whose `sndr_hot` is not set: not ready, old path.
     HotNotReady,

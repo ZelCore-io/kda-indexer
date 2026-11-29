@@ -4,7 +4,7 @@
 //! - First, when `Meta balances_seeded` is absent, the seed ([`crate::seed`]) runs (B-5).
 //! - Then, forever: take a batch of dirty keys ([`refill`], [`ReconcileOpts::batch`] keys):
 //!   tail marks first (`coin` first, then a fair share per module, I-7), the seed backlog
-//!   (`BalanceSeed`) only behind them (R-P5P9-8 #1); call `{module}.details` for each through
+//!   (`BalanceSeed`) only behind them; call `{module}.details` for each through
 //!   [`LocalClient`] (its own token bucket and concurrency cap); write `Balances`, `Guards`,
 //!   `KeyAccounts` and `Tokens` in one write txn per batch.
 //! - Trust (I-6): a guard feeds `KeyAccounts` only for `coin` and for a module whose
@@ -12,12 +12,12 @@
 //!   chain, re-checked after [`Caps::recheck_secs`]); keyset references are resolved with
 //!   `describe-keyset` only for those. Other modules' balances are stored and served, their
 //!   guards never index a key.
-//! - Not fungible (R-P5P9-8 #2): a module whose `details` calls all fail or answer unusably
+//! - Not fungible: a module whose `details` calls all fail or answer unusably
 //!   in [`NOT_FUNGIBLE_AFTER`] batches in a row is marked; the tail stops marking it, its keys
 //!   are dropped without a call (`result="not_fungible"`), `/tokens` hides it; after
 //!   [`Caps::recheck_secs`] it is active again.
 //! - Caps (I-7): a non-coin module stops getting new rows at [`Caps::module_rows`], a confirmed
-//!   `fungible-v2` one at [`Caps::fungible_module_rows`] (F-14; the tail then marks no new key
+//!   `fungible-v2` one at [`Caps::fungible_module_rows`] (the tail then marks no new key
 //!   of it), and an account at [`Caps::account_rows`]
 //!   (`result="capped"`).
 //! - A dirty key is deleted only when its mark, read again in the write txn, is still the exact
@@ -101,7 +101,7 @@ pub const MAX_KEY_RETRIES: u32 = 5;
 /// Keys (and modules) whose errors are counted at once (the map is cleared beyond this).
 const MAX_TRACKED: usize = 100_000;
 /// Batches in a row in which every `details` call of a module failed (and none answered) after
-/// which the module is marked not fungible (R-P5P9-8 #2).
+/// which the module is marked not fungible.
 pub const NOT_FUNGIBLE_AFTER: u32 = 3;
 /// Seed rows read per refill, per batch slot.
 const SEED_WINDOW: usize = 16;
@@ -122,7 +122,7 @@ const RECHECK_SCAN: Duration = Duration::from_secs(3600);
 /// `Meta` key of the reconciler heartbeat.
 pub const META_STATS: &str = "balances_reconcile_stats";
 
-/// Queue fairness and growth limits (I-7, R-P5P9-8 #2).
+/// Queue fairness and growth limits.
 #[derive(Debug, Clone, Copy)]
 pub struct Caps {
     /// Most dirty keys of one non-coin module per batch.
@@ -139,8 +139,8 @@ pub struct Caps {
     /// Worker threads that read and decode the history walk's frozen slices
     /// (`balances.history_walk_threads`; 0: [`crate::seed_receivers::default_history_threads`]).
     pub history_walk_threads: usize,
-    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin` (F-14:
-    /// anyone can deploy one). Past it, a key with no row is dropped and the module flagged
+    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin`
+    /// (anyone can deploy one). Past it, a key with no row is dropped and the module flagged
     /// like an untrusted one at [`Caps::module_rows`].
     pub fungible_module_rows: u32,
     /// Batches one refill window holds (`balances.refill_window_batches`, 1..=32; 1: a refill
@@ -148,7 +148,7 @@ pub struct Caps {
     pub refill_window_batches: usize,
 }
 
-/// Default of [`Caps::fungible_module_rows`] (F-14): 10x the largest non-coin module on
+/// Default of [`Caps::fungible_module_rows`]: 10x the largest non-coin module on
 /// mainnet, `free.finux` with 126,246 rows (KDA-03 hot store scan, 2026-11-22).
 pub const DEFAULT_FUNGIBLE_MODULE_ROWS: u32 = 1_262_460;
 
@@ -362,7 +362,7 @@ fn tip_deal(
     }
 }
 
-/// The next batch of up to `n` dirty keys (R-P5P9-8 #1, I-7), in this order:
+/// The next batch of up to `n` dirty keys, in this order:
 /// 0. the tip share, [`TIP_SHARE_PCT`] of `n`: the newest tail marks of each chain,
 ///    round-robin over chains, `coin` marks only while they fill it; other modules take the
 ///    room `coin` leaves (at most `share` each, counted with their rows in 2). So a miner's
@@ -681,7 +681,7 @@ struct Item {
     trusted: bool,
     /// The module's fungible check on this chain is missing or due.
     check: bool,
-    /// No call: `not_fungible` (R-P5P9-8 #2) or `capped` (I-7, module at its cap, no row).
+    /// No call: `not_fungible` or `capped` (module at its cap, no row).
     skip: Option<&'static str>,
 }
 
@@ -1334,8 +1334,8 @@ fn account_has_key(
 }
 
 /// Whether a new row may be written (I-7). Always for `coin` and for a key that has a row. A
-/// module confirmed `fungible-v2` on this chain stops at [`Caps::fungible_module_rows`]
-/// (F-14), an untrusted module at [`Caps::module_rows`] (and is flagged, so the tail stops marking new keys of it),
+/// module confirmed `fungible-v2` on this chain stops at [`Caps::fungible_module_rows`],
+/// an untrusted module at [`Caps::module_rows`] (and is flagged, so the tail stops marking new keys of it),
 /// and an account takes at most [`Caps::account_rows`] untrusted rows: absent rows, rows of
 /// not-fungible modules and trusted rows do not count, so dust from spam modules cannot fill
 /// an account's cap and keep a real token's row out (security review ruling).
@@ -1344,7 +1344,7 @@ fn admit(txn: &mut RwTxn<'_>, it: &Item, coin: Option<u32>, caps: &Caps) -> Resu
         return Ok(true);
     }
     let t = balances::token_row(txn, it.module)?.unwrap_or_default();
-    // F-14: a confirmed fungible-v2 module has its own (higher) row cap.
+    // A confirmed fungible-v2 module has its own (higher) row cap.
     let module_cap = if it.trusted {
         caps.fungible_module_rows
     } else {
@@ -1906,7 +1906,7 @@ pub async fn reconcile_batch_with(
                     );
                 } else {
                     if d.guard_capped {
-                        // F-14: stored as null (no key rows); counted for `--status`.
+                        // Stored as null (no key rows); counted for `--status`.
                         let n = txn
                             .meta(balances::meta::GUARDS_CAPPED)?
                             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes))
@@ -2029,8 +2029,8 @@ pub async fn reconcile_batch_with(
             Outcome::Invalid => {
                 // The answer came, only this build cannot use it. The mark is not dropped
                 // here; [`MAX_KEY_RETRIES`] invalid answers in a row park the key (H-1), and a
-                // module whose every answer is unusable counts as failing (R-P5P9-8 #2).
-                // N-03: a tail mark keeps its place (it is not moved to the back), so the next
+                // module whose every answer is unusable counts as failing.
+                // A tail mark keeps its place (it is not moved to the back), so the next
                 // batches read the same keys and park them; moved to the back, a module with
                 // more unusable keys than the retry map tracks would rotate them forever,
                 // none reaching a second strike. A seed mark becomes a tail mark once.
@@ -2075,7 +2075,7 @@ fn secs_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
-/// Count batches in a row in which every `details` call of a module failed (R-P5P9-8 #2); an
+/// Count batches in a row in which every `details` call of a module failed; an
 /// answer resets the count. Returns (and forgets) the modules that reached
 /// [`NOT_FUNGIBLE_AFTER`].
 pub fn note_failures(fails: &mut HashMap<u32, u32>, st: &BatchStats) -> Vec<u32> {
@@ -2098,7 +2098,7 @@ pub fn note_failures(fails: &mut HashMap<u32, u32>, st: &BatchStats) -> Vec<u32>
     out
 }
 
-/// Mark modules not fungible (R-P5P9-8 #2): the tail stops marking them, their dirty keys are
+/// Mark modules not fungible: the tail stops marking them, their dirty keys are
 /// dropped without a call and `/tokens` hides them until [`recheck_not_fungible`]. A module
 /// that passed the fungible check on some chain is never marked.
 pub fn mark_not_fungible(hot: &HotStore, modules: &[u32]) -> Result<()> {
@@ -2294,7 +2294,7 @@ async fn receivers_task(ctx: Arc<Ctx>, stop: CancellationToken) {
         let (c, s) = (&ctx, &stop);
         let pass = |rules| async move {
             let r = receivers_pass(c, s, rules).await;
-            // F-52: a failed dictionary reload stops the process (and so this task).
+            // A failed dictionary reload stops the process (and so this task).
             if let Err(e) = &r {
                 crate::ctx::stop_on_reload_failure(e, s);
             }
@@ -2409,7 +2409,7 @@ pub fn history_walk(
 /// `describe-module` reads per reconcile round for the D3 discovery queue (review M1).
 pub const DISCOVER_READS_PER_ROUND: usize = 4;
 
-/// Review M1: check a few queued discovered modules with the node; a module whose
+/// Check a few queued discovered modules with the node; a module whose
 /// `describe-module` lists `fungible-v2` on that chain becomes a tracked token.
 async fn discovery_step(ctx: &Arc<Ctx>, local: &LocalClient) -> Result<()> {
     let queued = kdx_hot::balances::discovered_queue(&ctx.hot.ro()?, DISCOVER_READS_PER_ROUND)?;
@@ -2539,7 +2539,7 @@ pub async fn run(
     run_with(ctx, node, o, stop, NFT_FILL_RETRY).await
 }
 
-/// [`run`] with `fill_retry`, the pause before a failed NFT fill is tried again (P6 M-8: the
+/// [`run`] with `fill_retry`, the pause before a failed NFT fill is tried again (the
 /// test shortens it).
 async fn run_with(
     ctx: Arc<Ctx>,
@@ -2587,7 +2587,7 @@ async fn run_with(
             keylist_stop,
         ));
     }
-    // N-11: expired not-fungible verdicts are lifted before the history walk starts, which
+    // Expired not-fungible verdicts are lifted before the history walk starts, which
     // reads only modules not marked not fungible (the loop's first pass came after the spawn).
     let n = recheck_not_fungible(&ctx.hot, now_unix(), o.caps.recheck_secs)?;
     if n > 0 {
@@ -3115,12 +3115,12 @@ pub(crate) mod tests {
                     // An NFT `get-balance`.
                     json!({"result": {"status": "success", "data": 2.0}, "metaData": meta.clone()})
                 } else if acct == "huge" {
-                    // F-14: a guard over the 4096-byte cap.
+                    // A guard over the 4096-byte cap.
                     json!({"result": {"status": "success", "data": {"account": acct,
                            "balance": 1.5, "guard": {"keys": ["k".repeat(5000)],
                            "pred": "keys-all"}}}, "metaData": meta.clone()})
                 } else if acct == "wide" {
-                    // F-14: a keyset of 65 keys.
+                    // A keyset of 65 keys.
                     let keys: Vec<String> = (0..65).map(|i| format!("w{i}")).collect();
                     json!({"result": {"status": "success", "data": {"account": acct,
                            "balance": 1.5, "guard": {"keys": keys, "pred": "keys-all"}}},
@@ -3446,7 +3446,7 @@ pub(crate) mod tests {
             .is_some());
     }
 
-    /// N-03: unusable keys of a module that passed the fungible check (so it is never marked
+    /// Unusable keys of a module that passed the fungible check (so it is never marked
     /// not fungible) keep their place in the queue, so the same keys come back and are parked
     /// after [`MAX_KEY_RETRIES`] batches. Moved to the back, a module with more such keys than
     /// the retry map tracks would rotate them forever, none ever reaching a second strike.
@@ -4000,7 +4000,7 @@ pub(crate) mod tests {
         assert!(coin_rows >= 16 - TIP_SHARE_PCT * 16 / 100, "{coin_rows}");
     }
 
-    /// I-7, R-P5P9-8 #1: older marks of a spam module do not delay a coin mark past the first
+    /// Older marks of a spam module do not delay a coin mark past the first
     /// batch; the spam module gets its share; tail marks go before the seed backlog, coin first.
     #[test]
     fn a_spam_module_cannot_delay_coin_rows_and_tail_marks_go_first() {
@@ -4167,7 +4167,7 @@ pub(crate) mod tests {
         assert!(balances::trusted(&txn, coin, 7, Some(coin)).unwrap());
     }
 
-    /// F-14: an over-size guard is stored as null (the balance row is still written and a
+    /// An over-size guard is stored as null (the balance row is still written and a
     /// counter records it) and gives no `KeyAccounts` rows; a 65-key keyset indexes nothing; a
     /// confirmed fungible-v2 module stops at its own row cap and is flagged.
     #[tokio::test]
@@ -4222,7 +4222,7 @@ pub(crate) mod tests {
         assert_eq!((st.ok, st.dropped), (1, 0));
     }
 
-    /// R-P5P9-8 #2: a module whose calls fail in NOT_FUNGIBLE_AFTER batches in a row is marked
+    /// A module whose calls fail in NOT_FUNGIBLE_AFTER batches in a row is marked
     /// not fungible; its keys are then dropped without a call; the re-check revives it.
     #[tokio::test]
     async fn failing_modules_are_marked_not_fungible_and_rechecked() {
@@ -4326,7 +4326,7 @@ pub(crate) mod tests {
         assert_eq!(balances::dirty_count(&txn).unwrap(), 0);
     }
 
-    /// P6 M-8 fixture: a trusted ledger's event posting whose hot tx record does not decode,
+    /// Fixture: a trusted ledger's event posting whose hot tx record does not decode,
     /// so the NFT history fill fails on it. Returns the tx key.
     fn undecodable_ledger_event(hot: &HotStore) -> kdx_types::TxKey {
         let ev = intern(hot, DictKind::EventName, &["marmalade-v2.ledger.RECONCILE"])[0];
@@ -4351,7 +4351,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// P6 M-8: an NFT history fill that keeps failing never blocks the balances. `run` logs
+    /// An NFT history fill that keeps failing never blocks the balances. `run` logs
     /// the failure, seeds and reconciles anyway, and retries the fill; once the bad record is
     /// gone a retry completes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

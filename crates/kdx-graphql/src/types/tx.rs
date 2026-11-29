@@ -158,8 +158,7 @@ impl TransactionCommand {
             });
         }
         let p = self.cmd().get("payload");
-        // A JSON-null `cont` is absent: an exec payload may carry `"cont": null`
-        // (R-P5P9-60 D4).
+        // A JSON-null `cont` is absent: an exec payload may carry `"cont": null`.
         if let Some(c) = p.and_then(|p| p.get("cont")).filter(|c| !c.is_null()) {
             return TransactionPayload::ContinuationPayload(ContinuationPayload {
                 data: json_text(c.get("data").unwrap_or(&Value::Null)),
@@ -171,7 +170,7 @@ impl TransactionCommand {
         }
         let e = p.and_then(|p| p.get("exec"));
         TransactionPayload::ExecutionPayload(ExecutionPayload {
-            // JSON-quoted, as the oracle sends it and kadscan reads it (R-P5P9-57 F6).
+            // JSON-quoted, as the oracle sends it and kadscan reads it.
             code: e
                 .and_then(|e| e.get("code"))
                 .filter(|c| c.is_string())
@@ -189,7 +188,7 @@ impl TransactionCommand {
         TransactionMeta {
             chain_id: BigInt::new(int_of(g("chainId"))),
             creation_time: crate::txlist::creation_time(self.cmd()).unwrap_or(DateTime(0)),
-            // Stock quirk (G4 run 2, all 5,193 recorded `isCoinbase` answers): a coinbase row's
+            // Stock quirk (second traffic replay run, all 5,193 recorded `isCoinbase` answers): a coinbase row's
             // `gasLimit` is the JSON number 0, every user tx's a string.
             gas_limit: if self.d.is_coinbase() {
                 BigInt::new(int_of(g("gasLimit")))
@@ -412,7 +411,7 @@ impl Signer {
             pubkey: str_of(s.get("pubKey")),
             address: s.get("addr").and_then(Value::as_str).map(str::to_owned),
             // "" when the signer names no scheme, as the oracle sends it; a scheme the
-            // command names is kept (the node's value, R-P5P9-57 F8).
+            // command names is kept (the node's value).
             scheme: Some(
                 s.get("scheme")
                     .and_then(Value::as_str)
@@ -484,8 +483,7 @@ fn txs(
 
 /// Stock's range check of `transaction(minimumDepth:)` (indexer-kadena
 /// `transaction-query-resolver.ts`, first thing the resolver does): outside 1..=100 it throws,
-/// which answers `INTERNAL_SERVER_ERROR` with its message and `transaction: null`, HTTP 200
-/// (FIX-4 part B item 4).
+/// which answers `INTERNAL_SERVER_ERROR` with its message and `transaction: null`, HTTP 200.
 fn stock_depth_range(minimum_depth: Option<i32>) -> Result<()> {
     let msg = match minimum_depth {
         Some(d) if d < 1 => "[ERROR][GRAPHQL][VALID_RANGE] Minimum depth must not be lower than 1.",
@@ -544,7 +542,7 @@ fn coinbase_by_rk(
 
 /// `transaction(requestKey, blockHash, minimumDepth)`: `null` when not indexed (also for a
 /// key that is no hash and no coinbase's, as stock); several
-/// copies (genesis, R-P5P9-5) without a `blockHash` that picks one are `BAD_USER_INPUT`.
+/// copies (genesis) without a `blockHash` that picks one are `BAD_USER_INPUT`.
 /// A coinbase's node `reqKey` answers that coinbase, as stock (which stores the key as the
 /// coinbase's hash), in the shape `transactions(isCoinbase: true)` lists it.
 pub async fn query_transaction(
@@ -562,7 +560,7 @@ pub async fn query_transaction(
     let bh = block_hash.map(|h| hash_arg("blockHash", &h)).transpose()?;
     let depth = height_arg("minimumDepth", minimum_depth)?;
     // A key that is neither a hash nor a coinbase's finds nothing: `null` without an error,
-    // as stock (G4 class 2).
+    // as stock.
     let rk = rk_arg(&request_key);
     let cb_parent = coinbase_parent(&request_key);
     if rk.is_none() && cb_parent.is_none() {
@@ -626,8 +624,8 @@ fn list_source(
     request_key: Option<&str>,
 ) -> Result<SourceSpec> {
     // A `fungibleName` is checked whatever the source, so a name of spaces alone is refused
-    // beside `blockHash` or `requestKey` too (FIX-4 part C, M-4); so is `blockHash` beside
-    // `requestKey`, which filters that key's copies (stock ANDs both; audit F-30).
+    // beside `blockHash` or `requestKey` too; so is `blockHash` beside
+    // `requestKey`, which filters that key's copies (stock ANDs both).
     let fungible = fungible.map(fungible_arg).transpose()?;
     let block = block_hash.map(|h| hash_arg("blockHash", h)).transpose()?;
     Ok(if let Some(rk) = request_key {
@@ -666,12 +664,12 @@ fn key_filter(
     })
 }
 
-/// The list behind `transactions(...)`. GQ-19 (R-P5P9-57 M1): `accountName` lists the txs
+/// The list behind `transactions(...)`. GQ-19: `accountName` lists the txs
 /// the account sent (`meta.sender`), as the oracle does: the account's `sndr` postings when
-/// the view is sender-ready (FIX-2), else its `acct` postings filtered on the record's
+/// the view is sender-ready, else its `acct` postings filtered on the record's
 /// sender. With `requestKey` or `blockHash` the source is that key or block, filtered on
 /// the sender. Beside an account, key or block `fungibleName` keeps the txs with an event
-/// of that module, as stock filters (audit F-30, PR-4 item a); alone it reads the
+/// of that module, as stock filters; alone it reads the
 /// `<module>.TRANSFER` postings (a documented gap with stock).
 fn transactions_spec(
     account_name: Option<&str>,
@@ -685,7 +683,7 @@ fn transactions_spec(
     // Stock keeps a tx with ANY event of the `fungibleName` module (`EXISTS` on
     // `Events.module`), not only one with a transfer of it. Where the source is already
     // bounded (the account's sent txs, a request key, a block) the token filters rows on an
-    // event of the module, as stock (PR-4 item a). Without one, the source stays the
+    // event of the module, as stock. Without one, the source stays the
     // full-history `<module>.TRANSFER` postings: txs with a transfer of the module only, a
     // deliberate gap with stock (no module index; docs/graphql.md).
     let checked = fungible_name
@@ -735,7 +733,7 @@ pub async fn query_transactions(
         (min_height, max_height, minimum_depth),
         request_key.as_deref(),
         // `isCoinbase: true` keeps the coinbases in the list (stock drops its
-        // `sender != 'coinbase'` condition; G4 class 1). Every other rule is unchanged.
+        // `sender != 'coinbase'` condition). Every other rule is unchanged.
         is_coinbase == Some(true),
     )?;
     let (edges, page_info, total) =
@@ -800,7 +798,7 @@ pub async fn query_transfers(
     let nft = is_nft == Some(true);
     let source = match (nft, &account_name) {
         // NFT moves have no `xfer` postings: an account's come from its `acct` postings.
-        // `fungibleName` is checked here as `list_source` checks it (audit F-30).
+        // `fungibleName` is checked here as `list_source` checks it.
         (true, Some(a)) if request_key.is_none() && block_hash.is_none() => {
             fungible_name.as_deref().map(fungible_arg).transpose()?;
             SourceSpec::Acct(name_arg("accountName", a)?.to_owned())
@@ -844,7 +842,7 @@ pub async fn query_transfers(
 }
 
 /// Whether an account's `acct` postings hold every tx with a `qual` event whose first
-/// parameter is `a` (audit F-27, option B). A principal is posted wherever it appears; any
+/// parameter is `a`. A principal is posted wherever it appears; any
 /// other string only as a side of a transfer, so the account postings serve it only for a
 /// `TRANSFER` event (fast vanity-name filters on `coin.TRANSFER`). Known gap: a poly-fungible
 /// `TRANSFER (id, from, to, amount)` whose token `id` is `a` and that does not name `a` as a
@@ -885,7 +883,7 @@ pub async fn query_events(
         return Err(bad_input("events needs qualifiedEventName or moduleName"));
     }
     let params = ParamFilter::arg(ctx, parameters_filter.as_deref());
-    // `blockHash` is checked, and filters a `requestKey`'s copies (stock ANDs both; F-30).
+    // `blockHash` is checked, and filters a `requestKey`'s copies (stock ANDs both).
     let block = block_hash
         .as_deref()
         .map(|h| hash_arg("blockHash", h))
@@ -945,7 +943,7 @@ pub async fn query_events(
 }
 
 // ---------------------------------------------------------------------------------------
-// ZelCore extension: transactionsByPactCode (R-P5P9-16, on the P6 bounded search)
+// ZelCore extension: transactionsByPactCode (on the bounded code search)
 
 /// One row of `transactionsByPactCode` (ZelCore extension): a flat summary of a user tx.
 #[derive(Debug, Clone)]
@@ -1050,7 +1048,7 @@ fn number_text(v: Option<&Value>) -> String {
 }
 
 /// `transactionsByPactCode(pactCode)`: the txs whose own exec code contains `pactCode`
-/// (`%`/`_` wildcards), newest first, through the P6 search (`/txs/search`): its pattern
+/// (`%`/`_` wildcards), newest first, through the code search (`/txs/search`): its pattern
 /// checks, per-client gate, code index or bounded newest-first scan, candidate caps and time
 /// budget. Forward paging only. A page the search cut short is flagged `searchTruncated`
 /// in the response `extensions`, and `pageInfo.endCursor` resumes it.
@@ -1206,7 +1204,7 @@ mod tests {
         );
     }
 
-    /// Wire formats of the deployed oracle (R-P5P9-19): `gasLimit`, `ttl`, `gas`, `transactionId`,
+    /// Wire formats of the deployed oracle: `gasLimit`, `ttl`, `gas`, `transactionId`,
     /// `gasPrice` and `Transfer.amount` are strings, `Block.difficulty` a number above 2^53,
     /// `Block.nonce` a string, Event/Transfer/Signer ids carry string indexes.
     #[tokio::test]
@@ -1399,7 +1397,7 @@ mod canonical_tests {
     }
 }
 
-/// R-P5P9-57 (CG fix round): the served formats and values the gate's diff classes fixed.
+/// The served formats and values the gate's diff classes fixed.
 #[cfg(test)]
 mod cgfix_tests {
     use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
@@ -1599,7 +1597,7 @@ mod cgfix_tests {
         assert!(t.ends_with(&format!(r#","{CB_RK}"]"#)), "{t}");
         let e = id_text(&v["event"]["id"]);
         assert!(e.ends_with(&format!(r#","0","{CB_RK}"]"#)), "{e}");
-        // No command: the block's time in whole seconds (R-P5P9-60 D3).
+        // No command: the block's time in whole seconds.
         assert_eq!(
             v["transfer"]["creationTime"],
             json!("2025-05-06T07:58:43.000Z")
@@ -1642,7 +1640,7 @@ mod cgfix_tests {
             assert_eq!(v["transfer"]["creationTime"], json!(want), "{ct}");
         }
         // No usable value: the transfer keeps its block's time in whole seconds (the same
-        // fallback, R-P5P9-60 D3), the meta the epoch (as before).
+        // fallback), the meta the epoch (as before).
         let cmd = json!({"meta": {"creationTime": {"decimal": "x"}}, "payload": {}});
         let d = tx(1, json!({}), Some(cmd), json!([]));
         let v = run(
@@ -1748,9 +1746,9 @@ mod cgfix_tests {
         )
         .unwrap();
         assert!(matches!(&with_token.rows, Rows::Txs { sender: Some(s), .. } if s == "k:a"));
-        // FIX-2: sender sources, so a sender-ready view reads the `sndr` postings.
+        // Sender sources, so a sender-ready view reads the `sndr` postings.
         assert!(matches!(&spec.source, SourceSpec::Sndr(a) if a == "k:a"));
-        // PR-4 (a): the token filters rows (any event of the module), not the source.
+        // The token filters rows (any event of the module), not the source.
         assert!(matches!(&with_token.source, SourceSpec::Sndr(a) if a == "k:a"));
         assert!(matches!(&with_token.rows,
             Rows::Txs { module: Some(m), .. } if m == "coin"));
@@ -1782,7 +1780,7 @@ mod cgfix_tests {
         assert!(spec.rows.rows(&other).is_empty());
     }
 
-    /// D2 (R-P5P9-60, rule (b)): `Block.flags` is the oracle's string, as `Block.nonce`.
+    /// `Block.flags` is the oracle's string, as `Block.nonce`.
     #[tokio::test]
     async fn block_flags_is_a_string() {
         let v = run(
@@ -1810,7 +1808,7 @@ mod cgfix_tests {
         })
     }
 
-    /// D3 (R-P5P9-60): a coinbase transfer's `creationTime` is its block's time cut to whole
+    /// A coinbase transfer's `creationTime` is its block's time cut to whole
     /// seconds, as the oracle sends it (.916 and .004 both give .000). `Block.creationTime`
     /// keeps its milliseconds.
     #[tokio::test]
@@ -1839,7 +1837,7 @@ mod cgfix_tests {
         );
     }
 
-    /// D4 (R-P5P9-60): an exec payload that also carries `"cont": null` (request key
+    /// An exec payload that also carries `"cont": null` (request key
     /// 7xY0mtkTR9IZ…, chain 2, h2706534) is an exec: its `data` is served. A real
     /// continuation is unchanged.
     #[tokio::test]

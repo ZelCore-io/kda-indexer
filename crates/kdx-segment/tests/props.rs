@@ -687,14 +687,14 @@ props! {
         wrong.tx_count += 1;
         prop_assert!(m2.replace_span(wrong).is_err());
         prop_assert_eq!(m2, manifest_of(&es));
-        // So is one with the wrong block count (F-54).
+        // So is one with the wrong block count.
         let mut m3 = manifest_of(&es);
         let mut wrong = merged.clone();
         wrong.block_count += 1;
         prop_assert!(m3.replace_span(wrong).is_err());
         prop_assert_eq!(m3, manifest_of(&es));
         // An inverted span (a later entry's start, an earlier entry's end) is an error, not
-        // a slice panic, and leaves the manifest as it was (F-54).
+        // a slice panic, and leaves the manifest as it was.
         if a < b {
             let mut m4 = manifest_of(&es);
             let inv = RangeEntry {
@@ -831,7 +831,7 @@ fn sucds_fuzz_paths(name: &str, data: &[u8], dir: &std::path::Path) {
 
 #[test]
 fn damaged_elias_fano_data_is_refused_not_a_crash() {
-    // M-6 (R-P5P9-25): sucds' `deserialize_from` trusts stored lengths, so a damaged keys.ef
+    // The sucds `deserialize_from` trusts stored lengths, so a damaged keys.ef
     // or Elias-Fano posting list panicked inside sucds or aborted the process on a huge
     // `Vec::with_capacity`. `kdx_segment::ef` now checks the bytes first. The fixtures are the
     // fuzz findings (each crashed before the fix). Run in a child process, so an abort fails

@@ -147,7 +147,7 @@ struct RunReader {
 
 impl RunReader {
     fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        // F-57: only 0 bytes before a record header is the end of the run. A header cut short,
+        // Only 0 bytes before a record header is the end of the run. A header cut short,
         // or a read error (a cut zstd stream included), is an error.
         let mut lens = [0u8; 8];
         let first = loop {
@@ -274,7 +274,7 @@ mod tests {
         }
     }
 
-    /// F-57: only a clean end between records is the end of a run; a record header cut after
+    /// Only a clean end between records is the end of a run; a record header cut after
     /// 3 of its 8 bytes is an error.
     #[test]
     fn truncated_record_header_is_an_error() {

@@ -103,7 +103,7 @@ struct MerkleSum {
     mismatches: Vec<MerkleMismatch>,
 }
 
-/// `--index` counters (Task 2 of P2).
+/// `--index` counters.
 #[derive(Default, Serialize)]
 struct IndexSum {
     /// Postings per family name.
@@ -400,12 +400,12 @@ pub async fn run(cfg: &Config, args: DumpArgs) -> anyhow::Result<()> {
             ))
         })
     });
-    // F-58: the index's round-trip failures count before the summary is written.
+    // The index's round-trip failures count before the summary is written.
     if let Some(ix) = &sum.index {
         sum.round_trip_failures += ix.adj_ref_round_trip_failures;
         eprintln!("index: {}", serde_json::to_string_pretty(ix)?);
     }
-    // After the index count above, so the printed summary matches the file (F-58).
+    // After the index count above, so the printed summary matches the file.
     print_summary(&sum, args.json);
     if let Some(p) = &summary_out {
         if let Some(d) = p.parent() {

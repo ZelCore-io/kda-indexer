@@ -96,7 +96,7 @@ impl Block {
             total: p.total,
         })
     }
-    /// The oracle's string, as `nonce` (R-P5P9-60 D2, rule (b): kadscan requests it).
+    /// The oracle's string, as `nonce` (kadscan requests it).
     async fn flags(&self) -> Decimal {
         decimal(self.b.feature_flags).into_text()
     }
@@ -195,7 +195,7 @@ impl Block {
             .ok_or_else(|| err(Code::NotSupported, "unknown chainweb version"))
     }
     /// The target as the node's header sends it: base64url of the 32 little-endian bytes
-    /// (R-P5P9-57 F1; the oracle agrees).
+    /// (the oracle agrees).
     async fn target(&self) -> String {
         kdx_types::hash::b64url_encode(&self.b.target)
     }
@@ -265,7 +265,7 @@ impl Block {
         }
     }
     /// The chain's cumulative difficulty at this block, as the node's header sends it:
-    /// base64url of the 32 little-endian bytes (R-P5P9-57 F1; the oracle agrees).
+    /// base64url of the 32 little-endian bytes (the oracle agrees).
     async fn weight(&self) -> String {
         kdx_types::hash::b64url_encode(&self.b.weight)
     }
@@ -279,7 +279,7 @@ fn decimal(n: u64) -> Decimal {
 // Block lists
 
 /// The chains of a `chainIds` argument, ascending and distinct; absent or `[]` is every
-/// chain (FIX-4 item 2: stock reads `[]` as no filter).
+/// chain (stock reads `[]` as no filter).
 pub fn chain_set(ids: Option<&[String]>) -> Result<Vec<u8>> {
     let mut v = match ids {
         None | Some([]) => (0..20).collect(),
@@ -318,7 +318,7 @@ pub(crate) async fn is_stored(ctx: &Context<'_>, b: &BlockRecord) -> Result<bool
 #[derive(Debug, Clone)]
 pub struct BlockSet {
     pub chains: Vec<(u8, u64, u64)>,
-    /// Heights ascending: `blocksFromHeight`, in the oracle's order (R-P5P9-57 M2a).
+    /// Heights ascending: `blocksFromHeight`, in the oracle's order.
     pub ascending: bool,
 }
 
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn chain_sets() {
         assert_eq!(chain_set(None).unwrap().len(), 20);
-        // FIX-4 item 2: `chainIds: []` means every chain, as no `chainIds` does.
+        // `chainIds: []` means every chain, as no `chainIds` does.
         assert_eq!(chain_set(Some(&[])).unwrap(), chain_set(None).unwrap());
         let ids = vec!["3".to_string(), "1".into(), "3".into()];
         assert_eq!(chain_set(Some(&ids)).unwrap(), vec![1, 3]);
@@ -672,7 +672,7 @@ mod walk_tests {
         assert!(t.elapsed() < Duration::from_secs(1));
     }
 
-    /// D1 (R-P5P9-60): one HTTP request of one client over 4 heights × 5 chains gets all 20
+    /// One HTTP request of one client over 4 heights × 5 chains gets all 20
     /// blocks' nested `transactions` and `events` (40 connections), none refused with
     /// `LIMIT`: a connection nested in one block takes no per-client heavy ticket. The same
     /// client's account-scoped lists keep H-1: 1 runs, 3 wait, the others get `LIMIT`.
@@ -749,7 +749,7 @@ mod walk_tests {
         assert!(refused > 0 && refused <= most, "{refused}: {v}");
     }
 
-    /// D1 round 2 (R-P5P9-60, C2-P7S concern 3): the root lists of one block
+    /// The root lists of one block
     /// (`transactions`, `events`, `transfers` with `blockHash`) take no per-client heavy ticket
     /// either: 5 concurrent requests of one client all answer, and so do 20 aliases in one.
     /// What can read past the block keeps the ticket for that call: `minimumDepth`, and a
@@ -860,7 +860,7 @@ mod walk_tests {
         assert!(limits(&v) > 0, "{v}");
     }
 
-    /// R-P5P9-57 M2a: `blocksFromHeight` lists heights ascending (the oracle's order),
+    /// `blocksFromHeight` lists heights ascending (the oracle's order),
     /// chains ascending within a height, and pages both ways in that order;
     /// `blocksFromDepth` stays newest first.
     #[tokio::test]

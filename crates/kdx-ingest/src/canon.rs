@@ -1,4 +1,4 @@
-//! Canonical header walk (P0 ruling: the plain header range also returns orphans).
+//! Canonical header walk (the plain header range also returns orphans).
 //!
 //! Two ways to name the canonical branch for `min..=max`:
 //! - **cut**: `header/branch` with the current cut hash as `upper`. The node walks down from
@@ -156,7 +156,7 @@ impl Walker {
 /// Hash of the canonical header of `chain` at `at`, found by walking parent links down from
 /// the highest header in `at..=at+63`.
 pub async fn anchor(node: &NodeClient, chain: u8, at: u64) -> Result<String> {
-    // F-39: heights come from the node; never wrap.
+    // Heights come from the node; never wrap.
     let top_at = at
         .checked_add(ANCHOR_SPAN - 1)
         .with_context(|| format!("anchor chain {chain}: height {at} out of range"))?;

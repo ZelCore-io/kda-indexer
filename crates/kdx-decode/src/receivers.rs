@@ -432,7 +432,7 @@ impl TokenReceivers {
 /// - the Hyperlane bridge tokens' (`kb-*`, Kadena-ISS `syn-template.pact` /
 ///   `col-template.pact`) `(transfer-create-to-crosschain receiver guard amount target-chain)`:
 ///   its step 0 runs inside the mailbox's `handle` and debits nobody, its step 1 credits
-///   `args[0]` (D3 gap group 6, G4 rows #4–#7). Their other credits are covered elsewhere:
+///   `args[0]`. Their other credits are covered elsewhere:
 ///   `transfer`/`transfer-create` emit TRANSFER, `handle` emits `RECEIVED_TRANSFER_REMOTE`
 ///   (rule 3), and `transfer-remote` burns the sender of a `mailbox.dispatch` (rule 2b).
 const XCHAIN_DEFPACTS: &[(&str, Option<usize>, Option<usize>)] = &[
@@ -504,7 +504,7 @@ pub type ModRef = (String, Vec<u32>);
 
 /// D3 raw candidates of one tx: everything [`d3_filter`] needs, without knowing which modules
 /// are tracked. Computed once per tx at decode time for the tail (`TxIndex::d3`), and by the
-/// seed pass from stored records, so both mark the same rows (ruling R-P5P9-192).
+/// seed pass from stored records, so both mark the same rows.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct D3Candidates {
     /// Rule 1: the module of a cross-chain defpact step of this tx, and the account it credits

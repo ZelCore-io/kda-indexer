@@ -25,7 +25,7 @@ fn lookup(view: &View, rk: &str) -> ApiResult<Vec<Value>> {
     };
     let mut out = Vec::new();
     for (k, r) in view.txs_by_rk(&h)? {
-        // Genesis txs are served here, as chainweb-data does (G1).
+        // Genesis txs are served here, as chainweb-data does.
         if k.is_coinbase() {
             continue;
         }

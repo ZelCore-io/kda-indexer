@@ -81,7 +81,7 @@ impl SearchManifest {
 
 /// Record in `<data_dir>/search/manifest.json` that content from `height` on changed under
 /// the index (M-7); keeps the lowest such height. `Ok(false)` when no index is built. Holds
-/// the swap lock (F-34), so a `search rebuild` swap cannot rename another manifest over the
+/// the swap lock, so a `search rebuild` swap cannot rename another manifest over the
 /// mark half-way.
 pub fn mark_stale(data_dir: &Path, height: u32) -> Result<bool> {
     let _g = crate::build::swap_lock(data_dir)?;

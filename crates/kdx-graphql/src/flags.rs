@@ -1,4 +1,4 @@
-//! Response-level flags (R-P5P9-14): resolvers mark a request, and the response carries the
+//! Response-level flags: resolvers mark a request, and the response carries the
 //! marks in its top-level `extensions`.
 //!
 //! - `searchTruncated: true`: `transactionsByPactCode` stopped at a search cap or its time

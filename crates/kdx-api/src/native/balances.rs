@@ -12,7 +12,7 @@
 //!   node reported absent are left out unless dirty. A dirty key with no row yet
 //!   (the seed backlog, a new account; M-4) is listed with `balance`, `guard` and
 //!   `as_of_height` null and `stale: true`.
-//! - Rows of a module marked not fungible (R-P5P9-8 #2) are left out.
+//! - Rows of a module marked not fungible are left out.
 //! - `/accounts/{a}/balances` is paged by (module id, chain): `limit` 1..=100 (default 100),
 //!   `cursor` = `next_cursor`; rows left out are skipped before `limit`, so a page with a
 //!   `next_cursor` is full (unless the walk hit [`MAX_BALANCE_WALK`] keys).
@@ -149,7 +149,7 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
         // The walk stops after `MAX_BALANCE_WALK` keys; that page carries a cursor at the
         // last key read.
         // Keys per table scan: at least `BALANCE_BATCH`, so a small `limit` over many
-        // left-out rows does not take three scans per handful of keys (N-13).
+        // left-out rows does not take three scans per handful of keys.
         let n = (limit as usize + 1).max(BALANCE_BATCH);
         let mut hidden: HashMap<u32, bool> = HashMap::new();
         let mut items = Vec::new();
@@ -222,7 +222,7 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
             }
         }
         // At the walk cap, resume after the last key read, whether or not the page is full:
-        // every key up to it was listed on this page or left out (N-13).
+        // every key up to it was listed on this page or left out.
         if at_cap {
             last = resume_after(last, &from[..from.len() - 1]);
         }
@@ -386,7 +386,7 @@ fn key_account(k: &[u8]) -> ApiResult<u32> {
 mod cursor_parse_tests {
     use super::{key_account, parse_bal_cursor};
 
-    /// F-49: a `KeyAccounts` key shorter than 20 bytes is a 500, not a panic.
+    /// A `KeyAccounts` key shorter than 20 bytes is a 500, not a panic.
     #[test]
     fn short_key_accounts_key_is_an_error() {
         let mut k = vec![0u8; 20];
@@ -647,7 +647,7 @@ mod key_accounts_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// N-13: a full page that stops at the walk cap carries a cursor at the last key read,
+    /// A full page that stops at the walk cap carries a cursor at the last key read,
     /// not at its last item: the next page does not re-walk the skipped keys.
     #[tokio::test]
     async fn a_full_page_at_the_walk_cap_keeps_its_progress() {

@@ -6,7 +6,7 @@ use kda_indexer::config::{Config, LogConfig};
 use tracing_subscriber::EnvFilter;
 
 /// jemalloc replaces glibc malloc, whose per-thread arenas kept freed memory resident (run
-/// MEM, R-P5P9-59). Linux and macOS only; the symbols are `_rjem_` prefixed, so nothing else
+/// MEM). Linux and macOS only; the symbols are `_rjem_` prefixed, so nothing else
 /// in the process is affected.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[global_allocator]
@@ -178,7 +178,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Hot store maintenance (hidden; P2 development aid).
+    /// Hot store maintenance (hidden; development aid).
     #[command(hide = true)]
     Hot {
         #[command(subcommand)]
@@ -857,7 +857,7 @@ async fn main() -> anyhow::Result<()> {
             out,
         }),
     };
-    // F-52: a writer that stopped after a failed dictionary reload (run, backfill, rebuild,
+    // A writer that stopped after a failed dictionary reload (run, backfill, rebuild,
     // reconcile-balances) makes the command fail, never end "ok" with exit 0.
     kdx_ingest::ctx::fail_on_reload_failure(res, kdx_ingest::ctx::reload_failure())
 }

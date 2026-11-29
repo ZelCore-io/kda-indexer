@@ -1,6 +1,6 @@
 #![no_main]
 //! Request tokens: the native/compat `next` cursor, the GraphQL page and block cursors and
-//! the Relay node id. Property: never panics; Err or a well-formed value (R-P5P9-25: cursors
+//! the Relay node id. Property: never panics; Err or a well-formed value (cursors
 //! carry no checksum, so a mutated valid token may be another valid one).
 
 use kdx_api::Cursor;

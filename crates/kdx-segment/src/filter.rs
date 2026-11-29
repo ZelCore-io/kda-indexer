@@ -1,4 +1,4 @@
-//! Binary Fuse 8 membership filters over the 8-byte key prefix (FIX-2 design, Decision 2).
+//! Binary Fuse 8 membership filters over the 8-byte key prefix (sender index design).
 //!
 //! A [`KeyFilter`] answers "might this prefix be in the range?" with no false negatives and a
 //! false positive rate of about 2^-8, for 9.0 bits per key at a million keys and up (a size

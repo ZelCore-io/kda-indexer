@@ -124,7 +124,7 @@ fn a_reorg_equals_the_linear_apply_of_the_winner_and_marks_both_branches_long() 
     reorg_cases(true, LONG);
 }
 
-/// 9B-1, as ruled (R-P5P9-29): names that only the losing branch interned keep their ids
+/// 9B-1, as ruled: names that only the losing branch interned keep their ids
 /// (by design, review M1), so the winner's new names get later ids than in a linear apply
 /// and the hot bytes differ; the name-resolved digest (`hot stats --digest`) is equal.
 #[test]

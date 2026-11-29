@@ -41,7 +41,7 @@ impl IpNet {
             None => max,
         };
         // An IPv4-mapped entry (`::ffff:a.b.c.d/p`) is its IPv4 network, as `contains`
-        // unmaps the address it tests (F-49); one wider than the mapped space is refused.
+        // unmaps the address it tests; one wider than the mapped space is refused.
         if let IpAddr::V6(v6) = addr {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return (prefix >= 96).then(|| IpNet {
@@ -110,7 +110,7 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Ip
     if trusted.is_empty() || !is_trusted(peer_ip) {
         return peer_ip;
     }
-    // Raw bytes, one entry at a time from the right (F-09): bytes left of the first
+    // Raw bytes, one entry at a time from the right: bytes left of the first
     // untrusted entry are client-controlled and never read, so junk there (obs-text
     // included) cannot turn the answer into the peer.
     let lines: Vec<&[u8]> = headers
@@ -285,7 +285,7 @@ impl RateLimiter {
     }
 
     /// Take `n` tokens, letting the client's bucket go as low as `-borrow` (a websocket
-    /// connection's opening burst, R-P5P9-57). The refill repays borrowed tokens before a
+    /// connection's opening burst). The refill repays borrowed tokens before a
     /// take without a borrow succeeds, and no take goes below `-borrow`, so the sustained
     /// rate stays `rate` and the largest burst a client gets grows by at most `borrow`,
     /// however many connections it opens. Never from an overflow bucket: a new key under
@@ -519,7 +519,7 @@ mod tests {
                 ..ProptestConfig::default()
             })]
 
-            /// R-P5P9-57: a take may borrow down to `-borrow`, exactly as the integer model
+            /// A take may borrow down to `-borrow`, exactly as the integer model
             /// says, and however the borrows are spread, a client never gets more than
             /// `burst + max borrow + rate × elapsed` tokens: borrowing widens one burst and
             /// leaves the sustained rate alone.
@@ -619,7 +619,7 @@ mod tests {
         assert!(IpNet::parse("nope").is_none());
     }
 
-    /// F-09: bytes that are not visible ASCII left of the trusted entries are never read;
+    /// Bytes that are not visible ASCII left of the trusted entries are never read;
     /// the walk still stops at the first untrusted entry from the right.
     #[test]
     fn obs_text_left_of_the_proxy_entry_is_not_read() {
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(client_ip(local, &h, &trusted), local.ip());
     }
 
-    /// F-49: a trusted entry written as an IPv4-mapped IPv6 address matches the IPv4 peer;
+    /// A trusted entry written as an IPv4-mapped IPv6 address matches the IPv4 peer;
     /// a mapped network wider than the mapped space is refused.
     #[test]
     fn mapped_trusted_entries_match() {

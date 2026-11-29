@@ -36,7 +36,7 @@ fn u64_edges() -> impl Strategy<Value = u64> {
     ]
 }
 
-/// M8 of the P9 review: a `get_u32` that always errors survived the uniform property.
+/// Regression: a `get_u32` that always errors survived the uniform property.
 #[test]
 fn get_u32_accepts_every_u32_and_refuses_one_more() {
     for v in [0u64, 1, 127, 128, 16_383, 16_384, u32::MAX as u64] {

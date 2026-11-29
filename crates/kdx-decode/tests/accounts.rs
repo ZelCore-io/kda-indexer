@@ -85,7 +85,7 @@ fn crosschain_receiver_seen_only_as_event_param_is_posted() {
     assert_eq!(acct_names(&b, &mut warm), names);
 }
 
-/// F-01: non-principal names on both cross-chain legs are posted and interned; the empty
+/// Non-principal names on both cross-chain legs are posted and interned; the empty
 /// side of the receive leg is not.
 #[test]
 fn crosschain_non_principal_sides_are_posted() {
@@ -161,7 +161,7 @@ fn principal_grammar() {
     assert!(!is_principal("alice") && !is_principal("r:") && !is_principal("x:y"));
 }
 
-/// Review M1: the `xfer`-only sides (a suffix-TRANSFER's `(id, from, rational)` params, the
+/// The `xfer`-only sides (a suffix-TRANSFER's `(id, from, rational)` params, the
 /// non-principal names of an `X_TRANSFER`) are interned by `intern_block`, in the documented
 /// order, before the records are encoded: `extract` interns nothing new.
 #[test]
@@ -192,7 +192,7 @@ fn xfer_only_sides_are_interned_before_encoding() {
     assert_eq!(xfer, 4);
 }
 
-/// Review M1: record bytes and postings of a block are the same whether the block is the
+/// Record bytes and postings of a block are the same whether the block is the
 /// first to mention its xfer-only names (backfill) or is applied again with those names
 /// already interned (the tail after a reorg undo keeps its names; the freezer and merge copy
 /// the tail's record bytes as they are).

@@ -1,6 +1,6 @@
 //! `lastTokenPriceInKda` against real data: the 49 distinct `lastTokenPriceInKda` requests of
 //! the traffic corpus (`tests/corpus/traffic-2026-11`), over a store holding the newest swap
-//! of each requested token as of the G4 replay (2026-11-24, 06:42 UTC), read from mainnet.
+//! of each requested token as of the traffic replay (2026-11-24, 06:42 UTC), read from mainnet.
 //! The stock indexer answered 14 of these requests in that replay (the rest timed out at the
 //! load balancer); `stock` in `tests/data/token-swaps-2026-11-24.jsonl` is its answer.
 //! Each swap carries its tx's `requestKey` and trusted DEX `SWAP` events (name and params, read
@@ -117,7 +117,7 @@ async fn corpus_requests_match_the_recorded_stock_prices() {
         txn.commit().unwrap();
     }
 
-    // N-06: the request deadline governs the scan. Spent before the read: an error, not an
+    // The request deadline governs the scan. Spent before the read: an error, not an
     // answer computed past it.
     let spent = async_graphql::Request::new(DOC)
         .variables(async_graphql::Variables::from_json(

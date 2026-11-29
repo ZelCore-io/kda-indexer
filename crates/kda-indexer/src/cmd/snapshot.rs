@@ -13,7 +13,7 @@
 //! the hot copy are taken again; files linked earlier stay valid (immutable, named by range).
 //! T is never reused across manifest reads.
 //!
-//! Then `search/` (P6): its `manifest.json` and tantivy's `meta.json` are read once and the
+//! Then `search/`: its `manifest.json` and tantivy's `meta.json` are read once and the
 //! files of the segments `meta.json` lists are linked (or copied); a file a tantivy commit or
 //! merge removed first makes the step start over (the step holds the search swap lock, so no
 //! rebuild swap, stage commit or merge runs meanwhile). The search manifest is read before the
@@ -121,7 +121,7 @@ fn snapshot_as(euid: u32, a: &SnapshotArgs) -> anyhow::Result<SnapshotReport> {
             (p == "snapshot-after-manifest").then(|| n.parse::<u64>().ok())?
         })
         .map(Duration::from_secs);
-    // Before anything is opened or created (the hot store open creates its lock file). F-43:
+    // Before anything is opened or created (the hot store open creates its lock file):
     // a symlinked data dir counts with the link's owner, as `tree_owners` counts the rest.
     let owner = owner_uid(&a.data_dir).with_context(|| format!("stat {}", a.data_dir.display()))?;
     let below = if euid == 0 {
@@ -451,10 +451,10 @@ fn snapshot_into(
         let info = hot_info(&txn)?;
         drop(txn);
         let mut missing = false;
-        // F-02: every file this read lists, optional ones included; what is kept.
+        // Every file this read lists, optional ones included; what is kept.
         let mut listed: HashSet<PathBuf> = HashSet::new();
         if let Some(m) = &m {
-            // Optional files (FIX-2) a range lists but does not have are not a moving store:
+            // Optional files a range lists but does not have are not a moving store:
             // the copy is read without them, as the source is.
             let optional: HashSet<PathBuf> = m
                 .entries
@@ -489,7 +489,7 @@ fn snapshot_into(
             bail!("segment files kept changing under the snapshot ({MAX_ATTEMPTS} manifest reads)");
         }
     };
-    // Files of an earlier manifest read that the final one no longer lists (F-02: the final
+    // Files of an earlier manifest read that the final one no longer lists (the final
     // read's list includes the optional files its ranges have, so those stay).
     for (f, n) in &have {
         if listed.contains(f) {
@@ -856,7 +856,7 @@ mod tests {
         want.push("manifest.json".into());
         want.sort();
         assert_eq!(have, want);
-        // F-02: the files of the first read's range `a` were placed, then pruned, and are
+        // The files of the first read's range `a` were placed, then pruned, and are
         // not counted.
         assert_eq!(rep.files, want.len() - 1);
         assert_eq!(
@@ -997,7 +997,7 @@ mod tests {
         super::refuse_root(1002, 1001, &[]).unwrap();
     }
 
-    /// F-43: a data dir that is a symlink counts with the link's owner (not the root-owned
+    /// A data dir that is a symlink counts with the link's owner (not the root-owned
     /// directory it points to): run as root, a link the service user owns is refused.
     #[test]
     fn root_is_refused_on_a_symlinked_data_dir_it_does_not_own() {
@@ -1184,7 +1184,7 @@ mod tests {
         (hs, args)
     }
 
-    /// F-02: the optional files a range lists (`sndr.pst`, `kf.fil`) are placed and kept; the
+    /// The optional files a range lists (`sndr.pst`, `kf.fil`) are placed and kept; the
     /// report counts every kept file and its bytes.
     #[test]
     fn listed_optional_files_are_kept_and_counted() {

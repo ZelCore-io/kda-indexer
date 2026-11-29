@@ -1,4 +1,4 @@
-//! `hot drop-family sndr` (FIX-2): offline, under the data-dir lock; afterwards no hot row or
+//! `hot drop-family sndr`: offline, under the data-dir lock; afterwards no hot row or
 //! undo op names family 6, `Meta sndr_hot` is gone, and the freezer of a binary that knows
 //! only families 0..=5 would accept every `TailPostings` row (every family byte is <= 5).
 

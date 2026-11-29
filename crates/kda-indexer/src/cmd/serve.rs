@@ -1,5 +1,5 @@
 //! `serve`: the read-only API process (native, compat, GraphQL, admin) over a data dir another
-//! process writes (P3: beside run E; later read replicas). Read-only MDBX open, no `LOCK`,
+//! process writes (beside run E; later read replicas). Read-only MDBX open, no `LOCK`,
 //! no ingest. Node tips come from a light `/cut` poll; the node is optional.
 
 use std::path::Path;
@@ -106,7 +106,7 @@ pub fn spawn_textfile(cfg: &Config, stop: CancellationToken) {
 /// How often `serve` looks for ranges swapped under it.
 pub const SWAP_WATCH: Duration = Duration::from_secs(60);
 
-/// F-16: `serve` keeps the segment files it opened. After a `rebuild-range` swap or a
+/// `serve` keeps the segment files it opened. After a `rebuild-range` swap or a
 /// `segments add-index` it can pair an old index with a new file, so the operator must
 /// restart it (docs/operations.md). This makes a missed restart visible: once a minute it
 /// stats each range's `range.toml` and logs an error, once per range, for every range in the

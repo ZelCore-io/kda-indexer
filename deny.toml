@@ -1,4 +1,4 @@
-# cargo-deny config (P9 security review). Run `cargo deny fetch` then `cargo deny check`
+# cargo-deny config. Run `cargo deny fetch` then `cargo deny check`
 # before a release and in each security review.
 
 [graph]

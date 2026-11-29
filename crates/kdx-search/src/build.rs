@@ -240,7 +240,7 @@ pub fn estimate(data_dir: &Path, seg: &Segments, c: &Census, o: &BuildOpts) -> R
             Ok(true)
         })?;
     }
-    // Trial index, in a private temp dir (F-34): two dry runs at once never remove each
+    // Trial index, in a private temp dir: two dry runs at once never remove each
     // other's trial; it is removed when `tmp` drops.
     let tmp = tempfile::Builder::new()
         .prefix("search.dryrun-")
@@ -453,14 +453,14 @@ fn hot_pass(
 /// exact up to there. Hot heights are not: pass 1 runs for hours after the census's hot walk,
 /// a body can recur in a hot block meanwhile, and neither the hot pass nor the tail stage
 /// adds a doc for a body the index already holds. Readers keep those heights in their upper
-/// window, also after a later freeze moves them into a segment. (The first P6 cut used
+/// window, also after a later freeze moves them into a segment. (The first version used
 /// `built_through_height` here, the lowest tail checkpoint at the hot pass: recurrences
 /// between the census and the hot pass were lost after the next freeze.)
 pub fn rebuilt_through(c: &Census) -> u32 {
     c.frontier.saturating_sub(1)
 }
 
-/// Whether a periodic rebuild is due (R-P5P9-9 #5): `every_secs` since the index's
+/// Whether a periodic rebuild is due: `every_secs` since the index's
 /// `built_at`, or readers' upper expansion window (`tip − rebuilt_through_height`, the
 /// heights every hit walks) at `window_heights` or more. 0 turns either rule off. A manifest
 /// without `rebuilt_through_height` expands from `first_h`: its window counts from 0. A
@@ -486,7 +486,7 @@ pub fn rebuild(o: &BuildOpts, hot: &HotStore) -> Result<RebuildReport> {
     rebuild_with(o, hot, &mut || {})
 }
 
-/// [`rebuild`], calling `after_census` between the census and pass 1 (P6 I-1: the end-to-end
+/// [`rebuild`], calling `after_census` between the census and pass 1 (the end-to-end
 /// test commits a recurring body there, as the tail does during a long pass 1).
 #[doc(hidden)]
 pub fn rebuild_with(
@@ -824,7 +824,7 @@ mod tests {
             .len()
     }
 
-    /// F-34: a symlink planted at `search.lock` is refused too.
+    /// A symlink planted at `search.lock` is refused too.
     #[test]
     fn rebuild_lock_never_follows_a_symlink() {
         let d = tempfile::tempdir().unwrap();
@@ -834,7 +834,7 @@ mod tests {
         assert!(!target.exists());
     }
 
-    /// F-34: `mark_stale` waits for the swap lock, so a swap in progress cannot drop the mark
+    /// `mark_stale` waits for the swap lock, so a swap in progress cannot drop the mark
     /// (it would rename another manifest over the one just marked).
     #[test]
     fn mark_stale_waits_for_the_swap_lock() {
@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(m.stale_from_height, Some(7));
     }
 
-    /// F-34: the dry run's trial index is a private temp dir: a second dry run (or anything
+    /// The dry run's trial index is a private temp dir: a second dry run (or anything
     /// else) at `search.dryrun/` is left alone, and the trial leaves nothing behind.
     #[test]
     fn dry_run_trial_dir_is_private() {

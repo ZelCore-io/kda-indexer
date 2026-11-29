@@ -419,7 +419,7 @@ impl FillLogs {
 /// Undo logs [`upsert_fill`] reads per chunk while it walks a chain's tail blocks.
 const FILL_LOG_CHUNK: usize = 32;
 
-/// [`upsert`] for the one-time history fill, which runs beside the live tail (N-14), without
+/// [`upsert`] for the one-time history fill, which runs beside the live tail, without
 /// an undo log of its own. The fill's row is stored where it is newer than the stored row,
 /// and every tail block above its height whose undo entry for the key restores an older row
 /// (or none) is made to restore it instead.
@@ -593,7 +593,7 @@ pub fn lookup_checked(
         return Ok(None);
     };
     // Read the (at most LIKE_SCAN_ROWS + 1) rows in chunks, checking the deadline before
-    // each, so a large table is not copied whole before the first check (N-06).
+    // each, so a large table is not copied whole before the first check.
     let mut all: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     while all.len() <= LIKE_SCAN_ROWS {
         check()?;
@@ -976,7 +976,7 @@ fn same_amount(a: &Dec, b: &Dec) -> bool {
 
 /// The part of an amount the stock resolver reads: `amount.decimal ?? amount.integer ??
 /// amount`. Other keys of an amount object are never looked at, so they are not stored
-/// (N-04: a result is the sender's, and could pad a genuine amount with kilobytes of JSON).
+/// (a result is the sender's, and could pad a genuine amount with kilobytes of JSON).
 fn amount_pick(a: &Value) -> &Value {
     fn pick<'a>(o: &'a serde_json::Map<String, Value>, f: &str) -> Option<&'a Value> {
         o.get(f).filter(|v| !v.is_null())
@@ -1465,7 +1465,7 @@ mod tests {
         assert_eq!(got.legs[0].1, "3");
         // A part of a name no longer matches on a table this large.
         assert_eq!(lookup(&txn, "tok000007").unwrap(), None);
-        // N-06: the deadline is checked while the rows are read, not only once they are all
+        // The deadline is checked while the rows are read, not only once they are all
         // copied (a table past LIKE_SCAN_ROWS never reaches the matching loop).
         let mut calls = 0;
         let got = lookup_checked(&txn, "tok000007", &mut || {
@@ -1951,7 +1951,7 @@ mod tests {
         }
     }
 
-    /// N-05: an exponent of `i64::MIN` has no `abs()`; it must be refused, not panic (debug)
+    /// An exponent of `i64::MIN` has no `abs()`; it must be refused, not panic (debug)
     /// or wrap past the bound (release).
     #[test]
     fn an_i64_min_exponent_is_refused() {
@@ -1965,7 +1965,7 @@ mod tests {
         assert!(Dec::parse("1e-1000").is_some());
     }
 
-    /// N-04: a result leg may carry extra keys beside its amount; only the amount stock reads
+    /// A result leg may carry extra keys beside its amount; only the amount stock reads
     /// (`decimal ?? integer ?? amount`) is stored, so padding never reaches `TokenSwaps`, and
     /// the price stays stock's.
     #[test]
@@ -2003,7 +2003,7 @@ mod tests {
         assert_eq!(price_text(&s.row).as_deref(), Some("-Infinity"));
     }
 
-    /// N-04 follow-up: with `arbitrary_precision` a JSON number keeps its text, so a number or
+    /// With `arbitrary_precision` a JSON number keeps its text, so a number or
     /// string amount longer than [`MAX_AMOUNT_TEXT`] is refused, never stored.
     #[test]
     fn an_overlong_amount_is_not_stored() {

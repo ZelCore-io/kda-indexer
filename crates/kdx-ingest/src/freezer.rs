@@ -192,7 +192,7 @@ pub fn reconcile(ctx: &Ctx) -> Result<()> {
 /// of blocks.
 /// The `sndr` posting of a stored record, derived from the record as `extract` derives it
 /// (`indexed_sender`, then the sender's AccountId). Every frozen step takes its `sndr`
-/// postings from here, never from the hot family-6 rows (FIX-2 fix 2): a gap in those rows
+/// postings from here, never from the hot family-6 rows: a gap in those rows
 /// (a tail written by an older binary after a rollback without `hot drop-family sndr`) would
 /// otherwise become a permanent, silent omission from the step's sender lists.
 fn sender_posting(ctx: &Ctx, r: &TxRecord) -> Result<Option<(Family, u64)>> {
@@ -413,7 +413,7 @@ pub fn merge(ctx: &Ctx) -> Result<Option<RangeEntry>> {
         let r = RangeReader::open(&ctx.segdir, e, &o.network)?;
         // Postings per relative TxNum, from the step's posting files.
         let mut posts: Vec<Vec<(Family, u64)>> = vec![Vec::new(); e.tx_count as usize];
-        // A step without `sndr.pst` (written before FIX-2) gets its sender postings from the
+        // A step without `sndr.pst` (written before the sender index) gets its sender postings from the
         // records, so the merged range never drops or lacks them.
         let derive_sndr = r.sndr.is_none();
         for f in Family::ALL {

@@ -376,7 +376,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// F-15: the vendored constructor itself refuses saved parts that do not fit `(n,
+    /// The vendored constructor itself refuses saved parts that do not fit `(n,
     /// params)`, so no caller can build a PtrHash whose lookups read past `pilots` or
     /// `remap` (both are indexed without bounds checks). An empty one is refused too: its
     /// lookups would read `remap[0]` of an empty remap.

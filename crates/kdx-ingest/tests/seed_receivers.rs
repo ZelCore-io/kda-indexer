@@ -1000,7 +1000,7 @@ fn a_resumed_pass_ignores_a_stale_cap_hit_list() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: live tail marks (ruling R-P5P9-192), discovery (M1), history walk (M2).
+// Fix round 1: live tail marks, discovery, history walk.
 // ---------------------------------------------------------------------------------------------
 
 /// A chain-0 block at `height` with the given txs (from [`d3_tx`] / [`xchain_finish`]).
@@ -1236,7 +1236,7 @@ fn a_spoofed_modref_is_never_tracked_and_discovery_is_capped_per_namespace() {
         .is_empty());
 }
 
-/// F-52: a failure after `persist` aborts the txn; the dictionary must then match MDBX again
+/// A failure after `persist` aborts the txn; the dictionary must then match MDBX again
 /// (no id for a name that never reached `DictFwd`/`DictRev`).
 #[test]
 fn a_failed_discovery_check_reloads_the_dictionary() {
@@ -1442,7 +1442,7 @@ fn a_discovery_dropped_at_a_quota_is_requeued_by_the_next_pass() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2 (ruling R-P5P9-195).
+// Fix round 2.
 // ---------------------------------------------------------------------------------------------
 
 /// Re-review N1: a discovered module name past the key limit (an `n_x.tok` event naming a
@@ -1713,12 +1713,12 @@ fn a_token_first_seen_above_the_d3_flag_queues_no_walk() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-G4-01 (b): a tracked token passed as a bare module reference (Hyperlane `mailbox.dispatch`).
+// A tracked token passed as a bare module reference (Hyperlane `mailbox.dispatch`).
 // ---------------------------------------------------------------------------------------------
 
 const KBNS: &str = "n_e5950000000000000000000000000000000000ab";
 
-/// G4 row #1 (chain 2, 7,432,682, here chain 0): `(<ns>.mailbox.dispatch <ns>.kb-USDC 1
+/// A mainnet tx (chain 2, 7,432,682, here chain 0): `(<ns>.mailbox.dispatch <ns>.kb-USDC 1
 /// "<remote recipient>" 97.841352)` burns the sender's kb-USDC with no kb-USDC event. The tail
 /// and the hourly pass mark (sender, kb-USDC); a crafted tx over the per-tx cap is counted.
 #[test]

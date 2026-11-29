@@ -62,7 +62,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     kdx_ingest::disk::ensure_free(&data_dir, cfg.backfill.min_free_gb)?;
     let token = CancellationToken::new();
     signals(token.clone())?;
-    // A background writer whose dictionary reload failed (F-52) stops the process.
+    // A background writer whose dictionary reload failed stops the process.
     kdx_ingest::ctx::set_process_stop(token.clone());
     super::notify::spawn_watchdog(&[Component::Ingest, Component::Api]);
     super::notify::spawn_api_heartbeat(token.clone());
@@ -372,7 +372,7 @@ async fn stop_api(
 }
 
 /// Runs the backfill `bf` while the API task `api` serves. `Some`: the backfill finished and
-/// the API still serves. `None`: stopped by a signal during the backfill. F-18: when the run
+/// the API still serves. `None`: stopped by a signal during the backfill. When the run
 /// ends here the API task is joined first, so an API that failed (it cancels the token: a
 /// bind or serve error) makes the run fail and systemd (`Restart=on-failure`) restarts it.
 async fn backfill_with_api<T>(
@@ -565,7 +565,7 @@ async fn follow(
         reorg_depth_max = txn.counter(kdx_ingest::apply::counters::REORG_DEPTH_MAX)?,
         "run: stopped"
     );
-    // F-52: a writer that stopped the process after a failed dictionary reload cancelled the
+    // A writer that stopped the process after a failed dictionary reload cancelled the
     // token like a signal; the run still fails, so systemd (`Restart=on-failure`) restarts it.
     kdx_ingest::ctx::fail_on_reload_failure(res, kdx_ingest::ctx::reload_failure())
 }
@@ -714,7 +714,7 @@ mod tests {
 
     use super::backfill_with_api;
 
-    /// F-18: the API fails (say, its address is taken) while the backfill runs. The API task
+    /// The API fails (say, its address is taken) while the backfill runs. The API task
     /// cancels the token; `run` must end with that error, so systemd restarts it.
     #[tokio::test]
     async fn an_api_failure_during_backfill_is_an_error() {
@@ -743,7 +743,7 @@ mod tests {
         assert!(r.unwrap().is_none());
     }
 
-    /// F-52: a writer whose dictionary reload failed cancels the process token, which stops
+    /// A writer whose dictionary reload failed cancels the process token, which stops
     /// the run as a signal does; the recorded failure still makes `run` end with an error, so
     /// systemd restarts it.
     #[tokio::test]

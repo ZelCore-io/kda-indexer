@@ -129,7 +129,7 @@ pub struct Metrics {
     pub alloc_retained_bytes: Gauge,
     pub alloc_mapped_bytes: Gauge,
     /// Optional range files (`file` = sndr | kf) that `range.toml` lists but that are missing
-    /// at range open (FIX-2); the range is read without them.
+    /// at range open; the range is read without them.
     pub segment_optional_missing: Count,
     /// User txs counted in the per-chain counters with 0 gas because their `gasPrice` did not
     /// parse (`mode` = backfill | tail): stock has a price for them, so any is an under-count.
@@ -148,7 +148,7 @@ pub struct Metrics {
     /// Bytes of key filters held in memory by the newest segment view.
     pub key_filter_bytes: Gauge,
     /// 1 when the last sender list's view had the sender index complete (every range's
-    /// `sndr.pst` and `Meta sndr_hot = 1`), else 0 (FIX-2).
+    /// `sndr.pst` and `Meta sndr_hot = 1`), else 0.
     pub sender_index_ready: Gauge,
 }
 
@@ -804,9 +804,9 @@ pub async fn textfile_loop(path: PathBuf, every: Duration, shutdown: Cancellatio
 
 /// Write `text` to `path` through a sibling temp file (`<path>.tmp`) and a rename.
 ///
-/// F-41: the temp file is created with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a symlink planted
+/// The temp file is created with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a symlink planted
 /// at its name is never followed (a leftover is removed first: a link is removed as a link).
-/// F-42: the file is 0644 whatever the process umask (the unit's `UMask=0027`), so the
+/// The file is 0644 whatever the process umask (the unit's `UMask=0027`), so the
 /// node_exporter user, which is not in the service's group, can read it.
 pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -865,7 +865,7 @@ mod tests {
         }
     }
 
-    /// F-41/F-42: a symlink planted at `<path>.tmp` is replaced, never followed, and the
+    /// A symlink planted at `<path>.tmp` is replaced, never followed, and the
     /// textfile is 0644 under the service's `UMask=0027` (node_exporter runs as another user).
     #[test]
     fn textfile_is_0644_and_a_planted_temp_symlink_is_not_followed() {

@@ -215,7 +215,7 @@ pub fn ledger_tables(code: &str) -> Vec<String> {
             _ => i += 1,
         }
     }
-    // N-10: a set lookup per table, names capped like every name sent to the node, and the
+    // A set lookup per table, names capped like every name sent to the node, and the
     // scan stops at MAX_TABLES (the code is the module author's, up to the node's body cap).
     let mut out: Vec<String> = Vec::new();
     for (name, schema) in tables {
@@ -688,14 +688,14 @@ async fn list_chain(
     already: u64,
 ) -> Result<ChainResult> {
     // The I-7 cap the reconcile applies to this module: confirmed `fungible-v2` modules get
-    // the larger one (F-14).
+    // the larger one.
     let t = balances::token_row(&ctx.hot.ro()?, module)?.unwrap_or_default();
     let row_cap = if t.fungible_chains != 0 {
         caps.fungible_module_rows
     } else {
         caps.module_rows
     };
-    // N-10: a listing [`mark_keys`] would drop whole costs no node read.
+    // A listing [`mark_keys`] would drop whole costs no node read.
     let room = u64::from(row_cap.saturating_sub(t.rows)).saturating_sub(already);
     if t.kind == KIND_NOT_FUNGIBLE || t.capped() || room == 0 {
         return Ok(ChainResult::Done(Marked::default()));
@@ -807,7 +807,7 @@ pub async fn step(
         already,
     )
     .await?;
-    // N-08: the pacing and any pause run from the end of the read, which may have taken up to
+    // The pacing and any pause run from the end of the read, which may have taken up to
     // five read timeouts.
     let now = Instant::now();
     let t = now_unix();
@@ -1894,7 +1894,7 @@ mod tests {
         assert!(st.fail_total < FAIL_BUDGET / 2, "{st:?}");
     }
 
-    /// N-08: the pause after a node error and the step pacing run from the end of the read,
+    /// The pause after a node error and the step pacing run from the end of the read,
     /// not from its start: a read that took longer than the pause must not leave the next
     /// step already due.
     #[tokio::test]
@@ -1928,7 +1928,7 @@ mod tests {
         assert!(left + Duration::from_millis(100) >= STEP_EVERY, "{left:?}");
     }
 
-    /// N-10: a token with no room left under its row cap is not read on its other chains.
+    /// A token with no room left under its row cap is not read on its other chains.
     #[tokio::test]
     async fn a_token_at_its_row_cap_is_not_read_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -1980,7 +1980,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), first);
     }
 
-    /// N-10: the table scan is linear, stops at MAX_TABLES and skips over-long names.
+    /// The table scan is linear, stops at MAX_TABLES and skips over-long names.
     #[test]
     fn ledger_tables_is_bounded() {
         let n = 40_000;

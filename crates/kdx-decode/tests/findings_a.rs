@@ -1,6 +1,6 @@
 //! Finding fixtures A (plan Task 13, T-3) at the decode level: R-4 (the transfer rule of
 //! chainweb-data's `mkTransferRows` and its six amount forms, `WIZ_TRANSFER` included) and
-//! R-P5P9-3 (`acct` postings only from an event named exactly `TRANSFER`). Input: an event as
+//! The `acct` posting rule (`acct` postings only from an event named exactly `TRANSFER`). Input: an event as
 //! the node serves it; expected: the record's `transfers` list and the postings.
 
 use kdx_decode::{decode_block, index_block, verify_block, DecodedBlock, Family, VerifyReport};
@@ -128,7 +128,7 @@ fn r4_wiz_transfer_is_a_transfer_row_and_an_xfer_posting() {
     }
 }
 
-/// R-P5P9-3: `acct` postings keep the v1 rule. The WIZ_TRANSFER "sides" are an NFT id and a
+/// `acct` postings keep the v1 rule. The WIZ_TRANSFER "sides" are an NFT id and a
 /// receiver; neither becomes an account row. Only an event named exactly `TRANSFER` posts its
 /// sides.
 #[test]
