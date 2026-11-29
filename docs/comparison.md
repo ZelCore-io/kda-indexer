@@ -176,7 +176,7 @@ All values in this table are interim.
   confirms kda-indexer's blocks.
 - **Unexplained differences:** after the 3-hour comparison of 2026-11-15 and its re-checks there were
   <!--m:corr-unexplained-final-->0 records<!--/m--> unexplained differences between kda-indexer and chainweb-data,
-  the GraphQL indexer and the node. The count fell <!--m:proc-cg5-unexplained-round-1-->228<!--/m--> → <!--m:proc-cg5-unexplained-round-2-->90<!--/m--> → <!--m:proc-cg5-unexplained-round-3-->60<!--/m--> → <!--m:proc-cg5-unexplained-round-4-->8<!--/m--> → <!--m:proc-cg5-unexplained-round-5-->1<!--/m--> → <!--m:corr-unexplained-final-->0<!--/m--> over the
+  the GraphQL indexer and the node. The count fell <!--m:proc-final-unexplained-round-1-->228<!--/m--> → <!--m:proc-final-unexplained-round-2-->90<!--/m--> → <!--m:proc-final-unexplained-round-3-->60<!--/m--> → <!--m:proc-final-unexplained-round-4-->8<!--/m--> → <!--m:proc-final-unexplained-round-5-->1<!--/m--> → <!--m:corr-unexplained-final-->0<!--/m--> over the
   re-check rounds, and none of the 228 was caused by kda-indexer. The last record was accepted
   on node evidence (the node's data agreed with kda-indexer), not by a harness rule.
   [methodology.md](methodology.md) explains the rounds.

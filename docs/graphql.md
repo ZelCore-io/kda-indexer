@@ -548,6 +548,15 @@ stock puts them.
 - **Coinbase.** Coinbase txs are not `Transaction`s (as in Kadena graph): transaction lists
   leave them out, except `transactions(isCoinbase: true)` (see the extensions table), and
   `transaction(requestKey)` with the coinbase's request key answers it (see below).
+  **Known difference (stock quirks):** stock answers a coinbase, from
+  `transaction(requestKey:)` and in `transactions(isCoinbase: true)` lists, with two forms
+  that differ from its own user transactions. `cmd.meta.ttl` is the JSON number `0` (user
+  transactions send the text `"600"`); ours sends `"0"`, as the schema's type says.
+  `result.continuation` is the text `"null"` (user transactions send JSON `null`); ours sends
+  `null`, as a coinbase has no continuation. Ours sends the coinbase `gasLimit` as stock does
+  (see the wire-form table), but keeps these two fields in the schema-consistent form, so a
+  client that reads `ttl` as text and `continuation` as JSON reads a coinbase the same way as a
+  user transaction.
   `Event.transaction`/`Transfer.transaction` of a coinbase row is `null`, also when reached
   from a listed coinbase's `result.events` or `result.transfers` (stock most likely resolves
   it). `node(id)` with a listed coinbase's `Transaction` id answers that coinbase.

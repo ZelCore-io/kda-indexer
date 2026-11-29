@@ -756,7 +756,7 @@
    "note": "They need root, Linux-only paths or a snapshot store. An earlier validation build ran them with --include-ignored as root on Linux: 731 passed, 0 failed, with one manual store-equality test skipped."
   },
   {
-   "id": "proc-cg5-rest-pairs",
+   "id": "proc-final-rest-pairs",
    "group": "process",
    "label": "CG-5: REST request pairs compared",
    "unit": "requests",
@@ -770,7 +770,7 @@
    "note": "Required routes, against chainweb-data and kda-txs."
   },
   {
-   "id": "proc-cg5-node-reads",
+   "id": "proc-final-node-reads",
    "group": "process",
    "label": "CG-5: block, transaction and balance reads compared with the node",
    "unit": "reads",
@@ -783,7 +783,7 @@
    "interim": true
   },
   {
-   "id": "proc-cg5-graphql-queries",
+   "id": "proc-final-graphql-queries",
    "group": "process",
    "label": "CG-5: GraphQL queries compared",
    "unit": "queries",
@@ -797,7 +797,7 @@
    "note": "33 operations, against the GraphQL indexer."
   },
   {
-   "id": "proc-cg5-explorer-ops",
+   "id": "proc-final-explorer-ops",
    "group": "process",
    "label": "CG-5: explorer operations compared",
    "unit": "operations",
@@ -811,7 +811,7 @@
    "note": "18 operation documents of a public Kadena explorer."
   },
   {
-   "id": "proc-cg5-unexplained-round-1",
+   "id": "proc-final-unexplained-round-1",
    "group": "process",
    "label": "CG-5: unexplained records, step 1 of 6",
    "unit": "records",
@@ -825,7 +825,7 @@
    "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
-   "id": "proc-cg5-unexplained-round-2",
+   "id": "proc-final-unexplained-round-2",
    "group": "process",
    "label": "CG-5: unexplained records, step 2 of 6",
    "unit": "records",
@@ -839,7 +839,7 @@
    "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
-   "id": "proc-cg5-unexplained-round-3",
+   "id": "proc-final-unexplained-round-3",
    "group": "process",
    "label": "CG-5: unexplained records, step 3 of 6",
    "unit": "records",
@@ -853,7 +853,7 @@
    "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
-   "id": "proc-cg5-unexplained-round-4",
+   "id": "proc-final-unexplained-round-4",
    "group": "process",
    "label": "CG-5: unexplained records, step 4 of 6",
    "unit": "records",
@@ -867,7 +867,7 @@
    "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
-   "id": "proc-cg5-unexplained-round-5",
+   "id": "proc-final-unexplained-round-5",
    "group": "process",
    "label": "CG-5: unexplained records, step 5 of 6",
    "unit": "records",

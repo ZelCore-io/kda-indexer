@@ -1399,7 +1399,7 @@ mod canonical_tests {
 
 /// The served formats and values the comparison with stock settled.
 #[cfg(test)]
-mod cgfix_tests {
+mod resolver_regression_tests {
     use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
     use base64::Engine;
     use kdx_api::compat::shapes::{self, Ev};
