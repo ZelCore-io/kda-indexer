@@ -471,6 +471,6 @@ differences were classified), the results and what was not covered. In short:
 - **Load:** these are paced reads. A one-hour load test ran inside the final validation; its
   hour is excluded from the latency above, and its results will be published with the final
   summary.
-- **A dedicated benchmark** (same queries, same host, same concurrency against kda-indexer and
+- **A purpose-built benchmark** (same queries, same host, same concurrency against kda-indexer and
   chainweb-data) runs after the final validation and will replace the harness numbers in the
   headline.

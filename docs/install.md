@@ -21,8 +21,13 @@ start it.
   the same architecture, the build uses a generic target CPU).
 - A chainweb-node with its service API reachable from the host (default
   `http://127.0.0.1:31351`).
-- A data volume with room for the store. Mainnet needs a few hundred GB; the indexer refuses
-  to start a backfill with less than `backfill.min_free_gb` (default 60) free.
+- A data volume with room for the store. The mainnet store is about 140 GB (November 2026) and
+  grows with the chain; a backfill also needs room for its spool (`etl/`, about 20 GB at the
+  peak). The indexer refuses to start a backfill with less than `backfill.min_free_gb`
+  (default 60) free.
+- For a first sync, 8 vCPUs and 24 GiB RAM worked in November 2026: decode_index is the longest stage in the dense
+  eras of mainnet, and resident memory peaks at about 8.3 GiB (see "Backfill speed" in
+  [operations.md](operations.md#backfill-speed-november-2026)).
 - Build tools (below). They are not needed at run time.
 
 ## Build the package
@@ -107,6 +112,23 @@ or `admin`, and `0.0.0.0` (or `[::]`) next to another address on the same port. 
 [load-balancer.md](load-balancer.md) for the balancer side.
 
 All keys, with their defaults, are in `/usr/share/doc/kda-indexer/examples/mainnet01.toml.example`.
+The ones most often changed:
+
+| Key | Default | Notes |
+|---|---|---|
+| `api.trusted_proxies` | `[]` | IPs or CIDRs whose `X-Forwarded-For` is read; set it to the balancer's address ([load-balancer.md](load-balancer.md#client-ips-x-forwarded-for)) |
+| `api.rate_per_ip`, `api.rate_burst` | 20, 40 | requests/s per client and the burst on top (429 past it); clients that page in bursts may need a larger burst |
+| `api.deadline_ms` | 5000 | per request (504 past it); `/v1/txs` reads get `api.v1txs_deadline_ms` (30000) |
+| `api.max_in_flight` | 512 | requests over all listeners (503 past it) |
+| `api.heavy_waiting_per_client` | 32 | heavy reads (event scans, account lists, `/v1/txs`) one client may have waiting behind its running one, 1 to 256; one more answers 503 at once |
+| `api.read_threads` | 4 | concurrent store reads: half for heavy lists, a quarter for `/v1/txs` |
+| `api.ready_max_lag` | 20 | blocks a chain may lag the node before `/readyz` answers 503 |
+| `search.concurrency`, `search.per_client` | 4, 1 | searches at once (503 past it) and per client (up to 3 more wait, 429 past that) |
+| `ingest.node_concurrency`, `ingest.max_rps` | 8, 200 | how hard ingest and backfill pull from the node ([operations.md](operations.md#what-the-fetch-settings-change)) |
+| `backfill.ranges_in_flight`, `backfill.mem_cap_mb` | 2, 6144 | ranges fetched and decoded at once, and the byte budget that warns above it |
+| `api.request_log.enabled` | `false` | one JSON line per compat and GraphQL request, for the hourly check ([operations.md](operations.md#request-log)) |
+| `graphql.pact.enabled` | `false` | the `pactQuery` / `gasLimitEstimate` node passthrough ([graphql.md](graphql.md#pact-passthrough)) |
+
 The config is a conffile: `dpkg` keeps your edits on upgrade.
 
 Check it before the first start:
@@ -127,8 +149,10 @@ systemctl status kda-indexer-mainnet01        # STATUS shows "backfill r/n" or "
 curl -s http://127.0.0.1:31369/status
 ```
 
-On an empty data dir the service backfills the whole history (days for mainnet) and then
-follows the tip. The unit reports `READY` as soon as the API is bound, so the start does not
+On an empty data dir the service backfills the whole history and then follows the tip. On
+mainnet a full backfill measured 7 h 37 min and 8 h 31 min (two runs) on host C, an 8 vCPU VM that
+shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 200 (November 2026;
+[operations.md](operations.md#backfill-speed-november-2026)). The unit reports `READY` as soon as the API is bound, so the start does not
 time out during a long backfill; `/readyz` answers 503 until the indexer has caught up.
 
 The package has already enabled the unit, so it comes back after a reboot.
@@ -163,6 +187,13 @@ sudo systemctl restart kda-indexer-mainnet01
 ```
 
 Remove the drop-in when the backfill has finished.
+
+On a host that shares CPU and storage with a node and a stock indexer, `CPUWeight=20` and a
+`MemoryHigh` (for example `10G`) in the same drop-in keep the backfill behind them. Keep the
+default fetch settings (`[ingest] node_concurrency = 8`, `max_rps = 200`) unless the node is
+already overloaded: in November 2026 host B at 8 / 200 backfilled at host C's rate for the
+same heights while its node kept up and stock answered within 30 ms, and at 2 / 50 the early
+ranges ran about 3.5 times slower, almost all of it waiting on the node.
 
 ### Memory limits
 
@@ -289,7 +320,7 @@ sudo apt remove kda-indexer        # keeps the config
 sudo apt purge kda-indexer         # also removes the config
 ```
 
-Neither command deletes `/opt/coins/data/kadena/kda-indexer` (the store takes days to rebuild) or the
+Neither command deletes `/opt/coins/data/kadena/kda-indexer` (the store takes hours to rebuild) or the
 `kda-indexer` user. To remove them as well, after you have checked that you want to:
 
 ```sh

@@ -4,8 +4,9 @@ kda-indexer indexes the full history of all 20 Kadena chains from a chainweb-nod
 it through a native API, a chainweb-data compatible REST API and a GraphQL API. Start with the
 overview; the rest of this page lists every document with one line on what it covers.
 
-Status: validated against chainweb-data and the GraphQL indexer on mainnet; a 72-hour final
-validation is in progress (it ends 2026-11-19 17:05Z); not yet serving production traffic.
+Status: in production on mainnet since November 2026. It serves the compat routes
+behind a load balancer, with chainweb-data and kda-txs as the fallback, and production GraphQL
+traffic. Before that it was validated against chainweb-data, the GraphQL indexer and the node.
 
 ## Understand it
 
@@ -22,8 +23,8 @@ validation is in progress (it ends 2026-11-19 17:05Z); not yet serving productio
 | Page | What it covers |
 |---|---|
 | [install.md](install.md) | Building the Debian package, installing, configuring and starting the service. |
-| [operations.md](operations.md) | Running it: systemd, halted chains, read-only `serve`, metrics and alerts, snapshots and replicas, rebuilds, the measured mainnet backfill. |
-| [load-balancer.md](load-balancer.md) | Serving the compat routes through HAProxy next to chainweb-data, one route at a time, with a rollback for each step. |
+| [operations.md](operations.md) | Running it: systemd, halted chains, read-only `serve`, metrics and alerts, snapshots and replicas, rebuilds, the request log and hourly check, backfill speed and sizing. |
+| [load-balancer.md](load-balancer.md) | Serving the compat routes and GraphQL through HAProxy next to the stock services, all at once or one route group at a time, with a rollback for each step. |
 
 ## Reference
 
