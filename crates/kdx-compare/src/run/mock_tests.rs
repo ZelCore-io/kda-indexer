@@ -6921,7 +6921,10 @@ async fn d3_n_a_single_block_cut_is_the_nodes_order_from_ours_cursor() {
             "{what}: {d:?}"
         );
         let n = note.clone().unwrap_or_default();
-        assert!(n.contains("N not explained"), "{what}: {n}");
+        assert!(
+            n.contains("single-block order check not explained"),
+            "{what}: {n}"
+        );
     };
     // Ours in another order than the node's.
     let mut swapped = ours.clone();
@@ -7791,7 +7794,9 @@ async fn e1_n_ours_in_the_nodes_block_order_reversed() {
     let (d, note, ..) = d3_n_run(&ctx, &vars, &shuffled, &oracle).await;
     assert!(d.iter().all(|e| e.path != SINGLE_BLOCK_PATH), "{d:?}");
     assert!(!only_hits(&d) || note.is_some(), "{d:?} {note:?}");
-    assert!(note.unwrap_or_default().contains("N not explained"));
+    assert!(note
+        .unwrap_or_default()
+        .contains("single-block order check not explained"));
 }
 
 /// An ours-only failed tx whose `badResult` differs from the node's error only

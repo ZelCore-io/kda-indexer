@@ -3889,7 +3889,9 @@ impl Ctx {
                 .await
             {
                 Ok(hit) => return (vec![hit], None),
-                Err(Some(why)) => n_note = format!("; N not explained: {why}"),
+                Err(Some(why)) => {
+                    n_note = format!("; single-block order check not explained: {why}")
+                }
                 Err(None) => {}
             }
         }
