@@ -395,7 +395,7 @@ impl Query {
         min_height: Option<i32>,
         minimum_depth: Option<i32>,
         request_key: Option<String>,
-        // ZelCore extension: `false`/absent lists user txs; `true` is `NOT_SUPPORTED`.
+        // ZelCore extension: `false`/absent lists user txs; `true` keeps the coinbases in the list.
         is_coinbase: Option<bool>,
     ) -> Result<QueryTransactionsConnection> {
         crate::types::tx::query_transactions(

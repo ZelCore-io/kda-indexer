@@ -135,12 +135,12 @@ transactions, the order of block lists and the sender filter of account transact
 
 The last gate, for the full stack, compared in its 3-hour window (2 h 58 m, counted as full) on 2026-11-15:
 
-- <!--m:proc-cg5-rest-pairs-->1,503<!--/m--> REST request pairs against chainweb-data and kda-txs on the required routes;
-- <!--m:proc-cg5-node-reads-->1,151<!--/m--> block, transaction and balance reads against the node;
-- <!--m:proc-cg5-graphql-queries-->2,072<!--/m--> GraphQL queries over 33 operations against the GraphQL indexer;
-- <!--m:proc-cg5-explorer-ops-->1,160<!--/m--> explorer operations over 18 documents.
+- <!--m:proc-final-rest-pairs-->1,503<!--/m--> REST request pairs against chainweb-data and kda-txs on the required routes;
+- <!--m:proc-final-node-reads-->1,151<!--/m--> block, transaction and balance reads against the node;
+- <!--m:proc-final-graphql-queries-->2,072<!--/m--> GraphQL queries over 33 operations against the GraphQL indexer;
+- <!--m:proc-final-explorer-ops-->1,160<!--/m--> explorer operations over 18 documents.
 
-Unexplained records then went <!--m:proc-cg5-unexplained-round-1-->228<!--/m--> → <!--m:proc-cg5-unexplained-round-2-->90<!--/m--> → <!--m:proc-cg5-unexplained-round-3-->60<!--/m--> → <!--m:proc-cg5-unexplained-round-4-->8<!--/m--> → <!--m:proc-cg5-unexplained-round-5-->1<!--/m--> → <!--m:corr-unexplained-final-->0<!--/m--> over the re-check rounds. None of
+Unexplained records then went <!--m:proc-final-unexplained-round-1-->228<!--/m--> → <!--m:proc-final-unexplained-round-2-->90<!--/m--> → <!--m:proc-final-unexplained-round-3-->60<!--/m--> → <!--m:proc-final-unexplained-round-4-->8<!--/m--> → <!--m:proc-final-unexplained-round-5-->1<!--/m--> → <!--m:corr-unexplained-final-->0<!--/m--> over the re-check rounds. None of
 the 228 was a defect in kda-indexer: they were harness rules that were too strict or missing,
 timing between reads, and baseline faults (orphan rows, missing blocks) that the node settled.
 The last record was accepted on node evidence: the node's data agreed with kda-indexer.

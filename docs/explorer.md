@@ -90,9 +90,9 @@ first, with each fragment it spreads added to the file once.
 ## Same answers
 
 Validity is not the same as equal answers. During the last comparison window before release (3 hours on
-mainnet on 2026-11-15), <!--m:proc-cg5-explorer-ops-->1,160<!--/m--> explorer operations
+mainnet on 2026-11-15), <!--m:proc-final-explorer-ops-->1,160<!--/m--> explorer operations
 (18 explorer operation documents) and
-<!--m:proc-cg5-graphql-queries-->2,072<!--/m--> GraphQL queries were answered by both
+<!--m:proc-final-graphql-queries-->2,072<!--/m--> GraphQL queries were answered by both
 kda-indexer and the GraphQL indexer and compared field by field. Where the two disagreed on
 data the node holds, the node was the referee. After the re-check rounds,
 <!--m:corr-unexplained-final-->0<!--/m--> differences were left unexplained.

@@ -641,7 +641,13 @@ stock puts them.
   `requestKey` (`transactions`, `transfers`, `events`) list no rows for a key that is not a
   hash, a coinbase's included (stock's lists with a coinbase key are not compared yet). Other
   bad arguments beside it (a malformed `blockHash`, `minimumDepth` out of range) keep their
-  errors.
+  errors. **Known difference (stock quirks):** stock answers a coinbase, from
+  `transaction(requestKey:)` and in `transactions(isCoinbase: true)` lists, with two forms
+  that differ from its own user transactions. `cmd.meta.ttl` is the JSON number `0` (user
+  transactions send the text `"600"`); ours sends `"0"`, as the schema's type says.
+  `result.continuation` is the text `"null"` (user transactions send JSON `null`); ours sends
+  `null`, as a coinbase has no continuation. Both are stock inconsistencies, so ours keeps the
+  schema-consistent form.
 - **`totalCount`** is exact, as stock's (since 2026-11-26): it is the number
   of rows the full walk of the list returns, with every filter applied, and has no cap. It
   is computed only when selected: from the stored per-key counts where they hold the list

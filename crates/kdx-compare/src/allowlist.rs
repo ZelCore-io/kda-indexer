@@ -696,7 +696,7 @@ mod tests {
     /// The two heavy accounts a later live run measured (#520, #977) are P's, by their full
     /// key; a key that only starts like one of them, or another fault, stays a diff.
     #[test]
-    fn e2_p_the_cg5_heavy_accounts_are_known_gaps() {
+    fn e2_p_the_heavy_accounts_are_known_gaps() {
         use crate::report::{DiffEntry, DiffKind};
         let al = shipped();
         let fault = |path: &str, why: &str| {
