@@ -82,7 +82,7 @@ fn node_of(rows: &[(&str, u64)], lo: u64, txs: &[usize]) -> NodeMock {
 }
 
 /// The operation the oracle-counts-heights entry is scoped to, from its entry (no capture
-/// stem in the sources, M1).
+/// stem in the sources).
 fn tc243() -> String {
     d2_shipped()
         .entries

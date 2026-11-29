@@ -1040,7 +1040,7 @@ async fn c4_mined_at_takes_the_canonical_block_from_the_cuts_branch() {
     );
 }
 
-/// R3: a request key whose copy in our data is at height 0 (genesis keys repeat across
+/// A request key whose copy in our data is at height 0 (genesis keys repeat across
 /// chains) is never settled by `oracle_orphan_dupes`: the oracle keeps both copies.
 #[tokio::test]
 async fn r3_genesis_request_keys_are_not_deduped() {
@@ -2623,7 +2623,7 @@ async fn h8_transfer_order_index_is_the_rank_of_ours() {
     let hit = d
         .iter()
         .find(|e| e.path == ORDER_INDEX_PATH)
-        .expect("H8 hit");
+        .expect("orderIndex check hit");
     assert!(
         hit.b.as_ref().unwrap().to_string().contains("u1"),
         "{hit:?}"
@@ -3267,7 +3267,7 @@ rate_rps = 1000.0
         (
             n,
             entries.into_iter().map(|e| e.path).collect(),
-            // Review M1: G's `cutBoth` entry (`b: None` at the unfinished path) is named, so
+            // The `cutBoth` entry (`b: None` at the unfinished path) is named, so
             // a test can tell it from the harness-limit rule's own entry at the same path.
             d.into_iter()
                 .map(|e| match e.path.as_str() {
@@ -4251,7 +4251,7 @@ async fn c3_h7_canonicity_comes_through_the_cuts_branch() {
 }
 
 /// Our longer read keeps its `hasNextPage`. A row absent from a read that ours
-/// capped (100 rows, Q10) with a next page is "undecided: our longer read was capped", at
+/// capped (100 rows) with a next page is "undecided: our longer read was capped", at
 /// n = 100 and at n = 60; a row within the capped read is still explained.
 #[tokio::test]
 async fn c3_a_row_absent_from_our_capped_longer_read_is_undecided() {
@@ -6499,7 +6499,7 @@ fn d2_i_oracle_counts_heights_only_below_ours_on_transactions_9e58b95d() {
         )
     };
     let al = d2_shipped();
-    // The operation's name comes from its entry (no capture stem in the sources, M1).
+    // The operation's name comes from its entry (no capture stem in the sources).
     let op = al
         .entries
         .iter()
@@ -7491,9 +7491,9 @@ async fn d4a_h2_m5_n_only_under_a_block_chain_or_height_filter() {
     );
 }
 
-/// E and M, O and K each emit a visible hit of their own,
-/// which only its own PROPOSED entry explains. A window settled without E or M emits no
-/// off-chain hit.
+/// The not-in-node-tx check, the per-block check, the nested orderIndex check and the exec-payload-data
+/// check each emit a visible hit of their own, which only its own allowlist entry explains. A window
+/// settled without the first two emits no off-chain hit.
 #[tokio::test]
 async fn d4a_h2_i2_e_m_o_k_have_their_own_visible_hits_and_proposed_entries() {
     let dir = tempfile::tempdir().unwrap();
@@ -8574,7 +8574,7 @@ async fn i_s_the_gap_is_the_accounts_net_change_on_the_node() {
     no(&rep, "four blocks");
     let rep = s_referee(s_node(&[], &four), "10.0", "13.0").await;
     ok(&rep, "three of them");
-    // Review M2: credits at 98 and 101 (gap 2.0) are not consecutive blocks within 3.
+    // Credits at 98 and 101 (gap 2.0) are not consecutive blocks within 3.
     let apart: Vec<(u64, Vec<Value>)> = [98, 101]
         .iter()
         .map(|h| (*h, vec![s_transfer("k:p", "k:m", json!(1.0))]))

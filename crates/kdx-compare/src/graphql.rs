@@ -555,7 +555,7 @@ pub fn normalize_pact(body: &mut Value) {
 
 /// Builds the variables of `op` for `sample`; `None` when a required one has no value.
 pub fn vars_for(op: &GqlOp, s: &Sample, rng: &mut StdRng) -> Option<Map<String, Value>> {
-    // I4: Pact is compared on the stable input below only; a document with its own code
+    // Pact is compared on the stable input below only; a document with its own code
     // (inline, or a captured example variable) could read chain state, so it is skipped.
     if op.kind == OpKind::Pact
         && (op.vars.is_empty()
@@ -2619,7 +2619,7 @@ impl Ctx {
             ) else {
                 continue;
             };
-            // R3: genesis request keys repeat across chains, so "our copy is canonical" says
+            // Genesis request keys repeat across chains, so "our copy is canonical" says
             // nothing about the oracle's other copy at height 0.
             if h == 0 {
                 continue;
@@ -4065,7 +4065,7 @@ mod tests {
         }
     }
 
-    /// M1: no committed source names a captured operation by its capture stem (operation
+    /// No committed source names a captured operation by its capture stem (operation
     /// name plus capture sha); the capture set stays out of the public repo.
     #[test]
     fn no_capture_stems_in_sources() {
@@ -4969,7 +4969,7 @@ mod pact_tests {
                "transaction": json!({"cmd": cmd, "hash": hash, "sigs": []}).to_string()})
     }
 
-    /// I4: a server-built command compares by structure (time, nonce, hash blanked); the
+    /// A server-built command compares by structure (time, nonce, hash blanked); the
     /// client's own command compares exactly.
     #[test]
     fn pact_answers_compare_on_their_stable_parts() {

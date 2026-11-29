@@ -150,7 +150,7 @@ fn never_explained(path: &str) -> bool {
 /// Visible hit of a page cut inside one block, explained by the node's block
 /// order (allowlist id `graphql-r75-single-block-cut`); it carries the evidence.
 pub const SINGLE_BLOCK_PATH: &str = "/~graphql-r75-single-block-cut";
-/// Ours' page size cap (Q10): a page of `first` above it holds this many rows.
+/// Ours' page size cap: a page of `first` above it holds this many rows.
 pub const OURS_PAGE_CAP: u64 = 100;
 /// The oracle's base64-encoded coinbase `requestKey` that decodes to ours' key,
 /// ours being the node's coinbase key (the block's parent hash). A later ruling replaced the
@@ -162,7 +162,7 @@ pub const COINBASE_KEY_PATH: &str = "/~graphql-r75-coinbase-request-key";
 /// id `graphql-coinbase-oracle-key-form`).
 pub const COINBASE_FORM_PATH: &str = "/~graphql-coinbase-oracle-key-form";
 /// Next to [`WINDOW_PATH`] when a one-sided oracle row was settled off the
-/// node's chain by E ([`NOT_IN_NODE_TX`]) or as an orphan by block (M); it lists those rows
+/// node's chain by the not-in-node-tx check ([`NOT_IN_NODE_TX`]) or as an orphan by the per-block check; it lists those rows
 /// (allowlist id `graphql-r75-h7-off-chain`).
 pub const OFF_CHAIN_PATH: &str = "/~graphql-r75-h7-off-chain";
 /// The orderIndex check on the transfer lists nested in a transaction (allowlist id
@@ -2948,9 +2948,9 @@ pub struct Decision {
     pub needs_prefix: bool,
     /// Paired oracle rows whose encoded coinbase key the node confirmed.
     pub coinbase_keys: Vec<usize>,
-    /// The oracle rows settled off the node's chain by E or M.
+    /// The oracle rows settled off the node's chain by the not-in-node-tx check or the per-block check.
     pub off_chain: Vec<Value>,
-    /// The one-sided rows settled without an index (D, F), per side.
+    /// The one-sided rows settled without an index, per side.
     pub unindexed_ours: Vec<Value>,
     pub unindexed_oracle: Vec<Value>,
 }
@@ -3303,7 +3303,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                         Some(ra.edge.clone()),
                         None,
                         format!(
-                            "an ours-only row whose result.block.canonical {x} is not H7's \
+                            "an ours-only row whose result.block.canonical {x} is not the window referee's \
                              verdict ({h7})"
                         ),
                     ));
@@ -3769,7 +3769,7 @@ impl Ctx {
         let root = a.body.get("data").and_then(root_name);
         // A cut page of ours shorter than first × the pages
         // fetched (a follow page that failed, or a short page) is not a window, and a diff:
-        // never the common prefix. The one exception is ours' Q10 cap, a page of exactly
+        // never the common prefix. The one exception is ours' page size cap, a page of exactly
         // min(first, 100) × pages. `first` is the root's own argument, a
         // literal or a set variable (else, when the root's arguments do not read, the
         // variable the document passes to `first`).
@@ -4759,7 +4759,7 @@ impl Ctx {
         let walked = self
             .count_walk(ta, tb, op, vars, &root, (na, nb), max, record_height, st)
             .await;
-        // M3: a halved walk is recorded in the record's note; ours refusing a size the
+        // A halved walk is recorded in the record's note; ours refusing a size the
         // oracle answered is a diff of its own.
         let [pa, pb] = std::mem::take(&mut st.walk_pages);
         if !pa.refused.is_empty() || !pb.refused.is_empty() {
@@ -4975,7 +4975,7 @@ impl Ctx {
         if h7.iter().any(|e| never_explained(&e.path)) {
             return Err((
                 false,
-                "count walk: H7 left a one-sided row unsettled".into(),
+                "count walk: the window referee left a one-sided row unsettled".into(),
             ));
         }
         let edges = |x: &Answer| {
@@ -5377,7 +5377,7 @@ impl Ctx {
     /// [`COUNT_WALK_ROWS`] rows. Count-walk fix: a page refused with a complexity `LIMIT` is read
     /// again at the same `after` with `first` halved (down to 1; the rest of the walk keeps
     /// the smaller size, each attempt one read of the budget), the sizes recorded in `pages`
-    /// (part E, M3); any other page without `data` fails the walk with the answer's error
+    /// (the note records them); any other page without `data` fails the walk with the answer's error
     /// text.
     #[allow(clippy::too_many_arguments)]
     async fn walk_list(
@@ -6281,7 +6281,7 @@ impl Ctx {
                         "oracle": map.iter().map(|x| x.0).collect::<Vec<_>>(),
                         "mapped": map.iter().map(|x| x.1).collect::<Vec<_>>()}));
                 }
-                Err(why) => tracing::debug!(rk, why, "H8 not explained"),
+                Err(why) => tracing::debug!(rk, why, "orderIndex check: not explained"),
             }
         }
         (!evidence.is_empty()).then(|| {
@@ -6833,7 +6833,7 @@ impl Ctx {
                         "oracle": map.iter().map(|x| x.0).collect::<Vec<_>>(),
                         "mapped": map.iter().map(|x| x.1).collect::<Vec<_>>()}));
                 }
-                Err(why) => tracing::debug!(rk, why, "nested H8 not explained"),
+                Err(why) => tracing::debug!(rk, why, "nested orderIndex check: not explained"),
             }
         }
         (!evidence.is_empty()).then(|| {

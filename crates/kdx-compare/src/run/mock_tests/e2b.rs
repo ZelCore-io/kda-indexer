@@ -599,7 +599,7 @@ async fn e3_f_a_root_list_without_page_info_is_a_connection_of_first() {
     assert!(b.body.pointer("/data/transfers/pageInfo").is_none());
 }
 
-/// BlocksByHeight's page (as E1's #70 test, `completedBlockHeights`) of blocks at height 58 (c0 and
+/// BlocksByHeight's page (as in the `completedBlockHeights` test) of blocks at height 58 (c0 and
 /// c19), each with a nested `transactions` list without a key: `(chain, totalCount, cut, gas
 /// prices)`.
 fn g_page(blocks: &[(u64, u64, bool, Vec<String>)]) -> Value {
@@ -770,7 +770,7 @@ async fn i_g_a_height_range_root_without_first_runs_the_g_arm() {
     let rev: Vec<String> = fwd.iter().rev().cloned().collect();
     let mut stray = fwd[..20].to_vec();
     stray[7] = "999e-8".into();
-    // Review M2: ours' rows out of the node's block order, and a node block of another count.
+    // Ours' rows out of the node's block order, and a node block of another count.
     let mut swapped = rev[..20].to_vec();
     swapped.swap(0, 1);
     for (mine, oracle, node_n, explained) in [
@@ -901,7 +901,7 @@ async fn j_live_server(first: Value, list: Option<Vec<String>>) -> String {
     .await
 }
 
-/// #70's shape in the live compare (`gql_rules` with `H6::Live`): a root
+/// A live-compare case (`gql_rules` with `H6::Live`): a root
 /// `blocksFromHeight(startHeight, endHeight)` with no `first` and no `pageInfo`, each block's
 /// nested `transactions` cut at 20 of 126 on both sides.
 /// - the harness-limit rule reads both lists to the end: ours' 126 rows against the oracle's, in
@@ -1714,7 +1714,7 @@ fn limit_reply(
 
 /// The count-walk fix: the count walk of #243's shape when ours refuses `first: 100` on complexity:
 /// it halves `first` at the same cursor until a page passes (100, 50, 25), keeps that size,
-/// and settles as before. Part E (M3): the halving is recorded in the note (sizes, and which
+/// and settles as before. The halving is recorded in the note (sizes, and which
 /// side refused); when ours refused a size the oracle's walk answered, the record carries an
 /// unexplained `count-walk-ours-refused` diff. A walk refused down to `first: 1` and a walk
 /// answered with another error stay unexplained, the note naming the answer's error instead

@@ -655,7 +655,7 @@ impl Ctx {
             .any(|t| t.kind == crate::config::TargetKind::GraphqlOracle);
         if oracle && cfg.node_max_rps < 2 {
             anyhow::bail!(
-                "node_max_rps {} is below 2: with a GraphQL oracle target, H7's header reads \
+                "node_max_rps {} is below 2: with a GraphQL oracle target, the window referee's header reads \
                  (1 r/s) and the node client must share at least 2 reads a second",
                 cfg.node_max_rps
             );
@@ -4334,7 +4334,7 @@ mod tests {
         assert_eq!(o.summary_line(), "class=match");
     }
 
-    /// I1: a replica pair keeps the `/stats` tolerances (as `skew`) and nothing else, and its
+    /// A replica pair keeps the `/stats` tolerances (as `skew`) and nothing else, and its
     /// list clamp leaves a margin below the lower tip, so a chain trailing its side's tip
     /// does not show as missing top rows.
     #[test]
