@@ -58,16 +58,16 @@ const TIP_ROOTS: &[&str] = &[
 pub const PAGE_CUT_PATH: &str = "/~graphql-page-cut";
 pub const TOTALCOUNT_CAP_PATH: &str = "/~graphql-totalcount-cap";
 pub const ORACLE_STALL_PATH: &str = "/~graphql-oracle-stall";
-/// R-P5P9-67 I-A (b): a follow page of ours that answered but is no page. No allowlist entry
+/// A follow page of ours that answered but is no page. No allowlist entry
 /// matches it.
 pub const FOLLOW_PAGE_FAULT_PATH: &str = "/~graphql-follow-page-fault";
-/// R-P5P9-70 (m-3): ours' first page answered HTTP 200 with a body that is not JSON, or a 4xx
+/// Ours' first page answered HTTP 200 with a body that is not JSON, or a 4xx
 /// other than 408/429. No allowlist entry matches it.
 pub const FIRST_PAGE_FAULT_PATH: &str = "/~graphql-first-page-fault";
-/// R-P5P9-67 m-3: one side's merged pages passed [`MERGED_BYTES_CAP`]. No allowlist entry
+/// One side's merged pages passed [`MERGED_BYTES_CAP`]. No allowlist entry
 /// matches it.
 pub const MERGED_BYTES_PATH: &str = "/~harness-limit/graphql-merged-bytes";
-/// The merged bytes of one side's pages at most (R-P5P9-67 m-3).
+/// The merged bytes of one side's pages at most.
 pub const MERGED_BYTES_CAP: usize = 32 << 20;
 /// Pause after this many consecutive oracle timeouts, and for how long (GQ-16).
 const ORACLE_TIMEOUTS_BEFORE_PAUSE: u32 = 3;
@@ -76,12 +76,12 @@ const ORACLE_PAUSE: Duration = Duration::from_secs(600);
 const BALANCE_RETRY: Duration = Duration::from_secs(15);
 /// Samples taken per drawn block window.
 const SAMPLES_PER_BLOCK: usize = 3;
-/// Rows one R-P5P9-58 row rule checks per compare (each costs one read of ours and one of
+/// Rows one row rule checks per compare (each costs one read of ours and one of
 /// the node).
 const ROW_RULE_CHECKS: usize = 3;
 /// Summary route of the row rules' and the skew check's own reads.
 const ROW_RULE_ROUTE: &str = "graphql-row-rule";
-/// Summary route of the harness's own nested-list reads (R-P5P9-60 H2).
+/// Summary route of the harness's own nested-list reads (H2).
 const SCOPED_LIST_ROUTE: &str = "graphql-scoped-list";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,7 +415,7 @@ pub fn load_dir(dir: &Path, captured: bool, skip: &[String]) -> anyhow::Result<V
 /// Our `transaction` (`t`) and the node's poll answer `p` for the sampled `s`, as the two
 /// documents the `NodeTx` pair diffs. `signers` carries the scheme per signer: the node's
 /// command is the referee of `signers.scheme`, so a scheme present there must match (R1).
-/// An absent (or null) node scheme stands for the ruled form `""` (F8 rule (b); R-P5P9-60
+/// An absent (or null) node scheme stands for the ruled form `""` (F8 rule (b);
 /// H1), so ours must be exactly `""`: ours null or a value against it, and ours `""` against
 /// a present scheme, stay diffs.
 fn node_tx_views(t: &Value, p: &Value, s: &Sample) -> (Value, Value) {
@@ -734,7 +734,7 @@ pub struct GqlState {
     cursor: AtomicUsize,
     node_cursor: AtomicUsize,
     /// Captured documents no pair compares, by kind (`tip`, `subscription`, `unsupported`):
-    /// the coverage list of the summary (R-P5P9-57).
+    /// the coverage list of the summary.
     pub unpaired: BTreeMap<String, String>,
     acct_ok: Mutex<HashMap<String, bool>>,
     oracle_timeouts: AtomicU32,
@@ -742,25 +742,25 @@ pub struct GqlState {
     /// One `/local` client for every GraphQL read of the node (NodeBalance, the by-key guard
     /// check): one limiter at `node_max_rps`, one call in flight.
     local: std::sync::OnceLock<kdx_node::LocalClient>,
-    /// Node reads the node-refereed rules may still make in this process (R-P5P9-62: the
+    /// Node reads the node-refereed rules may still make in this process (the
     /// referee's run cap; unbounded in a live run, where each compare has its own cap).
     pub node_budget: AtomicUsize,
-    /// R-P5P9-97 TC: rows a side the count walk reads at most: live
+    /// Rows a side the count walk reads at most: live
     /// [`crate::graphql_window::COUNT_WALK_ROWS`]; the referee raises it to
     /// [`crate::graphql_window::REFEREE_COUNT_WALK_ROWS`] (the oracle is frozen and offline).
     pub walk_rows: AtomicUsize,
-    /// R-P5P9-105 (W #2025): ours' rows above the oracle's tip that the count walk polls at
+    /// Ours' rows above the oracle's tip that the count walk polls at
     /// most: live [`crate::graphql_window::ABOVE_TIP_ROWS`]; the referee raises it to
     /// [`crate::graphql_window::REFEREE_ABOVE_TIP_ROWS`].
     pub above_tip_rows: AtomicUsize,
-    /// R-P5P9-105 (REST #1966) with R-P5P9-110: oracle-only rows at ours' floor height that
+    /// Oracle-only rows at ours' floor height that
     /// the REST compose polls at most: live [`crate::graphql_window::FLOOR_CHECKS`]; the referee
     /// raises it to [`crate::graphql_window::REFEREE_FLOOR_CHECKS`].
     pub floor_checks: AtomicUsize,
     /// Node reads one compare's H7 may make: live [`crate::graphql_window::NODE_READS`]; the
-    /// referee raises it to [`crate::graphql_window::REFEREE_NODE_READS`] (R-P5P9-105).
+    /// referee raises it to [`crate::graphql_window::REFEREE_NODE_READS`].
     pub compare_reads: AtomicUsize,
-    /// The client and limiter of H7's header-by-hash reads (R-P5P9-63 (5), R-P5P9-65 (2)).
+    /// The client and limiter of H7's header-by-hash reads.
     header: std::sync::OnceLock<(reqwest::Client, Arc<crate::target::Limiter>)>,
 }
 
@@ -800,8 +800,8 @@ impl GqlState {
     }
 
     /// The client and limiter (at [`crate::config::HEADER_RPS`], one read in flight) of the
-    /// node's header-by-hash reads, which the node client does not offer (R-P5P9-63 (5)); the
-    /// node client runs at `node_max_rps` less that (R-P5P9-65 (2)).
+    /// node's header-by-hash reads, which the node client does not offer; the
+    /// node client runs at `node_max_rps` less that.
     pub(crate) fn header_reader(
         &self,
         timeout_ms: u64,
@@ -939,8 +939,8 @@ pub fn normalize_gql(v: &mut Value, count_cap: u64) {
 }
 
 /// Within runs of equal sort keys, orders edges by their canonical text. Rows that carry a
-/// height tie on the height alone: rows within one height compare as a set (R-P5P9-57
-/// M2b/M2c; the order within a height is a contract choice, R3E-8). Rows across heights keep
+/// height tie on the height alone: rows within one height compare as a set
+/// (the order within a height is a contract choice, R3E-8). Rows across heights keep
 /// their order, so a list in another height order (M2a) is still a diff.
 fn sort_ties(edges: &mut [Value]) {
     let keys: Vec<Vec<String>> = edges
@@ -1024,7 +1024,7 @@ pub(crate) enum H6<'a> {
     Stored(&'a [DiffEntry]),
 }
 
-/// Why a nested list read stopped before its end (R-P5P9-61 H6).
+/// Why a nested list read stopped before its end (H6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListStop {
     /// An error, or a row key missing or seen twice: why.
@@ -1032,10 +1032,10 @@ pub(crate) enum ListStop {
     /// The compare's page budget for that side ran out: a harness limit.
     Budget,
     /// More than `MAX_PAGES` pages (or a `totalCount` above `MAX_PAGES` × `PAGE_SIZE` for the
-    /// one-page retry): a harness limit (R-P5P9-64 M-5).
+    /// one-page retry): a harness limit.
     MaxPages,
     /// That side's nested page bytes in this compare passed [`MERGED_BYTES_CAP`]: a harness
-    /// limit (R-P5P9-70 m-2).
+    /// limit.
     Bytes,
 }
 
@@ -1079,7 +1079,7 @@ fn curl_of(op: &GqlOp, vars: &Map<String, Value>, var: &str) -> String {
 }
 
 /// Prepares and diffs the two answers of an oracle pair: rows above `max` dropped, pages cut to
-/// their common prefix, `totalCount` capped, the R-P5P9-57 normalisers applied (`rules`: the
+/// their common prefix, `totalCount` capped, the normalisers applied (`rules`: the
 /// per-field ones); the visible allowlist hits are added to the diff.
 pub fn compare_answers(
     a: &mut Answer,
@@ -1092,7 +1092,7 @@ pub fn compare_answers(
 }
 
 /// [`compare_answers`]; `root_scoped`: the root list is bounded by one block or one tx
-/// (R-P5P9-60 H2, [`crate::graphql_scope::root_scoped`]), so it compares as a set and is never
+/// (H2, [`crate::graphql_scope::root_scoped`]), so it compares as a set and is never
 /// cut to a common prefix (a list still cut after paging stays a diff). Nested block and tx
 /// lists always compare as sets.
 pub fn compare_answers_with(
@@ -1136,9 +1136,9 @@ pub fn compare_answers_with(
     let (mut na, mut nb) = (a.body.clone(), b.body.clone());
     normalize_gql(&mut na, cap);
     normalize_gql(&mut nb, cap);
-    // R-P5P9-62 H7 paired the root rows: keep them paired through the tie sort.
+    // H7 paired the root rows: keep them paired through the tie sort.
     let mut aligned = false;
-    // R-P5P9-88 (F): a root list without `pageInfo` that H7 read as a connection too.
+    // A root list without `pageInfo` that H7 read as a connection too.
     for v in [&mut na, &mut nb] {
         let bare = v.pointer("/data").and_then(|d| {
             d.as_object()?
@@ -1154,7 +1154,7 @@ pub fn compare_answers_with(
             aligned |= crate::graphql_window::realign(c);
         }
     }
-    // R-P5P9-60 H2: lists bounded by one block or one tx compare as sets.
+    // H2: lists bounded by one block or one tx compare as sets.
     for v in [&mut na, &mut nb] {
         for l in crate::graphql_scope::scoped_lists(v) {
             if let Some(c) = v.pointer_mut(&l.pointer) {
@@ -1167,11 +1167,11 @@ pub fn compare_answers_with(
             }
         }
     }
-    // R-P5P9-86 G: root rows at one height pair by block, unless H7 paired them.
+    // Root rows at one height pair by block, unless H7 paired them.
     if !aligned && !root_scoped {
         crate::graphql_scope::align_block_parents(&mut na, &mut nb);
     }
-    // R-P5P9-75 G: nested lists without a key compare as multisets when complete.
+    // Nested lists without a key compare as multisets when complete.
     let (sorted, left) = crate::graphql_scope::unkeyed_nested_with(
         &mut na,
         &mut nb,
@@ -1192,7 +1192,7 @@ pub fn compare_answers_with(
     if crate::graphql_norm::count_self_consistent(rules, &na, &mut nb) {
         hits.push(hit(crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH));
     }
-    // R-P5P9-75 Q: ours' missing chain rows become one marker, which only the KNOWN-GAP entry
+    // Ours' missing chain rows become one marker, which only the KNOWN-GAP entry
     // (four account operations) matches, and never explains.
     for (list, missing) in crate::graphql_norm::missing_chain_rows(&na, &mut nb) {
         hits.push(DiffEntry {
@@ -1202,7 +1202,7 @@ pub fn compare_answers_with(
             b: Some(json!({ "list": list, "missing": missing })),
         });
     }
-    // R-P5P9-86 TC replaces R-P5P9-75 I's "oracle below ours" condition: a root totalCount
+    // Replaces I's "oracle below ours" condition: a root totalCount
     // difference stays here, and the count walk ([`Ctx::gql_count_walk`]) settles it with
     // the node, the oracle above or below ours.
     if let (Some(da), Some(db)) = (na.get_mut("data"), nb.get_mut("data")) {
@@ -1212,27 +1212,27 @@ pub fn compare_answers_with(
             }
         }
     }
-    // R-P5P9-58: our response's count flag, read before `normalize_gql` drops `extensions`.
+    // Our response's count flag, read before `normalize_gql` drops `extensions`.
     // N1: the flag explains only the sole `totalCount` outside `edges`.
     let lower_bound = crate::graphql_norm::count_flag_applies(&a.body);
     let explain = crate::graphql_norm::explain(rules, lower_bound);
     let (mut d, fired) = diff_explained(&na, &nb, &explain);
-    // R-P5P9-86 X: an oracle amount with trailing zeros, checked on the node after.
+    // An oracle amount with trailing zeros, checked on the node after.
     crate::graphql_norm::decimal_zeros_candidates(&mut d, &na);
     d.extend(hits);
     d.extend(fired.into_iter().map(hit));
     d
 }
 
-/// R-P5P9-86 S′: ours' GraphQL balance against ours' native one differs by miner skew: live,
+/// Ours' GraphQL balance against ours' native one differs by miner skew: live,
 /// a re-read in the other order agrees; stored, the gap is 1 to 3 of the chain's coinbase
 /// rewards and the node shows the account receiving that many in the record's height window.
 pub const NATIVE_SKEW_PATH: &str = "/~graphql-native-miner-skew";
-/// R-P5P9-95 I-4: the native pair's live re-read still differs (the re-read's values); no
+/// The native pair's live re-read still differs (the re-read's values); no
 /// allowlist entry, and the referee refuses a stored record that carries it.
 pub const NATIVE_REREAD_DIFFERS_PATH: &str = "/~graphql-native-reread-differs";
 
-/// Why a follow page fails the whole fetch (R-P5P9-64 I-3): a status other than 200,
+/// Why a follow page fails the whole fetch: a status other than 200,
 /// GraphQL `errors`, no `data` or no root connection. Such a page is never read as a cut page.
 pub fn follow_page_fault(status: u16, page: &Value) -> Option<String> {
     if status != 200 {
@@ -1258,7 +1258,7 @@ pub fn follow_page_fault(status: u16, page: &Value) -> Option<String> {
     root.is_none().then(|| "no root connection".into())
 }
 
-/// A follow page that answered, but not as a page (R-P5P9-67 I-A (b)): GraphQL `errors`, no
+/// A follow page that answered, but not as a page: GraphQL `errors`, no
 /// `data`, no root connection or no JSON, at a status that is no transport or server fault
 /// (not 5xx, 408 or 429). On ours it is a diff, not an error.
 #[derive(Debug)]
@@ -1281,10 +1281,10 @@ impl std::fmt::Display for FollowPageFault {
 
 impl std::error::Error for FollowPageFault {}
 
-/// Ours' first page answered, but not as a page (R-P5P9-70 m-3): a body that is not JSON, or
+/// Ours' first page answered, but not as a page: a body that is not JSON, or
 /// a 4xx, at a status that is no transport or server fault (not 5xx, 408 or 429). It is a
-/// diff, not an error, in the oracle pair, the NOT_SUPPORTED lane and the node lanes
-/// (R-P5P9-72 (3)); the oracle's first page is not checked this way.
+/// diff, not an error, in the oracle pair, the NOT_SUPPORTED lane and the node lanes;
+/// the oracle's first page is not checked this way.
 #[derive(Debug)]
 pub struct FirstPageFault {
     pub target: String,
@@ -1304,7 +1304,7 @@ impl std::fmt::Display for FirstPageFault {
 
 impl std::error::Error for FirstPageFault {}
 
-/// One side's merged pages passed [`MERGED_BYTES_CAP`] (R-P5P9-67 m-3).
+/// One side's merged pages passed [`MERGED_BYTES_CAP`].
 #[derive(Debug)]
 pub struct MergedBytes {
     pub target: String,
@@ -1326,12 +1326,12 @@ impl std::fmt::Display for MergedBytes {
 impl std::error::Error for MergedBytes {}
 
 /// A status at which a follow page that is no page is ours' fault, not the transport's or the
-/// server's load (R-P5P9-67 I-A (b): 5xx, timeouts and rate limits stay errors).
+/// server's load (5xx, timeouts and rate limits stay errors).
 fn page_fault_is_ours(status: u16) -> bool {
     status < 500 && status != 408 && status != 429
 }
 
-/// R-P5P9-97 P (#977): ours' first page that answered (status 200, or another status
+/// Ours' first page that answered (status 200, or another status
 /// [`page_fault_is_ours`]) with `errors` and no `data`, where the oracle answered without
 /// errors, is the first-page fault the fetch path marks: the diff's `/data` and `/errors`
 /// entries become one [`FIRST_PAGE_FAULT_PATH`] entry whose `why` is ours' errors' text
@@ -1364,7 +1364,7 @@ pub fn first_page_error_fault(a: &Value, status: u16, b: &Value, d: &mut Vec<Dif
 }
 
 /// The diff entry of a fetch that stopped at a first- or follow-page fault of ours or the
-/// merged-bytes cap (R-P5P9-67 I-A (b), m-3); `ours`: the side is ours (a follow-page fault
+/// merged-bytes cap; `ours`: the side is ours (a follow-page fault
 /// of the oracle's stays `b-error`; its first page is never a [`FirstPageFault`]).
 pub fn fetch_stop_entry(e: &anyhow::Error, ours: bool) -> Option<DiffEntry> {
     let (path, ev) = if let Some(f) = e.downcast_ref::<FollowPageFault>() {
@@ -1403,7 +1403,7 @@ pub fn fetch_stop_entry(e: &anyhow::Error, ours: bool) -> Option<DiffEntry> {
 /// that fails ([`follow_page_fault`]) fails the fetch, as a [`FollowPageFault`] when it
 /// answered at a status that is ours' fault; past [`MERGED_BYTES_CAP`] bytes the fetch stops
 /// with [`MergedBytes`]. `ours`: the target is ours, whose first page that is no page fails
-/// the fetch as a [`FirstPageFault`] (R-P5P9-72 (3): the oracle's keeps the plain parse).
+/// the fetch as a [`FirstPageFault`] (the oracle's keeps the plain parse).
 pub async fn fetch_pages(
     t: &Target,
     op: &GqlOp,
@@ -1428,7 +1428,7 @@ pub async fn fetch_pages(
     }
     let status = cap.status;
     let raw = trim_body(&cap.body);
-    // R-P5P9-70 (m-3): ours' first page that is not JSON, or a 4xx, at a status that is
+    // Ours' first page that is not JSON, or a 4xx, at a status that is
     // ours' fault (not 5xx, 408 or 429).
     let parsed = serde_json::from_slice::<Value>(&cap.body);
     if ours && page_fault_is_ours(status) && (parsed.is_err() || (400..500).contains(&status)) {
@@ -1514,7 +1514,7 @@ pub async fn fetch_pages(
         }
         pages += 1;
     }
-    // A paged answer is recorded as merged (R-P5P9-60 H3): the diff paths index into it.
+    // A paged answer is recorded as merged (H3): the diff paths index into it.
     let raw = if pages > 1 {
         trim_body(merged.to_string().as_bytes())
     } else {
@@ -1636,7 +1636,7 @@ impl Ctx {
     }
 
     /// The jobs of one lane: the oracle pairs (`oracle`), or the node and native pairs, which
-    /// run in their own loop so the oracle limiter does not pace them (R-P5P9-57 cadence).
+    /// run in their own loop so the oracle limiter does not pace them (cadence).
     pub(crate) fn lane_jobs(&self, oracle: bool) -> Vec<(usize, Arc<GqlOp>)> {
         self.gql_jobs()
             .into_iter()
@@ -1813,7 +1813,7 @@ impl Ctx {
         vars: &Map<String, Value>,
         max: u64,
     ) -> Outcome {
-        // R-P5P9-60 H2: a root list of one block or one tx is paged to its end (at most
+        // H2: a root list of one block or one tx is paged to its end (at most
         // `MAX_PAGES` pages per side, each at its own target's rate).
         let root_scoped = crate::graphql_scope::root_scoped(&op.roots, vars);
         let depth = if root_scoped {
@@ -1825,7 +1825,7 @@ impl Ctx {
         };
         let mut a = match self.gql_fetch(ta, op, vars, depth, true).await {
             Ok(a) => a,
-            // R-P5P9-67 I-A (b), m-3: a follow-page fault of ours, or the merged-bytes cap, is
+            // A follow-page fault of ours, or the merged-bytes cap, is
             // a diff; transport errors, timeouts and 5xx stay `a-error`.
             Err(e) => match fetch_stop_entry(&e, true) {
                 Some(d) => return self.gql_fetch_stop(op, vars, ta, &tb.name, None, d, &e),
@@ -1868,7 +1868,7 @@ impl Ctx {
         };
         // Oracle server faults are its own (R3E-14 material), not a compare. Class
         // `oracle-fault` (shown in errB): a node pair that covers the operation stands in for
-        // it at the gate (R-P5P9-19).
+        // it at the gate.
         if b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR") {
             return self.gql_record(
                 op,
@@ -1890,8 +1890,8 @@ impl Ctx {
         self.gql_classify(op, vars, ta, &tb.name, &a, b.status, &b.raw, d, note)
     }
 
-    /// A fetch that stopped at a follow-page fault of ours or the merged-bytes cap (R-P5P9-67
-    /// I-A (b), m-3): a record with its one entry, which no allowlist entry matches.
+    /// A fetch that stopped at a follow-page fault of ours or the merged-bytes cap:
+    /// a record with its one entry, which no allowlist entry matches.
     #[allow(clippy::too_many_arguments)]
     fn gql_fetch_stop(
         &self,
@@ -1915,7 +1915,7 @@ impl Ctx {
     }
 
     /// Every rule on an oracle pair's two answers after the fetch, in one place for the live
-    /// compare and `kda-compare referee` (R-P5P9-64 M-1, R-P5P9-65 (1)): the row rules, H6
+    /// compare and `kda-compare referee`: the row rules, H6
     /// (live, or the stored record's H6 entries), then [`Ctx::gql_settle_op`] with the
     /// document. Returns the diff entries to classify and H7's note.
     #[allow(clippy::too_many_arguments)]
@@ -1934,7 +1934,7 @@ impl Ctx {
             .await
     }
 
-    /// [`Ctx::gql_rules`] on the compare's reads `st` (R-P5P9-95 m-9: the referee's count
+    /// [`Ctx::gql_rules`] on the compare's reads `st` (the referee's count
     /// walk takes the same reads).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn gql_rules_st(
@@ -1950,7 +1950,7 @@ impl Ctx {
     ) -> (Vec<DiffEntry>, Option<String>) {
         let root_scoped = crate::graphql_scope::root_scoped(&op.roots, vars);
         let mut row_hits = self.gql_row_rules(ta, vars, a, b).await;
-        // R-P5P9-97 Q #37: the oracle's copies of a chain row ours lists once.
+        // The oracle's copies of a chain row ours lists once.
         let (chain_dupes, cap_note) = self.gql_oracle_chain_dupes(ta, a, b).await;
         if chain_dupes {
             row_hits.push(crate::graphql_norm::ORACLE_CHAIN_DUPES_PATH);
@@ -1967,7 +1967,7 @@ impl Ctx {
                 }
                 entries
             }
-            // R-P5P9-88 (G): the compare's own unfinished entry (no `b`) is made again from
+            // The compare's own unfinished entry (no `b`) is made again from
             // the stored bodies, so only H6's list reads' entries are carried.
             H6::Stored(diff) => diff
                 .iter()
@@ -1976,15 +1976,15 @@ impl Ctx {
                 .cloned()
                 .collect(),
         };
-        // R-P5P9-97 N #178: stored, a root-scoped list gets N's arm (H6 does not finish it
+        // Stored, a root-scoped list gets N's arm (H6 does not finish it
         // again).
         let n_hit = if live_tb.is_none() && root_scoped {
             self.gql_n_stored(ta, op, vars, a, b, st).await
         } else {
             None
         };
-        // R-P5P9-62: H7 and the diff.
-        // R-P5P9-95 m-9: one compare, one node read cap: the count walk shares H7's reads.
+        // H7 and the diff.
+        // One compare, one node read cap: the count walk shares H7's reads.
         let (mut d, mut note) = self
             .gql_settle_op_st(ta, Some(op), vars, a, b, max, root_scoped, st)
             .await;
@@ -1997,18 +1997,18 @@ impl Ctx {
             a: None,
             b: None,
         }));
-        // R-P5P9-86 TC: live, both lists are walked to the end (the referee walks ours
-        // bounded, R-P5P9-87).
+        // Live, both lists are walked to the end (the referee walks ours
+        // bounded).
         if let Some(tb) = live_tb {
             self.gql_count_walk(ta, tb, op, vars, &mut d, &mut note, max, u64::MAX, st)
                 .await;
         }
-        // R-P5P9-97 P (#977): ours' first page answered with errors and no data.
+        // Ours' first page answered with errors and no data.
         first_page_error_fault(&a.body, a.status, &b.body, &mut d);
         (d, note)
     }
 
-    /// R-P5P9-62: the refereed rules on an oracle pair's two answers after the fetch and the
+    /// The refereed rules on an oracle pair's two answers after the fetch and the
     /// row rules: H8 (`Transfer.orderIndex`), the `payload.data` matcher, H7 (the window
     /// referee) and the diff with the ruled matchers (H9 among them).
     /// Returns the diff entries and H7's note. Without the document: the tests' entry point;
@@ -2028,9 +2028,9 @@ impl Ctx {
     }
 
     /// [`Ctx::gql_settle`] with the operation's document, which H7 needs for our longer read
-    /// (R-P5P9-64, I-1) and the filter's variables (R-P5P9-63 (1)). Without it an oracle-only
+    /// and the filter's variables. Without it an oracle-only
     /// row at our boundary height is not excused. H8, the `payload.data` matcher and H7 share
-    /// one node read cap (R-P5P9-63 (4)).
+    /// one node read cap.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn gql_settle_op(
@@ -2048,7 +2048,7 @@ impl Ctx {
             .await
     }
 
-    /// [`Ctx::gql_settle_op`] on the compare's reads `st` (R-P5P9-95 m-9).
+    /// [`Ctx::gql_settle_op`] on the compare's reads `st`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn gql_settle_op_st(
         &self,
@@ -2067,11 +2067,11 @@ impl Ctx {
             .await
             .into_iter()
             .collect();
-        // R-P5P9-105 (H8 in H7): H7's window pass takes H8's mapping for every oracle row,
+        // (H8 in H7): H7's window pass takes H8's mapping for every oracle row,
         // not only the keys the first pass read; rows mapped already are held and not read.
         h8.extend(self.gql_transfer_order_keys(ta, a, b, st, usize::MAX).await);
         let data = self.gql_payload_data(vars, a, b, st).await;
-        // R-P5P9-75 O: H8 on nested transfer lists; J, K, L: tx fields against the node's
+        // H8 on nested transfer lists; J, K, L: tx fields against the node's
         // command.
         let nested = self.gql_nested_transfer_order(vars, a, b, st).await;
         let cmd_fields = self.gql_node_cmd_fields(vars, a, b, st).await;
@@ -2086,9 +2086,9 @@ impl Ctx {
             &self.cfg.graphql.field_rules,
             root_scoped,
         );
-        // R-P5P9-86 X: ours' amount text against the node's TRANSFER event.
+        // Ours' amount text against the node's TRANSFER event.
         self.gql_decimal_zeros(&mut d, st).await;
-        // R-P5P9-88 (G): cut nested lists by prefix, ours' rows against the node's payload.
+        // Cut nested lists by prefix, ours' rows against the node's payload.
         self.gql_h6_prefix(&mut d, st).await;
         d.extend(h8);
         d.extend(data);
@@ -2098,14 +2098,14 @@ impl Ctx {
         (d, note)
     }
 
-    /// R-P5P9-60 H2 and R-P5P9-61 H6: the nested block and tx lists of an oracle pair whose
+    /// H2 and H6: the nested block and tx lists of an oracle pair whose
     /// page is cut on either side are read to their end on both sides (the harness's own list
     /// query, at each target's own rate, at most `MAX_PAGES` pages per list and
     /// `list_page_budget` pages per side and compare) and stand in for the page when each
     /// side's page is a part of its own full list and no row key comes twice; the full sets
     /// then compare with their `totalCount`. A list not finished is left as it was (its
     /// diff stays). Returns how many lists were finished, and H6's entries for the cut lists
-    /// it did not finish (R-P5P9-64 I-5, M-5): the budget, `MAX_PAGES`, or any other reason.
+    /// it did not finish: the budget, `MAX_PAGES`, or any other reason.
     pub(crate) async fn gql_finish_lists(
         &self,
         op: &GqlOp,
@@ -2145,11 +2145,11 @@ impl Ctx {
         }
         let (la, lb) = (scoped_lists(&a.body), scoped_lists(&b.body));
         let mut budget = [self.cfg.graphql.list_page_budget; 2];
-        // R-P5P9-70 (m-2): each side's nested page bytes, against MERGED_BYTES_CAP.
+        // Each side's nested page bytes, against MERGED_BYTES_CAP.
         let mut bytes = [0usize; 2];
         let mut heavy = Vec::new();
         let (mut done, mut limited, mut long) = (0, Vec::new(), Vec::new());
-        // R-P5P9-64 I-5: a cut list left unfinished, per side, with why.
+        // A cut list left unfinished, per side, with why.
         let mut unfinished: [Vec<Value>; 2] = Default::default();
         for l in la.iter().filter(|l| lb.contains(l)) {
             let (Some(ca), Some(cb)) = (a.body.pointer(&l.pointer), b.body.pointer(&l.pointer))
@@ -2166,7 +2166,7 @@ impl Ctx {
             };
             let total = |c: &Value| c.get("totalCount").and_then(Value::as_u64);
             let (ta_total, tb_total) = (total(ca), total(cb));
-            // R-P5P9-67 I-D: the one-page retry is the oracle's only (its `Block.events`); a
+            // The one-page retry is the oracle's only (its `Block.events`); a
             // cursor-page failure of ours leaves the list unfinished.
             let fa = self
                 .gql_read_list(
@@ -2293,7 +2293,7 @@ impl Ctx {
     /// One side's whole nested list through the harness's list query (`at`: the list in its
     /// answer), as edges `{node}`. Each page takes one from `budget`. Fails on any error or a
     /// row key (the query's key alias) missing or seen twice; past `MAX_PAGES` pages it is a
-    /// harness limit. R-P5P9-64 I-5: with `retry` (the oracle's side only, R-P5P9-67 I-D), a
+    /// harness limit. With `retry` (the oracle's side only), a
     /// failure on a cursor page (any page after the first) is retried once in one page of
     /// `first` = `total` (that side's `totalCount`), with the same key checks; a `total` above
     /// `MAX_PAGES` × `PAGE_SIZE` is a harness limit.
@@ -2381,7 +2381,7 @@ impl Ctx {
         if c.status != 200 {
             return Err(ListStop::Failed("a page answered a status other than 200"));
         }
-        // R-P5P9-70 (m-2): the page counts before it is parsed.
+        // The page counts before it is parsed.
         *bytes += c.body.len();
         if *bytes > MERGED_BYTES_CAP {
             return Err(ListStop::Bytes);
@@ -2438,7 +2438,7 @@ impl Ctx {
         self.gql_read_why(ta, query, vars).await.ok()
     }
 
-    /// [`Ctx::gql_read`] that keeps why there is no `data` (FIX-3, O1): the transport or
+    /// [`Ctx::gql_read`] that keeps why there is no `data` (the count-walk fix): the transport or
     /// parse failure, or the answer's `errors` ([`page_data`]).
     pub(crate) async fn gql_read_why(
         &self,
@@ -2461,10 +2461,10 @@ impl Ctx {
         page_data(&v)
     }
 
-    /// R-P5P9-97 Q #37: when the oracle repeats non-fungible chain rows that ours lists once
+    /// When the oracle repeats non-fungible chain rows that ours lists once
     /// ([`crate::graphql_norm::oracle_chain_dupes`]), each repeated row is confirmed on the
     /// node: of the tokens ours lists for the account on that chain (at most 3), marmalade-v2's
-    /// `get-balance` on the node, or else marmalade v1's (R-P5P9-105 Q), is above zero for one.
+    /// `get-balance` on the node, or else marmalade v1's, is above zero for one.
     /// When every one is confirmed, the oracle's list keeps one copy of each row, in its
     /// order. Any failed read leaves it.
     /// Review B1: each node read is one of the run's budget (the referee's `--max-reads`;
@@ -2504,7 +2504,7 @@ impl Ctx {
                 .take(3)
                 .collect();
             let mut held = false;
-            // R-P5P9-105 Q: marmalade v2's ledger first, then v1's (`marmalade.ledger`).
+            // Marmalade v2's ledger first, then v1's (`marmalade.ledger`).
             let mut reads: Vec<(&str, &str)> = Vec::new();
             for t in &tokens {
                 reads.push((t.as_str(), "marmalade-v2.ledger"));
@@ -2549,7 +2549,7 @@ impl Ctx {
         (true, None)
     }
 
-    /// R-P5P9-58 row rules of an oracle pair (`[graphql] field_rules`), applied before the
+    /// Row rules of an oracle pair (`[graphql] field_rules`), applied before the
     /// diff; returns their visible hits.
     pub(crate) async fn gql_row_rules(
         &self,
@@ -2583,7 +2583,7 @@ impl Ctx {
     /// `oracle_orphan_dupes` on the root connection `root`: for each request key the oracle
     /// lists twice (at most [`ROW_RULE_CHECKS`]), our copy's block is located on ours and the
     /// node's canonical header at that (chain, height) is asked through `oracle_orphans`
-    /// (REST R-P5P9-48 rule, `header/branch`, its cache and budget). Only the oracle's copies
+    /// (REST rule, `header/branch`, its cache and budget). Only the oracle's copies
     /// in another block than a node-canonical one of ours leave. Returns the rows dropped.
     async fn oracle_orphan_dupes(
         &self,
@@ -2689,7 +2689,7 @@ impl Ctx {
             let Some(chain) = chain else {
                 continue;
             };
-            // R-P5P9-64 M-8: the referee's run cap counts this read; spent, the row stays.
+            // The referee's run cap counts this read; spent, the row stays.
             if !self.gql.take_node_read() {
                 break;
             }
@@ -2727,14 +2727,14 @@ impl Ctx {
     }
 
     /// Whether the node's canonical block at `(chain, h)` carries a coinbase that paid
-    /// `account` (R-P5P9-58: the one-block skew needs the balance to have changed at `h`).
-    /// N2 (R-P5P9-68 (7)): the canonical block comes from the node's cut branch, through H7's
-    /// helper (R-P5P9-67 m-5), never the `/header` range by height, which also holds
+    /// `account` (the one-block skew needs the balance to have changed at `h`).
+    /// N2: the canonical block comes from the node's cut branch, through H7's
+    /// helper, never the `/header` range by height, which also holds
     /// orphans. One cut read per compare (`st`), then one branch read and one payload read,
-    /// all within the compare's node read cap. R-P5P9-70 (m-1): a height above the cached cut
+    /// all within the compare's node read cap. A height above the cached cut
     /// (the tip moved since it was read) drops the cut and that height's entry once and reads
     /// again; above the new cut too, a failed read or the cap leaves the diff.
-    /// R-P5P9-75 S took over the skew check; this stays for the N2 tests of the cut-branch
+    /// Took over the skew check; this stays for the N2 tests of the cut-branch
     /// read ([`Ctx::canonical_reread`]), which S uses.
     #[cfg(test)]
     pub(crate) async fn mined_at(
@@ -2757,7 +2757,7 @@ impl Ctx {
     }
 
     /// The node's canonical header at `(chain, h)` on the cut's branch (H7's helper,
-    /// R-P5P9-67 m-5). R-P5P9-70 (m-1): a height above the cached cut (the tip moved since it
+    /// M-5). A height above the cached cut (the tip moved since it
     /// was read) drops the cut and that height's entry once and reads again; above the new
     /// cut too, a failed read or the cap gives `None`.
     pub(crate) async fn canonical_reread(
@@ -2776,7 +2776,7 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-75 S (it replaces R-P5P9-70 m-5's coinbase-only N2 check): the NodeBalance
+    /// (it replaces the earlier coinbase-only N2 check): the NodeBalance
     /// skew on `chain`. Allowed when ours' tip is 1 or 2 blocks below `node_h` (one read of
     /// ours: its blocks from `node_h - 2` on that chain, one per height, with no next page),
     /// every height above ours' tip holds exactly one header and it is the cut branch's
@@ -2832,7 +2832,7 @@ impl Ctx {
         let tip = *hs.last().ok_or_else(|| {
             format!("ours holds no block from {lo} on chain {chain}: 3 or more below node_h")
         })?;
-        // R-P5P9-78 (H2 m-6): ours' own block at its tip is the cut branch's header there (a
+        // Ours' own block at its tip is the cut branch's header there (a
         // fork of ours at `tip` whose net equals the canonical block's would pass otherwise).
         let mine = hashes.get(&tip).cloned().flatten().filter(Value::is_string);
         let at_tip = self.canonical_reread(chain, tip, st).await;
@@ -2934,13 +2934,13 @@ impl Ctx {
     }
 
     /// The request text the allowlist reads for a GraphQL compare: `graphql:<operation>
-    /// <variables as JSON>` (R-P5P9-75 P: a KNOWN-GAP entry is scoped to accounts by
+    /// <variables as JSON>` (a KNOWN-GAP entry is scoped to accounts by
     /// `request_any`).
     pub fn gql_request(op: &GqlOp, vars: &Map<String, Value>) -> String {
         format!("graphql:{} {}", op.stem, Value::Object(vars.clone()))
     }
 
-    /// The KNOWN-GAP entries a classified record hit go on its record (R-P5P9-75).
+    /// The KNOWN-GAP entries a classified record hit go on its record.
     fn with_known_gap(mut o: Outcome, c: &crate::allowlist::Classified) -> Outcome {
         if let Some(r) = o.record.as_mut() {
             r.known_gap = (!c.known_ids.is_empty()).then(|| c.known_ids.join(","));
@@ -2997,7 +2997,7 @@ impl Ctx {
     ) -> Outcome {
         let a = match self.gql_fetch(ta, op, vars, 0, true).await {
             Ok(a) => a,
-            // R-P5P9-72 (3): ours' first-page fault is a diff here too.
+            // Ours' first-page fault is a diff here too.
             Err(e) if e.downcast_ref::<FirstPageFault>().is_some() => {
                 let d = fetch_stop_entry(&e, true).expect("entry");
                 return self.gql_fetch_stop(op, vars, ta, "expected", None, d, &e);
@@ -3053,7 +3053,7 @@ impl Ctx {
                 &[],
                 Some(format!("HTTP {} errors {:?}", a.status, a.error_codes())),
             )),
-            // R-P5P9-72 (3): ours' first-page fault is a diff in every node lane.
+            // Ours' first-page fault is a diff in every node lane.
             Err(e) if e.downcast_ref::<FirstPageFault>().is_some() => {
                 let d = fetch_stop_entry(&e, true).expect("entry");
                 Err(self.gql_fetch_stop(op, vars, ta, "node", None, d, &e))
@@ -3210,10 +3210,10 @@ impl Ctx {
     }
 
     /// GraphQL chain balances and guards against `/local` `details` (H-1), retried once after a
-    /// pause because both sides read a moving tip. R-P5P9-57: our `Float` balance compares
+    /// pause because both sides read a moving tip. Our `Float` balance compares
     /// with the node's decimal at f64 precision (F2, a visible hit), and a balance that is
     /// still one coinbase below the node's after the retry is a one-block skew (class `skew`)
-    /// when the node's block at its read height paid that coinbase to the account. R-P5P9-58:
+    /// when the node's block at its read height paid that coinbase to the account.
     /// F2 here is exact f64 equality, and a record with real diffs keeps its skew entries.
     pub(crate) async fn gql_node_balance(
         &self,
@@ -3233,7 +3233,7 @@ impl Ctx {
         let mut s_ev: Vec<String> = Vec::new();
         let mut floats = false;
         for attempt in 0..2 {
-            // The node reads of `mined_at` (N2): one cut per attempt (R-P5P9-70 m-1: the
+            // The node reads of `mined_at` (N2): one cut per attempt (the
             // retry reads the moved tip), capped like H7's.
             let mut n2_reads = crate::graphql_window::Reads::default();
             skews.clear();
@@ -3292,13 +3292,13 @@ impl Ctx {
                         b: Some(json!(det.balance)),
                     };
                     // F2 on this pair is exact f64 equality: our Float is the node's decimal
-                    // rounded once (R-P5P9-58).
+                    // rounded once.
                     let ours = r.get("balance").and_then(crate::graphql_norm::num_f64);
                     let theirs = det.balance.trim().parse::<f64>().ok();
                     if ours.is_some() && ours == theirs {
                         floats = true;
                     } else {
-                        // R-P5P9-75 S: ours 1 or 2 blocks behind, by the exact event net.
+                        // Ours 1 or 2 blocks behind, by the exact event net.
                         let s = match ours {
                             Some(x) => {
                                 self.s_skew(
@@ -3381,7 +3381,7 @@ impl Ctx {
                 &[],
                 Some(format!(
                     "1 or 2 blocks behind /local after the retry, by the exact net of the \
-                     node's TRANSFER events above ours' tip (R-P5P9-75 S; R-P5P9-57/-58): {}",
+                     node's TRANSFER events above ours' tip: {}",
                     s_ev.join("; ")
                 )),
             );
@@ -3394,7 +3394,7 @@ impl Ctx {
                 b: None,
             });
         }
-        // R-P5P9-58: a record with real diffs keeps its skew entries too.
+        // A record with real diffs keeps its skew entries too.
         last.extend(skews);
         self.gql_node_outcome(op, vars, ta, "node", last, &Value::Null)
     }
@@ -3481,8 +3481,8 @@ impl Ctx {
                 .and_then(|x| text_decimal(x.get("balance")))
                 .unwrap_or_default();
             if !same_decimal(&text_decimal(r.get("balance")).unwrap_or_default(), &want) {
-                // R-P5P9-57 F2: our `Float` against the native decimal, exact f64 equality
-                // (one rounding, R-P5P9-58).
+                // Our `Float` against the native decimal, exact f64 equality
+                // (one rounding).
                 let float = matches!(
                     (
                         r.get("balance").and_then(crate::graphql_norm::num_f64),
@@ -3503,7 +3503,7 @@ impl Ctx {
             }
         }
         d.dedup_by(|x, y| x.path == y.path && x.a.is_none() && y.a.is_none());
-        // R-P5P9-86 S′: on a gap, one re-read in the other order (native, then GraphQL,
+        // On a gap, one re-read in the other order (native, then GraphQL,
         // within 1 s). Miner skew only when the re-read agrees on every chain with a gap.
         let gaps: Vec<String> = d
             .iter()
@@ -3539,7 +3539,7 @@ impl Ctx {
                     b: None,
                 }];
             } else {
-                // R-P5P9-95 I-4: the re-read that still differs is the record's evidence (no
+                // The re-read that still differs is the record's evidence (no
                 // allowlist entry); the referee refuses a record that carries it.
                 let reread: Vec<Value> = gaps
                     .iter()
@@ -3554,11 +3554,11 @@ impl Ctx {
                 });
             }
         }
-        // R-P5P9-86 S′: the pair's B is the native target, not the node.
+        // The pair's B is the native target, not the node.
         self.gql_node_outcome(op, vars, ta, &tb.name, d, &Value::Null)
     }
 
-    /// Ours' native coin balance of `account` on `chain` (R-P5P9-86 S′'s re-read); `None`
+    /// Ours' native coin balance of `account` on `chain` (′'s re-read); `None`
     /// when it does not read.
     async fn native_coin_balance(&self, tb: &Target, account: &str, chain: &str) -> Option<String> {
         let path = format!(
@@ -3613,8 +3613,8 @@ pub(crate) fn keysetref_name(g: &Value) -> Option<String> {
     }
 }
 
-/// The native pair's re-read (R-P5P9-86 S′) agrees: equal decimals, or ours' GraphQL `Float`
-/// is the native decimal rounded once to f64 (F2, R-P5P9-58; FV day 1).
+/// The native pair's re-read agrees: equal decimals, or ours' GraphQL `Float`
+/// is the native decimal rounded once to f64 (F2; FV day 1).
 pub(crate) fn reread_agrees(graphql: &str, native: &str) -> bool {
     if same_decimal(graphql, native) {
         return true;
@@ -3653,7 +3653,7 @@ pub fn unpaired_kinds(ops: &[GqlOp]) -> BTreeMap<String, String> {
 /// `run` loops: the oracle lane takes GraphQL steps back to back (paced by the oracle's
 /// limiter), the node lane one step every `graphql.node_step_ms`, both until `stopping`.
 /// Returns once both lanes finished their last step, so `run` flushes the final summary
-/// after them (R-P5P9-58).
+/// after them.
 pub async fn run_loop(ctx: Arc<Ctx>) {
     // Every (pair, operation) shows in the summary from the start, so a gate sees an operation
     // that never got a compare as "0 compared" instead of not at all.
@@ -3848,7 +3848,7 @@ pub struct PageError {
     pub text: String,
 }
 
-/// An answer's `data`, or why it has none: its `errors` (FIX-3, O1: a count walk names the
+/// An answer's `data`, or why it has none: its `errors` (the count-walk fix: a count walk names the
 /// error instead of "no data", and halves `first` on a complexity `LIMIT`).
 pub fn page_data(v: &Value) -> Result<Value, PageError> {
     if let Some(d) = v.get("data").filter(|d| !d.is_null()) {
@@ -3861,7 +3861,7 @@ pub fn page_data(v: &Value) -> Result<Value, PageError> {
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    // FIX-3 part C: ours now refuses with stock's text (`limit` still names it); stock's
+    // Since the count-walk fix, ours refuses with stock's text (`limit` still names it); stock's
     // own refusal carries the same text and no `limit`.
     let complexity = errors.is_some_and(|es| {
         es.iter().any(|e| {
@@ -3946,7 +3946,7 @@ mod tests {
             .is_none());
     }
 
-    /// FIX-3 (O1): `data` when there is some; else the `errors` text, and whether one is a
+    /// The count-walk fix: `data` when there is some; else the `errors` text, and whether one is a
     /// complexity `LIMIT` (in `extensions`, as ours sends it, or at the error's top level).
     #[test]
     fn fix3_page_data_keeps_the_error_and_spots_a_complexity_limit() {
@@ -3967,7 +3967,7 @@ mod tests {
         let top = json!({"data": null, "errors": [{"message": "m", "code": "LIMIT",
             "limit": "complexity"}]});
         assert!(super::page_data(&top).unwrap_err().complexity);
-        // Stock's refusal text (stock's own answer, and ours since FIX-3 part C).
+        // Stock's refusal text (stock's own answer, and ours since the count-walk fix).
         let stock = json!({"errors": [{"message": "[ERROR][GRAPHQL][VALID_RANGE] Sorry, too complicated query! Exceeded the maximum allowed complexity.",
             "code": "INTERNAL_SERVER_ERROR"}]});
         assert!(super::page_data(&stock).unwrap_err().complexity);
@@ -3975,7 +3975,7 @@ mod tests {
         let depth = json!({"errors": [{"message": "m",
             "extensions": {"code": "LIMIT", "limit": "depth"}}]});
         assert!(!super::page_data(&depth).unwrap_err().complexity);
-        // FIX-3 part E (M2): ours' count-walk bound is named `counts`, and a smaller page does
+        // The count-walk fix: ours' count-walk bound is named `counts`, and a smaller page does
         // not get past it, so the walk does not halve on it.
         let counts = json!({"errors": [{"message": "more than 2 list totalCounts in one operation",
             "extensions": {"code": "LIMIT", "limit": "counts"}}]});
@@ -4235,7 +4235,7 @@ mod tests {
         );
     }
 
-    /// R-P5P9-58 Important 3: a page whose rows all share one height (a block's transactions)
+    /// Important 3: a page whose rows all share one height (a block's transactions)
     /// is compared in full as a set even when both sides continue; one missing row stays a
     /// diff, and the same rows in another order match.
     #[test]
@@ -4276,7 +4276,7 @@ mod tests {
         assert!(d.is_empty(), "{d:?}");
     }
 
-    /// R-P5P9-58: `count_lower_bound` reads our raw `extensions` (dropped later by
+    /// `count_lower_bound` reads our raw `extensions` (dropped later by
     /// `normalize_gql`) and accepts only our flagged count at or below the oracle's.
     #[test]
     fn a_flagged_lower_count_is_a_visible_hit_and_unflagged_stays_a_diff() {
@@ -4511,7 +4511,7 @@ mod tests {
         assert!(x.is_empty(), "{x:?}");
         assert!(!d(&present, ours(json!([{"scheme": "ED25519"}]))).is_empty());
         assert!(!d(&present, ours(json!([{"scheme": null}]))).is_empty());
-        // R-P5P9-60 H1: the node's scheme absent (or null) equals ours "" (the F8 form) ...
+        // H1: the node's scheme absent (or null) equals ours "" (the F8 form)...
         let absent = s(json!([{"pubKey": "ab"}]));
         let x = d(&absent, ours(json!([{"scheme": ""}])));
         assert!(x.is_empty(), "{x:?}");
@@ -4751,7 +4751,7 @@ mod tests {
             );
             assert_eq!(un.len(), 1, "{p} is unexplained");
         }
-        // R-P5P9-62: one entry per new rule, PROPOSED until the FV preconditions flip it.
+        // One entry per new rule, PROPOSED until the FV preconditions flip it.
         for id in [
             "graphql-h7-window-referee",
             "graphql-h8-transfer-order-index",
@@ -4762,13 +4762,14 @@ mod tests {
             let e = allow.entries.iter().find(|e| e.id == id).unwrap();
             assert!(
                 (e.owner_note.starts_with("PROPOSED")
-                    || e.owner_note.starts_with("ACCEPTED (R-P5P9-75"))
-                    && e.reason.contains("R-P5P9-62"),
+                    || e.owner_note
+                        .starts_with("ACCEPTED (the CG-4 acceptance review"))
+                    && e.ruling.starts_with("Controller ruling"),
                 "{id}: {e:?}"
             );
         }
-        // R-P5P9-64 M-7: the harness rounds' entries are each PROPOSED with a reason and a
-        // ruling id, and each matches only its own visible hit (no wildcard), which only its
+        // The harness rounds' entries are each PROPOSED with a reason and a
+        // ruling, and each matches only its own visible hit (no wildcard), which only its
         // rule emits.
         for id in [
             "search-tie-order",
@@ -4779,12 +4780,13 @@ mod tests {
             "graphql-r62-payload-data",
         ] {
             let e = allow.entries.iter().find(|e| e.id == id).unwrap();
-            let ruled = ["R-P5P9-", "R3E-"]
+            let ruled = ["Controller ruling", "controller ruling", "R3E-"]
                 .iter()
-                .any(|r| e.owner_note.contains(r) || e.reason.contains(r));
+                .any(|r| e.owner_note.contains(r) || e.reason.contains(r) || e.ruling.contains(r));
             assert!(
                 (e.owner_note.starts_with("PROPOSED")
-                    || e.owner_note.starts_with("ACCEPTED (R-P5P9-75"))
+                    || e.owner_note
+                        .starts_with("ACCEPTED (the CG-4 acceptance review"))
                     && ruled
                     && !e.reason.is_empty(),
                 "{id}: {e:?}"
@@ -4797,8 +4799,8 @@ mod tests {
         let tie = [entry("/~search-tie-order", DiffKind::Changed)];
         let (un, _) = allow.classify_request(&RouteKind::Other, "graphql:QBlock", &[], &tie);
         assert_eq!(un.len(), 1, "search-tie-order matches /txs/search only");
-        // R-P5P9-64 I-5, M-5: H6's unfinished lists and harness limits are never allowlisted.
-        // R-P5P9-67: nor a short page of ours, a follow-page fault of ours, the merged-bytes
+        // H6's unfinished lists and harness limits are never allowlisted.
+        // Nor a short page of ours, a follow-page fault of ours, the merged-bytes
         // cap or rows H7 left undecided.
         for p in [
             crate::graphql_scope::UNFINISHED_PATH,
@@ -4842,7 +4844,7 @@ mod tests {
         assert_eq!(un.len(), 1);
     }
 
-    /// R-P5P9-60 H2 in the compare: nested block and tx lists, and a root list of one block
+    /// H2 in the compare: nested block and tx lists, and a root list of one block
     /// or tx, compare as sets; a root list of one block is never cut to a common prefix, so a
     /// page still cut after paging stays a diff; an account list keeps its order.
     #[test]

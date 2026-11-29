@@ -1,4 +1,4 @@
-//! FVH-G (R-P5P9-96): ours' fullness read from ours' own page in every rule, ours' tip and
+//! FVH-G: ours' fullness read from ours' own page in every rule, ours' tip and
 //! lowest height on REST records, and the tests FVH-F's fixes lacked.
 
 use super::e2b::{acct_pair, acct_row, rest_cfg, rest_node, rest_record, walk_reply, ACCT_REQ};
@@ -17,7 +17,7 @@ async fn next_server(body: Value) -> String {
     serve(app).await.trim_end_matches('/').to_string()
 }
 
-/// R-P5P9-96 (1), the reviewer's I-2 case with no coinbase row: ours is complete (80 rows
+/// The reviewer's I-2 case with no coinbase row: ours is complete (80 rows
 /// of limit 100, no `Chainweb-Next`) and lacks 19 older rows that chainweb-data lists before
 /// its page is cut at its depth. R3E-14's node-gap cut and R3E-11's lag cut read "ours
 /// full" from the page cut, so the older rows were cut as `window_cut` (cwd-missing-node).
@@ -59,7 +59,7 @@ async fn g_1_a_page_cut_never_makes_ours_full() {
     }
 }
 
-/// R-P5P9-96 (2a): a live REST record carries ours' tip as the compare read it and ours'
+/// A live REST record carries ours' tip as the compare read it and ours'
 /// lowest listed height (7000100, before any rule dropped rows).
 #[tokio::test]
 async fn g_2_live_rest_records_carry_ours_tip_and_lowest_height() {
@@ -84,7 +84,7 @@ async fn g_2_live_rest_records_carry_ours_tip_and_lowest_height() {
     );
 }
 
-/// R-P5P9-96 (2a), the stored form: #1854's shape with the chainweb-data-only row at ours'
+/// The stored form: #1854's shape with the chainweb-data-only row at ours'
 /// lowest height (7000100). A record carrying ours' tip and lowest height is bounded the way
 /// live is: inside the lag horizon (tip less 1,440 at or below the row) it is ours' limit
 /// edge and the record is explained by the rules combined; one height past it, it is not.
@@ -163,7 +163,7 @@ fn pk_node(top: u64, signers: &[&str]) -> NodeMock {
     node
 }
 
-/// R-P5P9-96 (4), I-1 through U's `publicKey` signers: QTransactionsByPublicKey, ours lists
+/// I-1 through U's `publicKey` signers: QTransactionsByPublicKey, ours lists
 /// u0 above the oracle's height (7,000,000) and counts it. The node places u0 canonical, and
 /// u0 counts in the walk only when the node's command has the queried key among its
 /// signers: signed by pk1 it is explained; signed by pk0 alone it is outside the filter and
@@ -221,7 +221,7 @@ async fn g_i1_an_above_tip_tx_outside_the_public_key_is_unexplained() {
     }
 }
 
-/// R-P5P9-96 (4), m-9: one node read cap per compare, shared by H7 and the count walk.
+/// One node read cap per compare, shared by H7 and the count walk.
 /// #E3b's walk (u0 above the oracle's height, placed canonical by the node) is explained on
 /// the compare's fresh reads; on reads that H7 has already taken to the cap, the walk reads
 /// nothing more and the count stays unexplained, called directly and through the compare's

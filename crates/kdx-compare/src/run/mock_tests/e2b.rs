@@ -1,4 +1,4 @@
-//! FVH-E2b (R-P5P9-86 TC, X, REST composition, v1txs; R-P5P9-87 stored forms).
+//! FVH-E2b (REST composition, v1txs; stored forms).
 
 use super::*;
 use crate::graphql::H6;
@@ -93,7 +93,7 @@ async fn tc_live(ctx: &Ctx, a: Value, b: Value) -> (Vec<DiffEntry>, Option<Strin
         .await
 }
 
-/// R-P5P9-86 TC: #243's shape, the oracle's count above ours and ours = the node: the walk
+/// #243's shape, the oracle's count above ours and ours = the node: the walk
 /// finds the oracle's one extra row, an orphan by block on the node, and the counts differ
 /// by that one row: explained, the count entry gone. A walk with one unexplained one-sided
 /// row (the node does not place the oracle's extra row) and a walk whose one-sided rows do
@@ -151,7 +151,7 @@ async fn e2b_tc_the_count_walk_settles_every_one_sided_row() {
     assert!(note.unwrap_or_default().contains("the counts differ by -2"));
 }
 
-/// R-P5P9-86 TC: a side past 5,000 rows is `count walk capped`, its own reason, unexplained.
+/// A side past 5,000 rows is `count walk capped`, its own reason, unexplained.
 #[tokio::test]
 async fn e2b_tc_the_walk_is_capped_at_5000_rows_a_side() {
     let dir = tempfile::tempdir().unwrap();
@@ -175,7 +175,7 @@ async fn e2b_tc_the_walk_is_capped_at_5000_rows_a_side() {
     assert!(note.unwrap_or_default().contains("count walk capped"));
 }
 
-/// R-P5P9-86 TC with R-P5P9-87, the stored form: the referee walks ours bounded at the
+/// The stored form: the referee walks ours bounded at the
 /// record's height (its highest stored row, 100) and the frozen oracle as it is now. Ours
 /// now lists a newer row at 120, which the bound leaves out: #243's stored record is
 /// explained. Unbounded, that row would make the counts disagree.
@@ -212,7 +212,7 @@ async fn e2b_tc_the_referee_walks_ours_bounded_at_the_records_height() {
     assert_eq!(rep.by_class.get("graphql-count-walk"), Some(&1), "{rep:?}");
 }
 
-/// R-P5P9-86 X: ours' amount equals the node's TRANSFER text and the oracle's differs only
+/// Ours' amount equals the node's TRANSFER text and the oracle's differs only
 /// by trailing zeros: excused as `/~graphql-oracle-decimal-zeros`. Ours unlike the node, and
 /// a pair equal as floats but not as decimals, stay unexplained.
 #[tokio::test]
@@ -389,14 +389,14 @@ pub(super) fn acct_pair(edge: u64) -> (Value, Value) {
     (Value::Array(a), Value::Array(b))
 }
 
-/// R-P5P9-86 (REST records where several rules apply), #1854's shape: a user row and a
+/// (REST records where several rules apply), #1854's shape: a user row and a
 /// coinbase row only ours lists (each node-confirmed), and a chainweb-data-only row at ours'
 /// bottom boundary height while ours held its limit. Each part has its rule, and the record
 /// is explained, listing each rule and its rows. The chainweb-data-only row above ours'
 /// lowest height leaves the record unexplained.
 #[tokio::test]
 async fn e2b_rest_rules_combine_row_by_row() {
-    // R-P5P9-95 m-6: the oracle-only row below ours' lowest height (at it, only inside the
+    // The oracle-only row below ours' lowest height (at it, only inside the
     // lag horizon: f_m6_…).
     for (edge, explained) in [(7_000_099, true), (7_000_102, false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -456,7 +456,7 @@ pub(super) fn v1_node(bad: Option<&str>) -> NodeMock {
     node
 }
 
-/// R-P5P9-86 v1txs, live, #1871's shape: the pages do not overlap and kda-txs' rows end
+/// /v1/txs pairs, live, #1871's shape: the pages do not overlap and kda-txs' rows end
 /// lower. The re-read 60 s later agrees on the overlap: explained as oracle lag. A re-read
 /// still apart, with a row kda-txs lacks on the overlap, stays unexplained.
 #[tokio::test]
@@ -517,14 +517,14 @@ pub(super) fn rest_record(
     }
 }
 
-/// R-P5P9-87, the stored forms in the referee. An account record of #1854's shape is
+/// The stored forms in the referee. An account record of #1854's shape is
 /// explained by the rules combined row by row, and its neighbour (a chainweb-data-only row
 /// above ours' lowest height) stays unexplained. A /v1/txs record of #1871's shape is
 /// explained when every stored row is node-canonical and a read now agrees on the overlap;
 /// one stored row the node puts in another block leaves it unexplained.
 #[tokio::test]
 async fn e2b_the_referee_settles_stored_rest_records() {
-    // R-P5P9-95 m-6: below ours' lowest height; at it the stored form has no tip to bound
+    // Below ours' lowest height; at it the stored form has no tip to bound
     // the row by, so it stays unexplained.
     for (edge, explained) in [(7_000_099, 1), (7_000_100, 0), (7_000_102, 0)] {
         let dir = tempfile::tempdir().unwrap();
@@ -552,7 +552,7 @@ async fn e2b_the_referee_settles_stored_rest_records() {
     for (bad, explained) in [(None, 1), (Some("r518"), 0)] {
         let dir = tempfile::tempdir().unwrap();
         let nu = node_server(v1_node(bad)).await;
-        // R-P5P9-95 I-3: ours' window floor (10 rows down to 7006537) above kda-txs' rows.
+        // Ours' window floor (10 rows down to 7006537) above kda-txs' rows.
         let au = paths_server(Value::Array(all.clone()), floor_rows(7_006_546, 10)).await;
         let bu = reads_server(vec![Value::Array(all.clone())]).await;
         let cfg = rest_cfg(&nu, &au, &bu, dir.path(), "kda_txs");
@@ -565,7 +565,7 @@ async fn e2b_the_referee_settles_stored_rest_records() {
     }
 }
 
-/// R-P5P9-88 (F): Transfers-8c8a0f56's root list selects no `pageInfo`. With `first` set it
+/// Transfers-8c8a0f56's root list selects no `pageInfo`. With `first` set it
 /// is a connection of that page size, and H7 settles it: ours' full page (2 of first 2) is
 /// cut, the oracle's 1 row is complete, and ours' extra row is canonical on the node.
 /// The stand-in `pageInfo` is taken off the bodies again. Without `first` the note stays.
@@ -625,7 +625,7 @@ fn g_node(n: usize) -> NodeMock {
         (0, 58),
         vec![json!({"hash": "H0", "height": 58, "payloadHash": "P0", "chainId": 0})],
     );
-    // R-P5P9-95 m-4: each tx's signed command, its gas price ours' row's (`{i}e-8`).
+    // Each tx's signed command, its gas price ours' row's (`{i}e-8`).
     let txs: Vec<Value> = (0..n)
         .map(|i| {
             let cmd = format!("{{\"meta\": {{\"gasPrice\": {i}e-8}}}}");
@@ -638,7 +638,7 @@ fn g_node(n: usize) -> NodeMock {
     node
 }
 
-/// R-P5P9-88 (G): #70's shape. The oracle cut c0's nested list at 20 of 126 rows and ours
+/// #70's shape. The oracle cut c0's nested list at 20 of 126 rows and ours
 /// lists all 126. The oracle's 20 are ours' first 20 in order, and the node's block holds
 /// 126 txs: settled by prefix (`/~graphql-h6-prefix`), live and from the stored record. A
 /// prefix out of order, and a node block of another count, stay `/~graphql-h6-unfinished`.
@@ -682,7 +682,7 @@ async fn e3_g_a_cut_nested_list_is_settled_by_prefix() {
         hit.a.as_ref().unwrap()["lists"][0]["node"]["txs"],
         json!(126)
     );
-    // R-P5P9-97 G: the oracle's rows are not ours' prefix in order, but every one is a
+    // The oracle's rows are not ours' prefix in order, but every one is a
     // distinct tx of the node's block and ours is the whole block: settled as multisets.
     let (un, d) = settle(126, ours.clone(), oracle_bad).await;
     assert!(un.is_empty(), "{un:?} {d:?}");
@@ -723,7 +723,7 @@ async fn e3_g_a_cut_nested_list_is_settled_by_prefix() {
         "{d:?}"
     );
 
-    // The stored record (R-P5P9-87), with the positional diff CG-5 logged.
+    // The stored record, with the positional diff CG-5 logged.
     let dir = tempfile::tempdir().unwrap();
     let nu = node_server(g_node(126)).await;
     let ops = dir.path().join("ops");
@@ -748,7 +748,7 @@ async fn e3_g_a_cut_nested_list_is_settled_by_prefix() {
     assert_eq!(rep.by_class.get("graphql-h6-prefix"), Some(&1), "{rep:?}");
 }
 
-/// R-P5P9-105 (G, #70's stored shape): `blocksFromHeight(startHeight, endHeight)` with no
+/// (G, #70's stored shape): `blocksFromHeight(startHeight, endHeight)` with no
 /// `first` and no `pageInfo` is uncut by construction, so the G arm runs. Each block's
 /// nested `transactions` selects only `cmd.meta.gasPrice` and is cut at 20 of 126 rows: ours'
 /// 20 are the node's block in reverse order, the oracle's 20 its forward order. Explained by
@@ -817,7 +817,7 @@ async fn i_g_a_height_range_root_without_first_runs_the_g_arm() {
     }
 }
 
-/// R-P5P9-108 (M1): #70's stored shape with H6's own unfinished entry (`b: Some`, as a
+/// #70's stored shape with H6's own unfinished entry (`b: Some`, as a
 /// live run records it when a list read failed) is not explained: G's `cutBoth` settles only
 /// its own entry (`b: None`), never H6's. The same record without H6's entry is explained.
 #[tokio::test]
@@ -899,12 +899,12 @@ async fn j_live_server(first: Value, list: Option<Vec<String>>) -> String {
     .await
 }
 
-/// R-P5P9-108 (M3): #70's shape in the live compare (`gql_rules` with `H6::Live`): a root
+/// #70's shape in the live compare (`gql_rules` with `H6::Live`): a root
 /// `blocksFromHeight(startHeight, endHeight)` with no `first` and no `pageInfo`, each block's
 /// nested `transactions` cut at 20 of 126 on both sides.
 /// - H6 reads both lists to the end: ours' 126 rows against the oracle's, in another order:
 ///   explained.
-/// - The oracle's list read fails: H6's own unfinished entry stays (R-P5P9-106 1), so the
+/// - The oracle's list read fails: H6's own unfinished entry stays (1), so the
 ///   record stays unexplained, and the G arm still ran live: its prefix hit is in the diff,
 ///   made from the node's block through counted reads (live caps unchanged).
 /// - The oracle's full list holds a row not in ours': unexplained.
@@ -975,7 +975,7 @@ async fn j_m3_the_live_compare_runs_the_g_range_arm() {
     }
 }
 
-/// Review B1 (R-P5P9-105 G): the `cutBoth` arm explains only rows that select neither `hash`
+/// Review B1: the `cutBoth` arm explains only rows that select neither `hash`
 /// nor `requestKey`. #70's shape with `requestKey` selected and ours' keys wrong (the node's
 /// block holds `rk{i}`) is not explained by it: it carries no node check of the keys. The
 /// keys sort as ours' rows are ordered, so the row order is the node's either way.
@@ -1028,10 +1028,10 @@ async fn i_g_b_cut_both_rows_that_select_a_key_are_not_explained() {
     assert_eq!((rep.explained, rep.unexplained), (0, 1), "{rep:?}");
 }
 
-// R-P5P9-92 (1)'s distinct-heights form is replaced by R-P5P9-93's window form:
+// The distinct-heights form is replaced by the window form:
 // `e3b::e3b_tc_243_the_oracle_counts_the_windows_heights`.
 
-/// R-P5P9-92 (9): the referee's `--max-reads` covers ours' and the oracle's reads too. #243's
+/// The referee's `--max-reads` covers ours' and the oracle's reads too. #243's
 /// stored record with a cap of 2 reads (one is the chain graph at the start): the walk
 /// reads ours' page, then stops before the oracle's with its own reason, unexplained. With
 /// the default cap the same record is explained.
@@ -1078,7 +1078,7 @@ async fn e3_tc_the_referee_walk_stops_at_the_read_cap() {
     }
 }
 
-/// R-P5P9-95 m-4: ours' rows past the oracle's prefix are checked against the node's block
+/// Ours' rows past the oracle's prefix are checked against the node's block
 /// by their `cmd`, not by count alone. Ours' row 50 (past the oracle's 20) has a gas price
 /// no tx of the node's block has: unfinished.
 #[tokio::test]
@@ -1129,7 +1129,7 @@ pub(super) async fn paths_server(v1: Value, acct: Value) -> String {
     serve(app).await.trim_end_matches('/').to_string()
 }
 
-/// R-P5P9-95 I-2: live, "ours full" is read from ours' own page, never from the oracle's
+/// Live, "ours full" is read from ours' own page, never from the oracle's
 /// cut. Ours is complete (80 rows of limit 100, no Chainweb-Next): 79 shared rows and a
 /// coinbase row the node pays (so R3E-14's node-gap rule does not take the record and the
 /// rows are combined row by row). Chainweb-data lists the 79 and 19 older rows ours lacks,
@@ -1167,7 +1167,7 @@ async fn f_i2_ours_full_is_read_from_ours_own_page() {
     assert_eq!(o.class, "diff", "{o:?}");
 }
 
-/// R-P5P9-95 I-3, live: kda-txs' re-read has caught up and still lists 517-520, which ours'
+/// Live: kda-txs' re-read has caught up and still lists 517-520, which ours'
 /// re-read (546 only) lacks. The re-reads agree on their overlap (546), but that is not
 /// agreement: a diff.
 #[tokio::test]
@@ -1200,7 +1200,7 @@ pub(super) fn floor_rows(top: u64, n: u64) -> Value {
     )
 }
 
-/// R-P5P9-95 I-3, the stored form: ours' newest `limit` rows bounded at the record's height
+/// The stored form: ours' newest `limit` rows bounded at the record's height
 /// give ours' window floor, and every kda-txs-only row must lie below it. Ours' 10 rows
 /// down to 7006537 put 517-520 below: explained. Ours' 10 rows down to 7006518 put 518-520
 /// inside ours' window: unexplained, though the read now agrees on its overlap. Ours with
@@ -1227,7 +1227,7 @@ async fn f_i3_the_stored_form_reads_ours_window_floor() {
     }
 }
 
-/// R-P5P9-95 m-6: a one-sided row of ours listed twice settles nothing (each copy would pass
+/// A one-sided row of ours listed twice settles nothing (each copy would pass
 /// the node check on its own), and an oracle-only row at ours' lowest height is ours' limit
 /// only inside the lag horizon (no tip here: never).
 #[tokio::test]
@@ -1252,7 +1252,7 @@ async fn f_m6_rest_compose_refuses_duplicates_and_the_unbounded_edge() {
     }
 }
 
-/// R-P5P9-105 (self-transfers, #1385's shape): a row with from = to, the same requestKey and
+/// (self-transfers, #1385's shape): a row with from = to, the same requestKey and
 /// idx, is listed twice by contract (as sender and as receiver; cwd does the same). The
 /// duplicate check counts it as two rows, so the stored record is explained once the node
 /// confirms the row. A true duplicate (from ≠ to) still settles nothing.
@@ -1287,7 +1287,7 @@ async fn i_rest_a_self_transfer_listed_twice_is_two_rows() {
     }
 }
 
-/// R-P5P9-105 (REST #1966, ours' floor height): ours is full (5 rows of limit 5, counted from
+/// (REST #1966, ours' floor height): ours is full (5 rows of limit 5, counted from
 /// ours' own page) and the oracle lists a row at ours' lowest height (7,000,100) that ours
 /// does not: the cut falls inside that height. The row counts as below the cut when the
 /// node's `/poll` places it canonical at that height → explained. Ours not full, or the row
@@ -1357,7 +1357,7 @@ fn floor_n(n: usize) -> (Value, Value, NodeMock) {
     (a, b, node)
 }
 
-/// R-P5P9-110 (REST #1385, #1854, #1966): the floor check's cap is 500 rows in the referee
+/// The floor check's cap is 500 rows in the referee
 /// (live stays 50, as W's above-tip cap is split: 2,000 / 50). A referee record with 180
 /// oracle-only rows at ours' floor is explained when the node places every one; one with 501
 /// stays unexplained, naming the cap. Every `/poll` is a counted node read: 180 rows are
@@ -1392,7 +1392,7 @@ async fn k_rest_the_referee_floor_cap_is_500_rows() {
     assert!(reads[3] <= reads[0], "{reads:?}");
 }
 
-/// R-P5P9-110: live keeps the 50-row floor cap: 180 oracle-only rows at ours' floor stay
+/// Live keeps the 50-row floor cap: 180 oracle-only rows at ours' floor stay
 /// unexplained (the note names the cap), 50 are placed, and the referee's raise does not
 /// reach a live context.
 #[tokio::test]
@@ -1419,7 +1419,7 @@ async fn k_rest_the_live_floor_cap_stays_50_rows() {
     }
 }
 
-/// R-P5P9-116 (REST #1854): the chainweb-data-only row at ours' floor height 7,000,100 is a
+/// The chainweb-data-only row at ours' floor height 7,000,100 is a
 /// coinbase row. `edit` changes the row, `node_edit` the node's coinbase for that block.
 fn cb_floor(edit: impl Fn(&mut Value)) -> (Value, Value, NodeMock) {
     let (a, mut b) = acct_pair(7_000_100);
@@ -1475,7 +1475,7 @@ fn cb_cases() -> Vec<(&'static str, usize, CbEdit)> {
     ]
 }
 
-/// R-P5P9-116 (REST #1854), referee: a coinbase row at ours' floor height is placed by the
+/// Referee: a coinbase row at ours' floor height is placed by the
 /// block's header (the row's block, canonical at that height) and its coinbase TRANSFER
 /// ("" -> the row's account, the row's exact amount). A wrong amount, a wrong account, a
 /// sender stays unexplained. (A row in a block that is not canonical is taken earlier by the
@@ -1499,7 +1499,7 @@ async fn l_rest_a_coinbase_row_at_ours_floor_is_placed_by_its_block_referee() {
     }
 }
 
-/// R-P5P9-116, live: the same cases through a live run (`vs_target`).
+/// Live: the same cases through a live run (`vs_target`).
 #[tokio::test]
 async fn l_rest_a_coinbase_row_at_ours_floor_is_placed_by_its_block_live() {
     for (case, explained, edit) in cb_cases() {
@@ -1523,7 +1523,7 @@ async fn l_rest_a_coinbase_row_at_ours_floor_is_placed_by_its_block_live() {
     }
 }
 
-/// R-P5P9-116: the floor arm itself refuses a coinbase row whose block is not the node's
+/// The floor arm itself refuses a coinbase row whose block is not the node's
 /// canonical one at the row's height (called directly: the orphan rule would otherwise take
 /// such a row first), and accepts the row in the canonical block; a row without its block
 /// or amount fails closed.
@@ -1565,7 +1565,7 @@ async fn l_rest_the_coinbase_arm_wants_the_canonical_block() {
     }
 }
 
-/// R-P5P9-116: the coinbase arm is two counted node reads per height (the header, then the
+/// The coinbase arm is two counted node reads per height (the header, then the
 /// payload outputs), against one for a polled row, and it stops at the run's cap: with the
 /// budget it needs the row is explained, one read less and it is not.
 #[tokio::test]
@@ -1601,7 +1601,7 @@ async fn l_rest_the_coinbase_arm_takes_two_reads_and_stops_at_the_cap() {
     assert!(under.node_reads < cb.node_reads, "{under:?}");
 }
 
-/// R-P5P9-95 m-9: the REST stored form's node polls (`node_confirms`) are reads of the run's
+/// The REST stored form's node polls (`node_confirms`) are reads of the run's
 /// budget. With only the chain graph's read allowed, a user row only ours lists is not
 /// confirmed; with the budget it is.
 #[tokio::test]
@@ -1641,7 +1641,7 @@ async fn f_m9_rest_node_polls_count_in_max_reads() {
     assert_eq!(reads[0], 2, "{reads:?}");
 }
 
-/// R-P5P9-97 TC: in referee mode the walk reads up to 20,000 rows a side (the oracle is
+/// In referee mode the walk reads up to 20,000 rows a side (the oracle is
 /// frozen and offline), so #832's 5,001-row side is walked, not capped; live stays at 5,000
 /// (above), and the referee's cap still stops a side past 20,000.
 #[tokio::test]
@@ -1687,7 +1687,7 @@ async fn h_tc_the_referee_walks_up_to_20000_rows_a_side() {
     assert!(note.contains("lists more than 20000 rows"), "{note}");
 }
 
-/// FIX-3 (O1): ours refusing pages above `max_first` with a complexity `LIMIT` (as ours does
+/// The count-walk fix: ours refusing pages above `max_first` with a complexity `LIMIT` (as ours does
 /// for a document priced past 2,000), else `walk_reply`; every `first` asked is logged.
 fn limit_reply(
     rows: Vec<Value>,
@@ -1708,7 +1708,7 @@ fn limit_reply(
     }
 }
 
-/// FIX-3 (O1): the count walk of #243's shape when ours refuses `first: 100` on complexity:
+/// The count-walk fix: the count walk of #243's shape when ours refuses `first: 100` on complexity:
 /// it halves `first` at the same cursor until a page passes (100, 50, 25), keeps that size,
 /// and settles as before. Part E (M3): the halving is recorded in the note (sizes, and which
 /// side refused); when ours refused a size the oracle's walk answered, the record carries an
@@ -1804,7 +1804,7 @@ async fn fix3_the_count_walk_halves_first_on_a_complexity_limit() {
     assert_eq!(*calls.lock().unwrap(), 1);
 }
 
-/// FIX-3 (O1 settling rule): `transactions(accountName)` over a walkable document.
+/// The count-walk fix (its settling rule): `transactions(accountName)` over a walkable document.
 fn ocs_ops(dir: &std::path::Path) -> std::path::PathBuf {
     let ops = dir.join("ops");
     std::fs::create_dir_all(&ops).unwrap();
@@ -1896,7 +1896,7 @@ async fn ocs_walk(
     (c3_unexplained(&ctx, &d), d, note.unwrap_or_default())
 }
 
-/// FIX-3 (O1, class ORACLE-COUNT-SHORT; part E, S2): the oracle's totalCount is ours − 1 and
+/// The count-walk fix (class ORACLE-COUNT-SHORT): the oracle's totalCount is ours − 1 and
 /// its walked list is ours' minus exactly one row. That one row is named in the hit and
 /// confirmed on the node alone (one `/poll`): canonical, in its own block, with the account as
 /// sender and gas payer (first TRANSFER). An oracle list that cannot be walked, or any

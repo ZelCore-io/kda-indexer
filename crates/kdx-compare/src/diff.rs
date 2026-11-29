@@ -377,7 +377,7 @@ pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
     Some((neg, trimmed.to_string(), exp))
 }
 
-/// R-P5P9-98: an amount's exact decimal value, from a JSON number (its text, kept exactly
+/// An amount's exact decimal value, from a JSON number (its text, kept exactly
 /// under `arbitrary_precision`), a decimal string, or Pact's `{"decimal": …}` / `{"int": …}`
 /// object. Never through floats; trailing zeros are ignored by [`decimal_canon`]. `None` for
 /// anything else (fail closed).
@@ -394,18 +394,18 @@ pub fn exact_decimal(v: &Value) -> Option<(bool, String, i64)> {
     }
 }
 
-/// R-P5P9-98: two amounts are equal when they are equal as exact decimals (ours "14988",
+/// Two amounts are equal when they are equal as exact decimals (ours "14988",
 /// the oracle's "14988.000000000000", the node's `{"decimal":"14988.000000000000"}`).
 pub fn same_exact_decimal(a: &Value, b: &Value) -> bool {
     matches!((exact_decimal(a), exact_decimal(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// R-P5P9-98: the amount fields the harness compares by exact decimal value.
+/// The amount fields the harness compares by exact decimal value.
 pub fn is_amount_key(k: &str) -> bool {
     matches!(k, "amount" | "balance" | "totalBalance")
 }
 
-/// R-P5P9-98: an amount as plain decimal text without trailing zeros (`"14988"` for
+/// An amount as plain decimal text without trailing zeros (`"14988"` for
 /// `"14988.000000000000"`, `1.5` for `1.50`); `None` when it is not an exact decimal.
 pub fn exact_decimal_text(v: &Value) -> Option<String> {
     let (neg, digits, exp) = exact_decimal(v)?;

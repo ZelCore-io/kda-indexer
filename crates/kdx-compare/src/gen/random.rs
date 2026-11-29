@@ -449,7 +449,7 @@ mod tests {
 
     use super::{search_request, SEARCH_WINDOW};
 
-    /// R-P5P9-10 #1: `search=` requests are literal 12-24 char slices of the code in a
+    /// `search=` requests are literal 12-24 char slices of the code in a
     /// ±50-height window.
     #[test]
     fn search_requests_are_literal_slices_in_a_window() {

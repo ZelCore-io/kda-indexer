@@ -32,10 +32,10 @@ use crate::target::{HttpCapture, Target};
 const WORKERS: usize = 3;
 /// kda-txs's own query limit; a 404 that took this long is its timeout.
 const KDA_TXS_LIMIT_MS: u64 = 29_000;
-/// R-P5P9-70 (m-2): an in-memory `/v1/txs` compare with a side's body over this many bytes
+/// An in-memory `/v1/txs` compare with a side's body over this many bytes
 /// takes the one permit of [`V1TXS_LARGE`] first.
 const V1TXS_LARGE_BYTES: usize = 8 << 20;
-/// R-P5P9-70 (m-2): process-wide, one large in-memory `/v1/txs` compare at a time (about
+/// Process-wide, one large in-memory `/v1/txs` compare at a time (about
 /// 0.8 GiB at the 32 MiB cap a side), so the workers together stay under `MemoryMax=4G`.
 pub(crate) static V1TXS_LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// At most this many A-only account rows are checked against chainweb-data's /txs/tx.
@@ -71,9 +71,9 @@ const EVENT_ORDER_PATH: &str = "/~event-order";
 const ORACLE_LAG_PATH: &str = "/~oracle-lag";
 /// JSON path of the diff for ours' `/stats` count older than [`STATS_COUNT_AGE_CAP`] (or an
 /// `x-count-age` that is no age), and, under it, of the visible allowlist hit for ours' supply
-/// lagging by what the heights of an honoured age minted (R-P5P9-78, H2 I-1).
+/// lagging by what the heights of an honoured age minted.
 const STATS_COUNT_AGE_PATH: &str = "/~stats-count-age";
-/// The largest `x-count-age` the harness honours (R-P5P9-78, H2 I-1): the served WARN
+/// The largest `x-count-age` the harness honours: the served WARN
 /// threshold, 3 x the refresher's `REFRESH_EVERY` (120 s). An older count means a stuck
 /// refresher, a defect of ours: no widening, and the record carries `/~stats-count-age`.
 const STATS_COUNT_AGE_CAP: f64 = 360.0;
@@ -114,10 +114,10 @@ const CANON_CACHE_DEPTH: u64 = 20;
 /// Entries of that cache at most; it is emptied when full.
 const CANON_CACHE_MAX: usize = 100_000;
 /// JSON path of the visible allowlist hit for `/txs/search` rows chainweb-data lists in a
-/// block that is not on the node's canonical branch (R-P5P9-48).
+/// block that is not on the node's canonical branch.
 const ORACLE_ORPHAN_PATH: &str = "/~oracle-orphan";
 /// JSON path of the visible allowlist hit for `/txs/search` rows chainweb-data lacks below its
-/// tip while the node puts them in kda-indexer's canonical block (R-P5P9-48).
+/// tip while the node puts them in kda-indexer's canonical block.
 const ORACLE_GAP_PATH: &str = "/~oracle-gap";
 
 /// For each pair of tx objects at the same place (the object itself, or the same index of
@@ -201,7 +201,7 @@ fn num_canon_text(v: &Value) -> String {
 }
 
 /// Rewrites every JSON number as its nearest f64.
-/// R-P5P9-75 (CG-4 concern 4): body bytes an allowlisted REST record keeps on each side.
+/// Body bytes an allowlisted REST record keeps on each side.
 pub const ALLOWLISTED_BODY: usize = 4096;
 
 pub(crate) fn numbers_as_f64(v: &mut Value) {
@@ -243,7 +243,7 @@ fn drop_at_or_below(v: &mut Value, h: u64) {
 /// below it go on both sides. At `cut` itself a limiting side (`split_a`, `split_b`: full, its
 /// lowest height `cut`) may hold only some of the height's rows, so the other side's rows
 /// there that it lacks go; when both are limiting, every row at `cut` goes. A limiting
-/// side's row at `cut` that the complete side lacks stays a difference (R-P5P9-71 (1)).
+/// side's row at `cut` that the complete side lacks stays a difference.
 fn cut_at_limit(va: &mut Value, vb: &mut Value, cut: u64, split_a: bool, split_b: bool) {
     let at = |v: &Value| -> Value {
         Value::Array(
@@ -422,16 +422,16 @@ fn query_account(req: &Request) -> String {
 /// Seconds per block height on every chain (Kadena's block time).
 const SECS_PER_HEIGHT: f64 = 30.0;
 
-/// Heights produced in ours' `x-count-age` (STATS-FIX, R-P5P9-75 item 4): the age over the
+/// Heights produced in ours' `x-count-age` (STATS-FIX): the age over the
 /// block time, rounded up; no header (or one that is no number), no widening. An age above
-/// [`STATS_COUNT_AGE_CAP`] gives no widening either (R-P5P9-78, H2 I-1).
+/// [`STATS_COUNT_AGE_CAP`] gives no widening either.
 fn count_age_heights(age_secs: Option<f64>) -> f64 {
     age_secs
         .filter(|a| a.is_finite() && *a > 0.0 && *a <= STATS_COUNT_AGE_CAP)
         .map_or(0.0, |a| (a / SECS_PER_HEIGHT).ceil())
 }
 
-/// R-P5P9-78 (H2 I-1): ours' `x-count-age` header that is not an age the harness honours (a
+/// Ours' `x-count-age` header that is not an age the harness honours (a
 /// number from 0 to [`STATS_COUNT_AGE_CAP`]) is a diff at `/~stats-count-age`: a stuck
 /// refresher serves an ever older count. No header gives no diff (and no widening).
 fn stats_count_age_diff(header: Option<&str>) -> Option<DiffEntry> {
@@ -465,7 +465,7 @@ fn stats_supply_lag(x: f64, y: f64, a_tip: u64, b_tip: u64, age_secs: Option<f64
         }
 }
 
-/// `/coins` against chainweb-data (R-P5P9-48): a difference past the relative 1e-6 of
+/// `/coins` against chainweb-data: a difference past the relative 1e-6 of
 /// `coins-supply-tolerance` is the tip gap when the side with the higher tip has the higher
 /// supply and the difference is at most the coinbase minted between the two tips, plus that
 /// relative tolerance (seen live in run 6E-3: 2,621.7 KDA with chainweb-data about 145
@@ -644,7 +644,7 @@ impl Outcome {
 
 impl Ctx {
     pub async fn new(cfg: CompareConfig) -> anyhow::Result<Ctx> {
-        // R-P5P9-66 concern 4, R-P5P9-67 m-2: H7's header-by-hash reads (1 r/s, their own
+        // H7's header-by-hash reads (1 r/s, their own
         // client) and the node client (`node_max_rps` − 1) stay within `node_max_rps` only
         // from 2 up; with an oracle target (header reads on) a lower one is refused, here so
         // that `referee --rps 1` is refused too. 0 (no limit) is refused as well: it keeps
@@ -686,7 +686,7 @@ impl Ctx {
             canon: Mutex::new(HashMap::new()),
             cfg,
         };
-        // R-P5P9-88 (3a): the `compare/` assets and the build, logged and kept in the summary.
+        // The `compare/` assets and the build, logged and kept in the summary.
         let line = crate::assets::assets_line_with(
             &ctx.cfg.allowlist,
             &ctx.cfg.graphql.own_ops_dir,
@@ -735,15 +735,15 @@ impl Ctx {
                 false
             }
         };
-        // R-P5P9-86: the day rolled; the past days' diff logs are rotated (R-P5P9-95 m-12:
-        // outside the summary lock).
+        // The day rolled; the past days' diff logs are rotated
+        // (outside the summary lock).
         drop(s);
         if rolled {
             self.rotate_logs();
         }
     }
 
-    /// R-P5P9-86: compresses the past days' diff logs ([`crate::report::rotate_logs`]) and
+    /// Compresses the past days' diff logs ([`crate::report::rotate_logs`]) and
     /// logs each day's bytes.
     pub fn rotate_logs(&self) {
         let today = crate::report::date_of(crate::report::now_secs());
@@ -932,7 +932,7 @@ impl Ctx {
     ) -> Outcome {
         let pa = self.fetch_a(req, ta).await;
         let pb = self.fetch_a(req, tb).await;
-        // R-P5P9-52 concern 5, R-P5P9-66: a /v1/txs answer over the body cap on either side
+        // A /v1/txs answer over the body cap on either side
         // is compared by a streamed hash of the normalized rows, never cut or set aside.
         let over = |p: &anyhow::Result<Paged>| {
             p.as_ref()
@@ -976,7 +976,7 @@ impl Ctx {
                 String::new(),
             );
         }
-        // R-P5P9-70 (m-2): a large in-memory /v1/txs answer waits for the process-wide permit,
+        // A large in-memory /v1/txs answer waits for the process-wide permit,
         // held to the end of this compare.
         let bytes = |p: &Paged| p.pages.iter().map(|c| c.body.len()).sum::<usize>();
         let _large = if req.route == RouteKind::V1Txs
@@ -991,7 +991,7 @@ impl Ctx {
         } else {
             None
         };
-        // A one-page answer's rows are moved, not copied (R-P5P9-70 m-2): its record shows
+        // A one-page answer's rows are moved, not copied: its record shows
         // the page body. Merged pages keep their rows for the record.
         let rows = |p: &mut Paged| {
             if p.pages.len() == 1 {
@@ -1001,11 +1001,11 @@ impl Ctx {
             }
         };
         let (mut va, mut vb) = (rows(&mut pa), rows(&mut pb));
-        // R-P5P9-86: ours' lowest height as fetched, for the row-by-row rules.
+        // Ours' lowest height as fetched, for the row-by-row rules.
         let lowest_a0 = min_height(&va);
-        // R-P5P9-95 I-2: ours' own row count before any cut.
+        // Ours' own row count before any cut.
         let len_a0 = len_of(&va);
-        // R-P5P9-86 v1txs: the two pages do not overlap in height and kda-txs' rows end lower
+        // /v1/txs pairs: the two pages do not overlap in height and kda-txs' rows end lower
         // (the first reads kept for the re-read's node check).
         let edge_rows = (req.route == RouteKind::V1Txs
             && tb.kind == crate::config::TargetKind::KdaTxs
@@ -1060,7 +1060,7 @@ impl Ctx {
         } else {
             query_limit(&req.path_and_query)
         };
-        // R-P5P9-96 (1): in every rule ours is full only by its own page: cut at its own
+        // In every rule ours is full only by its own page: cut at its own
         // depth, or holding a known limit's rows counted before any cut. `page_cut` is never
         // evidence of it (the oracle's cut sets it too), and an unknown limit is not full.
         let full_a_known = pa.truncated || row_limit.is_some_and(|l| len_a0 >= l);
@@ -1071,7 +1071,7 @@ impl Ctx {
         // side's tip), with no allowlist hit.
         let replica = ta.kind == crate::config::TargetKind::KdaIndexerCompat
             && tb.kind == crate::config::TargetKind::KdaIndexerCompat;
-        // R-P5P9-96 (2a): ours' tip as this compare read it, also kept on the record.
+        // Ours' tip as this compare read it, also kept on the record.
         let a_tip0 = self.tips.a_tip();
         let clamp_to = if replica {
             match (self.oracle_tip(ta).await, self.oracle_tip(tb).await) {
@@ -1097,20 +1097,20 @@ impl Ctx {
             } else {
                 query_limit(&req.path_and_query)
             };
-            // R-P5P9-72 (2): only a known limit (or a cut page) makes a side partial at its
-            // lowest height; an unknown limit (`/txs/events`) is not full. R-P5P9-96 (1): for
+            // Only a known limit (or a cut page) makes a side partial at its
+            // lowest height; an unknown limit (`/txs/events`) is not full. For
             // ours, only ours' own page (`full_a_known`), never the oracle's cut.
             let full = |n: usize, t: bool| t || limit.is_some_and(|l| n >= l);
             let (na, nb) = (len_of(&va), len_of(&vb));
             let fa = full_a_known;
             let fb = full(nb, pb.truncated || page_cut);
-            // R-P5P9-71 (1): the window is for rows the oracle has not filled yet, which are
+            // The window is for rows the oracle has not filled yet, which are
             // rows it lacks. A row only the oracle lists there is no lag: it stays in the
             // compare unless it is near A's tip or the node shows its block is an orphan.
-            // R-P5P9-72 (1): when ours held a known limit (or was cut at a page), an
+            // When ours held a known limit (or was cut at a page), an
             // oracle-only row at or below ours' lowest height is ours' limit, not evidence.
             let (min_a0, min_b0) = (min_height(&va), min_height(&vb));
-            // R-P5P9-73 I-1: on a paged route the page cut already removed the partial height,
+            // On a paged route the page cut already removed the partial height,
             // and `na >= limit` counts merged pages, so neither marks ours' limit edge. The
             // floor and the cut before the drop are for the single-page route only.
             let single = !req.route.paginated();
@@ -1123,7 +1123,7 @@ impl Ctx {
             };
             let dropped = drop_above(&mut va, clamp) + drop_above(&mut vb, clamp);
             if dropped > 0 {
-                // R-P5P9-72 (1): the lowest heights before the window dropped rows, so a full
+                // The lowest heights before the window dropped rows, so a full
                 // side whose page lies wholly in the window still cuts the other side's rows
                 // below it.
                 let (min_a, min_b) = if single {
@@ -1151,7 +1151,7 @@ impl Ctx {
             }
         }
         // kda-txs can stop one row short of the limit (seen live: limit 250, 250 rows on A,
-        // 249 on kda-txs, A's extra row the oldest). R-P5P9-70 (m-4): only when ours holds
+        // 249 on kda-txs, A's extra row the oldest). Only when ours holds
         // `limit` rows and kda-txs exactly one fewer (`nb + 1 == na == limit`), both sides are
         // cut at the higher of the two lowest heights ([`cut_at_limit`]).
         let mut limit_edge = 0usize;
@@ -1169,7 +1169,7 @@ impl Ctx {
             }
         }
         // STATS-FIX: ours' /stats count is up to `x-count-age` seconds old. Past the cap the
-        // refresher is stuck: a diff on every pair, and no widening (R-P5P9-78, H2 I-1).
+        // refresher is stuck: a diff on every pair, and no widening.
         let count_age = pa
             .pages
             .first()
@@ -1218,7 +1218,7 @@ impl Ctx {
             }
         }
         // /coins against chainweb-data: the supply grows with every block, so a difference
-        // within the coinbase minted between the two tips is that gap (R-P5P9-48).
+        // within the coinbase minted between the two tips is that gap.
         let mut coins_lag: Option<DiffEntry> = None;
         if req.route == RouteKind::Coins
             && tb.kind == crate::config::TargetKind::ChainwebData
@@ -1400,7 +1400,7 @@ impl Ctx {
             let (mut ca, mut cb) = (va.clone(), vb.clone());
             if full_a_known && full_b0 {
                 if let (Some(x), Some(y)) = (min_height(&ca), min_height(&cb)) {
-                    // R-P5P9-71 (1): at the cut, only the complete side's surplus goes.
+                    // At the cut, only the complete side's surplus goes.
                     cut_at_limit(&mut ca, &mut cb, x.max(y), x >= y, y >= x);
                 }
             }
@@ -1431,7 +1431,7 @@ impl Ctx {
                 }
             }
         }
-        // R-P5P9-86 (REST records where several rules apply): when no single rule above took
+        // (REST records where several rules apply): when no single rule above took
         // the record, its one-sided rows are settled row by row, each by one rule's check.
         let mut composed: Vec<DiffEntry> = Vec::new();
         if node_gap_pair
@@ -1465,7 +1465,7 @@ impl Ctx {
         // canonical row, and its /txs/tx answers 404 when a request key has several rows.
         // A's row must be one of B's (the node pair checks that A's block is canonical); B's
         // other rows go under /orphans (allowlist `orphan-rows-txs`, whose `request_any` names
-        // /txs/txs since R-P5P9-81, I-1).
+        // /txs/txs too).
         // A B row in the node's canonical block is no orphan: it stays a row A lacks (F4, seen
         // live: genesis request keys on every chain, chainweb-data listing all 20 rows and
         // compat one).
@@ -1497,8 +1497,8 @@ impl Ctx {
         } else {
             None
         };
-        // Genesis txs: compat serves them on /txs/tx and /txs/txs as chainweb-data does (G1,
-        // F4), so a status difference there is a diff like any other.
+        // Genesis txs: compat serves them on /txs/tx and /txs/txs as chainweb-data does (the
+        // genesis-txs gap, F4), so a status difference there is a diff like any other.
         // The status difference is part of the explained orphan case.
         let status_explained = orphan_tx.is_some();
         // kda-txs writes decimals as JSON doubles (seen live: kdswap-gas-payer event amounts
@@ -1521,8 +1521,7 @@ impl Ctx {
         {
             ev_node = self.events_node_tiebreak(req, &va, &mut vb).await;
         }
-        // /txs/search against chainweb-data: rows one side lacks, settled on the node
-        // (R-P5P9-48).
+        // /txs/search against chainweb-data: rows one side lacks, settled on the node.
         let search_rows = if req.route == RouteKind::Search
             && tb.kind == crate::config::TargetKind::ChainwebData
             && sa == 200
@@ -1720,7 +1719,7 @@ impl Ctx {
         d.extend(coins_lag);
         d.extend(count_age_diff);
         if let Some((aged, x, y)) = supply_lag {
-            // Ours below is ours' count lag, not the oracle's (R-P5P9-78, H2 I-1).
+            // Ours below is ours' count lag, not the oracle's.
             let at = if aged {
                 STATS_COUNT_AGE_PATH
             } else {
@@ -1796,7 +1795,7 @@ impl Ctx {
                 },
             );
         }
-        // R-P5P9-86 v1txs: a record the rules leave unexplained at the recent-window edge is
+        // /v1/txs pairs: a record the rules leave unexplained at the recent-window edge is
         // re-read once, 60 s later.
         if let Some((a0, b0)) = &edge_rows {
             let (un, _) = self
@@ -1827,7 +1826,7 @@ impl Ctx {
             curl_b,
             None,
         );
-        // R-P5P9-96 (2a): the stored forms bound oracle-only rows by these, as live does.
+        // The stored forms bound oracle-only rows by these, as live does.
         if let Some(r) = &mut o.record {
             r.a_tip_height = (a_tip0 > 0).then_some(a_tip0);
             r.a_lowest_height = lowest_a0;
@@ -1839,8 +1838,8 @@ impl Ctx {
         o
     }
 
-    /// A `/v1/txs` compare where a side's answer is over the body cap (R-P5P9-52 concern 5,
-    /// R-P5P9-66; the 250-row page over 8 MB of run 6E): both sides are hashed row by row
+    /// A `/v1/txs` compare where a side's answer is over the body cap
+    /// (the 250-row page over 8 MB of run 6E): both sides are hashed row by row
     /// ([`crate::streamed`]). Equal row sets pass; anything else is a diff with
     /// `/~v1txs-streamed-hash`, and the first differing row, when a bounded second read finds
     /// it, under `/~v1txs-streamed-row/<request key>`. No row rule of [`Ctx::vs_target`]
@@ -2071,7 +2070,7 @@ impl Ctx {
         let class = if !other.is_empty() {
             "diff"
         } else if !known.known.is_empty() {
-            // R-P5P9-75: a KNOWN-GAP hit is never explained.
+            // A KNOWN-GAP hit is never explained.
             "known-gap"
         } else if legacy {
             // Known category: the node serves a re-encoded cmd for this tx (logged with the
@@ -2084,7 +2083,7 @@ impl Ctx {
         } else {
             "match"
         };
-        // R-P5P9-75 (CG-4 concern 4): an allowlisted record is logged with its entry ids (its
+        // An allowlisted record is logged with its entry ids (its
         // hits are counted from the record, as for the others); its bodies are cut to
         // `ALLOWLISTED_BODY` bytes, since its diff entries carry the values.
         let record = match class {
@@ -2625,7 +2624,7 @@ impl Ctx {
         }
         for (c, keys) in by_chain {
             for chunk in keys.chunks(NODE_POLL_CHUNK) {
-                // R-P5P9-95 m-9: one read of the run's budget (the referee's --max-reads).
+                // One read of the run's budget (the referee's --max-reads).
                 if !self.gql.take_node_read() {
                     return false;
                 }
@@ -2838,7 +2837,7 @@ impl Ctx {
     /// The node's canonical block hash at `(c, h)` (`header/branch` up to the cut, never the
     /// plain header range, which also returns orphans), from `cache`, from the cache shared by
     /// all compares, or one lookup while fewer than ORPHAN_CHECKS were made; `None` when the
-    /// budget (or the referee's run cap, R-P5P9-64 M-8) is spent. The node client applies
+    /// budget (or the referee's run cap) is spent. The node client applies
     /// its share of `node_max_rps`.
     async fn canon_cached(
         &self,
@@ -2855,7 +2854,7 @@ impl Ctx {
             cache.insert((c, h), Some(v.clone()));
             return Some(Some(v));
         }
-        // R-P5P9-64 M-8: the referee's run cap counts this read too (unbounded in a live run).
+        // The referee's run cap counts this read too (unbounded in a live run).
         if *checks >= ORPHAN_CHECKS || !self.gql.take_node_read() {
             return None;
         }
@@ -2883,7 +2882,7 @@ impl Ctx {
         Some(v)
     }
 
-    /// `/txs/search` against chainweb-data (R-P5P9-48), rows one side lists and the other
+    /// `/txs/search` against chainweb-data, rows one side lists and the other
     /// lacks (by request key and block). First, when a side held a full page, rows at or past
     /// its last row's place in the answer order leave both sides (the next rows of that side
     /// were not fetched). Then:
@@ -3057,14 +3056,14 @@ impl Ctx {
         ok
     }
 
-    /// R-P5P9-71 (1), the oracle-lag window (R3E-11) narrowed: rows above `clamp` that only
+    /// The oracle-lag window (R3E-11) narrowed: rows above `clamp` that only
     /// the oracle (`vb`) lists, by (requestKey, blockHash, idx), are taken out of `vb` and
     /// returned to stay in the compare. Lag explains rows the oracle lacks, not rows it has
     /// and A lacks. Left in `vb` (to be dropped with the window) are only rows within
     /// `REPLICA_TIP_MARGIN` of A's tip (the oracle may be read after a new block) and rows
     /// whose block the node shows is not canonical (an orphan the oracle keeps). A row the
     /// node cannot settle (no header, the read budget spent) stays in the compare.
-    /// R-P5P9-72 (1): `floor`, ours' lowest height when ours held a known limit (or was cut
+    /// `floor`, ours' lowest height when ours held a known limit (or was cut
     /// at a page): rows at or below it are ours' limit, not evidence, and stay in `vb`.
     async fn lag_window_oracle_only(
         &self,
@@ -3484,7 +3483,7 @@ impl Ctx {
         };
         normalize(&req.route, &mut va);
         normalize(&req.route, &mut vb);
-        // Genesis blocks included: compat serves their txs on /txs/txs (G1).
+        // Genesis blocks included: compat serves their txs on /txs/txs (the genesis-txs gap).
         let d = diff_route(&req.route, &va, &vb);
         self.finish(
             req,
@@ -3504,7 +3503,7 @@ impl Ctx {
 /// `run`: continuous loop until SIGINT/SIGTERM (or `max_secs`, when set).
 pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()> {
     let ctx = Arc::new(Ctx::new(cfg).await?);
-    // R-P5P9-86: the live run (never the referee, which reads the logs) rotates the past
+    // The live run (never the referee, which reads the logs) rotates the past
     // days' diff logs at start and at each day roll.
     ctx.rotate_logs();
     if let Some(bind) = ctx.cfg.metrics_bind.clone() {
@@ -3516,7 +3515,7 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
         });
     }
     // The GraphQL lanes are awaited by `finish`, so their last steps land before the final
-    // summary flush (R-P5P9-58).
+    // summary flush.
     let gql: Vec<tokio::task::JoinHandle<()>> = if ctx.cfg.has_graphql_pairs() {
         vec![tokio::spawn(crate::graphql::run_loop(ctx.clone()))]
     } else {
@@ -3640,7 +3639,7 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
     finish(ctx, tx, workers).await
 }
 
-/// `coins_every_secs` (R-P5P9-57): one `/coins` request into the REST pipeline per period, so
+/// `coins_every_secs`: one `/coins` request into the REST pipeline per period, so
 /// the `/coins` minimum fits a gate window without a separate `once --path /coins` loop. The
 /// weak sender lets the pipeline close at shutdown.
 async fn coins_cadence(tx: mpsc::WeakSender<Request>, every: Duration) {
@@ -3879,7 +3878,7 @@ fn balance_diff(
 const COINBASE_SKEW_HEIGHTS: u64 = 20;
 
 /// Whether two coin balances of one account, read at heights `ours_h` and `theirs_h`, differ
-/// by the coinbase of some of the blocks between them (R-P5P9-48): a miner's balance grows by
+/// by the coinbase of some of the blocks between them: a miner's balance grows by
 /// one block reward per block it mines, so the read at the higher height is higher by k
 /// rewards of those heights (1 <= k <= the gap). Seen live in run 6E-3: k:e7f7130f...
 /// chain 12, 32186.381987524380 at 7400410 against the node's 32187.286033524380 at
@@ -3976,7 +3975,7 @@ mod tests {
         assert_eq!(v["outcomes"].as_array().unwrap().len(), 0);
     }
 
-    /// R-P5P9-10 #1: the balances pair's compare.
+    /// The balances pair's compare.
     #[test]
     fn balances_pair_compare() {
         use kdx_node::{Details, Local};
@@ -4028,9 +4027,9 @@ mod tests {
         );
     }
 
-    /// R-P5P9-48 item 3: /coins past the relative 1e-6 is chainweb-data's tip lag only within
+    /// /coins past the relative 1e-6 is chainweb-data's tip lag only within
     /// the coinbase minted between the two tips (18.08092 KDA per height at 7.40M).
-    /// R-P5P9-75 item 4 (STATS-FIX): ours' /stats supply below chainweb-data's by what the
+    /// (STATS-FIX): ours' /stats supply below chainweb-data's by what the
     /// heights of its `x-count-age` minted is explained; by more, or with no header, a diff.
     /// Ours above keeps the tip-gap rule.
     #[test]
@@ -4050,7 +4049,7 @@ mod tests {
         assert!(!stats_supply_lag(y + 20_000.0, y, 100, 100, None));
     }
 
-    /// R-P5P9-78 (H2 I-1): the honoured `x-count-age` is capped at 360 s, the served WARN
+    /// The honoured `x-count-age` is capped at 360 s, the served WARN
     /// threshold. A stuck refresher (age 10,000 s, 1e6 s) widens nothing, and its header is a
     /// diff at `/~stats-count-age`; an age at the cap still widens (12 heights, 720 KDA).
     #[test]
@@ -4079,7 +4078,7 @@ mod tests {
         }
     }
 
-    /// R-P5P9-78 (H2 I-1): the aged lag is ours' and has its own PROPOSED entry; the bare
+    /// The aged lag is ours' and has its own PROPOSED entry; the bare
     /// `/~stats-count-age` diff matches no entry, and the oracle's tip lag keeps its own.
     #[test]
     fn stats_count_age_hits_are_ours_not_the_oracles() {
@@ -4104,9 +4103,9 @@ mod tests {
         assert!(left.is_empty() && ids == vec!["oracle-tip-lag".to_string()]);
     }
 
-    /// R-P5P9-78 (H2 m-7): `/orphans` is credited to the entry whose rule produced it, so
+    /// `/orphans` is credited to the entry whose rule produced it, so
     /// each orphan entry is hit: account, events and /v1/txs to the ACCEPTED
-    /// `oracle-orphan-rows`, /txs/tx (404), /txs/recent and /txs/txs (R-P5P9-81, I-1) to
+    /// `oracle-orphan-rows`, /txs/tx (404), /txs/recent and /txs/txs to
     /// `orphan-rows-txs`; a request neither covers stays a diff.
     #[test]
     fn orphan_entries_are_scoped_so_each_is_hit() {
@@ -4136,7 +4135,7 @@ mod tests {
         assert_eq!(id(RouteKind::Tx, "/txs/tx?requestkey=YbvRG1"), txs);
         assert_eq!(id(RouteKind::Recent, "/txs/recent?limit=50"), txs);
         assert_eq!(id(RouteKind::Search, "/txs/search?search=coin"), None);
-        // R-P5P9-81 (I-1): /txs/txs is the request this entry is named for.
+        // /txs/txs is the request this entry is named for.
         assert_eq!(id(RouteKind::Txs, "/txs/txs?requestkey=YbvRG1"), txs);
     }
 
@@ -4169,7 +4168,7 @@ mod tests {
         assert!(coins_tip_lag(&a, &near, 7_400_100, 7_399_955).is_none());
     }
 
-    /// R-P5P9-48 item 5: a balance diff equal to coinbases of the heights between A's read
+    /// A balance diff equal to coinbases of the heights between A's read
     /// and the node's is tip skew (the run 6E-3 record: 0.904046 over 2 heights).
     #[test]
     fn balances_coinbase_skew() {

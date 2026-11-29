@@ -1,5 +1,5 @@
 //! `kda-compare summary --since <iso> [--routes must|should|graphql|all|rest]
-//! --gate small|full`: the P3 exit gate (and its P5 small and full forms). Reads the
+//! --gate small|full`: the exit gate (and its small and full forms). Reads the
 //! ten-minute buckets the `run` loop writes into `summary-<date>.json` (flushed every minute
 //! and on shutdown), merges the buckets that start at or after `--since`, and prints one row
 //! per route and pair. Exit status 0 iff every must route is green.
@@ -36,7 +36,7 @@ pub const MUST_SMALL: &[(&str, u64)] = &[
     ("stats", 20),
 ];
 
-/// Should routes and their minimums (registered at P5; P6 fills the routes). Same for both
+/// Should routes and their minimums (registered before their routes exist). Same for both
 /// gate sizes.
 pub const SHOULD: &[(&str, u64)] = &[("search", 50), ("coins", 20), ("balances", 200)];
 
@@ -64,10 +64,10 @@ pub enum RouteSet {
     Should,
     /// The GraphQL routes (`graphql:<operation>`).
     Graphql,
-    /// Must and should routes, plus the graphql gate, which always runs (R-P5P9-81, I-2): a
+    /// Must and should routes, plus the graphql gate, which always runs: a
     /// window with no GraphQL record fails it.
     All,
-    /// Must and should routes without the graphql gate: a REST-only run (R-P5P9-81, I-2).
+    /// Must and should routes without the graphql gate: a REST-only run.
     Rest,
 }
 
@@ -99,7 +99,7 @@ impl RouteSet {
 }
 
 /// Classes that count as a request compared (the two sides answered and were diffed).
-/// R-P5P9-78 (H2 m-8): a `known-gap` record is not one: a P record is a fetch that stopped
+/// A `known-gap` record is not one: a P record is a fetch that stopped
 /// at ours' fault, so it counts toward no route minimum and no GraphQL total.
 const COMPARED: &[&str] = &["match", "diff", "allowlisted", "legacy-cmd", "skew"];
 
@@ -112,7 +112,7 @@ pub struct Row {
     pub unexplained: u64,
     pub allowlisted: u64,
     pub skew: u64,
-    /// R-P5P9-75: records a KNOWN-GAP entry matched (never explained; gated per entry).
+    /// Records a KNOWN-GAP entry matched (never explained; gated per entry).
     pub known_gap: u64,
     pub errors_a: u64,
     pub errors_b: u64,
@@ -298,7 +298,7 @@ pub fn render(
             format!("{}/{}", ms(r.p50_b), ms(r.p99_b)),
         );
     }
-    // R-P5P9-78 (H2 I-3): a part of the verdict, never worded as one ("met", not GREEN); the
+    // A part of the verdict, never worded as one ("met", not GREEN); the
     // one verdict line is `run_text`'s last.
     let (green, why) = gate(rows, required);
     if green {
@@ -321,7 +321,7 @@ pub fn render(
     (s, green)
 }
 
-/// R-P5P9-67 I-A (b): the `a-error` count of every route and pair with one, required or not
+/// The `a-error` count of every route and pair with one, required or not
 /// (read each day, not gated; a follow-page fault of ours is a diff, not an error).
 pub fn render_a_errors(rows: &[Row]) -> String {
     let with: Vec<&Row> = rows.iter().filter(|r| r.errors_a > 0).collect();
@@ -459,13 +459,13 @@ pub fn run_text(
     let log_bytes = load_log_bytes(out_dir, since_secs)?;
     let label = format!("gate {gate}, routes {routes}");
     let all_rows = rows(&w);
-    // R-P5P9-81 (I-2): under `all` the graphql gate runs whatever the window holds, so a
+    // Under `all` the graphql gate runs whatever the window holds, so a
     // GraphQL compare that stopped producing records reads "NOT met", never a silent skip.
     let with_graphql = matches!(set, RouteSet::Graphql | RouteSet::All);
     let required = set.required(size);
     let met = |ok: bool| if ok { "met" } else { "NOT met" };
     let (mut text, routes_ok) = if set == RouteSet::Graphql {
-        // R-P5P9-75 (CG-4 concern 3): no line from an empty required list; the graphql gate
+        // No line from an empty required list; the graphql gate
         // below (node pairs and oracle pairs) is that part of the verdict.
         let (table, _) = render(&all_rows, &[], true, &label);
         let table: String = table
@@ -499,7 +499,7 @@ pub fn run_text(
         "known gaps {}",
         if kg_ok { "within limits" } else { "OVER" }
     ));
-    // R-P5P9-78 (H2 I-3): one verdict line, printed last, folding in the unexplained diffs of
+    // One verdict line, printed last, folding in the unexplained diffs of
     // the routes it covers, the graphql gate and the known gaps.
     let unexplained: u64 = all_rows
         .iter()
@@ -526,9 +526,9 @@ pub fn run_text(
     Ok((text, green))
 }
 
-/// R-P5P9-75: the KNOWN-GAP counts of a window: per entry and UTC day, the entries'
+/// The KNOWN-GAP counts of a window: per entry and UTC day, the entries'
 /// baselines, and the window's length in ten-minute buckets with any compare.
-/// R-P5P9-78 (H2 m-2): also each day's compared buckets and baselines, so each UTC day is
+/// Also each day's compared buckets and baselines, so each UTC day is
 /// gated as well as the window.
 #[derive(Debug, Clone, Default)]
 pub struct KnownGaps {
@@ -548,7 +548,7 @@ fn bucket_hours(buckets: u64) -> f64 {
     buckets as f64 * crate::report::WINDOW_SECS as f64 / 3600.0
 }
 
-/// R-P5P9-81 (m-3): the days' known-gap baselines, as (date, baselines), merged in date order
+/// The days' known-gap baselines, as (date, baselines), merged in date order
 /// whatever order they come in: an entry takes the value of the latest day that has one.
 pub fn merge_baselines(mut days: Vec<(String, BTreeMap<String, f64>)>) -> BTreeMap<String, f64> {
     days.sort_by(|x, y| x.0.cmp(&y.0));
@@ -559,9 +559,9 @@ pub fn merge_baselines(mut days: Vec<(String, BTreeMap<String, f64>)>) -> BTreeM
     out
 }
 
-/// Reads [`KnownGaps`] from the summary files since `since_secs`, in date order (R-P5P9-78,
-/// H2 m-2: `read_dir` is unsorted, and a later day's baseline must win). A bucket counts
-/// toward the hours only when it holds a compared record (H2 m-8).
+/// Reads [`KnownGaps`] from the summary files since `since_secs`, in date order
+/// (`read_dir` is unsorted, and a later day's baseline must win). A bucket counts
+/// toward the hours only when it holds a compared record.
 pub fn load_known_gaps(out_dir: &Path, since_secs: u64) -> anyhow::Result<KnownGaps> {
     let first_date = date_of(since_secs);
     let mut kg = KnownGaps::default();
@@ -600,7 +600,7 @@ pub fn load_known_gaps(out_dir: &Path, since_secs: u64) -> anyhow::Result<KnownG
             }
         }
     }
-    // R-P5P9-81 (m-3): the merge sorts by date itself, whatever order the files came in.
+    // The merge sorts by date itself, whatever order the files came in.
     kg.baselines = merge_baselines(
         kg.baselines_per_day
             .iter()
@@ -613,7 +613,7 @@ pub fn load_known_gaps(out_dir: &Path, since_secs: u64) -> anyhow::Result<KnownG
 
 /// The KNOWN-GAP lines of `summary` and the FV daily read: each entry's records per day and
 /// in the window, never counted as explained, against its limit (the CG-4 per-hour baseline
-/// × 1.5 × the compared hours), over the window and (R-P5P9-78, H2 m-2) over each UTC day,
+/// × 1.5 × the compared hours), over the window and over each UTC day,
 /// that day with its own baseline. An entry over a limit, or with no baseline, fails.
 pub fn render_known_gaps(kg: &KnownGaps) -> (String, bool) {
     let hours = bucket_hours(kg.buckets);
@@ -672,7 +672,7 @@ pub fn render_known_gaps(kg: &KnownGaps) -> (String, bool) {
     (s, ok)
 }
 
-/// R-P5P9-88 (3a): the `assets <hash> build <sha>` lines of the summaries since
+/// The `assets <hash> build <sha>` lines of the summaries since
 /// `since_secs` (by day), each with the days it shows in.
 fn load_assets(out_dir: &Path, since_secs: u64) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
     let first_date = date_of(since_secs);
@@ -707,7 +707,7 @@ fn load_assets(out_dir: &Path, since_secs: u64) -> anyhow::Result<BTreeMap<Strin
 /// Per day: the diff log's (raw, zst) bytes, each when known.
 pub type LogBytes = BTreeMap<String, (Option<u64>, Option<u64>)>;
 
-/// R-P5P9-86 (diff log volume): per day since `since_secs`, the diff log's raw bytes (the
+/// (diff log volume): per day since `since_secs`, the diff log's raw bytes (the
 /// rotation's record in the day's summary, else the unrotated `diffs-<date>.jsonl`) and the
 /// rotated `diffs-<date>.jsonl.zst` file's bytes.
 fn load_log_bytes(out_dir: &Path, since_secs: u64) -> anyhow::Result<LogBytes> {
@@ -754,7 +754,7 @@ fn load_log_bytes(out_dir: &Path, since_secs: u64) -> anyhow::Result<LogBytes> {
     Ok(out)
 }
 
-/// R-P5P9-86: the diff log bytes per day.
+/// The diff log bytes per day.
 pub fn render_log_bytes(days: &LogBytes) -> String {
     let mb = |b: Option<u64>| {
         b.map_or("unknown".to_string(), |b| {
@@ -772,7 +772,7 @@ pub fn render_log_bytes(days: &LogBytes) -> String {
     text
 }
 
-/// R-P5P9-88 (3a): the harness's assets and build lines, for the FV setup to check against F.
+/// The harness's assets and build lines, for the FV setup to check against F.
 pub fn render_assets(assets: &BTreeMap<String, Vec<String>>) -> String {
     if assets.is_empty() {
         return "harness assets: none recorded\n".into();
@@ -810,7 +810,7 @@ fn load_unpaired(out_dir: &Path, since_secs: u64) -> anyhow::Result<BTreeMap<Str
     Ok(out)
 }
 
-/// R-P5P9-57 coverage: the captured documents the harness never pairs, by kind (tip and
+/// Coverage: the captured documents the harness never pairs, by kind (tip and
 /// subscription kinds are covered by the soak and the node pairs; unsupported ones go on
 /// the gap list).
 pub fn render_unpaired(unpaired: &BTreeMap<String, String>) -> String {
@@ -1104,7 +1104,7 @@ mod tests {
         assert!(RouteSet::Graphql.required(GateSize::Small).is_empty());
     }
 
-    /// R-P5P9-67 I-A (b): every render lists the `a-error` counts per route and pair, the
+    /// Every render lists the `a-error` counts per route and pair, the
     /// routes outside the required set included (read daily, not passed silently).
     #[test]
     fn a_errors_are_listed_per_route_on_every_render() {
@@ -1150,7 +1150,7 @@ mod tests {
         .unwrap();
     }
 
-    /// R-P5P9-88 (3a): the summary prints each start's assets hash and build sha with the
+    /// The summary prints each start's assets hash and build sha with the
     /// days it shows in, and says so when none is recorded.
     #[test]
     fn the_summary_prints_the_harness_assets() {
@@ -1210,7 +1210,7 @@ mod tests {
         }
     }
 
-    /// R-P5P9-78 (H2 m-2): each UTC day is gated against its own baseline and compared hours,
+    /// Each UTC day is gated against its own baseline and compared hours,
     /// so a one-day burst fails though the window's total is within; the baselines merge in
     /// date order (the latest day's wins); a bucket with no compare adds no hour.
     #[test]
@@ -1253,7 +1253,7 @@ mod tests {
         assert_eq!(kg(&[("2026-11-15", 6, "a-error", 0, 6.0)]).buckets, 0);
     }
 
-    /// R-P5P9-78 (H2 I-3, review probe 2): one verdict line, printed last, folds in the
+    /// One verdict line, printed last, folds in the
     /// unexplained diffs, the graphql gate and the known gaps; no earlier line reads GREEN.
     /// A known gap over its limit makes the last line RED on `must` and on `graphql`.
     #[test]
@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(text.matches("GREEN").count(), 1, "{text}");
     }
 
-    /// R-P5P9-81 (I-2): under `--routes all` the graphql gate always runs, whatever the gate
+    /// Under `--routes all` the graphql gate always runs, whatever the gate
     /// size. A window with only REST rows at their minimums has no GraphQL record, so the
     /// graphql gate is NOT met and the last line is RED. The neighbour: the same window read
     /// with `--routes rest` (must and should, no graphql gate) is GREEN.
@@ -1375,7 +1375,7 @@ mod tests {
         );
     }
 
-    /// R-P5P9-81 (m-3): the baseline merge is pure and sorts by date inside: days given in
+    /// The baseline merge is pure and sorts by date inside: days given in
     /// reverse order still let the latest day's value win, and keep an entry only an earlier
     /// day has.
     #[test]
@@ -1405,8 +1405,8 @@ mod tests {
         assert_eq!(merge_baselines(forward), want);
     }
 
-    /// R-P5P9-78 (H2 m-1): the shipped P baseline counts only the records P matches; with
-    /// R-P5P9-97 that is 2 over 4.05 h = 0.49/h (#322's key is not listed), limit 0.74/h:
+    /// The shipped P baseline counts only the records P matches; with
+    /// That is 2 over 4.05 h = 0.49/h (#322's key is not listed), limit 0.74/h:
     /// 2 records in 2 h are over (limit 1.5), 1 is within.
     #[test]
     fn the_shipped_p_baseline_counts_only_matched_records() {
@@ -1437,7 +1437,7 @@ mod tests {
         assert!(ok, "{text}");
     }
 
-    /// R-P5P9-78 (H2 m-8): known-gap records do not reach a route minimum; the same count
+    /// Known-gap records do not reach a route minimum; the same count
     /// of matches does.
     #[test]
     fn known_gap_records_do_not_reach_a_minimum() {
@@ -1458,7 +1458,7 @@ mod tests {
         assert!(g, "{why:?}");
     }
 
-    /// R-P5P9-75 (CG-4 concern 3): `--routes graphql` prints no GREEN line from an empty
+    /// `--routes graphql` prints no GREEN line from an empty
     /// required list; its verdict counts the oracle pairs as well as the node pairs.
     #[test]
     fn routes_graphql_verdict_counts_the_oracle_pairs() {
@@ -1505,8 +1505,8 @@ mod tests {
         assert!(text.contains("oracle pairs): GREEN"), "{text}");
     }
 
-    /// R-P5P9-75: known-gap records count neither as explained nor as unexplained, and
-    /// (R-P5P9-78, H2 m-8) not as compared either; the summary lists them per entry and day
+    /// Known-gap records count neither as explained nor as unexplained, and
+    /// not as compared either; the summary lists them per entry and day
     /// and gates each against its CG-4 baseline per hour x 1.5 over the window (one bucket:
     /// 1/6 h). Over it, or without a baseline: RED.
     #[test]

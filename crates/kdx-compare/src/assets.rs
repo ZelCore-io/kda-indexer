@@ -1,4 +1,4 @@
-//! R-P5P9-88 (3a), FVH-E3.4: the harness's `compare/` assets and build. At start the harness
+//! FVH-E3.4: the harness's `compare/` assets and build. At start the harness
 //! logs a hash of the allowlist and the GraphQL documents it loads, with its build sha;
 //! each day's summary keeps them and `kda-compare summary` prints them, so the FV setup can
 //! check that the host runs F's assets and build.
@@ -42,7 +42,7 @@ pub fn assets_hash(allowlist: &Path, ops_dir: &Path) -> anyhow::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// R-P5P9-95 m-13: [`assets_hash`] with the other explainers: the config's
+/// [`assets_hash`] with the other explainers: the config's
 /// `[graphql] field_rules` (serialized) and the `replay` documents.
 pub fn assets_hash_with(
     allowlist: &Path,
@@ -55,7 +55,7 @@ pub fn assets_hash_with(
     h.update(b"\0field_rules\0");
     h.update(serde_json::to_vec(rules)?);
     if let Some(r) = replay.filter(|r| !r.exists()) {
-        // R-P5P9-105 (start hash): recorded as absent, not a refusal to start.
+        // (start hash): recorded as absent, not a refusal to start.
         h.update(b"\0replay-absent\0");
         h.update(
             r.file_name()
@@ -86,14 +86,14 @@ pub fn assets_hash_with(
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// [`assets_line`] over [`assets_hash_with`] (R-P5P9-95 m-13): what the harness logs.
+/// [`assets_line`] over [`assets_hash_with`]: what the harness logs.
 pub fn assets_line_with(
     allowlist: &Path,
     ops_dir: &Path,
     rules: &[crate::config::FieldRule],
     replay: Option<&Path>,
 ) -> anyhow::Result<String> {
-    // R-P5P9-105 (start hash): a configured replay file that is not there is named absent.
+    // (start hash): a configured replay file that is not there is named absent.
     let absent = if replay.is_some_and(|r| !r.exists()) {
         " replay absent"
     } else {
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(h.len(), 64);
     }
 
-    /// R-P5P9-95 m-13: the field rules and the replay documents explain too, so they are
+    /// The field rules and the replay documents explain too, so they are
     /// hashed.
     #[test]
     fn f_m13_the_hash_covers_field_rules_and_replay() {
@@ -185,7 +185,7 @@ mod tests {
         assert_ne!(h(&[]), h0);
     }
 
-    /// R-P5P9-105 (start hash): a replay file that is not there (a referee started from a
+    /// (start hash): a replay file that is not there (a referee started from a
     /// fresh checkout without the gitignored replay TSV) is recorded as absent in the start
     /// line and hashed as absent, rather than refusing to start.
     #[test]

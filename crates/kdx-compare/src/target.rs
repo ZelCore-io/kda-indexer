@@ -76,7 +76,7 @@ impl HttpCapture {
 }
 
 /// An answer over the body cap of its request ([`Target::body_cap`]). A `/v1/txs` answer over
-/// the cap goes through the streamed compare ([`crate::streamed`], R-P5P9-52 concern 5); a
+/// the cap goes through the streamed compare ([`crate::streamed`]); a
 /// composed `kda_txs_via_cwd` answer carries its capture, so it is not composed twice.
 #[derive(Debug)]
 pub struct BodyOverCap {
@@ -129,7 +129,7 @@ pub struct ClientOpts {
     pub timeout: Duration,
     /// Accept a self-signed certificate (an internal `graphql_oracle` only).
     pub insecure_tls: bool,
-    /// Local address the client binds (`[targets.<n>] source_addr`, R-P5P9-60 H4).
+    /// Local address the client binds (`[targets.<n>] source_addr`, H4).
     pub source_addr: Option<std::net::IpAddr>,
 }
 
@@ -222,7 +222,7 @@ impl Target {
             .iter()
             .map(|(n, t)| {
                 // The GraphQL oracle never shares the bucket: its own limiter, at most 1 r/s.
-                // kda-indexer's GraphQL never shares it either (R-P5P9-57 cadence): the shared
+                // kda-indexer's GraphQL never shares it either (cadence): the shared
                 // bucket is chainweb-data's budget, and its one request in flight made every
                 // GraphQL step wait behind slow chainweb-data reads.
                 let lim = match t.kind {
@@ -292,7 +292,7 @@ impl Target {
 
     /// The most bytes one read of `path_and_query` keeps in memory. A `/v1/txs` answer is
     /// compared in memory, with every rule, up to [`crate::graphql::MERGED_BYTES_CAP`] per
-    /// side (R-P5P9-69, the cap of m-3's merged GraphQL bytes); only an answer above it goes
+    /// side (the cap of m-3's merged GraphQL bytes); only an answer above it goes
     /// through the streamed hash. Every other read keeps the target's `max_body_bytes`.
     pub fn body_cap(&self, path_and_query: &str) -> usize {
         if path_and_query.starts_with("/v1/txs") {
@@ -524,7 +524,7 @@ max_height = 6000000
             .collect();
         // chainweb-data and compat share the bucket (and its one request in flight) ...
         assert!(Arc::ptr_eq(&t["cwd"].limiter, &t["compat"].limiter));
-        // ... kda-indexer's GraphQL and the oracle have their own (R-P5P9-57 cadence).
+        // ... kda-indexer's GraphQL and the oracle have their own cadence.
         assert!(!Arc::ptr_eq(&t["gql"].limiter, &t["cwd"].limiter));
         assert!(!Arc::ptr_eq(&t["oracle"].limiter, &t["cwd"].limiter));
         assert!(!Arc::ptr_eq(&t["gql"].limiter, &t["oracle"].limiter));
@@ -568,7 +568,7 @@ max_height = 6000000
         Target::all(&cfg).unwrap().remove(0)
     }
 
-    /// R-P5P9-60 H4: `[targets.<n>] source_addr` reaches the target's client builder: the
+    /// H4: `[targets.<n>] source_addr` reaches the target's client builder: the
     /// server sees that source, and an address the host does not own fails the bind.
     #[tokio::test]
     async fn h4_source_addr_reaches_the_client_builder() {

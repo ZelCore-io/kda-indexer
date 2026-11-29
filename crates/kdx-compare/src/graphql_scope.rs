@@ -1,4 +1,4 @@
-//! R-P5P9-60 H2: lists bounded by one block or one transaction compare as sets.
+//! H2: lists bounded by one block or one transaction compare as sets.
 //!
 //! The lists in scope are a Block's `transactions` and `events` (under `block`,
 //! `blocksFromHeight` or `blocksFromDepth`, or a transaction's `result.block`), a
@@ -11,13 +11,13 @@
 //! more than [`MAX_PAGES`] pages, or a first page that is not a part of that side's own full
 //! list) is left as it was, so its difference stays a diff.
 //!
-//! R-P5P9-61 H6 (ruling (3)): every cut list of a compare is tried (no per-compare list cap)
+//! H6 (ruling (3)): every cut list of a compare is tried (no per-compare list cap)
 //! within `[graphql] list_page_budget` pages per side; a list the budget leaves unread stays a
 //! diff marked [`HARNESS_LIMIT_PATH`]. Each read also selects the row's key under
 //! [`KEY_ALIAS`] (`hash`, or `requestKey orderIndex`), and a key seen twice on one side leaves
 //! the list unfinished, so a paging repeat is not taken for a row of equal value.
 //!
-//! R-P5P9-64 (I-5, M-5): a list read that fails on a cursor page (the oracle's `Block.events`
+//! A list read that fails on a cursor page (the oracle's `Block.events`
 //! cursor fails past its first page) is retried once in one page of `first` = that side's
 //! `totalCount`, at most [`MAX_PAGES`] × [`PAGE_SIZE`] rows, with the same key checks. A
 //! cut list still not finished leaves an entry no allowlist entry matches, so the record
@@ -35,21 +35,21 @@ pub const MAX_PAGES: usize = 20;
 /// Page size of the harness's own list reads.
 pub const PAGE_SIZE: u32 = 50;
 /// Diff entry of a cut list the harness did not read to its end within its page budget
-/// (R-P5P9-61 H6): no allowlist entry, so the record stays a diff, marked as a harness limit.
+/// (H6): no allowlist entry, so the record stays a diff, marked as a harness limit.
 pub const HARNESS_LIMIT_PATH: &str = "/~harness-limit/graphql-scoped-list-budget";
-/// Diff entry of a cut list past [`MAX_PAGES`] pages (R-P5P9-64 M-5): a harness limit, no
+/// Diff entry of a cut list past [`MAX_PAGES`] pages: a harness limit, no
 /// allowlist entry.
 pub const MAX_PAGES_PATH: &str = "/~harness-limit/graphql-scoped-list-max-pages";
 /// Diff entry of a cut list H6 could not finish for any other reason, per side and list with
-/// the reason (R-P5P9-64 I-5): no allowlist entry, so the record stays unexplained.
+/// the reason: no allowlist entry, so the record stays unexplained.
 pub const UNFINISHED_PATH: &str = "/~graphql-h6-unfinished";
-/// R-P5P9-75 G: nested lists whose rows select no key compared as multisets per parent.
+/// Nested lists whose rows select no key compared as multisets per parent.
 pub const NESTED_MULTISET_PATH: &str = "/~graphql-r75-nested-multiset";
 /// Response key of the row key in the harness's list reads.
 pub const KEY_ALIAS: &str = "kdxKey";
 
 /// Whether a diff entry is H6's: a harness limit or an unfinished list. The referee carries
-/// these from the stored record (R-P5P9-64 M-1), since H6 needs both servers.
+/// these from the stored record, since H6 needs both servers.
 pub fn is_h6_entry(path: &str) -> bool {
     path.starts_with("/~harness-limit/") || path == UNFINISHED_PATH
 }
@@ -192,7 +192,7 @@ pub fn sort_as_set(conn: &mut Value) {
     }
 }
 
-/// Fields that give a nested row a key (R-P5P9-75 G leaves such lists to the other rules).
+/// Fields that give a nested row a key (leaves such lists to the other rules).
 const ROW_KEYS: &[&str] = &[
     "id",
     "hash",
@@ -202,13 +202,13 @@ const ROW_KEYS: &[&str] = &[
     KEY_ALIAS,
 ];
 
-/// R-P5P9-86 G: a root row's block identity (height, chainId, hash), when it selects all three.
+/// A root row's block identity (height, chainId, hash), when it selects all three.
 fn parent_id(e: &Value) -> Option<[String; 3]> {
     let f = |k: &str| e.pointer(&format!("/node/{k}")).map(Value::to_string);
     Some([f("height")?, f("chainId")?, f("hash")?])
 }
 
-/// R-P5P9-86 G: the tie sort orders a run of root rows at one height by their whole text, so
+/// The tie sort orders a run of root rows at one height by their whole text, so
 /// rows whose nested lists differ (one side's cut) can land in another order on each side
 /// (CG-5 #70: BlocksByHeight's 20 blocks at one height). When every root row selects
 /// (height, chainId, hash), each run of one height is ordered by (chainId, hash) on both
@@ -240,13 +240,13 @@ pub fn align_block_parents(a: &mut Value, b: &mut Value) {
     }
 }
 
-/// R-P5P9-88 (G): visible hit of cut nested `transactions` lists settled by prefix: the
+/// Visible hit of cut nested `transactions` lists settled by prefix: the
 /// oracle's cut list equals ours' complete list's prefix of the same length, in order, and
 /// ours' rows are the node's payload for the parent block by count (and by request key when
 /// the rows select one). Allowlist id `graphql-h6-prefix`.
 pub const PREFIX_PATH: &str = "/~graphql-h6-prefix";
 
-/// R-P5P9-88 (G): an unfinished nested list that may be settled by prefix: ours' (`ca`)
+/// An unfinished nested list that may be settled by prefix: ours' (`ca`)
 /// complete `transactions` list under a root row naming its block (height, chainId, hash),
 /// the oracle's (`cb`) cut, with the same `totalCount`, and its rows ours' first rows in
 /// order. The candidate carries the block and ours' rows (count, and keys when selected)
@@ -283,7 +283,7 @@ fn prefix_candidate(
     // matchers).
     let explain = crate::graphql_norm::explain(rules, false);
     let same = |x: &Value, y: &Value| crate::diff::diff_explained(x, y, &explain).0.is_empty();
-    // R-P5P9-97 G: a block's nested `transactions` take no order argument, so the two sides
+    // A block's nested `transactions` take no order argument, so the two sides
     // may list the block's txs in different orders (ours the node's payload order reversed,
     // N's ruling). Out of order, the lists compare as multisets: every row on both sides is
     // checked against the node's block by its `cmd` (each row must select one, and nothing
@@ -328,7 +328,7 @@ fn prefix_candidate(
                 .cloned()
         })
         .collect();
-    // R-P5P9-95 m-4: ours' rows past the oracle's prefix are only ours' word. Each must
+    // Ours' rows past the oracle's prefix are only ours' word. Each must
     // select only fields the node check reads (its key, `cmd`, `__typename`), and its `cmd`
     // (when selected, on every row) is matched against the block's commands.
     let past = &ra[rb.len()..];
@@ -364,7 +364,7 @@ fn prefix_candidate(
     )
 }
 
-/// R-P5P9-105 (G, #70's shape): both sides cut the block's nested `transactions` (which
+/// (G, #70's shape): both sides cut the block's nested `transactions` (which
 /// selects no `pageInfo`) at the same length, under the same `totalCount`, and every row
 /// selects only its `cmd` (and `__typename`). A row that selects `hash` or `requestKey` is no
 /// candidate (review B1): this arm checks no keys on the node, so such a list stays with the
@@ -422,7 +422,7 @@ fn both_cut_candidate(
 /// A raw root row and its nested list ([`raw_list`]).
 type RawList<'v> = (&'v Value, &'v Value);
 
-/// R-P5P9-88 (G): a root row's block (chainId as text, hash), read the same way on a raw and
+/// A root row's block (chainId as text, hash), read the same way on a raw and
 /// a normalized body (normalization rewrites numbers, so the height is read on the raw row).
 fn block_key(e: &Value) -> Option<(String, String)> {
     let n = e.get("node")?;
@@ -433,7 +433,7 @@ fn block_key(e: &Value) -> Option<(String, String)> {
     Some((chain, n.get("hash")?.as_str()?.to_string()))
 }
 
-/// R-P5P9-105 (G): [`block_key`] with a JSON number chain, which is `#<digits>e<exp>` once
+/// [`block_key`] with a JSON number chain, which is `#<digits>e<exp>` once
 /// normalized; both read as the same exact decimal. Used only for the `cutBoth` candidate.
 fn block_key_num(e: &Value) -> Option<(String, String)> {
     let n = e.get("node")?;
@@ -444,7 +444,7 @@ fn block_key_num(e: &Value) -> Option<(String, String)> {
     Some((chain, n.get("hash")?.as_str()?.to_string()))
 }
 
-/// R-P5P9-88 (G): in a raw body, the nested list at `p` (a normalized pointer under the root
+/// In a raw body, the nested list at `p` (a normalized pointer under the root
 /// row `parent`) found under the raw root row of the same block `id`, since normalization
 /// may reorder root rows.
 fn raw_list<'v>(
@@ -460,7 +460,7 @@ fn raw_list<'v>(
     Some((row, row.pointer(p.strip_prefix(parent)?)?))
 }
 
-/// R-P5P9-75 G: the nested lists of two normalized bodies (below a root list's rows, at the
+/// The nested lists of two normalized bodies (below a root list's rows, at the
 /// same pointer on both sides, outside H2's scope) whose rows select no key and differ. Each
 /// is sorted as a multiset of its rows' selected values (per parent) when both sides' lists
 /// are complete (no next page, `totalCount` equal to the rows) with equal `totalCount`;
@@ -470,7 +470,7 @@ pub fn unkeyed_nested(a: &mut Value, b: &mut Value) -> (bool, Vec<Value>) {
 }
 
 /// [`unkeyed_nested`] with the raw bodies (ours', the oracle's) before normalization, for
-/// R-P5P9-88 (G)'s prefix in the served order, and the ruled field matchers its rows compare
+/// (G)'s prefix in the served order, and the ruled field matchers its rows compare
 /// with.
 pub fn unkeyed_nested_with(
     a: &mut Value,
@@ -523,7 +523,7 @@ pub fn unkeyed_nested_with(
     let (mut sorted, mut left) = (false, Vec::new());
     // Deepest first, so a sort never moves a list still to visit.
     for p in lists.iter().rev() {
-        // R-P5P9-105 (G): an H2-scoped block list (under `blocksFromHeight`) is a set, except
+        // An H2-scoped block list (under `blocksFromHeight`) is a set, except
         // when both sides cut it at the same length: then the G arm settles it on the node.
         let in_scope = scoped.contains(p);
         let (Some(ca), Some(cb)) = (a.pointer(p), b.pointer(p)) else {
@@ -532,7 +532,7 @@ pub fn unkeyed_nested_with(
         if keyed(ca) || keyed(cb) || ca.get("edges") == cb.get("edges") {
             continue;
         }
-        // R-P5P9-86 G: nested lists pair by their root parent's block, never by position.
+        // Nested lists pair by their root parent's block, never by position.
         let parent = p
             .strip_prefix("/data/")
             .and_then(|rest| {
@@ -552,7 +552,7 @@ pub fn unkeyed_nested_with(
             );
             continue;
         }
-        // R-P5P9-88 (G): the oracle's cut list is ours' complete list's prefix of the same
+        // The oracle's cut list is ours' complete list's prefix of the same
         // length, in order, under the same block: a candidate the node settles (ours' rows
         // against the node's payload for that block), else it stays unfinished.
         let lists_by = |key: fn(&Value) -> Option<(String, String)>| {
@@ -567,7 +567,7 @@ pub fn unkeyed_nested_with(
         let cand = |rl: Option<(RawList, RawList)>| {
             rl.and_then(|((pa, xa), (_, xb))| prefix_candidate(p, xa, xb, Some(pa), rules))
         };
-        // R-P5P9-105 (G): a numeric chain finds the raw list for a `cutBoth` candidate only.
+        // A numeric chain finds the raw list for a `cutBoth` candidate only.
         let candidate = cand(lists_by(block_key)).or_else(|| {
             cand(lists_by(block_key_num)).filter(|c| c.pointer("/prefix/cutBoth").is_some())
         });
@@ -903,7 +903,7 @@ pub fn list_query(doc: &str, list: &ScopedList) -> Option<(String, Value, &'stat
         return None;
     }
     let sel = &doc[t[no].1..t[nc].2];
-    // R-P5P9-61 H6: each row's key under an alias of its own, so a row the paging returns
+    // H6: each row's key under an alias of its own, so a row the paging returns
     // twice shows even when the document selects no key (BlocksByHeight: `gasPrice` only).
     let key = if field == "transactions" {
         "hash"
@@ -1317,7 +1317,7 @@ mod tests {
         assert!(put_hashes(&mut body, "blocksFromHeight", &short).is_empty());
     }
 
-    /// Review B1 (R-P5P9-105 G): `cutBoth` takes only rows that select neither `hash` nor
+    /// Review B1: `cutBoth` takes only rows that select neither `hash` nor
     /// `requestKey` (#70's `cmd.meta.gasPrice`). A row that selects a key is not a candidate,
     /// since the arm checks no keys on the node.
     #[test]

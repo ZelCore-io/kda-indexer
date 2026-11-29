@@ -31,7 +31,7 @@ impl Condition {
     }
 }
 
-/// An entry's standing (R-P5P9-66 concern 8). Both match the same way; the FV preconditions
+/// An entry's standing. Both match the same way; the FV preconditions
 /// need every entry ACCEPTED, and the controller flips a PROPOSED entry by a ruling once CG-4
 /// shows its hits are explained by its rule and nothing more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -39,7 +39,7 @@ impl Condition {
 pub enum Status {
     Proposed,
     Accepted,
-    /// R-P5P9-75 (P, Q): a gap the controller accepted for G4. Matched like the others, but a
+    /// A gap the controller accepted for the production cutover. Matched like the others, but a
     /// hit is **never** explained: `classify_request` leaves it unexplained, and
     /// `classify_known` returns it apart, as a `known-gap` record that the summary counts per
     /// entry and day and gates against `baseline_per_hour` × 1.5.
@@ -63,11 +63,11 @@ pub struct Entry {
     /// (name, any case), e.g. `x-search-truncated` for a cut search.
     #[serde(default)]
     pub a_header: Option<String>,
-    /// Optional (R-P5P9-75 P, Q): the request must contain one of these texts. A GraphQL
+    /// Optional: the request must contain one of these texts. A GraphQL
     /// request reads `graphql:<operation> <variables as JSON>`.
     #[serde(default)]
     pub request_any: Vec<String>,
-    /// Optional (R-P5P9-75 P): the diff entry's A value, as JSON text, must contain this text.
+    /// Optional: the diff entry's A value, as JSON text, must contain this text.
     #[serde(default)]
     pub a_value_contains: Option<String>,
     /// KNOWN-GAP only, and required there: the CG-4 per-hour baseline of its records. The gate
@@ -189,7 +189,7 @@ impl Allowlist {
         d: &DiffEntry,
     ) -> Option<&Entry> {
         // A streamed `/v1/txs` hash or row difference is a diff whatever the allowlist
-        // says (R-P5P9-52 concern 5): a request-scoped `/**` entry must not explain it.
+        // says: a request-scoped `/**` entry must not explain it.
         let never = [crate::streamed::HASH_PATH, crate::streamed::ROW_PATH]
             .iter()
             .any(|p| d.path.starts_with(p));
@@ -281,7 +281,7 @@ mod tests {
         Allowlist::load(&p).unwrap()
     }
 
-    /// R-P5P9-66 concern 8: every shipped entry carries `status` (PROPOSED or ACCEPTED),
+    /// Every shipped entry carries `status` (PROPOSED or ACCEPTED),
     /// `reason` and `ruling`, read from the file itself so a missing key is seen even if the
     /// loader defaulted it.
     #[test]
@@ -310,18 +310,17 @@ mod tests {
         let al = shipped();
         assert_eq!(al.entries.len(), entries.len());
         // Only entries the owner accepted, or the controller flipped by a ruling on a run's
-        // evidence (R-P5P9-75, CG-4, or R-P5P9-86 / R-P5P9-103, CG-5, with its example records, or
+        // evidence (or /, with its example records, or
         // fix3e S2 on the O1 diagnosis), are ACCEPTED.
         for e in &al.entries {
             if e.status == super::Status::Accepted {
                 assert!(
                     e.owner_note.contains("by the owner")
                         || e.owner_note.contains("owner ruling")
-                        || ((e.ruling.contains("R-P5P9-75, CG-4")
-                            || e.ruling.contains("R-P5P9-86, CG-5")
-                            || e.ruling.contains("R-P5P9-103, CG-5"))
+                        || ((e.ruling.contains("the CG-4 acceptance review")
+                            || e.ruling.contains("the CG-5 acceptance review"))
                             && (e.owner_note.contains('#') || e.owner_note.contains("zero hits")))
-                        // The controller's FIX-3 part E ruling S2, on the O1 diagnosis.
+                        // The controller's count-walk fix ruling S2, on the O1 diagnosis.
                         || (e.ruling.contains("fix3e S2") && e.reason.contains("o1o2 diagnosis")),
                     "{} is ACCEPTED without an owner acceptance or a flip ruling with evidence",
                     e.id
@@ -331,7 +330,7 @@ mod tests {
     }
 
     /// An entry without `status` or `ruling`, with an empty one, or with a status other than
-    /// R-P5P9-86 (allowlist): the nine entries checked against the node on CG-5 are
+    /// (allowlist): the nine entries checked against the node on CG-5 are
     /// ACCEPTED and cite the ruling; the `graphql-h7-window-referee` text names every
     /// unindexed one-sided row except E's and M's, not only D's and F's.
     #[test]
@@ -350,7 +349,11 @@ mod tests {
         ] {
             let e = al.entries.iter().find(|e| e.id == id).expect(id);
             assert_eq!(e.status, super::Status::Accepted, "{id}");
-            assert!(e.ruling.contains("R-P5P9-86"), "{id}: {}", e.ruling);
+            assert!(
+                e.ruling.contains("the CG-5 acceptance review"),
+                "{id}: {}",
+                e.ruling
+            );
             assert!(e.owner_note.contains('#'), "{id}: {}", e.owner_note);
         }
         let w = al
@@ -359,7 +362,7 @@ mod tests {
             .find(|e| e.id == "graphql-h7-window-referee")
             .unwrap();
         assert!(w.reason.contains("except E's and M's rows"), "{}", w.reason);
-        assert!(w.reason.contains("not only R-P5P9-75 D's"), "{}", w.reason);
+        assert!(w.reason.contains("not only D's"), "{}", w.reason);
     }
 
     /// PROPOSED or ACCEPTED does not load.
@@ -404,7 +407,7 @@ mod tests {
         let (left, ids) = al.classify_request(&RouteKind::Search, req, &[], &d);
         assert_eq!(left.len(), d.len(), "a plain search diff is unexplained");
         assert!(ids.is_empty());
-        // R-P5P9-77 item 3: `search-window` is back (PROPOSED; CG-4 could not log REST
+        // `search-window` is back (PROPOSED; CG-4 could not log REST
         // hits): a cut answer's diff is its visible hit.
         let cut = [("x-search-truncated".to_string(), "true".to_string())];
         let (left, ids) = al.classify_request(&RouteKind::Search, req, &cut, &d);
@@ -412,7 +415,7 @@ mod tests {
         assert_eq!(ids, vec!["search-window".to_string()]);
     }
 
-    /// R-P5P9-48 item 4: `pactid-cap` matches only an answer carrying X-Search-Truncated (the
+    /// `pactid-cap` matches only an answer carrying X-Search-Truncated (the
     /// 1,000-tx cap cut the walk); an uncapped pactid answer is compared in full.
     #[test]
     fn pactid_cap_needs_the_header() {
@@ -437,7 +440,7 @@ mod tests {
         assert_eq!(ids, vec!["pactid-cap".to_string()]);
     }
 
-    /// R-P5P9-10 #3: /coins within 1e-6 relative is a visible allowlist hit; beyond it, a diff.
+    /// /coins within 1e-6 relative is a visible allowlist hit; beyond it, a diff.
     #[test]
     fn coins_tolerance_is_numeric() {
         let al = shipped();
@@ -453,7 +456,7 @@ mod tests {
         assert!(ids.is_empty());
         assert!(diff_route(&RouteKind::Coins, &a, &a).is_empty());
     }
-    /// R-P5P9-47: the run 6E-3 chainweb-data hole and kda-txs gap entries are tied to their
+    /// The run 6E-3 chainweb-data hole and kda-txs gap entries are tied to their
     /// requests; a genesis search (the 6E-F defect) and other requests stay unexplained.
     #[test]
     fn run_6e3_entries_are_scoped() {
@@ -470,7 +473,7 @@ mod tests {
             let (left, ids) = class(route, req);
             assert!(left > 0 && ids.is_empty(), "{req} must stay unexplained");
         };
-        // R-P5P9-77 item 3: the four one-offs are back (PROPOSED), each on its own request.
+        // The four one-offs are back (PROPOSED), each on its own request.
         let hit = |route: RouteKind, req: &str, id: &str| {
             let (left, ids) = class(route, req);
             assert_eq!(
@@ -501,7 +504,7 @@ mod tests {
             "/v1/txs/k:d7bf62aa/coin/250",
             "kdatxs-gap-cont-d7bf62",
         );
-        // R-P5P9-49: the one-off balances and search entries are gone; the coinbase skew rule
+        // The one-off balances and search entries are gone; the coinbase skew rule
         // and the oracle-orphan, -lag and -gap classes cover them, so a diff on those
         // requests stays unexplained here. A pactid diff is unexplained unless the answer
         // says the cap cut it (pactid_cap_needs_the_header).
@@ -524,7 +527,7 @@ mod tests {
         );
     }
 
-    /// R-P5P9-77 item 3: CG-4 did not log allowlisted REST records, so a REST entry's zero
+    /// CG-4 did not log allowlisted REST records, so a REST entry's zero
     /// hits are no evidence. Every REST entry D2 removed for zero hits (its zero-hit table and
     /// the four one-offs) is back, PROPOSED, with the note that CG-5 decides.
     #[test]
@@ -550,7 +553,7 @@ mod tests {
             assert!(
                 e.owner_note
                     .contains("CG-4 could not log REST hits; CG-5 decides")
-                    && e.ruling.contains("R-P5P9-77"),
+                    && e.ruling.contains("Controller ruling (restored)"),
                 "{id}: {} / {}",
                 e.owner_note,
                 e.ruling
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(ids, vec!["stats-estimate".to_string()]);
     }
 
-    /// R-P5P9-75 (P, Q): a KNOWN-GAP entry loads only with `baseline_per_hour`, and only it
+    /// A KNOWN-GAP entry loads only with `baseline_per_hour`, and only it
     /// takes one. Its hit is never explained: `classify_request` leaves it unexplained, and
     /// `classify_known` returns it apart with a `known-gap` class.
     #[test]
@@ -607,7 +610,7 @@ mod tests {
         assert_eq!(k.baseline("k"), Some(2.0));
     }
 
-    /// R-P5P9-75 P and Q, the shipped entries: P only on the measured heavy accounts and a
+    /// The shipped entries: P only on the measured heavy accounts and a
     /// "request deadline exceeded" page fault; Q only on the four account operations.
     #[test]
     fn shipped_known_gaps_are_scoped() {
@@ -685,7 +688,7 @@ mod tests {
         assert_eq!(known(&req("QFungibleAccount", "k:a"), &both).0, "diff");
     }
 
-    /// R-P5P9-86 P: the two heavy accounts CG-5 measured (#520, #977) are P's, by their full
+    /// The two heavy accounts CG-5 measured (#520, #977) are P's, by their full
     /// key; a key that only starts like one of them, or another fault, stays a diff.
     #[test]
     fn e2_p_the_cg5_heavy_accounts_are_known_gaps() {

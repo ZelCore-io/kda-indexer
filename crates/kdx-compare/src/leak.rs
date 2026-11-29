@@ -1,4 +1,4 @@
-//! R-P5P9-86 (the leak line), FVH-E2.8: the FV memory criterion over jemalloc `allocated`
+//! (the leak line), FVH-E2.8: the FV memory criterion over jemalloc `allocated`
 //! samples. The first hour after the process start is warm-up. From start + 60 min to the
 //! close, the line is at most +100 MB, and FV fails on any step over 100 MB after the
 //! warm-up: a sample more than 100 MB above the lowest sample before it (from the first
@@ -83,7 +83,7 @@ pub fn verdict(start: u64, samples: &[Sample]) -> Result<String, String> {
     }
 }
 
-/// R-P5P9-95 m-11: the line's span. `starts`: the process start and each restart (each
+/// The line's span. `starts`: the process start and each restart (each
 /// begins its own warm-up and baseline); `end`: the close; `interval`: the sampler's
 /// interval in seconds.
 #[derive(Debug, Clone)]
@@ -186,7 +186,7 @@ mod tests {
             .collect()
     }
 
-    /// R-P5P9-86: CG-5's shape (a +241 MB step 47 min after the start, flat afterwards over
+    /// CG-5's shape (a +241 MB step 47 min after the start, flat afterwards over
     /// a 3 h soak) and CG-4's (the step at +2 min) fall in the warm-up: PASS. A second step
     /// of +120 MB after the warm-up fails, so does a slow rise of 101 MB, and a run with no
     /// sample after start + 60 min fails as not measured. A rise of exactly 100 MB passes.
@@ -236,7 +236,7 @@ mod tests {
         assert!(parse_samples("908000000").is_err());
     }
 
-    /// R-P5P9-95 m-11: a restart begins its own warm-up (its +241 MB step passes with the
+    /// A restart begins its own warm-up (its +241 MB step passes with the
     /// restart given, fails without); a sampler that stops before the close, or a gap of
     /// more than two intervals, fails as not measured.
     #[test]

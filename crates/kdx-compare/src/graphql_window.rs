@@ -1,8 +1,8 @@
-//! R-P5P9-62 H7, the window referee for top-level GraphQL lists. It replaces R-P5P9-61 H5
+//! H7, the window referee for top-level GraphQL lists. It replaces H5
 //! (the page cut at a height boundary), whose conditions were narrower.
 //!
 //! The oracle orders transaction, transfer and event lists by the tx's `creationTime`; ours
-//! orders them by block height, node order inside a height (our contract: R-P5P9-62 sort
+//! orders them by block height, node order inside a height (our contract: sort
 //! key, R3E-8). Two pages of one list can so hold different rows in a different order. H7
 //! explains such a pair only when every row is accounted for:
 //!
@@ -10,35 +10,34 @@
 //!   hash, chain and height, as far as the operation selects them (the same fields on both
 //!   sides). Never by value alone, and never by `id` text: a relay id is only decoded for
 //!   those key fields. Rows without an index within one key match as a multiset on every
-//!   selected field (R-P5P9-63 (3)). The matched rows then compare field by field with the
+//!   selected field. The matched rows then compare field by field with the
 //!   ruled matchers;
 //! - an oracle-only row is non-canonical on the node by block (orphan: its block is not the
-//!   node's at its height, R-P5P9-63 (2); never by content), an extra copy of a row the node
+//!   node's at its height; never by content), an extra copy of a row the node
 //!   holds once (duplicate), or canonical and outside our window by our full order: beyond
 //!   our boundary height, or at it and listed after our page by our own longer read (one
 //!   read of ours, `first` = our rows + 50, no `after`, paged on by `endCursor` until it
-//!   passes our boundary height, else capped (R-P5P9-86 SK); our page must be its prefix:
-//!   R-P5P9-64, I-1);
+//!   passes our boundary height, else capped; our page must be its prefix;
 //! - an ours-only row is canonical on the node, holds the node's content on every selected
-//!   field the node's entry has (R-P5P9-64 I-2, our amounts exact: M-3) and matches the
-//!   query's own filter (R-P5P9-63 (1)). It is then outside the oracle's window (beyond its
+//!   field the node's entry has (our amounts exact: M-3) and matches the
+//!   query's own filter. It is then outside the oracle's window (beyond its
 //!   last `creationTime` while its page is cut) or a node-confirmed oracle gap;
 //!   every field it selects is one the harness checks against the node (a per-kind whitelist;
 //!   a transfer's `creationTime` against the node's command) and identity fields it selects
-//!   more than once agree (R-P5P9-70 I-1);
-//! - ours is in the list's height order: descending, or ascending for `blocksFromHeight`
-//!   (R-P5P9-63 (6)); a cut page of ours shorter than `first` × the pages fetched is not a
+//!   more than once agree;
+//! - ours is in the list's height order: descending, or ascending for `blocksFromHeight`;
+//!   a cut page of ours shorter than `first` × the pages fetched is not a
 //!   window (I-3).
 //!
 //! Every one-sided row gets a single-row node read: `/poll` for its request key (the row's
 //! block or height, and its content against the node's entry). A row `/poll` does not know
 //! (a coinbase row) is settled by the node's canonical header at its height (its own, or its
-//! block's by the node's header-by-hash route, R-P5P9-63 (5)) and that block's coinbase; a
-//! block row by the node's canonical header at its height, every selected field compared
-//! (R-P5P9-67 I-B). The canonical header is the one on the branch of the node's cut, read
-//! once per compare (R-P5P9-67 m-5), never the `/header` range by height, which also holds
-//! orphans; above the cut there is none, and the row is unsettled. At most 300 node reads per compare
-//! (R-P5P9-63 (4)), shared with H8 and the `payload.data` matcher.
+//! block's by the node's header-by-hash route) and that block's coinbase; a
+//! block row by the node's canonical header at its height, every selected field compared.
+//! The canonical header is the one on the branch of the node's cut, read
+//! once per compare, never the `/header` range by height, which also holds
+//! orphans; above the cut there is none, and the row is unsettled. At most 300 node reads per compare,
+//! shared with H8 and the `payload.data` matcher.
 //! A failed read, a spent read cap or a row whose identity cannot be decided leave the pair
 //! as it was (unexplained), with the reason in the record's note. A row H7 cannot explain
 //! gets its own entry, `/~graphql-h7-row`, which no allowlist entry matches.
@@ -62,74 +61,74 @@ pub const ROW_PATH: &str = "/~graphql-h7-row";
 /// The tag that keeps matched rows paired through `normalize_gql`'s tie sort.
 pub const ALIGN_KEY: &str = "kdxH7";
 /// Node reads per compare at most (single-row reads, both sides together; H8, the
-/// `payload.data` matcher and H7 share it): R-P5P9-63 (4).
+/// `payload.data` matcher and H7 share it).
 pub const NODE_READS: usize = 300;
-/// Rows past our page in our longer read (R-P5P9-64, I-1).
+/// Rows past our page in our longer read.
 pub const PREFIX_EXTRA: usize = 50;
-/// R-P5P9-86 SK: the pages of ours the longer read takes at most to pass the boundary height.
+/// The pages of ours the longer read takes at most to pass the boundary height.
 pub const PREFIX_PAGES: usize = 10;
 /// Visible hit of H8 (allowlist id `graphql-h8-transfer-order-index`); it carries the
 /// evidence per request key.
 pub const ORDER_INDEX_PATH: &str = "/~graphql-h8-transfer-order-index";
 /// Visible hit of the `payload.data` matcher (allowlist id `graphql-r62-payload-data`).
 pub const PAYLOAD_DATA_PATH: &str = "/~graphql-r62-payload-data";
-/// R-P5P9-67 I-A (a): a cut page of ours shorter than `first` × the pages fetched. No
+/// A cut page of ours shorter than `first` × the pages fetched. No
 /// allowlist entry matches it.
 pub const SHORT_PAGE_PATH: &str = "/~graphql-h7-short-page";
-/// R-P5P9-67 m-6 (with R-P5P9-64 I-1): rows H7 identified but could not settle. No allowlist
+/// Rows H7 identified but could not settle. No allowlist
 /// entry matches it, so the pre-H7 page and tie cuts never excuse what H7 left undecided.
 pub const UNDECIDED_PATH: &str = "/~graphql-h7-undecided";
-/// R-P5P9-86 TC: visible hit of a totalCount-only difference the count walk settled
+/// Visible hit of a totalCount-only difference the count walk settled
 /// (allowlist `graphql-count-walk`), with each side's count, walked rows and one-sided rows.
 pub const COUNT_WALK_PATH: &str = "/~graphql-count-walk";
 
-/// R-P5P9-97 U: the count walk's hit when the oracle's walked list holds one row more than its
+/// The count walk's hit when the oracle's walked list holds one row more than its
 /// own totalCount and that alone accounts for the counts (allowlist id
 /// `graphql-r97-oracle-list-over-count`).
 pub const ORACLE_LIST_OVER_COUNT_PATH: &str = "/~graphql-r97-oracle-list-over-count";
-/// FIX-3 (O1, class ORACLE-COUNT-SHORT; part E, S2): the count walk's hit when the oracle's
+/// The count-walk fix (class ORACLE-COUNT-SHORT): the count walk's hit when the oracle's
 /// totalCount is ours' minus one, its walked list is ours' minus exactly one row, and the node
 /// confirms that row as sent by the account in a canonical block (allowlist id
 /// `graphql-oracle-count-short`).
 pub const ORACLE_COUNT_SHORT_PATH: &str = "/~graphql-oracle-count-short";
-/// R-P5P9-86 TC: the walk passed [`COUNT_WALK_ROWS`] rows on a side, "count walk capped"
+/// The walk passed [`COUNT_WALK_ROWS`] rows on a side, "count walk capped"
 /// (unexplained, its own reason; never allowlisted).
 pub const COUNT_WALK_CAPPED_PATH: &str = "/~graphql-count-walk-capped";
-/// FIX-3 part E (M3): the count walk's ours refused a page size (complexity) the oracle's
+/// The count-walk fix: the count walk's ours refused a page size (complexity) the oracle's
 /// walk answered: our gate refused what stock admits (unexplained; never allowlisted).
 pub const COUNT_WALK_OURS_REFUSED_PATH: &str = "/~graphql-count-walk-ours-refused";
-/// R-P5P9-92 (1): visible hit of the count walk's oracle that counts heights (allowlist id
+/// Visible hit of the count walk's oracle that counts heights (allowlist id
 /// `graphql-r75-oracle-counts-heights`, ACCEPTED; scoped to Transactions-9e58b95d).
 pub const ORACLE_COUNTS_HEIGHTS_PATH: &str = "/~graphql-r75-oracle-counts-heights";
-/// R-P5P9-86 TC: rows a side the count walk reads at most, live.
+/// Rows a side the count walk reads at most, live.
 pub const COUNT_WALK_ROWS: usize = 5_000;
-/// R-P5P9-97 TC: rows a side the count walk reads at most in referee mode (the oracle is
+/// Rows a side the count walk reads at most in referee mode (the oracle is
 /// frozen and offline, so the cost is reads only, under the run's read cap).
 pub const REFEREE_COUNT_WALK_ROWS: usize = 20_000;
-/// R-P5P9-95 m-10: the count walk's byte budget a side (the rows' JSON text); past it,
+/// The count walk's byte budget a side (the rows' JSON text); past it,
 /// `count walk capped`.
 #[cfg(not(test))]
 pub const COUNT_WALK_BYTES: usize = 64 << 20;
 #[cfg(test)]
 pub const COUNT_WALK_BYTES: usize = 4 << 20;
-/// R-P5P9-92 (2): ours' rows above the oracle's height that the count walk polls at most.
+/// Ours' rows above the oracle's height that the count walk polls at most.
 pub const ABOVE_TIP_ROWS: usize = 50;
-/// R-P5P9-105 (W #2025): the referee's cap on those rows (the oracle is frozen and offline).
+/// The referee's cap on those rows (the oracle is frozen and offline).
 pub const REFEREE_ABOVE_TIP_ROWS: usize = 2_000;
-/// R-P5P9-105 (REST #1966): oracle-only rows at ours' floor height polled at most (live).
+/// Oracle-only rows at ours' floor height polled at most (live).
 pub const FLOOR_CHECKS: usize = 50;
-/// R-P5P9-110 (REST #1385, #1854, #1966): the referee's cap on those rows, as W's above-tip
-/// cap is split (R-P5P9-105, 2,000 referee / 50 live). The cap is a read budget, not a
+/// The referee's cap on those rows, as W's above-tip
+/// cap is split (2,000 referee / 50 live). The cap is a read budget, not a
 /// correctness rule; the run's `--max-reads` still bounds the run.
 pub const REFEREE_FLOOR_CHECKS: usize = 500;
-/// R-P5P9-105 (W #2025): the referee's per-compare node cap, so that those rows can be read
+/// The referee's per-compare node cap, so that those rows can be read
 /// (a `/poll` and a header each) on top of [`NODE_READS`]. The run's `--max-reads` still
 /// caps the run.
 pub const REFEREE_NODE_READS: usize = NODE_READS + 2 * REFEREE_ABOVE_TIP_ROWS;
-/// R-P5P9-93: the widest query window (in heights) whose node counts the walk reads.
+/// The widest query window (in heights) whose node counts the walk reads.
 pub const WINDOW_HEIGHTS: u64 = 100;
 
-/// R-P5P9-87 TC: the record's height, the highest row of ours' stored page (its root list).
+/// The record's height, the highest row of ours' stored page (its root list).
 pub fn highest_row(body: &Value) -> Option<u64> {
     let data = body.get("data")?;
     let root = root_name(data)?;
@@ -145,36 +144,36 @@ pub fn highest_row(body: &Value) -> Option<u64> {
 fn never_explained(path: &str) -> bool {
     [ROW_PATH, UNDECIDED_PATH, SHORT_PAGE_PATH].contains(&path)
 }
-/// R-P5P9-75 N: visible hit of a page cut inside one block, explained by the node's block
+/// Visible hit of a page cut inside one block, explained by the node's block
 /// order (allowlist id `graphql-r75-single-block-cut`); it carries the evidence.
 pub const SINGLE_BLOCK_PATH: &str = "/~graphql-r75-single-block-cut";
 /// Ours' page size cap (Q10): a page of `first` above it holds this many rows.
 pub const OURS_PAGE_CAP: u64 = 100;
-/// R-P5P9-75 C: the oracle's base64-encoded coinbase `requestKey` that decodes to ours' key,
-/// ours being the node's coinbase key (the block's parent hash). R-P5P9-86 C replaced the
+/// The oracle's base64-encoded coinbase `requestKey` that decodes to ours' key,
+/// ours being the node's coinbase key (the block's parent hash). A later ruling replaced the
 /// premise (ours' key is the node's encoded key, not the bare parent hash): no longer written.
 pub const COINBASE_KEY_PATH: &str = "/~graphql-r75-coinbase-request-key";
-/// R-P5P9-86 C: an oracle coinbase `requestKey` in one of the oracle's forms (the bare parent
+/// An oracle coinbase `requestKey` in one of the oracle's forms (the bare parent
 /// hash of the node's canonical header at the row's height, or base64 of that header's own
 /// hash), paired with ours' row whose key is the node's coinbase key byte for byte (allowlist
 /// id `graphql-coinbase-oracle-key-form`).
 pub const COINBASE_FORM_PATH: &str = "/~graphql-coinbase-oracle-key-form";
-/// R-P5P9-78 (H2 I-2): next to [`WINDOW_PATH`] when a one-sided oracle row was settled off the
+/// Next to [`WINDOW_PATH`] when a one-sided oracle row was settled off the
 /// node's chain by E ([`NOT_IN_NODE_TX`]) or as an orphan by block (M); it lists those rows
 /// (allowlist id `graphql-r75-h7-off-chain`).
 pub const OFF_CHAIN_PATH: &str = "/~graphql-r75-h7-off-chain";
-/// R-P5P9-78 (H2 I-2): O, H8 on the transfer lists nested in a transaction (allowlist id
+/// O, H8 on the transfer lists nested in a transaction (allowlist id
 /// `graphql-r75-nested-order-index`).
 pub const NESTED_ORDER_INDEX_PATH: &str = "/~graphql-r75-nested-order-index";
-/// R-P5P9-78 (H2 I-2): K, a tx's exec `cmd.payload.data` against the node's command
+/// K, a tx's exec `cmd.payload.data` against the node's command
 /// (allowlist id `graphql-r75-exec-payload-data`).
 pub const EXEC_PAYLOAD_DATA_PATH: &str = "/~graphql-r75-exec-payload-data";
-/// R-P5P9-81 (m-1): next to [`WINDOW_PATH`] when H7 settled a one-sided row whose identity
-/// has no index (R-P5P9-75 D's node-confirmed duplicates, F's key-only rows, an oracle-only
+/// Next to [`WINDOW_PATH`] when H7 settled a one-sided row whose identity
+/// has no index (D's node-confirmed duplicates, F's key-only rows, an oracle-only
 /// row placed outside our window): it lists those rows per side (allowlist id
 /// `graphql-r75-h7-unindexed`). E's and M's rows show under [`OFF_CHAIN_PATH`] instead.
 pub const UNINDEXED_PATH: &str = "/~graphql-r75-h7-unindexed";
-/// R-P5P9-81 (m-1): the settle classes the window hit's evidence always counts, per side.
+/// The settle classes the window hit's evidence always counts, per side.
 pub const SETTLE_CLASSES: [&str; 4] = [
     "oracle-gap",
     "outside-oracle-window",
@@ -285,7 +284,7 @@ pub struct RowId {
     pub index: Option<i64>,
     /// The oracle's sort key (the tx's `creationTime`), when selected.
     pub ctime: Option<String>,
-    /// R-P5P9-86 C: a coinbase row (its key is not a 43-character hash, or is the oracle's
+    /// A coinbase row (its key is not a 43-character hash, or is the oracle's
     /// bare parent-hash form of ours' coinbase key). Its identity is its place (chain, block,
     /// height, index), not its key, and it is settled on the coinbase path only, never `/poll`.
     pub coinbase: bool,
@@ -337,7 +336,7 @@ impl RowId {
 /// The length of a hash (a tx's request key, a block hash) in unpadded base64url.
 pub const HASH_LEN: usize = 43;
 
-/// R-P5P9-86 C: the text a coinbase key form decodes to: base64 (either alphabet, padded or
+/// The text a coinbase key form decodes to: base64 (either alphabet, padded or
 /// not) over a JSON string (the node's 60-character era) or over bare text (the node's
 /// 58-character era, and the oracle's base64 of a block's own hash). `None` for a 43-character
 /// hash or text that does not decode.
@@ -361,7 +360,7 @@ pub fn decode_coinbase_rk(s: &str) -> Option<String> {
     String::from_utf8(b).ok()
 }
 
-/// R-P5P9-86 C: whether `k` is a coinbase key: not a 43-character hash, and base64 over a
+/// Whether `k` is a coinbase key: not a 43-character hash, and base64 over a
 /// 43-character hash (bare or JSON-quoted), which covers both of the node's eras and the
 /// oracle's base64 form. A key in no such form is not settled as a coinbase: `/poll` refuses
 /// it, so it stays unexplained.
@@ -369,7 +368,7 @@ pub fn is_coinbase_key(k: &str) -> bool {
     decode_coinbase_rk(k).is_some_and(|t| t.len() == HASH_LEN)
 }
 
-/// R-P5P9-86 C: whether the oracle's coinbase key `k` is one of the oracle's forms for the
+/// Whether the oracle's coinbase key `k` is one of the oracle's forms for the
 /// node's canonical header `hd` at the row's height: the bare parent hash, or base64 of the
 /// header's own hash. The node's own encodings are not the oracle's forms: an oracle key that
 /// is neither stays unexplained.
@@ -393,7 +392,7 @@ pub fn oracle_coinbase_form(k: &str, hd: &Value) -> Option<&'static str> {
     (own.is_some() && own.as_deref() == at("hash")).then_some("base64 of the block's own hash")
 }
 
-/// R-P5P9-105 (decimal chain): a chain id as text, as a JSON number's text, or as the
+/// (decimal chain): a chain id as text, as a JSON number's text, or as the
 /// normalized number (`#<digits>e<exp>`) a JSON number becomes in a compared body.
 fn chain_of_text(c: &str) -> Option<u8> {
     if let Ok(n) = c.parse() {
@@ -518,33 +517,33 @@ pub struct Verdict {
     /// The chain the node was read on.
     pub chain: Option<u8>,
     /// For a transfer or event row the node places: the node's event that is the row, and
-    /// how many of the transaction's events have the row's content (R-P5P9-63 (3)).
+    /// how many of the transaction's events have the row's content.
     pub event: Option<Value>,
     pub matches: usize,
     /// The node's TRANSFER events of the row's transaction (a tx row's account filter).
     pub transfers: Vec<Value>,
-    /// R-P5P9-75 A: the node's TRANSFER_XCHAIN and TRANSFER_XCHAIN_RECD events of the row's
+    /// The node's TRANSFER_XCHAIN and TRANSFER_XCHAIN_RECD events of the row's
     /// transaction.
     pub xchain: Vec<Value>,
-    /// R-P5P9-68 (2): ours-only tx rows' `cmd` fields against the node's signed command
+    /// Ours-only tx rows' `cmd` fields against the node's signed command
     /// (`None`: not checked).
     pub cmd: Option<CmdCheck>,
-    /// R-P5P9-70 (I-1): an ours-only transfer row's `creationTime` against the node's command
+    /// An ours-only transfer row's `creationTime` against the node's command
     /// (or, for a coinbase, its block's time), in ours' form (`None`: not checked).
     pub ctime: Option<CmdCheck>,
-    /// R-P5P9-75 B: whether the block the node placed the row in is the canonical one at its
+    /// Whether the block the node placed the row in is the canonical one at its
     /// height on the cut's branch (`None`: not read; `Err`: why it could not be read).
     pub branch: Option<Result<bool, String>>,
-    /// R-P5P9-86 U: the public keys of the signers of the node's signed command for an
+    /// The public keys of the signers of the node's signed command for an
     /// ours-only tx row under a `publicKey` filter (`None`: not read; `Err`: why not).
     pub signers: Option<Result<Vec<String>, String>>,
-    /// R-P5P9-97 T #332: for an ours-only receive-leg transfer row with a cross-chain link,
+    /// For an ours-only receive-leg transfer row with a cross-chain link,
     /// the source leg's chain and its events, read by `/poll` of the continuation's pact id
     /// on the chain the node's TRANSFER_XCHAIN_RECD names (`None`: not read; `Err`: why not).
     pub source: Option<Result<(u8, Vec<Value>), String>>,
 }
 
-/// The check of an ours-only tx row's `cmd` fields against the node (R-P5P9-68 (2)).
+/// The check of an ours-only tx row's `cmd` fields against the node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CmdCheck {
     /// Every selected field is the node's.
@@ -591,7 +590,7 @@ impl Verdict {
 }
 
 /// What a row whose content the node does not hold is: rejected when it is ours; unknown
-/// when it is the oracle's (R-P5P9-63 (2): an orphan is decided by block, never by content).
+/// when it is the oracle's (an orphan is decided by block, never by content).
 fn not_held(oracle: bool) -> Canon {
     if oracle {
         Canon::Unknown
@@ -609,7 +608,7 @@ fn pact_text(v: &Value) -> Option<String> {
 }
 
 /// The same amount: equal decimal values, or the same f64 only when `f64_ok` (the oracle's
-/// f64-rounded amounts, R-P5P9-60 amendment). Ours must be exact (R-P5P9-64 M-3).
+/// f64-rounded amounts, amendment). Ours must be exact.
 pub fn same_amount(a: &Value, b: &Value, f64_ok: bool) -> bool {
     let (Some(x), Some(y)) = (pact_text(a), pact_text(b)) else {
         return false;
@@ -673,7 +672,7 @@ fn sel<'a>(n: &'a Value, k: &str) -> Option<&'a Value> {
 }
 
 /// Whether the node's event `ev` is the transfer row `n`: every field the row selects that
-/// the event holds (sender, receiver, amount, module name and hash; R-P5P9-64 I-2). `oracle`:
+/// the event holds (sender, receiver, amount, module name and hash). `oracle`:
 /// the row is the oracle's, whose f64-rounded amount is allowed (M-3).
 pub fn transfer_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
     let o = transfer_offset(ev);
@@ -687,7 +686,7 @@ pub fn transfer_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
         && sel(n, "moduleHash").is_none_or(|x| ev.get("moduleHash") == Some(x))
 }
 
-/// R-P5P9-86 T: where a TRANSFER event's sender, receiver and amount start. A fungible
+/// Where a TRANSFER event's sender, receiver and amount start. A fungible
 /// TRANSFER is (sender, receiver, amount); a marmalade one (token, sender, receiver, amount).
 pub fn transfer_offset(ev: &Value) -> usize {
     match ev.get("params").and_then(Value::as_array) {
@@ -696,7 +695,7 @@ pub fn transfer_offset(ev: &Value) -> usize {
     }
 }
 
-/// R-P5P9-86 T: a transfer row's `tokenId` against the node's TRANSFER event: null for a
+/// A transfer row's `tokenId` against the node's TRANSFER event: null for a
 /// fungible (three-parameter) event, else the marmalade event's token. Not selected: true.
 fn token_is(n: &Value, ev: &Value) -> bool {
     let Some(t) = n.get("tokenId") else {
@@ -710,7 +709,7 @@ fn token_is(n: &Value, ev: &Value) -> bool {
 }
 
 /// Whether the node's event `ev` is the event row `n`: every field the row selects that the
-/// event holds (name, qualified name, parameters by value, module hash; R-P5P9-64 I-2).
+/// event holds (name, qualified name, parameters by value, module hash).
 pub fn event_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
     let name = ev.get("name").and_then(Value::as_str);
     let params = ev.get("params").cloned().unwrap_or(Value::Null);
@@ -728,7 +727,7 @@ pub fn event_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
 
 /// Whether the node's entry `p` (a `/poll` entry or a coinbase output) is the tx row `n`:
 /// the result fields the row selects that the entry holds (status and data, gas, transaction
-/// id, continuation, event count; R-P5P9-64 I-2). A failure's error is compared on ours only
+/// id, continuation, event count). A failure's error is compared on ours only
 /// (the oracle's error text has its own shape).
 pub fn tx_matches(n: &Value, p: &Value, oracle: bool) -> bool {
     let Some(r) = n.get("result").filter(|r| r.is_object()) else {
@@ -766,7 +765,7 @@ pub fn tx_matches(n: &Value, p: &Value, oracle: bool) -> bool {
             .is_none_or(|x| json_is(x, p.get("continuation")))
 }
 
-/// R-P5P9-86 NC: ours' `badResult` against the node's error, after the ACCEPTED
+/// Ours' `badResult` against the node's error, after the ACCEPTED
 /// `failed-tx-error-info` equivalence (`/result/error/info`, changed: both hold an `info`
 /// text, and only the text differs). Every other field must be the node's.
 fn bad_result_is(x: &Value, node: Option<&Value>) -> bool {
@@ -779,7 +778,7 @@ fn bad_result_is(x: &Value, node: Option<&Value>) -> bool {
     if !(info(&ours) && info(node)) {
         return false;
     }
-    // R-P5P9-95 m-7: CG-5's evidence is ours "" against the node's text; nothing wider.
+    // CG-5's evidence is ours "" against the node's text; nothing wider.
     let oi = ours.get("info");
     if !(oi == Some(&json!("")) || oi == node.get("info")) {
         return false;
@@ -795,7 +794,7 @@ fn bad_result_is(x: &Value, node: Option<&Value>) -> bool {
 }
 
 /// The fields of a list row's node the harness checks against the node, per kind and level
-/// (R-P5P9-68 (2) for `cmd`, widened to the whole row by R-P5P9-70 I-1): a level lists its
+/// (first for `cmd`, then widened to the whole row): a level lists its
 /// checked keys, and a key with its own entry is an object (or, for the signers and their
 /// capabilities, a list of objects). Every other selected field is unchecked.
 fn checked_keys(kind: Kind, path: &str) -> &'static [&'static str] {
@@ -813,7 +812,7 @@ fn checked_keys(kind: Kind, path: &str) -> &'static [&'static str] {
             "height",
             "transactionId",
         ],
-        // R-P5P9-75 B: `canonical` against H7's own verdict on the cut's branch.
+        // `canonical` against H7's own verdict on the cut's branch.
         (Kind::Tx, "result.block") => &["canonical", "chainId", "hash", "height"],
         (Kind::Transfer | Kind::Event, "block") => &["chainId", "hash", "height"],
         (Kind::Tx, "cmd") => &["meta", "networkId", "nonce", "payload", "signers"],
@@ -846,7 +845,7 @@ fn checked_keys(kind: Kind, path: &str) -> &'static [&'static str] {
             "receiverAccount",
             "requestKey",
             "senderAccount",
-            // R-P5P9-86 T: [`token_is`], inside [`transfer_matches`].
+            // [`token_is`], inside [`transfer_matches`].
             "tokenId",
         ],
         // [`event_matches`] against the node's event, and the identity.
@@ -883,14 +882,14 @@ fn checked_keys(kind: Kind, path: &str) -> &'static [&'static str] {
             "weight",
         ],
         (Kind::Block, "parent") => &["hash"],
-        // R-P5P9-75 A: [`xchain_mismatch`] against the node's TRANSFER_XCHAIN.
-        // R-P5P9-86 T: and `senderAccount`, the receiving half's sender.
+        // [`xchain_mismatch`] against the node's TRANSFER_XCHAIN.
+        // And `senderAccount`, the receiving half's sender.
         (Kind::Transfer, "crossChainTransfer") => &["chainId", "receiverAccount", "senderAccount"],
         _ => &[],
     }
 }
 
-/// The schema type at a checked level of a row's node (R-P5P9-71 (3)), for its
+/// The schema type at a checked level of a row's node, for its
 /// `__typename`. `cmd.payload` is a union: its member follows from the fields it selects
 /// (`code` an `ExecutionPayload`; `pactId`, `proof`, `rollback` or `step` a
 /// `ContinuationPayload`), and is unknown with neither or both. `result` is the mined
@@ -923,13 +922,13 @@ fn type_at(kind: Kind, path: &str, m: &Map<String, Value>) -> Option<&'static st
     })
 }
 
-/// R-P5P9-72 (4): whether a null at the leaf `path` is compared as a value: under a tx's
+/// Whether a null at the leaf `path` is compared as a value: under a tx's
 /// `result` (its checks compare a null) and `cmd` (against the node's signed command).
 fn null_is_checked(path: &str) -> bool {
     ["result.", "cmd."].iter().any(|p| path.starts_with(p))
 }
 
-/// R-P5P9-75 A: why an ours-only transfer row's `crossChainTransfer` (`x`) is not the node's,
+/// Why an ours-only transfer row's `crossChainTransfer` (`x`) is not the node's,
 /// or `None` when it is. The row is the node's event `v.event`; the node's TRANSFER_XCHAIN
 /// for it has the same sender and amount (a TRANSFER_XCHAIN_RECD the same receiver and
 /// amount). Null iff the transaction holds neither for it; otherwise one TRANSFER_XCHAIN,
@@ -938,7 +937,7 @@ pub fn xchain_mismatch(x: &Value, v: &Verdict) -> Option<String> {
     xchain_mismatch_at(x, v.event.as_ref(), v)
 }
 
-/// R-P5P9-78 (H1 m-1): [`xchain_mismatch`] for an ours-only transfer row `n` without an index,
+/// [`xchain_mismatch`] for an ours-only transfer row `n` without an index,
 /// which is any node TRANSFER with its content: the link must be right against each of them.
 /// When they disagree the row is ambiguous, and refused.
 pub fn xchain_mismatch_row(x: &Value, n: &Value, v: &Verdict) -> Option<String> {
@@ -970,7 +969,7 @@ fn xchain_mismatch_at(x: &Value, ev: Option<&Value>, v: &Verdict) -> Option<Stri
         return Some("crossChainTransfer: no node event for the row".into());
     };
     let p = |e: &Value, i: usize| e.pointer(&format!("/params/{i}")).cloned();
-    // R-P5P9-95 m-3: a marmalade TRANSFER (token, sender, receiver, amount) and a
+    // A marmalade TRANSFER (token, sender, receiver, amount) and a
     // marmalade cross-chain event (token, sender, receiver, amount, target) are read past
     // their token, and only against an event of the same token.
     let o = transfer_offset(ev);
@@ -1004,7 +1003,7 @@ fn xchain_mismatch_at(x: &Value, ev: Option<&Value>, v: &Verdict) -> Option<Stri
                 .into()
         });
     }
-    // R-P5P9-97 T #332: a receive leg holds no TRANSFER_XCHAIN; its link is the source leg's.
+    // A receive leg holds no TRANSFER_XCHAIN; its link is the source leg's.
     if sent.is_empty() && recd {
         return receive_leg_mismatch(x, ev, v);
     }
@@ -1024,9 +1023,9 @@ fn xchain_mismatch_at(x: &Value, ev: Option<&Value>, v: &Verdict) -> Option<Stri
     if !ok("receiverAccount", 1) {
         return Some("crossChainTransfer.receiverAccount is not the node's receiver".into());
     }
-    // R-P5P9-86 T: the receiving half's sender is the sending half's receiver on the node,
+    // The receiving half's sender is the sending half's receiver on the node,
     // the empty account of coin's `transfer-crosschain`.
-    // R-P5P9-95 m-2: that constant is coin's; another module's sender is refused.
+    // That constant is coin's; another module's sender is refused.
     let leg = pt(1).as_ref().and_then(text);
     let coin = module_name(ev).as_deref() == Some("coin");
     if sel(x, "senderAccount")
@@ -1040,7 +1039,7 @@ fn xchain_mismatch_at(x: &Value, ev: Option<&Value>, v: &Verdict) -> Option<Stri
     None
 }
 
-/// R-P5P9-97 T #332 (R-P5P9-91 (2)): why an ours-only receive-leg row's `crossChainTransfer`
+/// Why an ours-only receive-leg row's `crossChainTransfer`
 /// (`x`) is not the node's source leg, or `None` when it is. The row is coin's receiving
 /// TRANSFER `ev` ("" to the receiver); the source leg ([`Verdict::source`]) must hold exactly
 /// one coin TRANSFER_XCHAIN to the row's receiver, of its amount, targeting the row's chain,
@@ -1122,8 +1121,8 @@ fn receive_leg_mismatch(x: &Value, ev: &Value, v: &Verdict) -> Option<String> {
     None
 }
 
-/// R-P5P9-86 T: whether the document `q` selects `... on ExecutionPayload` and
-/// `... on ContinuationPayload`. R-P5P9-95 m-1: `None` (unknown, so a bare payload is
+/// Whether the document `q` selects `... on ExecutionPayload` and
+/// `... on ContinuationPayload`. `None` (unknown, so a bare payload is
 /// refused) when it holds a named spread (`...` and a name other than `on`) or a fragment
 /// on either member: the text does not show what those select.
 pub fn payload_members(q: &str) -> Option<(bool, bool)> {
@@ -1150,7 +1149,7 @@ pub fn payload_members(q: &str) -> Option<(bool, bool)> {
     Some((has("on ExecutionPayload"), has("on ContinuationPayload")))
 }
 
-/// R-P5P9-86 T: why ours' `cmd.payload` `m`, which selects no field of its member (only
+/// Why ours' `cmd.payload` `m`, which selects no field of its member (only
 /// `__typename`, or nothing), is not the node's command `node`'s, or `None`. Right only when
 /// the document's fragments (`members`: whether it selects `... on ExecutionPayload` and
 /// `... on ContinuationPayload`) select the other member alone, and `__typename` (when
@@ -1184,17 +1183,17 @@ pub fn bare_payload_mismatch(
     }
 }
 
-/// R-P5P9-70 (I-1): the first field a row's node selects that the harness does not check
+/// The first field a row's node selects that the harness does not check
 /// against the node (dotted path, list indices left out), or `None`. An empty object, a null
 /// where an object is selected and a list or object where a value is selected are unchecked
-/// too (an empty `cmd.payload` among them); so is a row without a kind. R-P5P9-71 (3): a
+/// too (an empty `cmd.payload` among them); so is a row without a kind. A
 /// `__typename` at any checked level passes when it is the schema type there ([`type_at`]).
-/// R-P5P9-72 (4): so is a null leaf, except under `result` and `cmd` ([`null_is_checked`]).
+/// So is a null leaf, except under `result` and `cmd` ([`null_is_checked`]).
 pub fn unchecked_field(kind: Option<Kind>, n: &Value) -> Option<String> {
     fn walk(kind: Kind, v: &Value, path: &str) -> Option<String> {
         let keys = checked_keys(kind, path);
         match v {
-            // R-P5P9-86 T: a payload with no field of its member (the document's fragments
+            // A payload with no field of its member (the document's fragments
             // select the other member's) is checked by [`bare_payload_mismatch`].
             Value::Object(m)
                 if kind == Kind::Tx
@@ -1217,17 +1216,17 @@ pub fn unchecked_field(kind: Option<Kind>, n: &Value) -> Option<String> {
                     return Some(p);
                 }
                 if x.is_null() && kind == Kind::Transfer && p == "crossChainTransfer" {
-                    // R-P5P9-75 A: a null link is checked by [`xchain_mismatch`].
+                    // A null link is checked by [`xchain_mismatch`].
                     None
                 } else if x.is_null() && kind == Kind::Transfer && p == "tokenId" {
-                    // R-P5P9-86 T: a null token is checked by [`token_is`].
+                    // A null token is checked by [`token_is`].
                     None
                 } else if !checked_keys(kind, &p).is_empty() {
                     walk(kind, x, &p)
                 } else if x.is_object() || x.is_array() {
                     Some(p)
                 } else if x.is_null() && !null_is_checked(&p) {
-                    // R-P5P9-72 (4): the field checks read a null as "not selected".
+                    // The field checks read a null as "not selected".
                     Some(p)
                 } else {
                     None
@@ -1247,7 +1246,7 @@ pub fn unchecked_field(kind: Option<Kind>, n: &Value) -> Option<String> {
     }
 }
 
-/// R-P5P9-70 (I-1): where a row selects one identity part more than once (its relay `id`'s
+/// Where a row selects one identity part more than once (its relay `id`'s
 /// parts against its `requestKey`/`hash`/`blockHash`/`block.hash`/`orderIndex`/`chainId`
 /// fields, and every height field against the others), the first part whose values differ;
 /// also an `id` that does not decode as the row's kind. Block rows are compared field by
@@ -1355,11 +1354,11 @@ fn coinbase_key(payload: &Value) -> Option<String> {
     v.get("reqKey")?.as_str().map(str::to_string)
 }
 
-/// R-P5P9-86 S′: the heights either side of a stored record's height that its window holds.
+/// The heights either side of a stored record's height that its window holds.
 pub const SKEW_WINDOW: u64 = 10;
-/// R-P5P9-105 S′: consecutive blocks whose net change may make up the gap, at most.
+/// Consecutive blocks whose net change may make up the gap, at most.
 pub const S_NET_BLOCKS: usize = 3;
-/// R-P5P9-105 S′: node reads one stored record's net-change check makes at most.
+/// Node reads one stored record's net-change check makes at most.
 pub const S_NET_READS: usize = 50;
 
 /// An exact decimal at 12 places (units of 1e-12), signed; `None` past 12 places.
@@ -1401,7 +1400,7 @@ fn fixed12_text(t: &str) -> Option<i128> {
     fixed12(&Value::String(t.trim().to_string()))
 }
 
-/// R-P5P9-105 S′: the account's net change in one block's outputs (coinbase and every
+/// The account's net change in one block's outputs (coinbase and every
 /// transaction): each coin TRANSFER to it adds, each from it takes away. `None` when an
 /// output or an amount touching the account does not read.
 pub(crate) fn block_net_change(payload: &Value, account: &str) -> Option<i128> {
@@ -1454,7 +1453,7 @@ pub(crate) fn block_net_change(payload: &Value, account: &str) -> Option<i128> {
     Some(net)
 }
 
-/// R-P5P9-86 S′: what the block's coinbase pays `account` (a coin TRANSFER from the empty
+/// What the block's coinbase pays `account` (a coin TRANSFER from the empty
 /// account), in fixed point.
 pub(crate) fn coinbase_paid(payload: &Value, account: &str) -> Option<i128> {
     let cb = payload.get("coinbase")?.as_str()?;
@@ -1472,7 +1471,7 @@ pub(crate) fn coinbase_paid(payload: &Value, account: &str) -> Option<i128> {
     })
 }
 
-/// The node's `meta.creationTime` in whole seconds, as ours renders it (R-P5P9-62 H9: Pact's
+/// The node's `meta.creationTime` in whole seconds, as ours renders it (H9: Pact's
 /// `ParsedInteger`, a fraction rounded half to even; `{"int": n}` unwrapped).
 fn node_secs(v: &Value) -> Option<u64> {
     let v = match v {
@@ -1512,7 +1511,7 @@ pub fn cmd_mismatch(c: &Value, node: &Value) -> Option<String> {
         for (k, x) in m {
             let y = at(meta, k);
             let ok = match k.as_str() {
-                // R-P5P9-71 (3): checked by [`unchecked_field`] against the schema type.
+                // Checked by [`unchecked_field`] against the schema type.
                 "__typename" => true,
                 "sender" => *x == y,
                 "chainId" | "gasLimit" | "ttl" => same_amount(x, &y, false),
@@ -1648,7 +1647,7 @@ fn content_verdict(
             return if tx_matches(n, entry, oracle) {
                 with(v(Canon::Yes, "placed, with the row's result"), None, 1)
             } else {
-                // R-P5P9-86 NC: the node placed the key in the row's block, so a content
+                // The node placed the key in the row's block, so a content
                 // difference is unsettled, never "not canonical".
                 with(
                     v(Canon::Unknown, "the node's result is not the row's"),
@@ -1695,14 +1694,14 @@ fn content_verdict(
 
 /// The node's verdict on a row from its `/poll` entry `p`. A row in another block than the
 /// node's for the key is not canonical only when that block sits at the key's height (by
-/// block, R-P5P9-63 (2)); `bh` is the node's height of the row's block when the row selects
-/// no height (R-P5P9-63 (5)). Otherwise the row's content must be the node's.
+/// block); `bh` is the node's height of the row's block when the row selects
+/// no height. Otherwise the row's content must be the node's.
 pub fn poll_verdict(r: &RowId, n: &Value, p: &Value, oracle: bool, bh: Option<u64>) -> Verdict {
     poll_verdict_at(r, n, p, oracle, bh, false)
 }
 
 /// [`poll_verdict`], with `gone`: the node does not hold the row's block (a header-by-hash
-/// 404, read twice). R-P5P9-86 M: the oracle's row in a block the node does not hold, while the
+/// 404, read twice). The oracle's row in a block the node does not hold, while the
 /// node holds the key in another, is an orphan by block; the oracle's row with only a height,
 /// another than the node's for the key, is an orphan by height ([`decide`] then requires ours
 /// to list the row at the node's block).
@@ -1730,7 +1729,7 @@ pub fn poll_verdict_at(
                     Canon::No,
                     "the row's block is not the node's block at the key's height",
                 ),
-                // R-P5P9-75 M: the oracle's row in a block the node does not hold the key in,
+                // The oracle's row in a block the node does not hold the key in,
                 // at another known height: an orphan by block.
                 Some(_) if oracle => v(
                     Canon::No,
@@ -1759,9 +1758,9 @@ pub fn poll_verdict_at(
         return v(not_held(oracle), "the node's height for the key is another");
     }
     let mut out = content_verdict(r, n, p, oracle, v);
-    // R-P5P9-75 E: an oracle transfer row whose (sender, receiver, amount) the key's canonical
-    // transaction on the node does not hold is off the node's chain. R-P5P9-78 (H1 I-2, H2
-    // m-3): the triple alone, the module fields left out (a row that differs from the node
+    // An oracle transfer row whose (sender, receiver, amount) the key's canonical
+    // transaction on the node does not hold is off the node's chain.
+    // The triple alone, the module fields left out (a row that differs from the node
     // in its module only is not off the chain).
     let full = ["senderAccount", "receiverAccount", "amount"]
         .iter()
@@ -1775,7 +1774,7 @@ pub fn poll_verdict_at(
                 .zip(sel(n, "amount"))
                 .is_some_and(|(y, x)| same_amount(x, y, true))
     };
-    // R-P5P9-78 (H1 m-2): only on the node's word: an entry without `events` says nothing.
+    // Only on the node's word: an entry without `events` says nothing.
     let events = p.get("events").is_some_and(Value::is_array);
     if oracle
         && full
@@ -1792,16 +1791,16 @@ pub fn poll_verdict_at(
     out
 }
 
-/// R-P5P9-86 M: an oracle row with only a height, another than the node's for its key.
+/// An oracle row with only a height, another than the node's for its key.
 pub const HEIGHT_ORPHAN: &str = "an orphan by height";
 
-/// R-P5P9-75 E: the class of an oracle row off the node's chain by its transaction.
+/// The class of an oracle row off the node's chain by its transaction.
 pub const NOT_IN_NODE_TX: &str = "oracle-row-not-in-node-tx";
 
 /// A row `/poll` does not know (a coinbase row: its request key is the coinbase's) at height
 /// `h` (its own, or the node's height of its block): the node's canonical header at `h` (on
-/// the cut's branch, R-P5P9-67 m-5) and its payload (with outputs). Not canonical only by
-/// block (R-P5P9-63 (2)).
+/// the cut's branch) and its payload (with outputs). Not canonical only by
+/// block.
 pub fn coinbase_verdict(
     r: &RowId,
     n: &Value,
@@ -1832,7 +1831,7 @@ pub fn coinbase_verdict(
     else {
         return Verdict::unknown("coinbase: no payload");
     };
-    // R-P5P9-86 C: ours' key is the node's coinbase key byte for byte (in either of the
+    // Ours' key is the node's coinbase key byte for byte (in either of the
     // node's eras). The oracle's is excused only in one of its forms for this same header.
     let node_key = cb.get("reqKey").and_then(Value::as_str);
     if node_key != r.rk.as_deref() {
@@ -1855,9 +1854,9 @@ pub fn coinbase_verdict(
     content_verdict(r, n, &cb, oracle, v)
 }
 
-/// A block row `n` against the node's canonical header at its height, on the cut's branch
-/// (R-P5P9-67 m-5): `None` when there is none (above the cut). Canonical only as that block
-/// with every selected field the node's, in ours' encodings (R-P5P9-67 I-B). A field that
+/// A block row `n` against the node's canonical header at its height, on the cut's branch:
+/// `None` when there is none (above the cut). Canonical only as that block
+/// with every selected field the node's, in ours' encodings. A field that
 /// differs makes ours' row not canonical and leaves the oracle's unsettled; a field the
 /// harness cannot compare leaves either unsettled.
 pub fn block_verdict(r: &RowId, n: &Value, canonical: Option<&Value>, oracle: bool) -> Verdict {
@@ -1968,7 +1967,7 @@ fn block_fields(n: &Value, hd: &Value, oracle: bool) -> Result<(), Field> {
                 text(x).is_some() && text(x) == d.map(|d| d.to_string())
             }
             "parent" => {
-                // R-P5P9-71 (3): the parent's `__typename` is the constant `Block`.
+                // The parent's `__typename` is the constant `Block`.
                 let other = |p: &Map<String, Value>| {
                     p.iter()
                         .find(|(f, v)| *f != "hash" && !(*f == "__typename" && *v == "Block"))
@@ -1994,7 +1993,7 @@ fn block_fields(n: &Value, hd: &Value, oracle: bool) -> Result<(), Field> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-P5P9-63 (1): the query's own filter
+// The query's own filter
 
 /// The variable a document passes to argument `arg` (`arg: $v`), else `arg` itself.
 pub fn arg_var(query: Option<&str>, arg: &str) -> String {
@@ -2025,7 +2024,7 @@ pub fn arg_var(query: Option<&str>, arg: &str) -> String {
     arg.to_string()
 }
 
-/// The query's own filter (R-P5P9-63 (1)): the root field's arguments an ours-only row is
+/// The query's own filter: the root field's arguments an ours-only row is
 /// checked against, each from the variable the document passes to it.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Filter {
@@ -2040,9 +2039,9 @@ pub struct Filter {
     pub max_height: Option<u64>,
     pub block: Option<String>,
     pub rk: Option<String>,
-    /// R-P5P9-86 U: `publicKey`, checked against the signers of the node's command.
+    /// `publicKey`, checked against the signers of the node's command.
     pub public_key: Option<String>,
-    /// R-P5P9-67 I-C: the root's other arguments with a non-null value or a literal (`first`,
+    /// The root's other arguments with a non-null value or a literal (`first`,
     /// `after`, `last` and `before` aside). The harness does not check them, so they refuse
     /// the ours-only excuse.
     pub unchecked: Vec<String>,
@@ -2084,7 +2083,7 @@ pub fn root_args(query: &str, key: &str) -> Option<Vec<(String, String)>> {
         i
     };
     let (mut depth, mut paren, mut i) = (0i32, 0i32, 0usize);
-    // R-P5P9-81 (m-2): an identifier right after a `:` at depth 1 is the field half of an
+    // An identifier right after a `:` at depth 1 is the field half of an
     // alias, never a response key.
     let mut field_next = false;
     while i < b.len() {
@@ -2128,7 +2127,7 @@ pub fn root_args(query: &str, key: &str) -> Option<Vec<(String, String)>> {
     None
 }
 
-/// R-P5P9-78 (H1 m-3): root field `key` (its alias or its name) in document `query`: the field
+/// Root field `key` (its alias or its name) in document `query`: the field
 /// it names, and every alias its selection set uses below it (the harness's own `kdxKey`
 /// aside; a named fragment spread, which the harness does not read, counts as `...Name`).
 /// `None` when the root is not found.
@@ -2164,7 +2163,7 @@ pub fn root_selection(query: &str, key: &str) -> Option<(String, Vec<String>)> {
         _ => i,
     };
     let (mut depth, mut paren, mut i) = (0i32, 0i32, 0usize);
-    // R-P5P9-81 (m-2): an identifier right after a `:` at depth 1 is the field half of an
+    // An identifier right after a `:` at depth 1 is the field half of an
     // alias, never a response key (as in `root_args`).
     let mut field_next = false;
     let start = loop {
@@ -2318,7 +2317,7 @@ fn var_default(query: &str, var: &str) -> bool {
     false
 }
 
-/// R-P5P9-67 I-C: the arguments of the root `root` the harness does not check: any other than
+/// The arguments of the root `root` the harness does not check: any other than
 /// the paging ones with a literal value, or with a variable that is set (or has a default),
 /// unless [`Filter`] reads it from that variable. Without a document: none (the tests'
 /// entry point).
@@ -2412,7 +2411,7 @@ impl Filter {
                 .and_then(text)
         };
         let fail = |what: &str| Some(format!("outside the query's {what}"));
-        // R-P5P9-67 I-C: every argument with a value must be one the harness checks for the
+        // Every argument with a value must be one the harness checks for the
         // row's kind.
         let kind = r.id.kind;
         let not_read = [
@@ -2475,7 +2474,7 @@ impl Filter {
         let fungible =
             |m: Option<String>| self.fungible.as_ref().is_none_or(|f| m.as_ref() == Some(f));
         match r.id.kind {
-            // R-P5P9-78 (H1 I-3): a row without an index is any node TRANSFER with its
+            // A row without an index is any node TRANSFER with its
             // content, so the filter holds against those, never against the first one.
             Some(Kind::Transfer) if !r.id.indexed() => {
                 if (self.account.is_some() || self.fungible.is_some())
@@ -2490,7 +2489,7 @@ impl Filter {
             }
             Some(Kind::Transfer) => {
                 if let Some(a) = &self.account {
-                    // R-P5P9-95 m-3: a marmalade TRANSFER's accounts follow its token.
+                    // A marmalade TRANSFER's accounts follow its token.
                     let off = ev.map_or(0, transfer_offset);
                     let from = field("senderAccount").or_else(|| param(off));
                     let to = field("receiverAccount").or_else(|| param(off + 1));
@@ -2530,7 +2529,7 @@ impl Filter {
             }
             Some(Kind::Tx)
                 if self.public_key.is_some() && {
-                    // R-P5P9-86 U: a signer of the node's command holds the key.
+                    // A signer of the node's command holds the key.
                     let pk = self.public_key.as_ref();
                     !matches!(&v.signers, Some(Ok(ks)) if ks.iter().any(|k| Some(k) == pk))
                 } =>
@@ -2546,7 +2545,7 @@ impl Filter {
             Some(Kind::Tx) => {
                 // `transactions(accountName)` lists the txs the account sent (GQ-19: ours
                 // filters on `meta.sender`); the sender pays the gas, the transaction's first
-                // TRANSFER event on the node (FIX-3: not the last, which may be a cross-chain
+                // TRANSFER event on the node (the count-walk fix: not the last, which may be a cross-chain
                 // receive or a token transfer of the same tx). With `fungibleName`, a
                 // TRANSFER of that module names it.
                 if let Some(a) = &self.account {
@@ -2574,7 +2573,7 @@ impl Filter {
         None
     }
 
-    /// R-P5P9-78 (H1 I-3): how many of the node's TRANSFER events are ours' transfer row `n`
+    /// How many of the node's TRANSFER events are ours' transfer row `n`
     /// (every field it selects) and lie inside the filter's account and fungible (by the
     /// row's own fields where it selects them, else by the event's).
     fn transfers_inside(&self, n: &Value, v: &Verdict) -> usize {
@@ -2617,10 +2616,10 @@ fn node_of(r: &Row) -> &Value {
     r.edge.get("node").unwrap_or(&Value::Null)
 }
 
-/// R-P5P9-75 D: whether ours' value `x` is the oracle's `y` at `path` (a JSON pointer from
+/// Whether ours' value `x` is the oracle's `y` at `path` (a JSON pointer from
 /// the body root), exactly or, at a leaf, by a ruled value matcher of `rules`
 /// (`oracle_f64_rounded`, H9's `creation_time_half_even`). With `dec`, an amount field
-/// ([`crate::diff::is_amount_key`]) also matches by exact decimal value (R-P5P9-98); the
+/// ([`crate::diff::is_amount_key`]) also matches by exact decimal value; the
 /// caller then settles ours' row on the node.
 fn same_ruled(
     x: &Value,
@@ -2678,7 +2677,7 @@ pub struct Prep {
     pub b: Vec<Row>,
     pub a_cut: bool,
     pub b_cut: bool,
-    /// R-P5P9-75 D: the oracle-pair field rules whose value matchers rows without an index
+    /// The oracle-pair field rules whose value matchers rows without an index
     /// match under, and the root list's response key (the rules' paths start there).
     pub rules: Vec<crate::config::FieldRule>,
     pub root: String,
@@ -2711,18 +2710,18 @@ pub fn prepare(ca: &Value, cb: &Value) -> Result<Prep, String> {
 }
 
 /// A row's identity as [`prepare_in`] reads it on its own side under the root list `root`
-/// (R-P5P9-75 F's key-only transfer rows; R-P5P9-86 C's coinbase rows).
+/// (F's key-only transfer rows; C's coinbase rows).
 pub fn prepared_id(e: &Value, root: &str) -> RowId {
     let mut id = row_id(e);
     if id.kind.is_none() && root == "transfers" && id.rk.is_some() {
         id.kind = Some(Kind::Transfer);
     }
-    // R-P5P9-86 C: a key that is not a 43-character hash is a coinbase key.
+    // A key that is not a 43-character hash is a coinbase key.
     id.coinbase = id.kind != Some(Kind::Block) && id.rk.as_deref().is_some_and(is_coinbase_key);
     id
 }
 
-/// [`prepare`] under the root list `root`. R-P5P9-75 F: a row of the `transfers` root that
+/// [`prepare`] under the root list `root`. A row of the `transfers` root that
 /// selects a request key but no field naming its kind is a transfer row without an index
 /// (identity by request-key multiset).
 pub fn prepare_in(ca: &Value, cb: &Value, root: &str) -> Result<Prep, String> {
@@ -2738,7 +2737,7 @@ pub fn prepare_in(ca: &Value, cb: &Value, root: &str) -> Result<Prep, String> {
         Ok(out)
     };
     let (ia, mut ib) = (ids(ca)?, ids(cb)?);
-    // R-P5P9-86 C: an oracle key that is the bare parent hash ours' coinbase key decodes to is
+    // An oracle key that is the bare parent hash ours' coinbase key decodes to is
     // that coinbase row in the oracle's bare-hash form (its header is checked on the node).
     let parents: std::collections::HashSet<String> = ia
         .iter()
@@ -2772,7 +2771,7 @@ pub fn prepare_in(ca: &Value, cb: &Value, root: &str) -> Result<Prep, String> {
 
 /// The rows matched across the sides, per identity key in ours' first-seen order. An indexed
 /// key pairs its first rows. Rows without an index within one key match as a multiset on
-/// every selected field (R-P5P9-63 (3)): rows equal in every field pair, the rest are
+/// every selected field: rows equal in every field pair, the rest are
 /// one-sided.
 struct Matching {
     /// (ours' row, the oracle's row), in ours' order.
@@ -2833,14 +2832,14 @@ fn matching(p: &Prep, live_a: &[usize], live_b: &[usize]) -> Matching {
 }
 
 impl Prep {
-    /// Whether ours' row node `x` is the oracle's row `rb` in every selected field
-    /// (R-P5P9-63 (3)), after the ruled value matchers (R-P5P9-75 D). A coinbase row's key is
-    /// left out: both sides' keys are checked on the coinbase path (R-P5P9-86 C).
+    /// Whether ours' row node `x` is the oracle's row `rb` in every selected field,
+    /// after the ruled value matchers. A coinbase row's key is
+    /// left out: both sides' keys are checked on the coinbase path.
     fn same(&self, x: &Value, rb: &Row) -> bool {
         self.same_by(x, rb, true)
     }
 
-    /// R-P5P9-98: ours' row `x` is the oracle's `rb` only by an amount's exact decimal value
+    /// Ours' row `x` is the oracle's `rb` only by an amount's exact decimal value
     /// (its text differs): the pair is settled on the node (ours' row's TRANSFER amount).
     fn decimal_only(&self, x: &Value, rb: &Row) -> bool {
         self.same_by(x, rb, true) && !self.same_by(x, rb, false)
@@ -2875,13 +2874,13 @@ impl Prep {
             }
         }
         out.extend(m.oracle.iter().map(|g| (1, g[0])));
-        // R-P5P9-98: a pair equal only as exact decimals: ours' row on the node.
+        // A pair equal only as exact decimals: ours' row on the node.
         for &(i, j) in &m.pairs {
             if self.decimal_only(node_of(&self.a[i]), &self.b[j]) && !out.contains(&(0, i)) {
                 out.push((0, i));
             }
         }
-        // R-P5P9-86 C: a coinbase pair whose keys differ: both sides on the node.
+        // A coinbase pair whose keys differ: both sides on the node.
         for &(i, j) in &m.pairs {
             if self.b[j].id.coinbase && self.b[j].id.rk != self.a[i].id.rk {
                 if !out.contains(&(0, i)) {
@@ -2894,7 +2893,7 @@ impl Prep {
     }
 
     /// Ours' rows the oracle does not list (over all rows): the rows whose `cmd` fields are
-    /// checked against the node (R-P5P9-68 (2)).
+    /// checked against the node.
     pub fn ours_only(&self) -> Vec<usize> {
         let all_a: Vec<usize> = (0..self.a.len()).collect();
         let all_b: Vec<usize> = (0..self.b.len()).collect();
@@ -2906,15 +2905,15 @@ impl Prep {
 /// query's filter and our longer read (I-1).
 pub struct Window<'a> {
     pub max: u64,
-    /// The list ascends by height (`blocksFromHeight`); else it descends (R-P5P9-63 (6)).
+    /// The list ascends by height (`blocksFromHeight`); else it descends.
     pub asc: bool,
     pub filter: &'a Filter,
-    /// Our longer read (R-P5P9-64, I-1); `None` while it is not read.
+    /// Our longer read; `None` while it is not read.
     pub prefix: Option<&'a Result<Longer, String>>,
 }
 
-/// Our longer read (R-P5P9-64, I-1): each row's identity key and node, and whether ours
-/// capped it (fewer rows than asked, with a next page; R-P5P9-67 m-6).
+/// Our longer read: each row's identity key and node, and whether ours
+/// capped it (fewer rows than asked, with a next page).
 #[derive(Debug, Clone, Default)]
 pub struct Longer {
     pub rows: Vec<(String, Value)>,
@@ -2944,11 +2943,11 @@ pub struct Decision {
     pub oracle_lowest_ctime: Option<String>,
     /// An oracle-only row at our boundary height waits for our longer read (I-1).
     pub needs_prefix: bool,
-    /// R-P5P9-75 C: paired oracle rows whose encoded coinbase key the node confirmed.
+    /// Paired oracle rows whose encoded coinbase key the node confirmed.
     pub coinbase_keys: Vec<usize>,
-    /// R-P5P9-78 (H2 I-2): the oracle rows settled off the node's chain by E or M.
+    /// The oracle rows settled off the node's chain by E or M.
     pub off_chain: Vec<Value>,
-    /// R-P5P9-81 (m-1): the one-sided rows settled without an index (D, F), per side.
+    /// The one-sided rows settled without an index (D, F), per side.
     pub unindexed_ours: Vec<Value>,
     pub unindexed_oracle: Vec<Value>,
 }
@@ -2968,7 +2967,7 @@ fn evidence(r: &Row, v: Option<&Verdict>, why: &str) -> Value {
     e
 }
 
-/// R-P5P9-81 (m-1): a side's one-sided rows counted per settle class (their `why`):
+/// A side's one-sided rows counted per settle class (their `why`):
 /// [`SETTLE_CLASSES`] always, any other class when present. `key-only` is the side's rows
 /// settled without an index (those [`UNINDEXED_PATH`] lists).
 pub fn settle_counts(rows: &[Value], key_only: usize) -> Value {
@@ -2997,7 +2996,7 @@ enum Place {
     Wait(String),
 }
 
-/// R-P5P9-64 (I-1): an oracle-only row at our boundary height lies outside our window only
+/// An oracle-only row at our boundary height lies outside our window only
 /// when our page (`n` rows, keys `ours`) is a prefix of our longer read and the row appears
 /// in that read after our cut.
 fn after_our_cut(prefix: Option<&Result<Longer, String>>, p: &Prep, rb: &Row) -> Place {
@@ -3030,7 +3029,7 @@ fn after_our_cut(prefix: Option<&Result<Longer, String>>, p: &Prep, rb: &Row) ->
     if later {
         Place::Outside("after-our-cut")
     } else if capped {
-        // R-P5P9-67 m-6: ours cut the read short of `first` with a next page; the row may
+        // Ours cut the read short of `first` with a next page; the row may
         // lie past it.
         Place::Wait(format!(
             "undecided: our longer read was capped ({} rows, with a next page)",
@@ -3105,7 +3104,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         hs.iter().min()
     }
     .copied();
-    // R-P5P9-97 W: a newest-first cut list whose every row of ours is above the oracle's
+    // A newest-first cut list whose every row of ours is above the oracle's
     // ceiling (ours near the tip, the oracle frozen) still has a lowest listed row: an oracle
     // row below it is below our window. Every such row of ours has its own height (checked
     // above for the live ones; the others are above the ceiling by that height).
@@ -3131,7 +3130,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
             ));
             continue;
         }
-        // R-P5P9-98: a pair equal only as exact decimals is a pair once the node holds ours'
+        // A pair equal only as exact decimals is a pair once the node holds ours'
         // row (its TRANSFER amount equal as an exact decimal); otherwise undecided.
         if p.decimal_only(node_of(ra), &p.b[j]) && canon(&va[i]) != Canon::Yes {
             d.undecided.push(format!(
@@ -3143,7 +3142,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
             continue;
         }
         d.pairs.push((i, j));
-        // R-P5P9-86 C: a coinbase pair whose keys differ (paired by place): ours' key is the
+        // A coinbase pair whose keys differ (paired by place): ours' key is the
         // node's coinbase key, and the oracle's is one of its forms for that same header.
         if p.b[j].id.coinbase && p.b[j].id.rk != ra.id.rk {
             let same_block = |v: &Verdict, w: &Verdict| v.block.is_some() && v.block == w.block;
@@ -3221,8 +3220,8 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
             ));
             continue;
         }
-        // R-P5P9-70 (I-1): every field the row selects must have been checked against the
-        // node; identity fields selected more than once must agree (R-P5P9-68 (2) for `cmd`).
+        // Every field the row selects must have been checked against the
+        // node; identity fields selected more than once must agree (for `cmd`).
         if let Some(why) = id_conflict(&ra.edge, ra.id.kind) {
             d.undecided.push(format!(
                 "an ours-only row whose identity fields disagree ({why}): {}",
@@ -3276,7 +3275,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         if !settled {
             continue;
         }
-        // R-P5P9-75 B: ours' `result.block.canonical` is H7's own verdict on the cut's branch.
+        // Ours' `result.block.canonical` is H7's own verdict on the cut's branch.
         if let Some(x) = n
             .pointer("/result/block/canonical")
             .filter(|_| ra.id.kind == Some(Kind::Tx))
@@ -3309,7 +3308,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 }
             }
         }
-        // R-P5P9-75 A: `crossChainTransfer` against the node's cross-chain events.
+        // `crossChainTransfer` against the node's cross-chain events.
         if let Some(why) = n
             .get("crossChainTransfer")
             .filter(|_| ra.id.kind == Some(Kind::Transfer))
@@ -3353,7 +3352,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
             .iter()
             .filter(|&&x| node_of(&p.a[x]) == node_of(ra))
             .count();
-        // R-P5P9-78 (H1 I-3): a transfer row counts the node's TRANSFERs inside the filter.
+        // A transfer row counts the node's TRANSFERs inside the filter.
         let held = if ra.id.kind == Some(Kind::Transfer) {
             w.filter.transfers_inside(n, v)
         } else {
@@ -3386,13 +3385,13 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         } else {
             "oracle-gap"
         };
-        // R-P5P9-81 (m-1): a row without an index (F's key-only identity) also shows apart.
+        // A row without an index (F's key-only identity) also shows apart.
         if !ra.id.indexed() {
             d.unindexed_ours.push(evidence(ra, vi, why));
         }
         d.ours.push(evidence(ra, vi, why));
     }
-    // R-P5P9-75 D: per oracle row content without an index, how many of its copies the node
+    // Per oracle row content without an index, how many of its copies the node
     // does not hold (the oracle's count less the node's): that many leftover copies are
     // node-confirmed duplicates.
     let mut spare: HashMap<(String, String), usize> = HashMap::new();
@@ -3410,13 +3409,13 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
             });
             if *left > 0 {
                 *left -= 1;
-                // R-P5P9-81 (m-1): D's duplicate without an index also shows apart.
+                // D's duplicate without an index also shows apart.
                 d.unindexed_oracle.push(evidence(rb, vj, "duplicate"));
                 d.oracle.push(evidence(rb, vj, "duplicate"));
                 continue;
             }
         }
-        // R-P5P9-70 (I-1): an identity that disagrees with itself settles nothing.
+        // An identity that disagrees with itself settles nothing.
         if let Some((k, why)) = g
             .iter()
             .find_map(|&k| id_conflict(&p.b[k].edge, p.b[k].id.kind).map(|w| (k, w)))
@@ -3429,14 +3428,14 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         }
         match canon(&vb[j]) {
             Canon::No => {
-                // R-P5P9-78 (H1 I-1): E's verdict is on g[0]'s content, so it holds only for
+                // E's verdict is on g[0]'s content, so it holds only for
                 // the rows of the group with that content; a block verdict holds for the key.
                 let by_content = vj.is_some_and(|v| v.why.contains(NOT_IN_NODE_TX));
                 let class = if by_content { NOT_IN_NODE_TX } else { "orphan" };
-                // R-P5P9-86 M: an orphan by height only when ours lists the row at the node's
+                // An orphan by height only when ours lists the row at the node's
                 // block for the key.
                 let by_height = vj.is_some_and(|v| v.why.contains(HEIGHT_ORPHAN));
-                // R-P5P9-97 M #1997: ours' row that selects no block hash and was paired (so not
+                // Ours' row that selects no block hash and was paired (so not
                 // read) lists the key at the node's block when it sits on the node's chain at
                 // the node's height for the key.
                 let ours_at_node = p.a.iter().zip(va).any(|(ra, x)| {
@@ -3500,7 +3499,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 };
                 match place {
                     Place::Outside(why) => {
-                        // R-P5P9-81 (m-1): rows without an index also show apart.
+                        // Rows without an index also show apart.
                         if !rb.id.indexed() {
                             d.unindexed_oracle.push(evidence(rb, vj, why));
                             d.unindexed_oracle
@@ -3553,22 +3552,22 @@ pub(crate) struct Reads {
     pub(crate) ours: usize,
     polls: HashMap<(u8, String), Result<Option<Value>, String>>,
     headers: HashMap<(u8, u64), Result<Vec<Value>, String>>,
-    /// R-P5P9-67 m-5: the node's cut (one read per compare) and the canonical header per
+    /// The node's cut (one read per compare) and the canonical header per
     /// (chain, height) on its branch.
     cut: Option<Result<HashMap<u8, String>, String>>,
     canonical: HashMap<(u8, u64), Result<Option<Value>, String>>,
     payloads: HashMap<String, Result<Value, String>>,
     by_hash: HashMap<String, Result<Option<u64>, String>>,
     chains: HashMap<String, Option<u8>>,
-    /// R-P5P9-86 T: whether the document selects `... on ExecutionPayload` and
+    /// Whether the document selects `... on ExecutionPayload` and
     /// `... on ContinuationPayload` (`None`: no document).
     pub(crate) payload_members: Option<(bool, bool)>,
-    /// FIX-3 part E (M3): page sizes each side's count walk ([ours, oracle]) had refused and
+    /// The count-walk fix: page sizes each side's count walk ([ours, oracle]) had refused and
     /// halved, and the largest it had answered.
     pub(crate) walk_pages: [WalkPages; 2],
 }
 
-/// One side's count-walk page sizes (FIX-3 part E, M3).
+/// One side's count-walk page sizes (the count-walk fix).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WalkPages {
     /// `first` values refused on query complexity (each then halved).
@@ -3578,7 +3577,7 @@ pub(crate) struct WalkPages {
 }
 
 impl Reads {
-    /// R-P5P9-70 (m-1): drops the cached cut and the canonical entry at `(chain, h)`, so the
+    /// Drops the cached cut and the canonical entry at `(chain, h)`, so the
     /// next [`Ctx::h7_canonical`] reads the node's current cut.
     pub(crate) fn forget_cut(&mut self, chain: u8, h: u64) {
         self.cut = None;
@@ -3596,7 +3595,7 @@ fn entry(path: &str, a: Option<Value>, b: Option<Value>) -> DiffEntry {
 }
 
 /// The name of the root connection field of `data`.
-/// R-P5P9-88 (F): the root list of `body` that selects `edges` but no `pageInfo`.
+/// The root list of `body` that selects `edges` but no `pageInfo`.
 fn bare_root(body: &Value) -> Option<String> {
     body.get("data")?
         .as_object()?
@@ -3605,8 +3604,8 @@ fn bare_root(body: &Value) -> Option<String> {
         .map(|(k, _)| k.clone())
 }
 
-/// R-P5P9-97 F: gives the root list `root` of `data` (the response's `data` object) that
-/// selects `edges` but no `pageInfo` the `pageInfo` of R-P5P9-88's rule for page size
+/// Gives the root list `root` of `data` (the response's `data` object) that
+/// selects `edges` but no `pageInfo` the `pageInfo` of the page-size rule for page size
 /// `first`: a next page when it holds min(`first`, ours' cap) rows. Anything else is left.
 fn bare_page_info(data: &mut Value, root: &str, first: u64) {
     if let Some(c) = data.get_mut(root) {
@@ -3641,7 +3640,7 @@ fn root_name(data: &Value) -> Option<String> {
 }
 
 impl Ctx {
-    /// R-P5P9-62 H7 on an oracle pair's root list (see the module docs). When every row is
+    /// H7 on an oracle pair's root list (see the module docs). When every row is
     /// accounted for, the pages hold the matched rows, paired in ours' order, and the hit
     /// carries the evidence. When the node settles a row against ours, the matched rows are
     /// paired the same way and each such row gets a [`ROW_PATH`] entry. When anything
@@ -3663,12 +3662,12 @@ impl Ctx {
         if root_scoped {
             return (Vec::new(), None);
         }
-        // R-P5P9-88 (F): a root list without `pageInfo` (Transfers-8c8a0f56) is a connection
+        // A root list without `pageInfo` (Transfers-8c8a0f56) is a connection
         // of page size `first`: cut when it holds min(first, ours' cap) rows, else complete.
         // The `pageInfo` stands in for H7 only and is taken off again after it.
         let query = op.map(|o| o.query.as_str());
         let bare = [&*a, &*b].iter().find_map(|x| bare_root(&x.body));
-        // R-P5P9-105 (G): a root list with no `first` (and no `pageInfo`) that selects a
+        // A root list with no `first` (and no `pageInfo`) that selects a
         // `startHeight`/`endHeight` range is uncut by construction: complete on both sides.
         let range = |r: &str| {
             query.and_then(|q| root_args(q, r)).is_some_and(|args| {
@@ -3732,7 +3731,7 @@ impl Ctx {
                 .cloned()
         };
         let (Some(ca), Some(cb)) = (conn(a), conn(b)) else {
-            // R-P5P9-86 F: a root list without `pageInfo` (Transfers-8c8a0f56) is no window
+            // A root list without `pageInfo` (Transfers-8c8a0f56) is no window
             // H7 can read; say so.
             let bare = |ans: &Answer| {
                 ans.body
@@ -3745,7 +3744,7 @@ impl Ctx {
                         })
                     })
             };
-            // R-P5P9-88 (F): only when `first` is missing (else it is a connection above).
+            // Only when `first` is missing (else it is a connection above).
             let note = (bare(a) || bare(b))
                 .then(|| "H7 not applied: the root list selects no pageInfo".to_string());
             return (Vec::new(), note);
@@ -3763,10 +3762,10 @@ impl Ctx {
         st.payload_members = query.and_then(payload_members);
         let first_var = arg_var(query, "first");
         let root = a.body.get("data").and_then(root_name);
-        // R-P5P9-64 I-3, R-P5P9-67 I-A (a): a cut page of ours shorter than first × the pages
+        // A cut page of ours shorter than first × the pages
         // fetched (a follow page that failed, or a short page) is not a window, and a diff:
         // never the common prefix. The one exception is ours' Q10 cap, a page of exactly
-        // min(first, 100) × pages. R-P5P9-70 (I-2): `first` is the root's own argument, a
+        // min(first, 100) × pages. `first` is the root's own argument, a
         // literal or a set variable (else, when the root's arguments do not read, the
         // variable the document passes to `first`).
         let first = match query
@@ -3798,7 +3797,7 @@ impl Ctx {
                     let ev = json!({"rows": rows_a, "first": f, "pages": pages});
                     return (vec![entry(SHORT_PAGE_PATH, Some(ev), None)], Some(note));
                 }
-                // R-P5P9-70 (I-2): no page size to hold ours' page against.
+                // No page size to hold ours' page against.
                 None if rows_a < rows_b => {
                     let note = format!(
                         "H7 not explained: page size unknown, and our cut page holds {rows_a} \
@@ -3811,7 +3810,7 @@ impl Ctx {
                 _ => {}
             }
         }
-        // R-P5P9-78 (H1 m-3): E, F and the matchers read the rows by field name, so a row
+        // E, F and the matchers read the rows by field name, so a row
         // selection with an alias is refused, and F reads the root's field, not its alias.
         let (field, aliases) = query
             .zip(root.as_deref())
@@ -3828,12 +3827,12 @@ impl Ctx {
         }
         let prep = match prepare_in(&ca, &cb, &field) {
             Ok(mut p) => {
-                // R-P5P9-75 D: rows without an index match after the ruled value matchers.
+                // Rows without an index match after the ruled value matchers.
                 p.rules = self.cfg.graphql.field_rules.clone();
                 p.root = root.clone().unwrap_or_default();
                 p
             }
-            // R-P5P9-75 F: always say why H7 did not run.
+            // Always say why H7 did not run.
             Err(why) => return (Vec::new(), Some(format!("H7 not applied: {why}"))),
         };
         let asc = root.as_deref() == Some("blocksFromHeight");
@@ -3877,7 +3876,7 @@ impl Ctx {
             w.prefix = Some(&ext);
             d = decide(&prep, &va, &vb, &w);
         }
-        // R-P5P9-75 N: a page cut inside one block, where H7 does not explain the pair.
+        // A page cut inside one block, where H7 does not explain the pair.
         let mut n_note = String::new();
         if !d.explained() || !d.grouped {
             match self
@@ -3936,7 +3935,7 @@ impl Ctx {
             .enumerate()
             .map(|(n, (_, j))| tag(&prep.b[*j].edge, n))
             .collect();
-        // R-P5P9-86 C: a confirmed oracle coinbase key form takes ours' key (the node's).
+        // A confirmed oracle coinbase key form takes ours' key (the node's).
         let mut keys = Vec::new();
         for (n, (i, j)) in d.pairs.iter().enumerate() {
             let (Some(ours), Some(theirs)) = (&prep.a[*i].id.rk, &prep.b[*j].id.rk) else {
@@ -4005,7 +4004,7 @@ impl Ctx {
         (out, Some(note))
     }
 
-    /// R-P5P9-64 (I-1): one read of ours with the same document and variables, `first` = the
+    /// One read of ours with the same document and variables, `first` = the
     /// rows on our page + [`PREFIX_EXTRA`], one page with no `after`: each row's identity key
     /// and node.
     #[allow(clippy::too_many_arguments)]
@@ -4037,8 +4036,8 @@ impl Ctx {
                 .gql_read(ta, &op.query, Value::Object(v.clone()))
                 .await
                 .ok_or("the read failed")?;
-            // R-P5P9-97 F: a root list without `pageInfo` (Transfers-8c8a0f56) follows
-            // R-P5P9-88's rule here too: cut when it holds min(first, ours' cap) rows.
+            // A root list without `pageInfo` (Transfers-8c8a0f56) follows
+            // the page-size rule here too: cut when it holds min(first, ours' cap) rows.
             if crate::graphql::root_connection(&mut data).is_none() {
                 bare_page_info(&mut data, root, (n + PREFIX_EXTRA) as u64);
             }
@@ -4062,10 +4061,10 @@ impl Ctx {
                     e.get("node").cloned().unwrap_or(Value::Null),
                 ));
             }
-            // R-P5P9-67 m-6: fewer rows than asked, and a next page (or no word on one).
+            // Fewer rows than asked, and a next page (or no word on one).
             let short = first_page && rows.len() < n + PREFIX_EXTRA && more != Some(false);
             first_page = false;
-            // R-P5P9-86 SK: page on by `endCursor` until the read passes our boundary height.
+            // Page on by `endCursor` until the read passes our boundary height.
             let (Some(b), Some(end)) = (bound, end) else {
                 break (more, short);
             };
@@ -4083,7 +4082,7 @@ impl Ctx {
         Ok(Longer { rows, capped })
     }
 
-    /// R-P5P9-75 N on prepared rows: when [`Ctx::n_single_block`] explains the pair, both
+    /// On prepared rows: when [`Ctx::n_single_block`] explains the pair, both
     /// pages hold the paired rows in the node's order and the hit is returned; else why not.
     #[allow(clippy::too_many_arguments)]
     async fn n_apply(
@@ -4123,7 +4122,7 @@ impl Ctx {
         Ok(entry(SINGLE_BLOCK_PATH, Some(ours), Some(ev)))
     }
 
-    /// R-P5P9-97 N #178: the stored form of N on a root-scoped list (a `blockHash` root,
+    /// The stored form of N on a root-scoped list (a `blockHash` root,
     /// which H7 leaves to H6; the referee does not finish H6's lists again). The root lists
     /// are prepared as H7 prepares them and N's arm alone is applied: ours in the node's
     /// block order or its exact reverse, every oracle row in the node's block. `None`: N does
@@ -4189,7 +4188,7 @@ impl Ctx {
         let Some(rk) = id.rk.clone() else {
             return Verdict::unknown("no request key");
         };
-        // R-P5P9-86 C: a coinbase row is settled on the coinbase path, never /poll.
+        // A coinbase row is settled on the coinbase path, never /poll.
         let polled = if id.coinbase {
             None
         } else {
@@ -4207,7 +4206,7 @@ impl Ctx {
                 if pb != Some(b.as_str()) {
                     match self.h7_block_height(chain, b, st).await {
                         Ok(Some(h)) => bh = Some(h),
-                        // R-P5P9-86 M: a 404 is read once more before the block counts as one
+                        // A 404 is read once more before the block counts as one
                         // the node does not hold.
                         Ok(None) if oracle => {
                             st.by_hash.remove(b.as_str());
@@ -4224,7 +4223,7 @@ impl Ctx {
             return poll_verdict_at(id, n, &p, oracle, bh, gone);
         }
         // Unknown to /poll: a coinbase row, settled by the node's block at its height (its
-        // own, or the node's height of its block: R-P5P9-63 (5)).
+        // own, or the node's height of its block:).
         let h = match (id.height, &id.block) {
             (Some(h), _) => h,
             (None, Some(b)) => match self.h7_block_height(chain, b, st).await {
@@ -4280,7 +4279,7 @@ impl Ctx {
         Ok((hd, payload))
     }
 
-    /// R-P5P9-68 (2): an ours-only tx row that the node places (`v`) and that selects only
+    /// An ours-only tx row that the node places (`v`) and that selects only
     /// checked fields ([`unchecked_field`]), its `cmd` against the node's signed command: from
     /// the payload of the block `/poll` placed it in, that block being the cut branch's at its
     /// height. Sets `v.cmd`; the canonical verdict itself is left as it is. Rows with an
@@ -4301,7 +4300,7 @@ impl Ctx {
         v.cmd = Some(match self.h7_node_cmd(chain, rk, st).await {
             Err(w) => CmdCheck::Unsettled(w),
             Ok(cmd) => {
-                // R-P5P9-86 T: a payload with no field of its member, by the document.
+                // A payload with no field of its member, by the document.
                 let bare = c
                     .get("payload")
                     .and_then(Value::as_object)
@@ -4332,7 +4331,7 @@ impl Ctx {
         node_cmd(&payload, rk).ok_or_else(|| "the block's payload lacks the key".into())
     }
 
-    /// R-P5P9-86 U: an ours-only tx row the node places (`v`) under a `publicKey` filter:
+    /// An ours-only tx row the node places (`v`) under a `publicKey` filter:
     /// the public keys of the signers of the node's signed command. Sets `v.signers`.
     async fn h7_signers_check(&self, r: &Row, v: &mut Verdict, f: &Filter, st: &mut Reads) {
         if f.public_key.is_none() || r.id.kind != Some(Kind::Tx) || v.canon != Canon::Yes {
@@ -4352,7 +4351,7 @@ impl Ctx {
         }));
     }
 
-    /// R-P5P9-97 T #332: an ours-only transfer row the node places (`v`) with a set
+    /// An ours-only transfer row the node places (`v`) with a set
     /// `crossChainTransfer`, whose transaction holds a TRANSFER_XCHAIN_RECD and no
     /// TRANSFER_XCHAIN (a receive leg): the source leg, by `/poll` of the continuation's pact
     /// id on the source chain its TRANSFER_XCHAIN_RECD names. Sets `v.source`.
@@ -4418,7 +4417,7 @@ impl Ctx {
         Ok((src, events))
     }
 
-    /// R-P5P9-70 (I-1): an ours-only transfer row that the node places (`v`, its block and
+    /// An ours-only transfer row that the node places (`v`, its block and
     /// height) and that selects `creationTime`: ours serves its tx's `meta.creationTime` in
     /// whole seconds (H9's rounding), and a coinbase's block time cut to whole seconds, both
     /// as `.000Z`. Read from that block, the cut branch's at its height. Sets `v.ctime`.
@@ -4468,7 +4467,7 @@ impl Ctx {
         });
     }
 
-    /// R-P5P9-75 B: an ours-only tx row that the node places (`v`) and that selects
+    /// An ours-only tx row that the node places (`v`) and that selects
     /// `result.block.canonical`: whether the node's block for it is the canonical one at its
     /// height on the cut's branch. Sets `v.branch`.
     async fn h7_branch_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
@@ -4491,7 +4490,7 @@ impl Ctx {
         });
     }
 
-    /// R-P5P9-86 X: each unchecked decimal-zeros candidate
+    /// Each unchecked decimal-zeros candidate
     /// ([`crate::graphql_norm::decimal_zeros_candidates`]) is settled on the node: ours' row
     /// names a request key and chain, the node's `/poll` entry for it holds a TRANSFER event
     /// that is the row (every other selected field), and that event's amount text equals
@@ -4525,7 +4524,7 @@ impl Ctx {
         ours: &str,
         st: &mut Reads,
     ) -> Result<Value, String> {
-        // R-P5P9-97 X: the request key and chain from any field naming them, the row's relay
+        // The request key and chain from any field naming them, the row's relay
         // id included (a Transfer id holds both).
         let id = row_id(&json!({ "node": row }));
         let rk = id.rk.as_deref().ok_or("ours' row selects no requestKey")?;
@@ -4538,8 +4537,8 @@ impl Ctx {
         if let Some(o) = other.as_object_mut() {
             o.remove("amount");
         }
-        // R-P5P9-98: the node's amount (`{"decimal": …}` or text) equals ours' as an exact
-        // decimal; this replaces R-P5P9-86 X's text equality.
+        // The node's amount (`{"decimal": …}` or text) equals ours' as an exact
+        // decimal; this replaces the earlier text equality.
         let hit = poll
             .get("events")
             .and_then(Value::as_array)
@@ -4561,7 +4560,7 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-88 (G): the compare's unfinished nested lists that are prefix candidates
+    /// The compare's unfinished nested lists that are prefix candidates
     /// ([`crate::graphql_scope::PREFIX_PATH`]): each block's canonical header on the cut's
     /// branch must be the row's block, and its payload must hold ours' rows by count (and by
     /// request key, in order of the multiset, when ours' rows select one). One payload read
@@ -4620,7 +4619,7 @@ impl Ctx {
                                             .into());
                                     }
                                 }
-                                // R-P5P9-95 m-4: ours' rows past the prefix, by field.
+                                // Ours' rows past the prefix, by field.
                                 if let Some(f) = c["unchecked"].as_str() {
                                     return Err(format!(
                                         "ours' rows past the prefix select {f}, which the \
@@ -4630,7 +4629,7 @@ impl Ctx {
                                 if let Some(cmds) = c["cmds"].as_array() {
                                     prefix_cmds_match(&payload, cmds)?;
                                 }
-                                // R-P5P9-105 (G): both cut at the same length: ours the
+                                // Both cut at the same length: ours the
                                 // node's block's first rows in reverse (or forward) order,
                                 // the oracle's rows distinct txs of the block.
                                 if let Some(m) = c.get("cutBoth").and_then(Value::as_object) {
@@ -4645,7 +4644,7 @@ impl Ctx {
                                     prefix_cmds_match(&payload, &side("oracle")?)
                                         .map_err(|w| format!("in any order, oracle: {w}"))?;
                                 }
-                                // R-P5P9-97 G: out of order, both sides as multisets of
+                                // Out of order, both sides as multisets of
                                 // the node's block: ours all of it (the count is checked
                                 // above), the oracle's rows each a distinct tx of it.
                                 if let Some(m) = c["multiset"].as_object() {
@@ -4694,19 +4693,19 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-86 TC: a record whose only difference outside the hits is its root
+    /// A record whose only difference outside the hits is its root
     /// `totalCount` (and no unsettled H7 row) is settled by walking both lists to their end,
     /// [`OURS_PAGE_CAP`] rows a page, at most [`COUNT_WALK_ROWS`] rows a side, and settling
     /// every one-sided row by the H7 rules ([`Ctx::gql_window_referee`] on the two whole
     /// lists, `max` the oracle's height). It is explained (`/~graphql-count-walk`, with H7's
     /// hits) only when every one-sided row is and the difference in the counts equals the
     /// difference in one-sided rows. Past the cap the reason is `count walk capped`
-    /// (`/~graphql-count-walk-capped`, never allowlisted). R-P5P9-87: the referee walks ours
+    /// (`/~graphql-count-walk-capped`, never allowlisted). The referee walks ours
     /// bounded at `record_height` (the record's height: rows above it are newer than the
-    /// record and left out); live, `u64::MAX`. R-P5P9-92 (2): ours' rows above the oracle's
+    /// record and left out); live, `u64::MAX`. Ours' rows above the oracle's
     /// height `max` (up to `record_height`) are in ours' count but not the oracle's: each must
     /// be node-canonical by `/poll` ([`Ctx::above_tip_rows`]), at most [`ABOVE_TIP_ROWS`],
-    /// and counts as a settled one-sided row of ours. R-P5P9-93: the oracle counting the
+    /// and counts as a settled one-sided row of ours. The oracle counting the
     /// heights of the query's window is the ACCEPTED rule's predicate
     /// ([`crate::graphql_norm::oracle_counts_window_heights`]). Anything else leaves the
     /// count difference, with why in the note.
@@ -4792,7 +4791,7 @@ impl Ctx {
         });
     }
 
-    /// FIX-3 (O1): ours' list is walked first; when the rules over both lists leave the
+    /// The count-walk fix: ours' list is walked first; when the rules over both lists leave the
     /// count difference and the oracle counts exactly one row fewer than ours on
     /// `transactions`, [`Ctx::oracle_count_short`] may still settle it from ours' walk and
     /// the node alone.
@@ -4897,7 +4896,7 @@ impl Ctx {
         let bounded = record_height < u64::MAX;
         let bound = record_height.min(max);
         // Ours' rows: up to the oracle's height (walked against the oracle), above it up to
-        // the record's height (R-P5P9-92 (2)), and above the record (newer: left out).
+        // the record's height, and above the record (newer: left out).
         let (mut wa_below, mut above) = (Vec::new(), Vec::new());
         for e in wa {
             match prepared_id(&e, root).height {
@@ -4912,11 +4911,11 @@ impl Ctx {
                 _ => wa_below.push(e),
             }
         }
-        // R-P5P9-95 m-9: the compare's reads (H7's among them), under its one cap.
+        // The compare's reads (H7's among them), under its one cap.
         let n_above = above.len() as i64;
         let (la, lb) = (wa_below.len() as i64, wb.len() as i64);
-        // R-P5P9-95 m-5: ours' count is ours' walked rows (an overcount of ours stays a
-        // diff, R-P5P9-78 H2 I-4).
+        // Ours' count is ours' walked rows (an overcount of ours stays a
+        // diff).
         if na as i64 != la + n_above {
             return Err((
                 false,
@@ -4928,7 +4927,7 @@ impl Ctx {
         }
         if !above.is_empty() {
             self.above_tip_rows(ta, root, max, &above, st).await?;
-            // R-P5P9-95 I-1: and each gets the checks an ours-only row gets.
+            // And each gets the checks an ours-only row gets.
             let rows: Vec<Value> = above.iter().map(|(_, e)| e.clone()).collect();
             if let Err(w) = self
                 .above_tip_checks(ta, op, vars, root, &rows, &wa_below, st)
@@ -4956,7 +4955,7 @@ impl Ctx {
             ms: vec![0],
         };
         let (mut a, mut b) = (page(wa_below, na), page(wb, nb));
-        // R-P5P9-97 W #567: H8 first, as on the first page, so H7 matches the oracle's walked
+        // H8 first, as on the first page, so H7 matches the oracle's walked
         // transfer rows at the node's indexes (its hit is the first page's to show).
         let _ = self.gql_transfer_order(ta, &a, &mut b, st).await;
         let (h7, h7_note) = self
@@ -4984,7 +4983,7 @@ impl Ctx {
             json!({"count": na, "walked": la, "oneSided": one, "aboveOracleTip": n_above,
                 "bound": bounded.then_some(record_height)})
         };
-        // R-P5P9-93: every walked row is settled (H7 above); the oracle's count is the
+        // Every walked row is settled (H7 above); the oracle's count is the
         // number of heights in the query's window, and ours' count the walked rows and the
         // node's per-height counts over it: the ACCEPTED oracle-counts-heights predicate.
         let heights_why = if na != nb && n_above == 0 {
@@ -5013,7 +5012,7 @@ impl Ctx {
         } else {
             None
         };
-        // R-P5P9-97 U: the oracle's walked list holds one row more than its own count. Every
+        // The oracle's walked list holds one row more than its own count. Every
         // one-sided row is settled (H7 above) and ours' count is ours' walked rows, so with
         // the oracle's walked rows in place of its count the difference is the one-sided rows.
         let over = lb - nb as i64 == 1 && na as i64 - lb == one_a - one_b;
@@ -5056,7 +5055,7 @@ impl Ctx {
         Ok(out)
     }
 
-    /// FIX-3 (O1, class ORACLE-COUNT-SHORT; part E, S2): the oracle's totalCount is ours'
+    /// The count-walk fix (class ORACLE-COUNT-SHORT): the oracle's totalCount is ours'
     /// minus one (`counts`). Explained only when the oracle's list could be walked (`wb`), ours'
     /// count equals ours' walked rows `wa` (those at or below `record_height`), no request key
     /// repeats among them, and exactly one of them is missing from the oracle's list: that
@@ -5172,7 +5171,7 @@ impl Ctx {
         )])
     }
 
-    /// R-P5P9-93: the node's tx count at each height of the query's window
+    /// The node's tx count at each height of the query's window
     /// (`minHeight..=maxHeight` on its one `chainId`), from the canonical header on the
     /// cut's branch and its payload, when [`crate::graphql_norm::oracle_counts_window_heights`]
     /// holds for them; at most [`WINDOW_HEIGHTS`] heights. `Err`: why not.
@@ -5227,7 +5226,7 @@ impl Ctx {
         Ok(node)
     }
 
-    /// R-P5P9-95 I-1: ours' rows `above` the oracle's tip are ours-only rows: each gets the
+    /// Ours' rows `above` the oracle's tip are ours-only rows: each gets the
     /// checks [`decide`] gives one (its identity, `unchecked_field`, `cmd` and
     /// `creationTime` against the node, `result.block.canonical`, `crossChainTransfer`, the
     /// query's filter with U's signers, and duplicates), and none shares its identity with
@@ -5305,7 +5304,7 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-92 (2): ours' rows above the oracle's height `max` (`(height, row)`), each
+    /// Ours' rows above the oracle's height `max` (`(height, row)`), each
     /// node-canonical by `/poll`: the node places its key at the row's height, in the block
     /// that is the canonical header there on the cut's branch. More than [`ABOVE_TIP_ROWS`]
     /// is `Err((true, "rows above the oracle tip: capped …"))`; a row that is not, why.
@@ -5366,7 +5365,7 @@ impl Ctx {
 
     /// One whole list by the document, `first` = [`OURS_PAGE_CAP`] and `after` = the last
     /// page's `endCursor` (else its last row's `cursor`); `Err((true, _))` past
-    /// [`COUNT_WALK_ROWS`] rows. FIX-3 (O1): a page refused with a complexity `LIMIT` is read
+    /// [`COUNT_WALK_ROWS`] rows. Count-walk fix: a page refused with a complexity `LIMIT` is read
     /// again at the same `after` with `first` halved (down to 1; the rest of the walk keeps
     /// the smaller size, each attempt one read of the budget), the sizes recorded in `pages`
     /// (part E, M3); any other page without `data` fails the walk with the answer's error
@@ -5388,7 +5387,7 @@ impl Ctx {
         let mut bytes = 0usize;
         let mut first = OURS_PAGE_CAP;
         loop {
-            // R-P5P9-92 (9): each page of ours' or the oracle's is one read of the run's
+            // Each page of ours' or the oracle's is one read of the run's
             // budget (the referee's `--max-reads`; unbounded live), its own reason past it.
             if !self.gql.take_node_read() {
                 return Err((
@@ -5430,7 +5429,7 @@ impl Ctx {
                 .and_then(Value::as_array)
                 .ok_or_else(|| fail("answered a page without edges"))?;
             out.extend(edges.iter().cloned());
-            // R-P5P9-95 m-10: a byte budget a side, as the rows' JSON text.
+            // A byte budget a side, as the rows' JSON text.
             bytes += edges.iter().map(|e| e.to_string().len()).sum::<usize>();
             if bytes > COUNT_WALK_BYTES {
                 return Err((
@@ -5471,7 +5470,7 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-86 S′ with R-P5P9-87, the stored-record form: a stored NodeBalance record's
+    /// The stored-record form: a stored NodeBalance record's
     /// gap on chain `chain` (ours' GraphQL `ours`, ours' native `native`) at time `ts` (unix
     /// seconds) is miner skew only when the node shows `account` receiving k of that chain's
     /// coinbases (1 <= k <= 3), all of one amount, in the record's height window (the height
@@ -5489,8 +5488,8 @@ impl Ctx {
         let (Some(x), Some(y)) = (fixed12_text(ours), fixed12_text(native)) else {
             return Err("a balance is not a decimal".into());
         };
-        // R-P5P9-105 S′: either sign; ours' GraphQL number is an f64, so the gap may be off
-        // by half an ulp of it. R-P5P9-110: that half ulp is measured from the exact value
+        // Either sign; ours' GraphQL number is an f64, so the gap may be off
+        // by half an ulp of it. That half ulp is measured from the exact value
         // of the f64, not from ours' printed shortest text (which can itself be half an ulp
         // off the f64). `v` explains the gap when the node's value less `v` is within half an
         // ulp of the f64.
@@ -5517,7 +5516,7 @@ impl Ctx {
             .ok_or("the cut lacks the chain")?;
         // The height whose block time is nearest `ts`, by steps of 30 s a block.
         let mut h = tip;
-        // R-P5P9-95 m-8: the search must converge (within a block of `ts`).
+        // The search must converge (within a block of `ts`).
         let mut converged = false;
         for _ in 0..6 {
             let hd = self
@@ -5540,7 +5539,7 @@ impl Ctx {
             return Err("the height search did not converge on the record's time".into());
         }
         let mut paid: Vec<(u64, i128)> = Vec::new();
-        // R-P5P9-105 S′: each block's net change to the account (None: an amount that does
+        // Each block's net change to the account (None: an amount that does
         // not read exactly).
         let mut net: Vec<(u64, Option<i128>)> = Vec::new();
         for hh in h.saturating_sub(SKEW_WINDOW)..=(h + SKEW_WINDOW).min(tip) {
@@ -5575,7 +5574,7 @@ impl Ctx {
                 }
             }
         }
-        // R-P5P9-105 S′: the net change over 1 to 3 consecutive blocks of the window.
+        // The net change over 1 to 3 consecutive blocks of the window.
         for len in 1..=S_NET_BLOCKS {
             for run in net.windows(len) {
                 let sum = run.iter().try_fold(0i128, |acc, (_, v)| v.map(|v| acc + v));
@@ -5612,7 +5611,7 @@ impl Ctx {
     }
 
     async fn h7_poll(&self, chain: u8, rk: &str, st: &mut Reads) -> Result<Option<Value>, String> {
-        // R-P5P9-86 C: a coinbase key (not a hash) is never polled.
+        // A coinbase key (not a hash) is never polled.
         if is_coinbase_key(rk) {
             return Err(format!(
                 "a coinbase key of {} characters is never polled",
@@ -5634,7 +5633,7 @@ impl Ctx {
         r
     }
 
-    /// R-P5P9-67 m-5: the node's canonical header at `(chain, h)`, on the branch of the
+    /// The node's canonical header at `(chain, h)`, on the branch of the
     /// node's cut (read once per compare); `None` when the branch holds none there (above
     /// the cut). Never the `/header` range by height, which also holds orphans.
     pub(crate) async fn h7_canonical(
@@ -5728,11 +5727,11 @@ impl Ctx {
         r
     }
 
-    /// R-P5P9-63 (5): the node's height of block `hash`, by the node's header-by-hash route
+    /// The node's height of block `hash`, by the node's header-by-hash route
     /// (`GET /chain/{c}/header/{hash}`, object encoding); `None` when the node does not know
     /// the block. The node client has no such call, so the harness reads it with its own
     /// client at [`crate::config::HEADER_RPS`], one read in flight; the node client runs at
-    /// `node_max_rps` less that, so the two stay within `node_max_rps` (R-P5P9-65 (2)).
+    /// `node_max_rps` less that, so the two stay within `node_max_rps`.
     pub(crate) async fn h7_block_height(
         &self,
         chain: u8,
@@ -5810,7 +5809,7 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-P5P9-75 N: a page cut inside one block
+// A page cut inside one block
 
 /// The first field a one-sided row selects that N does not check: N settles a row's identity
 /// only (its relay id, request key, block, chain and height), never other content.
@@ -5867,7 +5866,7 @@ pub fn block_request_keys(payload: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// R-P5P9-75 N on prepared pages that lie inside one node block whose transactions are
+/// On prepared pages that lie inside one node block whose transactions are
 /// `node` (request keys in the node's order); `start` is ours' cursor position in that order.
 /// Explained iff every row is a transaction whose identity agrees with itself, ours' rows are
 /// `node[start..]`'s prefix (the node's order from ours' cursor) and every oracle row is in
@@ -5902,7 +5901,7 @@ pub fn single_block_cut(
             node.len().saturating_sub(start)
         )
     })?;
-    // R-P5P9-86 N: ours in the node's block order, or in exactly its reverse (from the
+    // Ours in the node's block order, or in exactly its reverse (from the
     // block's end), from ours' cursor. Any other order is not.
     let reversed: Vec<String> = node
         .iter()
@@ -5974,7 +5973,7 @@ fn tagged(e: &Value, n: usize) -> Value {
 }
 
 impl Ctx {
-    /// R-P5P9-75 N: when every row of both pages lies in one block (one block hash, chain and
+    /// When every row of both pages lies in one block (one block hash, chain and
     /// height among the rows that select them) and a page is cut, the node's canonical block
     /// there (the cut branch's; the chain from ours by the block hash, the height by the
     /// node's header-by-hash route when the rows select none) and its payload (one cached
@@ -5992,7 +5991,7 @@ impl Ctx {
         if !(p.a_cut || p.b_cut) || p.a.is_empty() {
             return Err(None);
         }
-        // R-P5P9-78 (H2 m-5): N's reference is the node's whole block, so the request's
+        // N's reference is the node's whole block, so the request's
         // filter may name nothing beyond the block, the chain and the height.
         let f = Filter::of(query, Some(p.root.as_str()), vars);
         if f.account.is_some()
@@ -6076,7 +6075,7 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-P5P9-62 H8: `Transfer.orderIndex`
+// H8: `Transfer.orderIndex`
 
 /// Request keys H8 reads (one node `/poll` each) per compare at most.
 pub const ORDER_INDEX_READS: usize = 20;
@@ -6102,7 +6101,7 @@ pub fn same_transfer(x: &Value, y: &Value) -> bool {
     }
 }
 
-/// H8 on one request key against the node's events of its transaction (R-P5P9-64 M-4): the
+/// H8 on one request key against the node's events of its transaction: the
 /// oracle's value r of a row is the rank of a TRANSFER event among the node's TRANSFER events
 /// (event order); that event must have the row's content, and the row must select its amount
 /// and an account (with no content selected there is no remap). Returns (the oracle's value,
@@ -6167,9 +6166,9 @@ pub fn reindex_transfer(node: &mut Value, i: i64) {
 }
 
 impl Ctx {
-    /// R-P5P9-62 H8 on the root list of an oracle pair: for each request key with an oracle
+    /// H8 on the root list of an oracle pair: for each request key with an oracle
     /// transfer row that ours does not hold at the same identity with the same content (at
-    /// most [`ORDER_INDEX_READS`]), one node `/poll` (R-P5P9-64 M-4). When every oracle value
+    /// most [`ORDER_INDEX_READS`]), one node `/poll`. When every oracle value
     /// of that key is the rank of the node's TRANSFER event with its content, the oracle's
     /// rows take that event's index (`orderIndex` and the relay id), which is ours' numbering;
     /// H7 or the diff then checks ours against it. The hit lists each key's indexes. Anything
@@ -6185,7 +6184,7 @@ impl Ctx {
             .await
     }
 
-    /// [`Ctx::gql_transfer_order`] over at most `cap` request keys. R-P5P9-105 (H8 in H7):
+    /// [`Ctx::gql_transfer_order`] over at most `cap` request keys. (H8 in H7):
     /// H7's window pass maps every oracle row (`usize::MAX`), each read within the
     /// compare's node cap and the run's budget.
     pub(crate) async fn gql_transfer_order_keys(
@@ -6287,7 +6286,7 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-P5P9-62 `payload.data`
+// `payload.data`
 
 /// Transactions the `payload.data` matcher reads the node for per compare at most.
 pub const PAYLOAD_DATA_CHECKS: usize = 5;
@@ -6344,7 +6343,7 @@ pub fn payload_data_txs(v: &Value) -> Vec<(String, Option<u8>, String)> {
     out
 }
 
-/// R-P5P9-105 (G): ours' rows' `cmd` subtrees are, in order, the first commands of the
+/// Ours' rows' `cmd` subtrees are, in order, the first commands of the
 /// node's block `payload` in reverse order, or else in its forward order. `Err`: why not.
 fn prefix_in_node_order(payload: &Value, cmds: &[Value]) -> Result<(), String> {
     let node: Vec<Option<Value>> = payload
@@ -6379,7 +6378,7 @@ fn prefix_in_node_order(payload: &Value, cmds: &[Value]) -> Result<(), String> {
     }
 }
 
-/// R-P5P9-95 m-4: ours' rows' `cmd` subtrees `cmds` matched one to one (a multiset) with
+/// Ours' rows' `cmd` subtrees `cmds` matched one to one (a multiset) with
 /// the signed commands of the node's block `payload`, each by [`cmd_mismatch`] after
 /// [`unchecked_field`]. `Err`: why not.
 fn prefix_cmds_match(payload: &Value, cmds: &[Value]) -> Result<(), String> {
@@ -6432,7 +6431,7 @@ pub fn node_cmd(payload: &Value, rk: &str) -> Option<Value> {
 }
 
 impl Ctx {
-    /// R-P5P9-62 `payload.data` (rule (a), exact): where ours sends `"null"` and the oracle
+    /// `payload.data` (rule (a), exact): where ours sends `"null"` and the oracle
     /// `"{}"` for the same request key, and the node's command for that key is a
     /// continuation whose `cont.data` is null (at most [`PAYLOAD_DATA_CHECKS`] keys, single-row
     /// reads), the oracle's value takes ours. Anything else stays as it was.
@@ -6542,7 +6541,7 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-P5P9-75 J, K, L: transaction fields against the node's command; O: H8 on nested lists
+// Transaction fields against the node's command; O: H8 on nested lists
 
 /// Visible hit of J (`payload.rollback`, allowlist id `graphql-r75-payload-rollback`).
 pub const ROLLBACK_PATH: &str = "/~graphql-r75-payload-rollback";
@@ -6634,11 +6633,11 @@ fn node_field(cmd: &Value, suffix: &str, ours_tx: &Value) -> Option<Value> {
 }
 
 impl Ctx {
-    /// R-P5P9-75 J, K and L (rule (a), exact, against the node): where ours and the oracle
+    /// K and L (rule (a), exact, against the node): where ours and the oracle
     /// differ on a tx's `cmd.payload.rollback`, its exec `cmd.payload.data` or a signer's
     /// `address`, the oracle's value takes ours only when ours equals the node's command for
     /// that request key (`cont.rollback`; `exec.data`, ours' JSON text by value, extending the
-    /// R-P5P9-62 matcher; the signer's `addr`, at the same index and public key). At most
+    /// Matcher; the signer's `addr`, at the same index and public key). At most
     /// [`PAYLOAD_DATA_CHECKS`] keys per compare, single-row reads. Anything else stays.
     pub(crate) async fn gql_node_cmd_fields(
         &self,
@@ -6731,12 +6730,12 @@ impl Ctx {
             .collect()
     }
 
-    /// R-P5P9-75 O: H8 on the transfer lists nested in a transaction (QTransactionByKey's
+    /// H8 on the transfer lists nested in a transaction (QTransactionByKey's
     /// `result.transfers`). For each nested list of the oracle's whose rows ours does not hold
     /// at the same place with the same `orderIndex` and content (at most
     /// [`ORDER_INDEX_READS`] keys), one node `/poll` of the parent tx's request key: when every
     /// oracle value is the rank of the node's TRANSFER event with its content, the rows take
-    /// that event's index (ours' numbering, R-P5P9-62) and the diff checks ours against it.
+    /// that event's index (ours' numbering) and the diff checks ours against it.
     pub(crate) async fn gql_nested_transfer_order(
         &self,
         vars: &Map<String, Value>,
@@ -6841,7 +6840,7 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
 
-    /// FIX-3 (H7, run0b5 triage H2): under `transactions(accountName)` the gas payer is the
+    /// The count-walk fix (H7, run0b5 triage): under `transactions(accountName)` the gas payer is the
     /// node's FIRST TRANSFER event (the gas transfer), not the last: a tx that pays gas, then
     /// receives a cross-chain transfer or moves a token, is inside the account's filter; a tx
     /// whose first TRANSFER is someone else's is outside it.
@@ -6877,7 +6876,7 @@ mod tests {
         assert!(f.outside(r, Some(10), &v).is_some());
     }
 
-    /// R-P5P9-86 T (`tokenId`): null against a fungible TRANSFER, the token against a
+    /// (`tokenId`): null against a fungible TRANSFER, the token against a
     /// marmalade one (token, sender, receiver, amount); a wrong token matches no event. A
     /// null `tokenId` is a checked field.
     #[test]
@@ -6907,12 +6906,12 @@ mod tests {
         assert_eq!(unchecked_field(Some(Kind::Transfer), &n), None);
     }
 
-    /// R-P5P9-86 T (`crossChainTransfer.senderAccount`): the receiving half's sender is the
+    /// (`crossChainTransfer.senderAccount`): the receiving half's sender is the
     /// sending leg's receiver on the node, the empty account; any other value is refused.
     #[test]
     fn e2_t_cross_chain_sender_is_the_sending_legs_receiver() {
         let mut v = Verdict::new(Canon::Yes, Some(10), Some("B".into()), "placed");
-        // R-P5P9-95 m-2: coin's transfer (the node's events name their module).
+        // Coin's transfer (the node's events name their module).
         v.event = Some(json!({"name": "TRANSFER", "module": {"name": "coin"},
             "params": ["s", "", 1.0]}));
         v.xchain = vec![json!({"name": "TRANSFER_XCHAIN", "params": ["s", "r", 1.0, "2"]})];
@@ -6927,7 +6926,7 @@ mod tests {
         assert_eq!(unchecked_field(Some(Kind::Transfer), &n), None);
     }
 
-    /// R-P5P9-71 (3): `cmd.payload`'s `__typename` passes only as the union member its own
+    /// `cmd.payload`'s `__typename` passes only as the union member its own
     /// fields name; with neither `code` nor a continuation field it is unknown and refused.
     #[test]
     fn c5b_payload_typename_follows_its_member() {
@@ -6946,7 +6945,7 @@ mod tests {
                 json!({"__typename": "ContinuationPayload", "code": "(+ 1 2)"}),
                 Some("cmd.payload.__typename"),
             ),
-            // R-P5P9-86 T: a payload with no field of its member is checked against the
+            // A payload with no field of its member is checked against the
             // node and the document by [`bare_payload_mismatch`], not here.
             (json!({"__typename": "ExecutionPayload"}), None),
             (
@@ -6969,7 +6968,7 @@ mod tests {
     }
     use super::*;
 
-    /// R-P5P9-70 (I-1) with R-P5P9-62 H9: the node's `meta.creationTime` as ours renders it,
+    /// H9: the node's `meta.creationTime` as ours renders it,
     /// whole seconds with a fraction rounded half to even.
     #[test]
     fn node_secs_rounds_as_ours_does() {
@@ -7065,7 +7064,7 @@ mod tests {
             poll_verdict(&id(None, Some(9), Some(0)), &n, &p, false, None).canon,
             Canon::Unknown
         );
-        // R-P5P9-86 NC: the node's block for the key is the row's, so the node's transaction
+        // The node's block for the key is the row's, so the node's transaction
         // lacking the row leaves it unsettled, never "not canonical".
         let p2 = poll("B", 9, json!([other]));
         assert_eq!(
@@ -7122,7 +7121,7 @@ mod tests {
         assert!(parse_utc("2024-13-01T00:00:01Z").is_none());
     }
 
-    /// R-P5P9-88 (F): a bare root list (no `pageInfo`) reads as a connection, its
+    /// A bare root list (no `pageInfo`) reads as a connection, its
     /// `hasNextPage` from the page's fullness; another root or an own `pageInfo` is left.
     #[test]
     fn h_f_a_bare_root_list_reads_as_a_connection() {
@@ -7147,7 +7146,7 @@ mod tests {
         assert_eq!(own["transfers"]["pageInfo"], json!({"hasNextPage": true}));
     }
 
-    /// R-P5P9-81 (m-1): the settle counts list the four named classes always, any other
+    /// The settle counts list the four named classes always, any other
     /// class present, and `key-only` as given.
     #[test]
     fn settle_counts_per_class() {
@@ -7168,7 +7167,7 @@ mod tests {
         );
     }
 
-    /// R-P5P9-81 (m-2): at depth 1, an identifier that directly follows `:` is a field name,
+    /// At depth 1, an identifier that directly follows `:` is a field name,
     /// never a response key. In review-fvh-i's probe document the root `transfers` is the
     /// alias of `events`, not x's field, in both `root_selection` and `root_args`.
     #[test]
@@ -7208,7 +7207,7 @@ mod tests {
         );
     }
 
-    /// R-P5P9-95 m-1: a named spread (or a fragment on a payload member) hides which member
+    /// A named spread (or a fragment on a payload member) hides which member
     /// the document selects: unknown, so a bare payload is refused.
     #[test]
     fn f_m1_named_spreads_leave_the_payload_members_unknown() {
@@ -7221,7 +7220,7 @@ mod tests {
         assert_eq!(payload_members(named), None);
     }
 
-    /// R-P5P9-95 m-2: `crossChainTransfer.senderAccount` is checked only for coin's
+    /// `crossChainTransfer.senderAccount` is checked only for coin's
     /// transfer; another module's is refused.
     #[test]
     fn f_m2_cross_chain_sender_only_for_coin() {
@@ -7237,7 +7236,7 @@ mod tests {
         assert!(why.contains("senderAccount"), "{why}");
     }
 
-    /// R-P5P9-95 m-3: a marmalade TRANSFER (token, sender, receiver, amount) is read past its
+    /// A marmalade TRANSFER (token, sender, receiver, amount) is read past its
     /// token: a null `crossChainTransfer` is refused when the node's tx holds the
     /// TRANSFER_XCHAIN for it.
     #[test]
@@ -7250,7 +7249,7 @@ mod tests {
         assert!(why.contains("crossChainTransfer is null"), "{why}");
     }
 
-    /// R-P5P9-95 m-7: NC's equivalence takes ours' `info` "" or the node's text, nothing else.
+    /// NC's equivalence takes ours' `info` "" or the node's text, nothing else.
     #[test]
     fn f_m7_bad_result_info_is_empty_or_the_nodes() {
         let node = json!({"message": "m", "info": "<toplevel>:0"});

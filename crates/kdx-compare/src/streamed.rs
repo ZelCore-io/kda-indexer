@@ -1,4 +1,4 @@
-//! `/v1/txs` answers over the body cap (R-P5P9-52 concern 5; R-P5P9-66 harness T-items; the
+//! `/v1/txs` answers over the body cap (harness T-items; the
 //! 250-row page over 8 MB of run 6E, the I-6 residual).
 //!
 //! Such an answer is never cut and passed, and never set aside as an error. Each side is read

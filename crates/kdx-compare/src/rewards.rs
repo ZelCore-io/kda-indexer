@@ -1,9 +1,9 @@
 //! Coinbase rewards by block height, from the miner reward table that chainweb-data's supply
-//! also reads (see THIRD_PARTY_NOTICES). The harness uses them for tip gaps (R-P5P9-48):
+//! also reads (see THIRD_PARTY_NOTICES). The harness uses them for tip gaps:
 //! `/coins` against a chainweb-data that lags, and a balance read a few heights apart from the
 //! node's `/local`.
 //!
-//! The table is packaged with the harness (R-P5P9-49 concern 5): `data/miner_rewards.csv` in
+//! The table is packaged with the harness: `data/miner_rewards.csv` in
 //! this crate, a copy of the served `crates/kdx-api/data/miner_rewards.csv` that a test keeps
 //! equal. It is compiled in, so the installed binary reads no file.
 
@@ -89,7 +89,7 @@ pub fn minted_between(lo: u64, hi: u64) -> f64 {
 mod tests {
     use super::*;
 
-    /// R-P5P9-49 concern 5 (FV T-3): the table is packaged with the harness. The embedded
+    /// The table is packaged with the harness. The embedded
     /// file lives in this crate (`data/miner_rewards.csv`), not by a path into another crate,
     /// and it is byte for byte the table the served `/coins` supply reads.
     #[test]
