@@ -150,8 +150,8 @@ curl -s http://127.0.0.1:31369/status
 ```
 
 On an empty data dir the service backfills the whole history and then follows the tip. On
-mainnet a full backfill measured 7 h 37 min to 8 h 44 min on host C, an 8 vCPU VM that shares CPU
-and storage with a node and a stock indexer, at fetch settings 8 / 200 (November 2026;
+mainnet a full backfill measured 7 h 37 min and 8 h 31 min (two runs) on host C, an 8 vCPU VM that
+shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 200 (November 2026;
 [operations.md](operations.md#backfill-speed-november-2026)). The unit reports `READY` as soon as the API is bound, so the start does not
 time out during a long backfill; `/readyz` answers 503 until the indexer has caught up.
 

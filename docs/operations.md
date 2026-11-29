@@ -1621,7 +1621,7 @@ The start times are estimated from the first range commit minus that range's sta
 Hosts A and B were still running when this was written:
 
 - **Host A:** at `node_concurrency` / `max_rps` 4 / 100 from 22:04Z on 28 November, it reached
-  5.4M at 06:59Z (8 h 56 min), then paused while the shared Ceph storage was full. At 8 / 200
+  5.4M at 06:59Z (8 h 55 min), then paused while the shared Ceph storage was full. At 8 / 200
   from 16:48Z on 29 November, it went from 5.4M to 6.7M by 18:32Z (1 h 44 min).
 - **Host B:** at 2 / 50 it covered heights 0.1M to 1.8M from 12:29Z to 16:46Z on 29 November
   (4 h 17 min, peak 1,183 MiB). At 8 / 200 it covered 1.8M to 3.6M from 16:48Z to 18:30Z
@@ -1700,8 +1700,9 @@ mainnet backfill" below for a run with one range in flight).
 
 ### Full-sync time on mainnet
 
-- **Host C, default settings (8 / 200):** 7 h 37 min to 8 h 44 min from an empty store to the
-  tip, in three runs (see "Whole runs"). The tail then reaches lag 0 within seconds; `/readyz`
+- **Host C, default settings (8 / 200):** 7 h 37 min and 8 h 31 min from an empty store to the
+  tip, in two runs (see "Whole runs"). An earlier run with one range in flight and a smaller
+  memory cap took 8 h 44 min (see "Measured mainnet backfill"). The tail then reaches lag 0 within seconds; `/readyz`
   answers 200 once every chain is within `api.ready_max_lag` blocks. The first balance pass
   (about 6 to 12 hours at `balances.local_rps = 50`, see "Balances") runs afterwards while the
   service serves.
