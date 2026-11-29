@@ -68,7 +68,8 @@ Distinct requests per endpoint (requests in parentheses):
   `/txs/docs`, ...), kept as real client behaviour (they return 404).
 - kda-txs: `v1txs` 1,598 (28,322).
 
-Size: 4.2 MB compressed. Nothing was sampled.
+Size: 4.2 MB compressed in all (`corpus.jsonl.gz` 2.2 MB, plus the per-endpoint copies in
+`cases/` and the replay file). Nothing was sampled.
 
 ## Anonymization
 
@@ -112,6 +113,14 @@ named accounts overlap the raw sets; every identifier token comes from the publi
 Substituted accounts and keys are real, active chain entities, but an account substitute may
 hold a different token set from the original. Request-key substitutes are real transactions on
 some chain. Expect some answers that differ in content from what the original client saw.
+
+## Where it was used
+
+The corpus replay in [docs/replay-comparison.md](../../../docs/replay-comparison.md#corpus-replay)
+replayed every distinct request of this corpus against kda-indexer and the stock services; that
+page lists the 43 kinds of difference it found and what it did not cover. The later 24-hour
+live replay at the cutover did not use this corpus: it sampled the live request log instead
+(same page, [Conditions](../../../docs/replay-comparison.md#conditions)).
 
 ## Replaying it
 

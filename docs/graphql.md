@@ -30,8 +30,7 @@ extension line (`crates/kdx-graphql/tests/extensions.txt`). Descriptions are not
 Differences from Kadena graph:
 
 - `pactQuery` and `gasLimitEstimate` run client Pact through the node's `/local`, as the stock
-  indexer does (owner decision 2026-11-26, which replaces the earlier "never runs Pact for
-  clients" rule). See [Pact passthrough](#pact-passthrough). The passthrough is off by
+  indexer does (since 2026-11-26; before that this indexer never ran client Pact). See [Pact passthrough](#pact-passthrough). The passthrough is off by
   default (`[graphql.pact] enabled = false`), and then both answer `NOT_SUPPORTED`. An
   operator turns it on with `enabled = true`. `gasLimitEstimate(input: [])` runs no Pact and answers
   `[]`, as the stock indexer does.
@@ -43,29 +42,34 @@ Differences from Kadena graph:
 - The schema has no "as of height" field, so GraphQL answers do not carry one (the native API
   does).
 - Fields not served yet answer `NOT_SUPPORTED` with the rest of the operation intact.
-- Balances of `lago.kwUSDC`, `lago.USD2` and `lago.kwBTC` (R-G4-02). The 489 funded rows on
+- Balances of `lago.kwUSDC`, `lago.USD2` and `lago.kwBTC`. The 489 funded rows on
   chains 0–2 sit in the modules' old `token-table`, but the live modules are empty stubs with
   no `get-balance`, so no node API can read them. They are excluded from balances, as are the
   modules whose name the node cannot parse (non-ASCII): no row is served for them, where stock
   may list one (it listed `lago.kwUSDC` at 0).
-- `balance(...)` lists fungible balances only (R-G4-03). Stock's `balance(...)` with no
+- `balance(...)` lists fungible balances only. Stock's `balance(...)` with no
   `module` also lists marmalade ledger rows with balance `"0"`, one per token id. Ours lists
   fungible balances only; NFT holdings come from `nonFungibleAccount` and
   `nonFungibleChainAccount`.
-- Row order within a block (R-P5P9-151). A newest-first list that spans several blocks
-  (`transactions`, `events`, `transfers` without `blockHash`, the account connections) lists
-  the rows of one block in reverse node order; the stock indexer orders those rows by creation
-  time. Such lists have no coinbase rows, except `transactions(isCoinbase: true)`: there the
+- Row order. A newest-first list that spans several blocks (`transactions`, `events`,
+  `transfers` without `blockHash`, the account connections) is ordered by block: height
+  descending, then chain descending, then the rows of one block in reverse node order. The
+  stock indexer orders the same rows by the transaction's own creation time
+  (`meta.creationTime`, which the sender sets and which can precede the block by up to the
+  tx's TTL). This holds across chains too: the root `transactions` list with no selective
+  argument interleaves the chains by height and chain on ours and by creation time on stock,
+  so two answers can hold the same rows in another order, and a page cut can fall on other
+  rows. Such lists have no coinbase rows, except `transactions(isCoinbase: true)`: there the
   coinbase is the first row of its block, as stock lists it (its creation time is the
   block's), then the user txs in reverse node order. So a page of one block that is smaller
   than the block (kadscan asks `first: 25`) still shows the coinbase. A coinbase row's cursor
   sorts above every user tx of its block; user rows keep the cursors of the list without the
   flag. A list of one block (`blockHash` without `requestKey`, the `Block` connections) is in
   the node's order, coinbase first, as the node lists it. The stock indexer's order there is
-  not the node's: in the G4 replay of real traffic, the first page of a nested
+  not the node's: in the replay of real traffic, the first page of a nested
   `Block.transactions` list of a block with more transactions than the page held a different
   subset of the block on stock than on ours (51 records), and ours follows the node. For
-  blocks with more transactions than one page, only the first page was compared in G4 (515
+  blocks with more transactions than one page, only the first page was compared (515
   records: the 51 above, and 464 whose lists never finished); the rest of those lists was not
   compared with stock. A full page-walk comparison is planned.
 - Stock's 8 DEX root fields (`tokens`, `pools`, `pool`, `poolTransactions`,
@@ -149,7 +153,7 @@ priced as stock prices its lists, `@complexity(value: 1, multipliers: ["first", 
 Stock's own pagination serves `first: 0` (or `last: 0`) without a cursor as the default page of
 20, but its gate multiplies by the argument's value, 0: such a page and everything nested in it
 cost 0 there, at every level. This indexer keeps that price at the gate (parity) and bounds the
-rows with its read budget instead (below). One case differs (audit F-04): a zero multiplier
+rows with its read budget instead (below). One case differs: a zero multiplier
 next to a non-zero one of the same field is ignored, so `first: 1000, last: 0` (served as
 1,000 rows) is priced at 1,000, not 0 as stock prices it; such a page nested under another
 page can now be refused with the complexity error where stock answers it. `first: 0` alone,
@@ -169,7 +173,7 @@ operation of the document is checked. The full introspection document (graphql-j
 indexer, with stock's error. Workaround (stock and ours alike): send a shallower introspection
 document. Dropping `args { ...InputValue }` from the `fields` selection, or cutting the
 `TypeRef` fragment's `ofType` chain to 7 levels, keeps it within 12. Stock runs no depth rule
-over the websocket; this indexer runs the same rule there (audit F-07), since a subscription
+over the websocket; this indexer runs the same rule there, since a subscription
 re-runs for every block, so a subscription stock opens at depth 10 or more is refused here. `scripts/stock-schema/oracle.js` runs stock's own libraries on stock's schema, to check
 a document against them.
 
@@ -258,8 +262,8 @@ of `nodes` are priced at the most served (1,000). An account's NFT holdings are 
 account resolves, so `nonFungibleAccount`, `nonFungibleChainAccount` and every NFT id given to
 `node`/`nodes` (or an id only a variable gives) cost 10,000 rows (one details read each)
 whatever is selected, and `nonFungibleTokenBalances` 10,000 times its selection's cost (each
-row at least 1) for the rows it answers (audit F-05: about 110 selected fields per holding
-fit under the ceiling). A request above the safety ceiling of 1,100,000 is refused with `budget`
+row at least 1) for the rows it answers (about 110 selected fields per holding fit under
+the ceiling). A request above the safety ceiling of 1,100,000 is refused with `budget`
 before anything runs; a batch counts the sum of its operations. The ceiling is 11 times the
 largest budget of the explorer operation documents in [data/explorer-ops.md](data/explorer-ops.md)
 and the compare suite's documents, priced with no variables bound, so every page variable at
@@ -281,8 +285,7 @@ that one. Past that, one is refused at once with `LIMIT`. One page scans for at 
 sparse or empty match then ends with `TIMEOUT`: narrow the filter. A connection nested in one
 block (`Block.transactions`, `Block.events`), and the root `transactions`, `events` and
 `transfers` with a `blockHash` (and no `requestKey`), are not heavy reads: each reads only that
-block, by key, on a plain read slot, so one request over many blocks gets every block's page
-(R-P5P9-60). `minimumDepth` (it reads the chain tips) and, on `transfers`, a selected
+block, by key, on a plain read slot, so one request over many blocks gets every block's page. `minimumDepth` (it reads the chain tips) and, on `transfers`, a selected
 `crossChainTransfer` (it reads the pact's other chain) keep the heavy read for that call. A transaction's own `events` and `transfers` read nothing; they page the
 transaction already loaded.
 
@@ -291,7 +294,7 @@ transaction already loaded.
 `GET /graphql` with `Upgrade: websocket` and `Sec-WebSocket-Protocol: graphql-transport-ws`
 (or the legacy `graphql-ws`). The subprotocol is chosen once, over every offered value, in the
 server's order (`graphql-transport-ws` first) and exact case; the answer's
-`Sec-WebSocket-Protocol` names the one the session speaks (audit F-26). An offer of neither
+`Sec-WebSocket-Protocol` names the one the session speaks. An offer of neither
 name in that case (`GRAPHQL-WS` included) answers 400. Each limit below closes or refuses as shown and counts
 `kdx_graphql_rejected_total{reason}`:
 
@@ -332,7 +335,7 @@ by its /64 and, with the other /64s of its /48, by the /48 caps.
 
 Depth, complexity and the size limits apply to subscription documents as to queries. A
 socket's operations run as requests of its client, so their heavy reads count against that
-client's one heavy slot as its HTTP requests' do (audit F-06). Every
+client's one heavy slot as its HTTP requests' do. Every
 slot is released when its subscription or connection ends; `kdx_graphql_subscriptions` is the
 number open.
 
@@ -341,9 +344,9 @@ number open.
 - `Block` fields come from the stored header. `powHash` is recomputed from the binary header
   (`docs/format.md`, "Derived header fields") and rendered as chainweb-data does: lowercase
   hex of the hash read as a big-endian number. `target` and `weight` are the node's header
-  form, base64url of the 32 little-endian bytes (the oracle agrees; R-P5P9-57 F1);
+  form, base64url of the 32 little-endian bytes (stock agrees);
   `difficulty` is (2^256 − 1) / target; `nonce` and
-  `flags` are `Decimal`s sent as strings (the oracle's form); `epoch` and `creationTime` are
+  `flags` are `Decimal`s sent as strings (stock's form); `epoch` and `creationTime` are
   `DateTime`s.
 - `neighbors` lists the adjacent blocks ascending by chain id. `parent` is `null` for a
   genesis block. `minerAccount` answers as stock: stock reads `(coin.details "<miner>")` from the
@@ -361,32 +364,33 @@ number open.
   check fails there too).
 - `blocksFromHeight` with `startHeight` above `endHeight` is an empty list (stock errors).
 - Block lists are ordered by height, then chain ascending: `blocksFromHeight` ascending by
-  height, as the oracle lists it (R-P5P9-57 M2a); `blocksFromDepth` and
+  height, as stock lists it; `blocksFromDepth` and
   `completedBlockHeights` descending. `chainIds` absent or `[]` means every chain. Forward
   and backward pages hold the same blocks. The
-  order of blocks within one height is a contract choice (R3E-8).
+  order of blocks within one height (chain ascending) is this indexer's choice.
   `blocksFromDepth` lists blocks at least `minimumDepth` below their chain's stored tip.
   `completedBlockHeights` takes the newest `heightCount` (at most 100) heights: with
   `completedHeights: true` (default) only heights at or below every requested chain's tip.
 - `Block.transactions` lists the block's user txs (a coinbase is a `Transaction` only in
   `transactions(isCoinbase: true)`);
   `Block.events` lists every event of the block, coinbase included. Both page with the
-  defaults above (20, at most 100), not the 500 the schema text mentions. Both are in the
+  defaults above (20, at most 1,000), not the 500 the schema text mentions. Both are in the
   node's order: the coinbase first (the first leaf of the payload's `outputsHash`, executed
   before the user txs), then the user txs in payload order, each tx's events by ascending
   order index. Root lists with `blockHash` (and no `requestKey`) list their one block in
   the same order. The stock indexer orders a block's transactions otherwise, so the first
-  page of a block larger than the page can hold other rows there (seen in the 51
-  paged blocks compared in G4) (see Row order under
+  page of a block larger than the page can hold other rows there (seen in 51 paged
+  blocks of the replay of real traffic; see Row order under
   [Schema](#schema)).
 - **Orphan blocks.** `blocksFromHeight` lists the canonical blocks only (the store keeps no
-  others, and every block checked in the G4 replay matched the node's canonical header: 63,582 ok, 0 bad). The stock
-  indexer also lists non-canonical blocks (60 records in the G4 replay): the same chain and
+  others, and every block checked in the replay of real traffic matched the node's canonical
+  header: 63,582 ok, 0 bad). The stock indexer also lists non-canonical blocks (60 records in
+  that replay): the same chain and
   height twice (an orphan next to the canonical block), or an orphan that takes a slot of a
   20-row page so that another chain's block drops out of it. Its `canonical: false` rows are
   not in ours' answer.
 - **Stock crash.** Some `blocksFromHeight` documents make the stock indexer answer
-  `INTERNAL_SERVER_ERROR` with `base64url.replace is not a function` (7 records in the G4
+  `INTERNAL_SERVER_ERROR` with `base64url.replace is not a function` (7 records in the
   replay). Ours answers them with the blocks.
 - `lastBlockHeight` is the highest stored tip.
 - `networkInfo`: `networkId` from `network`, `networkHost` from `graphql.network_host`,
@@ -411,7 +415,7 @@ number open.
   chains) keeps its `BAD_USER_INPUT` error. An integer id of any size is an id like a string
   (so `9223372036854775808` is `null`, not an error); a fraction or a boolean is refused.
   Coinbase events and transfers resolve through their block. The id of an NFT transfer
-  (`transfers(isNFT: true)`) resolves to that transfer (audit F-51).
+  (`transfers(isNFT: true)`) resolves to that transfer.
 
 ## Subscriptions
 
@@ -461,8 +465,8 @@ of `<TypeName>:<key>`. The key is the block hash for `Block`, the account name f
 | `NonFungibleChainAccount` | `[chainId, accountName]` |
 | `NonFungibleTokenBalance` | `[tokenId, accountName, chainId]` |
 
-The numeric key elements are JSON strings (`["hash","1","rk"]`) because that is how the deployed
-oracle writes them (R-P5P9-19); decoding takes a number or a numeric string, so ids of either
+The numeric key elements are JSON strings (`["hash","1","rk"]`) because that is how the stock
+indexer writes them; decoding takes a number or a numeric string, so ids of either
 form resolve.
 
 Cursors are opaque. Transaction, event and transfer cursors are the same tokens as the native
@@ -472,7 +476,7 @@ pages on another, and a cursor whose block was reorged away is refused.
 **At the cutover from the stock indexer.** Stock's cursors are another format
 (`base64("<creationTime>:<id>")`), and ours cannot read them. A client that holds a stock
 cursor when its traffic moves to kda-indexer sends it once in `after`/`before` and gets
-`BAD_USER_INPUT` `invalid cursor` (57 such requests in the G4 replay, all in a nested
+`BAD_USER_INPUT` `invalid cursor` (57 such requests in the replay of real traffic, all in a nested
 `Block.transactions(after:)`); it restarts from the first page and pages on with ours'
 cursors. The REST `next` tokens have the same one-time transient (see
 [load-balancer.md](load-balancer.md#4-apply-check-roll-back)).
@@ -485,10 +489,10 @@ cursors. The REST `next` tokens have the same one-time transient (see
 | `DateTime` | `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC, milliseconds) |
 | `Decimal` | a JSON number with the exact decimal digits (no float rounding) |
 
-### Wire formats that follow the oracle (R-P5P9-19)
+### Wire formats that follow stock
 
-The deployed oracle serializes several fields differently from the scalar the schema declares.
-Where the kadscan client parses the field, the wire form follows the oracle; the schema text
+The stock indexer serializes several fields differently from the scalar the schema declares.
+Where the kadscan client parses the field, the wire form follows stock; the schema text
 stays Kadena's (the parity test sees the same types, so there is nothing to pin in
 `tests/extensions.txt`). Deviations from the scalar formats above:
 
@@ -510,20 +514,21 @@ stays Kadena's (the parity test sees the same types, so there is nothing to pin 
 
 A union or interface field (`TransactionCommand.payload`, `Transaction.result`, the `guard`
 fields, `node` and `nodes`) whose fragments select none of the value's fields answers `{}`, as
-the oracle does (`payload { ... on ExecutionPayload { code } }` on a continuation), not
+stock does (`payload { ... on ExecutionPayload { code } }` on a continuation), not
 `null`; a missing value is still `null`.
 
 Everything else keeps the scalar rules (`Block.height`, `chainId`, `orderIndex`, `result.height`
 stay numbers; `totalBalance` and `balance` stay numbers). Error codes ride in
 `extensions.code` (GraphQL spec) and are copied to a top-level `code` on each error, the place
-the oracle puts them.
+stock puts them.
 
 ## Transactions, events and transfers
 
 - **Lists.** `transactions`, `transactionsByPublicKey`, `transfers`, `events` and the account
   connections walk the same posting lists as the native API. Order: newest first by
-  (height, chain, position in the block); rows of one tx (events, transfers) newest first too,
-  by descending event position (order index 1 before 0), as the deployed oracle lists them.
+  (height, chain, position in the block), each descending, where stock orders by the
+  transaction's creation time (see Row order under [Schema](#schema)); rows of one tx (events, transfers) newest first too,
+  by descending event position (order index 1 before 0), as the stock indexer lists them.
   The exception is a list of one block (`blockHash` without `requestKey`, and the `Block`
   connections): it is in the node's order, coinbase first (see "Blocks and network").
   `transactions(isCoinbase: true)` lists each block's coinbase before the block's user txs
@@ -547,7 +552,7 @@ the oracle puts them.
   from a listed coinbase's `result.events` or `result.transfers` (stock most likely resolves
   it). `node(id)` with a listed coinbase's `Transaction` id answers that coinbase.
   Their events and transfers are listed with order index 0 and the node's coinbase request
-  key (the `reqKey` of the stored coinbase output, as the oracle lists it; R-P5P9-57 F4).
+  key (the `reqKey` of the stored coinbase output, as stock lists it).
   Event and Transfer ids carry that key; `node(id)` still accepts ids with `<coinbase>`.
 - **`transactions` sources**: `requestKey`, else `blockHash`, else `accountName` (txs
   touching the account), else `fungibleName` (txs with a `<token>.TRANSFER` event, all
@@ -561,9 +566,8 @@ the oracle puts them.
   Matching stock there would need a per-module posting index; until one exists, a walk
   over every tx would lose full-history coverage, so the transfer postings stay. `chainId`, `minHeight`, `maxHeight` and
   `minimumDepth` (height ≤ the chain's tip − depth) filter any source. With `accountName`,
-  only the txs the account sent (`meta.sender`) are listed and counted, as the oracle does
-  (GQ-19, R-P5P9-57 M1).
-- **Sender lists and the sender index (FIX-2).** `transactions(accountName)`,
+  only the txs the account sent (`meta.sender`) are listed and counted, as stock does.
+- **Sender lists and the sender index.** `transactions(accountName)`,
   `transactions(accountName, fungibleName)` and `FungibleChainAccount.transactions` read the
   account's `sndr` postings (`transactions` with `fungibleName` keeps those with an event of
   that module; `FungibleChainAccount.transactions` is unchanged by this)
@@ -577,7 +581,7 @@ the oracle puts them.
   false` forces the old path (default `true`; used to compare the two on a host); it also
   applies to REST `role=sender`. With `requestKey` or `blockHash` the sender filter runs on
   that key's or block's txs, as before.
-- **Combined filters (audit F-30).** Every supplied filter applies, as stock ANDs them in
+- **Combined filters.** Every supplied filter applies, as stock ANDs them in
   its SQL (indexer-kadena `90a4be1`: `transaction-query-builder.ts`,
   `transfer-db-repository.ts`, `event-query-builder.ts`). `requestKey` picks the source,
   and a `blockHash` beside it keeps only the key's copy in that block (another block's hash
@@ -617,7 +621,7 @@ the oracle puts them.
   string, the account's `acct` postings are walked (fast) only if they hold every match: the
   string is a Pact principal (posted wherever it appears), or the event is named `TRANSFER`
   (a non-principal name is posted as a transfer side). Otherwise the event name's postings
-  are walked and filtered on the parameters (audit F-27, option B). Known gap: a
+  are walked and filtered on the parameters. Known gap: a
   poly-fungible `TRANSFER (id, from, to, amount)` whose token `id` equals a non-principal
   string, and does not also name it as a side, is not listed for that string.
 - **`transaction(requestKey)`**: `null` when not indexed; a request key stored in several
@@ -628,13 +632,17 @@ the oracle puts them.
   coinbase as `transactions(isCoinbase: true)` lists it (`hash` the key, sender `coinbase`,
   its block the child of the block the key names); `blockHash` and `minimumDepth` filter it as
   they filter a user tx. Only the stored `reqKey` text matches: the hash text inside a Pact 5
-  key, or another wrapping of it, finds nothing. Any other `requestKey` that is not a hash
+  key, or another wrapping of it, finds nothing. **Known difference (stock quirk):** the
+  first blocks of chains 10 to 19 (height 852054, where those chains start) all carry the
+  same coinbase `reqKey` (`DldRwCblQ7Loqy6wYJnaodHl30d3j3eH-qtFzfEv46g`). Stock answers one of
+  those ten coinbases for it (chain 12's) and ours answers `null`. Stock's pick among ten
+  equal keys is arbitrary, so ours does not copy it. Any other `requestKey` that is not a hash
   finds nothing, as in stock: `transaction` answers `null`, without an error. The lists by
   `requestKey` (`transactions`, `transfers`, `events`) list no rows for a key that is not a
   hash, a coinbase's included (stock's lists with a coinbase key are not compared yet). Other
   bad arguments beside it (a malformed `blockHash`, `minimumDepth` out of range) keep their
   errors.
-- **`totalCount`** is exact, as stock's (GQ-10, owner ruling 2026-11-26): it is the number
+- **`totalCount`** is exact, as stock's (since 2026-11-26): it is the number
   of rows the full walk of the list returns, with every filter applied, and has no cap. It
   is computed only when selected: from the stored per-key counts where they hold the list
   (below), else by a count walk that runs to the request deadline (`api.deadline_ms`, 5 s)
@@ -647,7 +655,7 @@ the oracle puts them.
   own errors null the field in place and keep the page: `totalCount` answers `null` next to
   the edges and the other root fields, see "A field that fails" above); it never answers a
   partial number and sets no response flag. A block's or a request key's list counts with
-  its page, under the same rule (audit F-50). There is no `totalCountLowerBound` flag and no
+  its page, under the same rule. There is no `totalCountLowerBound` flag and no
   `count_budget_ms` setting any more (an old config file that sets it still loads; it is
   ignored).
   - *Key-only counts* (no record is decoded): `transactions(accountName)` and
@@ -740,7 +748,7 @@ the oracle puts them.
 
 ### Transaction fields where stock differs from the node
 
-Ours serves a transaction's command and result as the node holds them. The G4 replay of real
+Ours serves a transaction's command and result as the node holds them. The replay of real
 `transaction` and `blocksFromHeight` requests found these fields where the stock indexer's
 value is not the node's. Each class was checked against the node's command or output for
 sampled request keys (most of them per record by the comparison harness), and the node
@@ -761,16 +769,16 @@ agreed with ours every time:
 | numbers inside `goodResult`, `continuation`, `Event.parameters` and capability `args` | the node's decimal text | another text for the same value (more or fewer fraction digits); equal as decimals |
 | `result.badResult` of a failed tx | the node's stored error: no `callStack`, `info` as the node serves it (`<toplevel>:0`) | the error as produced at execution time: with a `callStack`, and a source position in `info` (117 records) |
 
-The failed-tx class is accepted by owner ruling with the node as the reference; the others
+The failed-tx class is accepted by a ruling of 2026-11-19, with the node as the reference; the others
 were read on the node per record or on samples when each rule was made. Floats are listed
 under [Scalars](#scalars), and decimal text under the compat notes of [api.md](api.md#compat-notes).
 
 ## Accounts
 
 - `fungibleAccount`, `fungibleChainAccount(s)` and `…ByPublicKey` read the reconciled
-  balance rows (spec §3.9). Stale rows are served; chains without a row are absent from
+  balance rows. Stale rows are served; chains without a row are absent from
   `chainAccounts`; with no row the account is `null`.
-- **Node read on a miss (gap Q).** Stock reads every chain of `fungibleAccount`,
+- **Node read on a miss.** Stock reads every chain of `fungibleAccount`,
   `fungibleChainAccount(s)` and `FungibleAccount.chainAccounts` live from the node
   (`(<module>.details "<account>")`), so it lists rows no index names, such as an account
   created inside another module's code at balance 0. Ours answers from the store and, for
@@ -809,7 +817,7 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
   - Known difference, guard shape: a row found on the node renders its guard as the node
     gives it, so a `keysetref` guard is unresolved (stock's shape: the ref, keys `[]`,
     predicate `''`). Once the reconciler stores the row it renders resolved, as every stored
-    row does (GQ-14). The same row can therefore change shape between two calls, from stock's
+    row does. The same row can therefore change shape between two calls, from stock's
     shape to ours. It is rare: it needs a keyset-ref guard on a row no index names.
   `Block.minerAccount` reads the node on a miss too (one chain, see Blocks).
   `…ByPublicKey`, `balance(...)` (the holders list) and `node(id:)` stay store-only: stock's holders list has no such rows. `enabled = false` turns it off.
@@ -849,23 +857,24 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
     deadline error, never with a cap. Pages, `chainIds` and `module` walk only the
     rows this rule keeps; the 4,096-row cap counts every stored row of the account, as before.
   Rows come from the reconciler's reads of the accounts ingest sees named: transfer sides,
-  senders, signers, event principals, the D3 receivers, and since the zero-rows fix the
-  account a `coin.create-account` call creates (D3 rule 2c). Rule 2c reads the first
+  senders, signers, event principals, the token receivers
+  ([operations.md](operations.md#token-receivers-pass-d3)), and since the zero-rows fix the
+  account a `coin.create-account` call creates. That rule reads the first
   argument of every `(coin.create-account ..)` call exactly from the parsed code (a string
   literal, or `(read-msg k)` / `(read-string k)` of a data string), at most 1,000 per tx (the
   bulk creators send 200 per tx; the gas limit bounds the count well below the cap), and
   interns them at decode time so the tail marks them live; then, as before, the code literals
   and `exec.data` strings, at most 64 (never `result.data` or a keyset predicate). A store
-  whose D3 pass ran before that rule gets those rows from `reconcile-balances --rewalk coin`
+  whose token-receivers pass ran before that rule gets those rows from `reconcile-balances --rewalk coin`
   ([operations.md](operations.md)). An account created inside another module's code, with
   no event or exec string naming it, is found by the node read on a miss above.
-  Measured against stock (WP-L, post-#44 replays): stock's `fungibleAccount` lists every row
+  Measured against stock (replays after PR #44): stock's `fungibleAccount` lists every row
   the node holds, created-and-never-funded ones included; stock's `balance(...)` lists the
   zero rows a TRANSFER event touched (190 of 190) and none of the node's zero rows without
   one (0 of 13).
 - **Funded rows stock lacks.** The stock indexer misses some non-zero balance rows that the
   node holds and ours lists, mostly token credits that no TRANSFER event names (for example
-  `kaddex.skdx`, `kdlaunch.token`, `mok.token`, `free.kishu-ken`; 17 records in the G4 replay,
+  `kaddex.skdx`, `kdlaunch.token`, `mok.token`, `free.kishu-ken`; 17 records in the replay of real traffic,
   each sampled row read on the node with `get-balance` and equal to ours). See
   [operations.md](operations.md#token-receivers-pass-d3) for how ours finds those receivers.
 - `fungibleName` is trimmed before use, here and on the transaction and transfer lists, as
@@ -905,7 +914,7 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
   ledger name.
 - `NonFungibleTokenBalance.guard` and `.info` come from the `NftDetails` table. The reconciler
   fills it with `({ledger}.details (read-msg "t") (read-msg "a"))` and
-  `({ledger}.get-token-info (read-msg "t"))` (GQ-15); resolvers never call the node.
+  `({ledger}.get-token-info (read-msg "t"))`; resolvers never call the node.
   - Details read before the holding's balance last changed are served, as stale balances are.
   - `info` is `null` with no error for a ledger without `get-token-info` (`marmalade.ledger`).
     `supply` is truncated toward zero, like `balance`.
@@ -916,7 +925,7 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
 
 ## ZelCore extensions
 
-Additive fields and arguments that kadscan's operations use (R-P5P9-16), built clean-room on
+Additive fields and arguments that kadscan's operations use, built clean-room on
 our store; they are not in Kadena's schema. Every Kadena document stays valid: the one
 relaxed argument (`events.qualifiedEventName`, now nullable) accepts what `String!` did.
 
@@ -1177,12 +1186,12 @@ Rulings, where stock's text scan cannot be kept exactly:
 - **`coin` gets no special case.** It matches every swap with KDA, so it answers the newest
   swap's price, as stock's text match would when that swap is the newest matching tx.
 
-Checked against the 2026-11-24 G4 replay: stock answered 14 of the 49 distinct corpus requests
+Checked against the 2026-11-24 replay of real traffic: stock answered 14 of the 49 distinct corpus requests
 (the other 35 timed out at its load balancer). We match all 14 to the last digit, `free.wiza` included through the Sushi event
 (`crates/kdx-graphql/tests/prices.rs`, with the newest swaps and their SWAP events read from
 mainnet in `tests/data/token-swaps-2026-11-24.jsonl`); all 14 are `coin` pairs.
 
-## Fields compared with the node, not an oracle
+## Fields compared with the node, not with stock
 
 Tip-relative answers change from second to second, so the comparison harness checks them
 against the node or the native API: balances and guards, `networkInfo`, `lastBlockHeight`,
