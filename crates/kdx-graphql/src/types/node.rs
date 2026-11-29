@@ -96,8 +96,12 @@ async fn tx(
 /// compat's `<coinbase>`, still accepted).
 async fn row_tx(ctx: &Context<'_>, block_hash: String, rk: String) -> Result<Option<Arc<TxData>>> {
     if Hash32::from_b64url(&rk).is_ok() {
+        // A coinbase answered by its bare-hash `reqKey` carries the listed row's command; its
+        // rows come from the block's stored coinbase below.
         if let Some(t) = tx(ctx, Some(block_hash.clone()), rk.clone()).await? {
-            return Ok(Some(t.d));
+            if !t.d.is_coinbase() {
+                return Ok(Some(t.d));
+            }
         }
     }
     let bh = hash_arg("blockHash", &block_hash)?;

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use async_graphql::{Context, ErrorExtensions, Object, Result, SimpleObject, Union, ID};
+use kdx_types::{Hash32, TxKey};
 use serde_json::Value;
 
 use super::{
@@ -500,9 +501,52 @@ fn stock_depth_range(minimum_depth: Option<i32>) -> Result<()> {
 /// The `BAD_USER_INPUT` of a request key stored more than once, without a `blockHash`.
 pub(crate) const MANY_COPIES: &str = "multiple transactions found: pass blockHash to pick one";
 
+/// The parent hash a coinbase key may name: the node's coinbase `reqKey` is the bare parent
+/// hash, or base64url of its text (Pact 5), bare or JSON-quoted (`CbReqKey` forms). Only a
+/// candidate: the child's stored `reqKey` must equal the key ([`coinbase_by_rk`]).
+fn coinbase_parent(k: &str) -> Option<Hash32> {
+    if k.len() > 64 {
+        return None;
+    }
+    if let Ok(h) = Hash32::from_b64url(k) {
+        return Some(h);
+    }
+    let inner = kdx_types::hash::b64url_decode(k).ok()?;
+    let t = std::str::from_utf8(&inner).ok()?;
+    let t = t
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(t);
+    Hash32::from_b64url(t).ok()
+}
+
+/// The coinbase whose node `reqKey` is `rk`: the coinbase of the child of block `parent` on
+/// its chain, when its stored `reqKey` text is exactly `rk` (the request-key index holds user
+/// txs only).
+fn coinbase_by_rk(
+    view: &kdx_api::View,
+    parent: &Hash32,
+    rk: &str,
+    blocks: &mut Blocks,
+) -> kdx_api::ApiResult<Option<Arc<TxData>>> {
+    let Some((c, h, _)) = view.block_by_hash(parent)? else {
+        return Ok(None);
+    };
+    let Some(child) = h.checked_add(1) else {
+        return Ok(None);
+    };
+    let k = TxKey::new(child, c, 0);
+    let Some(r) = view.tx(k)? else {
+        return Ok(None);
+    };
+    Ok(load(view, k, Some(r), blocks)?.filter(|d| d.is_coinbase() && d.rk() == rk))
+}
+
 /// `transaction(requestKey, blockHash, minimumDepth)`: `null` when not indexed (also for a
-/// key that is no hash, as stock); several
+/// key that is no hash and no coinbase's, as stock); several
 /// copies (genesis, R-P5P9-5) without a `blockHash` that picks one are `BAD_USER_INPUT`.
+/// A coinbase's node `reqKey` answers that coinbase, as stock (which stores the key as the
+/// coinbase's hash), in the shape `transactions(isCoinbase: true)` lists it.
 pub async fn query_transaction(
     ctx: &Context<'_>,
     block_hash: Option<String>,
@@ -517,10 +561,13 @@ pub async fn query_transaction(
     }
     let bh = block_hash.map(|h| hash_arg("blockHash", &h)).transpose()?;
     let depth = height_arg("minimumDepth", minimum_depth)?;
-    // A key that is no hash finds nothing: `null` without an error, as stock (G4 class 2).
-    let Some(rk) = rk_arg(&request_key) else {
+    // A key that is neither a hash nor a coinbase's finds nothing: `null` without an error,
+    // as stock (G4 class 2).
+    let rk = rk_arg(&request_key);
+    let cb_parent = coinbase_parent(&request_key);
+    if rk.is_none() && cb_parent.is_none() {
         return Ok(None);
-    };
+    }
     let found = gql(ctx)
         .state()?
         .read(move |view| {
@@ -528,23 +575,34 @@ pub async fn query_transaction(
                 Some(_) => view.chain_tips()?,
                 None => vec![],
             };
+            let deep = |k: TxKey| match depth {
+                Some(dp) => tips
+                    .iter()
+                    .find(|(c, _, _)| *c == k.chain())
+                    .and_then(|(_, h, _)| h.checked_sub(dp))
+                    .is_some_and(|m| k.height() <= m),
+                None => true,
+            };
             let mut blocks = Blocks::default();
             let mut out = Vec::new();
-            for (k, r) in view.txs_by_rk(&rk)? {
-                if k.is_coinbase() {
+            for (k, r) in rk
+                .map(|rk| view.txs_by_rk(&rk))
+                .transpose()?
+                .unwrap_or_default()
+            {
+                // A coinbase is found by its node `reqKey` below, never by a record's key.
+                if k.is_coinbase() || !deep(k) {
                     continue;
-                }
-                if let Some(dp) = depth {
-                    let max = tips
-                        .iter()
-                        .find(|(c, _, _)| *c == k.chain())
-                        .and_then(|(_, h, _)| h.checked_sub(dp));
-                    if max.is_none_or(|m| k.height() > m) {
-                        continue;
-                    }
                 }
                 if let Some(d) = load(view, k, Some(r), &mut blocks)? {
                     if bh.is_none_or(|h| d.block.hash == h) {
+                        out.push(d);
+                    }
+                }
+            }
+            if let (true, Some(p)) = (out.is_empty(), cb_parent) {
+                if let Some(d) = coinbase_by_rk(view, &p, &request_key, &mut blocks)? {
+                    if deep(d.key()) && bh.is_none_or(|h| d.block.hash == h) {
                         out.push(d);
                     }
                 }
@@ -555,7 +613,7 @@ pub async fn query_transaction(
         .map_err(from_api)?;
     match found.len() {
         0 => Ok(None),
-        1 => Ok(Transaction::new(found[0].clone())),
+        1 => Ok(Some(Transaction::listed(found[0].clone()))),
         _ => Err(bad_input(MANY_COPIES)),
     }
 }
@@ -1803,5 +1861,269 @@ mod cgfix_tests {
             v["cmd"]["payload"],
             json!({"__typename": "ContinuationPayload", "pactId": "p", "step": 1})
         );
+    }
+}
+
+/// `transaction(requestKey)` with a coinbase's request key: the node's coinbase `reqKey` (on
+/// Pact 5 base64url of the parent hash text, 58 characters; before it the bare parent hash).
+/// Stock stores that text as the coinbase's hash and answers the coinbase for it; the answer
+/// is the coinbase as `transactions(isCoinbase: true)` lists it.
+#[cfg(test)]
+mod coinbase_rk_tests {
+    use async_graphql::{Request, Variables};
+    use kdx_decode::{IndexedBlock, TxIndex};
+    use kdx_types::hash::b64url_encode;
+    use kdx_types::record::{BlockRecord, TxRecord};
+    use kdx_types::{Hash32, TxKey};
+    use serde_json::{json, Value};
+
+    use crate::testutil;
+
+    /// Chain 2: the parent block (height 9) and its child (height 10), whose coinbase
+    /// `reqKey` is the Pact 5 form of the parent hash. Chain 3: the same pair with the
+    /// earlier bare form.
+    const PARENT: Hash32 = Hash32([0x11; 32]);
+    const CHILD: Hash32 = Hash32([0x22; 32]);
+    const P4_PARENT: Hash32 = Hash32([0x33; 32]);
+    const P4_CHILD: Hash32 = Hash32([0x44; 32]);
+    const USER_RK: Hash32 = Hash32([5; 32]);
+
+    /// The node's Pact 5 coinbase `reqKey` of the child of `parent`.
+    fn pact5_rk(parent: &Hash32) -> String {
+        b64url_encode(parent.to_b64url().as_bytes())
+    }
+
+    fn out(rk: &str) -> Value {
+        json!({"gas": 0, "reqKey": rk, "result": {"status": "success", "data": "ok"},
+            "events": [{"name": "COINBASE", "module": {"name": "coin", "namespace": null},
+                "moduleHash": "mh", "params": ["", "k:miner", 1.0]}]})
+    }
+
+    fn rec(key: TxKey, rk: Option<Hash32>, out: &Value, cmd: Option<Value>) -> TxRecord {
+        TxRecord {
+            key,
+            request_key: rk,
+            status_ok: true,
+            cmd: cmd.map(|c| serde_json::to_vec(&c).unwrap()),
+            raw_output: Some(serde_json::to_vec(out).unwrap()),
+            ..TxRecord::default()
+        }
+    }
+
+    fn block(f: &testutil::Fixture, chain: u8, height: u32, hash: Hash32, parent: Hash32) {
+        block_with(f, chain, height, hash, parent, Vec::new());
+    }
+
+    /// Block `(chain, height)` with a coinbase whose `reqKey` is that of a child of `parent`
+    /// (the Pact 5 form on chain 2, the bare parent hash on chain 3), then `user` txs.
+    fn block_with(
+        f: &testutil::Fixture,
+        chain: u8,
+        height: u32,
+        hash: Hash32,
+        parent: Hash32,
+        user: Vec<TxRecord>,
+    ) {
+        let cb_rk = if chain == 3 {
+            parent.to_b64url()
+        } else {
+            pact5_rk(&parent)
+        };
+        let mut txs = vec![rec(TxKey::new(height, chain, 0), None, &out(&cb_rk), None)];
+        txs.extend(user);
+        let idx = txs
+            .iter()
+            .map(|r| TxIndex {
+                key: r.key,
+                postings: Vec::new(),
+                pact_id: None,
+                code_hash: None,
+                d3: Default::default(),
+                holders: Vec::new(),
+            })
+            .collect();
+        f.apply_block(&IndexedBlock {
+            block: BlockRecord {
+                hash,
+                parent,
+                chain,
+                height: u64::from(height),
+                creation_time: 1_746_518_323_432_000,
+                ..BlockRecord::default()
+            },
+            txs,
+            idx,
+            cmd_reencoded: 0,
+            unindexed_accounts: 0,
+        });
+    }
+
+    /// Chain 2 from height 9 to its tip at 12 (the coinbase of height 10 has depth 2), the
+    /// child holding a user tx too; chain 3 at heights 9 and 10.
+    fn fixture() -> testutil::Fixture {
+        let f = testutil::store();
+        let cmd = json!({"meta": {"chainId": "2", "creationTime": 1, "sender": "k:a",
+            "gasLimit": 600, "gasPrice": 1.0e-8, "ttl": 600},
+            "payload": {"exec": {"code": "1", "data": {}}}, "signers": [], "nonce": "n",
+            "networkId": "mainnet01"});
+        let user = rec(
+            TxKey::new(10, 2, 1),
+            Some(USER_RK),
+            &out(&USER_RK.to_b64url()),
+            Some(cmd),
+        );
+        block(&f, 2, 9, PARENT, Hash32([0x10; 32]));
+        block_with(&f, 2, 10, CHILD, PARENT, vec![user]);
+        block(&f, 2, 11, Hash32([0x23; 32]), CHILD);
+        block(&f, 2, 12, Hash32([0x24; 32]), Hash32([0x23; 32]));
+        block(&f, 3, 9, P4_PARENT, Hash32([0x30; 32]));
+        block(&f, 3, 10, P4_CHILD, P4_PARENT);
+        f
+    }
+
+    const FIELDS: &str = "hash cmd { meta { sender chainId gasLimit gasPrice ttl creationTime } \
+        nonce networkId payload { ... on ExecutionPayload { code data } } } \
+        result { ... on TransactionResult { gas block { height hash } \
+        events { edges { node { qualifiedName requestKey } } } } }";
+
+    async fn run(f: &testutil::Fixture, q: &str, vars: Value) -> Value {
+        let schema = crate::build_schema(f.st.clone(), crate::GraphqlSettings::default(), None);
+        let r = schema
+            .execute(Request::new(q).variables(Variables::from_json(vars)))
+            .await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        r.data.into_json().unwrap()
+    }
+
+    /// `transaction(requestKey: $rk, blockHash, minimumDepth)` with the fields of [`FIELDS`].
+    async fn tx(f: &testutil::Fixture, rk: &str, bh: Option<&str>, depth: Option<i32>) -> Value {
+        let q = format!(
+            "query T($rk: String!, $bh: String, $d: Int) {{ \
+             transaction(requestKey: $rk, blockHash: $bh, minimumDepth: $d) {{ {FIELDS} }} }}"
+        );
+        let v = run(f, &q, json!({"rk": rk, "bh": bh, "d": depth})).await;
+        v["transaction"].clone()
+    }
+
+    /// The coinbase row `transactions(isCoinbase: true, blockHash)` lists for `bh`.
+    async fn listed_coinbase(f: &testutil::Fixture, bh: &Hash32) -> Value {
+        let q = format!(
+            "query L($bh: String) {{ transactions(isCoinbase: true, blockHash: $bh) \
+             {{ edges {{ node {{ id {FIELDS} }} }} }} }}"
+        );
+        let v = run(f, &q, json!({"bh": bh.to_b64url()})).await;
+        let node = v["transactions"]["edges"][0]["node"].clone();
+        assert_eq!(node["cmd"]["meta"]["sender"], json!("coinbase"), "{v}");
+        node
+    }
+
+    fn without_id(mut v: Value) -> Value {
+        v.as_object_mut().unwrap().remove("id");
+        v
+    }
+
+    /// The replay's case: the Pact 5 coinbase key answers the coinbase of the child block, the
+    /// same `Transaction` its block's coinbase list shows, with `hash` the key itself.
+    #[tokio::test]
+    async fn a_coinbase_request_key_answers_the_listed_coinbase() {
+        let f = fixture();
+        let rk = pact5_rk(&PARENT);
+        assert_eq!(rk.len(), 58);
+        let got = tx(&f, &rk, None, None).await;
+        assert_eq!(got["hash"], json!(rk));
+        assert_eq!(got["cmd"]["meta"]["sender"], json!("coinbase"));
+        assert_eq!(got["cmd"]["meta"]["chainId"], json!(2));
+        assert_eq!(
+            got["result"]["block"],
+            json!({"height": 10, "hash": CHILD.to_b64url()})
+        );
+        assert_eq!(got, without_id(listed_coinbase(&f, &CHILD).await));
+    }
+
+    /// The earlier era's coinbase key, the bare parent hash (43 characters), answers its
+    /// coinbase too, when no user tx has that key.
+    #[tokio::test]
+    async fn a_bare_parent_hash_coinbase_key_answers_its_coinbase() {
+        let f = fixture();
+        let rk = P4_PARENT.to_b64url();
+        let got = tx(&f, &rk, None, None).await;
+        assert_eq!(got["hash"], json!(rk));
+        assert_eq!(
+            got["result"]["block"],
+            json!({"height": 10, "hash": P4_CHILD.to_b64url()})
+        );
+        assert_eq!(got, without_id(listed_coinbase(&f, &P4_CHILD).await));
+    }
+
+    /// The hash text a Pact 5 key wraps is not that coinbase's key: stock compares the text
+    /// with its stored hash, so it finds nothing, and neither do we.
+    #[tokio::test]
+    async fn the_hash_text_inside_a_pact5_key_finds_nothing() {
+        let f = fixture();
+        assert_eq!(tx(&f, &PARENT.to_b64url(), None, None).await, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn block_hash_filters_a_coinbase_key() {
+        let f = fixture();
+        let rk = pact5_rk(&PARENT);
+        let got = tx(&f, &rk, Some(&CHILD.to_b64url()), None).await;
+        assert_eq!(got["hash"], json!(rk));
+        // The parent block, and a hash of no block: not the coinbase's block.
+        for other in [PARENT, Hash32([0x99; 32])] {
+            let got = tx(&f, &rk, Some(&other.to_b64url()), None).await;
+            assert_eq!(got, Value::Null, "{}", other.to_b64url());
+        }
+    }
+
+    /// The coinbase at height 10 has depth 2 below chain 2's tip at 12.
+    #[tokio::test]
+    async fn minimum_depth_filters_a_coinbase_key() {
+        let f = fixture();
+        let rk = pact5_rk(&PARENT);
+        for d in [1, 2] {
+            let got = tx(&f, &rk, None, Some(d)).await;
+            assert_eq!(got["hash"], json!(rk), "minimumDepth {d}");
+        }
+        assert_eq!(tx(&f, &rk, None, Some(3)).await, Value::Null);
+    }
+
+    /// A 58-character key of a hash no block has, and one of the tip (no child yet), and a
+    /// key that is not the stored `reqKey` of the child's coinbase: all `null`.
+    #[tokio::test]
+    async fn an_unknown_coinbase_key_is_null() {
+        let f = fixture();
+        for rk in [
+            pact5_rk(&Hash32([0x77; 32])),
+            pact5_rk(&Hash32([0x24; 32])),
+            // The quoted form of chain 2's parent: the child's coinbase has the bare text.
+            b64url_encode(format!("\"{}\"", PARENT.to_b64url()).as_bytes()),
+        ] {
+            assert_eq!(tx(&f, &rk, None, None).await, Value::Null, "{rk}");
+        }
+    }
+
+    /// A user tx answers as before, in the block that also holds the coinbase.
+    #[tokio::test]
+    async fn a_user_tx_is_unchanged() {
+        let f = fixture();
+        let got = tx(&f, &USER_RK.to_b64url(), None, None).await;
+        assert_eq!(got["hash"], json!(USER_RK.to_b64url()));
+        assert_eq!(got["cmd"]["meta"]["sender"], json!("k:a"));
+        assert_eq!(got["cmd"]["meta"]["gasLimit"], json!("600"));
+        let got = tx(&f, &USER_RK.to_b64url(), Some(&PARENT.to_b64url()), None).await;
+        assert_eq!(got, Value::Null);
+    }
+
+    /// `node(id)` with a listed coinbase's `Transaction` id answers that coinbase.
+    #[tokio::test]
+    async fn node_resolves_a_listed_coinbase_id() {
+        let f = fixture();
+        let listed = listed_coinbase(&f, &CHILD).await;
+        let q = format!(
+            "query N($id: ID!) {{ node(id: $id) {{ ... on Transaction {{ id {FIELDS} }} }} }}"
+        );
+        let v = run(&f, &q, json!({"id": listed["id"]})).await;
+        assert_eq!(v["node"], listed);
     }
 }
