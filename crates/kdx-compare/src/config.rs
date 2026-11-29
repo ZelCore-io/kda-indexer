@@ -50,10 +50,10 @@ pub struct CompareConfig {
     /// Largest accepted (decompressed) target response body; a bigger one fails that request.
     #[serde(default = "d_max_body_bytes")]
     pub max_body_bytes: usize,
-    /// GraphQL harness settings (spec section 7, plan Task 7).
+    /// GraphQL harness settings (spec section 7).
     #[serde(default)]
     pub graphql: GraphqlConfig,
-    /// `/coins` cadence (R-P5P9-57): one `/coins` compare per REST pair every this many
+    /// `/coins` cadence: one `/coins` compare per REST pair every this many
     /// seconds, on top of the random draws (a 2% share of them). Unset = random draws only.
     #[serde(default)]
     pub coins_every_secs: Option<u64>,
@@ -74,27 +74,27 @@ pub struct GraphqlConfig {
     /// Heights per sampled block window and attempts per sample (generator bounds).
     pub window: u64,
     /// `totalCount` values above this compare as this. No cap by default: ours is exact, as
-    /// stock's (GQ-10, owner ruling 2026-11-26); a lower value only replays old captures.
+    /// stock's (decided 2026-11-26); a lower value only replays old captures.
     pub total_count_cap: u64,
     /// Node and native pairs (`NodeTx`, `NodeBlock`, `NodeBalance`) run in their own loop,
     /// one step every this many milliseconds, so the oracle limiter does not pace them
-    /// (R-P5P9-57 cadence).
+    /// (cadence).
     pub node_step_ms: u64,
     /// Fresh samples drawn for the same operation when a draw gives no usable variables or an
     /// account newer than the oracle's ceiling, before the turn passes on. Redraws cost node
     /// and kda-indexer requests only, never oracle requests.
     pub redraws: u32,
-    /// Per-field normalisers on the oracle pairs (R-P5P9-57 rules (a) and (b)), set by the
-    /// controller per field after the node referee.
+    /// Per-field normalisers on the oracle pairs, set per field after the node
+    /// referee.
     pub field_rules: Vec<FieldRule>,
-    /// R-P5P9-61 H6: pages the harness reads per side and compare to finish cut lists of one
-    /// block or one tx (each page one request at that target's rate, so the oracle's share
+    /// The harness-limit rule: pages the harness reads per side and compare to finish cut lists of
+    /// one block or one tx (each page one request at that target's rate, so the oracle's share
     /// stays inside its budget). A list it cannot finish within it stays a diff, marked as a
     /// harness limit.
     pub list_page_budget: usize,
 }
 
-/// One per-field normaliser (R-P5P9-57): at `field`, a difference that `rule` explains is
+/// One per-field normaliser: at `field`, a difference that `rule` explains is
 /// not a diff; it shows as the visible allowlist hit `/~graphql-r57-field`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +106,7 @@ pub struct FieldRule {
     pub field: String,
     pub rule: FieldRuleKind,
     /// Optional exact value of our side (`oracle_null`, `oracle_empty`): a string's text, or
-    /// a number's decimal value. The rule then explains only that value (R-P5P9-58).
+    /// a number's decimal value. The rule then explains only that value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ours: Option<String>,
     /// Optional exact value of the oracle's side (`ours_null`), as for `ours`.
@@ -128,15 +128,15 @@ impl FieldRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldRuleKind {
-    /// Ours is the oracle's string JSON-encoded once more, never the other way (F5
-    /// `cmd.nonce`; R-P5P9-58).
+    /// Ours is the oracle's string JSON-encoded once more, never the other way
+    /// (`cmd.nonce`).
     JsonUnquote,
-    /// `null` and `""` are the same (F8 signer `scheme`).
+    /// `null` and `""` are the same (signer `scheme`).
     NullOrEmpty,
     /// Decimal texts or numbers with the same decimal value (trailing zeros, exponent form,
-    /// number against string: `Transfer.amount`, F10).
+    /// number against string: `Transfer.amount`).
     DecimalValue,
-    /// JSON texts equal once their numbers compare by decimal value (F9 event `parameters`).
+    /// JSON texts equal once their numbers compare by decimal value (event `parameters`).
     JsonNumbersByValue,
     /// The oracle's `null` against any value of ours: only where the node confirmed ours
     /// (rule (a)).
@@ -144,11 +144,11 @@ pub enum FieldRuleKind {
     /// Our `null` against any value of the oracle's: only where the node confirmed that the
     /// field has no value (rule (a)).
     OursNull,
-    /// The oracle's `""` against a non-null value of ours (F8 `signers.scheme` present: the
-    /// node's scheme is ours, R-P5P9-58). Visible hit `/~graphql-r58-oracle-empty`.
+    /// The oracle's `""` against a non-null value of ours (`signers.scheme` present: the
+    /// node's scheme is ours). Visible hit `/~graphql-r58-oracle-empty`.
     OracleEmpty,
-    /// A count our response flags as a lower bound (`extensions.totalCountLowerBound`,
-    /// R-P5P9-14) below the oracle's. Visible hit `/~graphql-r58-count-lower-bound`.
+    /// A count our response flags as a lower bound (`extensions.totalCountLowerBound`)
+    /// below the oracle's. Visible hit `/~graphql-r58-count-lower-bound`.
     CountLowerBound,
     /// Row rule; `field` names a root connection of transactions. A request key the oracle
     /// lists twice loses each copy outside our block once the node shows our block is
@@ -159,29 +159,29 @@ pub enum FieldRuleKind {
     /// the node's `/local` `(coin.details "<account>")` guard, on the chain ours lists for the
     /// key, holds the key. Visible hit `/~graphql-r58-by-key-extra-row`.
     ByKeyExtraRow,
-    /// R-P5P9-60 `cmd.nonce` inner quotes: ours decodes (one JSON string layer) to a string
+    /// `cmd.nonce` inner quotes: ours decodes (one JSON string layer) to a string
     /// that contains `"`, and the oracle's is that string with every `"` removed. Any other
     /// pair stays a diff. Visible hit `/~graphql-r60-oracle-strips-quotes`.
     OracleStripsQuotes,
-    /// R-P5P9-60 count self-consistency; `field` is `<root>.totalCount` of a root connection.
+    /// Count self-consistency; `field` is `<root>.totalCount` of a root connection.
     /// Explains the count only when neither side's page is cut, the two edge sets match,
     /// ours' count equals its own edge count and the oracle's count is below its own edge count
     /// (an oracle count above its edges stays a diff).
     /// Visible hit `/~graphql-r60-count-self-consistent`.
     CountSelfConsistent,
-    /// R-P5P9-60 amendment (`transfers.amount`): the oracle sends some amounts as
+    /// Amendment (`transfers.amount`): the oracle sends some amounts as
     /// f64-rounded strings, ours is the exact Pact decimal. Explains only when the two
     /// strings differ as exact decimals (`1.0` against `1` is a format diff and stays), both
     /// parse as decimals, they parse to the same f64, and ours has at least as many
     /// significant digits as the oracle's.
     OracleF64Rounded,
-    /// R-P5P9-62 H9 (`creationTime` fraction, the tx's Pact `ParsedInteger`): the oracle's
-    /// time has a non-zero fraction of a second, ours has none (or zeros only), and ours is
-    /// the oracle's rounded half to even to whole seconds. Whole-second differences, and a
+    /// The creationTime-fraction rule (`creationTime` fraction, the tx's Pact `ParsedInteger`): the
+    /// oracle's time has a non-zero fraction of a second, ours has none (or zeros only), and ours
+    /// is the oracle's rounded half to even to whole seconds. Whole-second differences, and a
     /// fraction on our side, stay diffs. Visible hit `/~graphql-h9-creation-time-fraction`.
     CreationTimeHalfEven,
-    /// R-P5P9-75 I (Transactions-9e58b95d); `field` is `<root>.totalCount` of a root
-    /// connection. The oracle counts heights, not transactions (CG-A2, CG-3T: the node equals
+    /// (Transactions-9e58b95d); `field` is `<root>.totalCount` of a root
+    /// connection. The oracle counts heights, not transactions (seen live: the node equals
     /// ours 4/4): its root count takes ours only when it is below ours. An oracle count at
     /// or above ours stays a diff. Visible hit `/~graphql-r75-oracle-counts-heights`, whose
     /// allowlist entry is scoped to Transactions-9e58b95d (on another operation the hit stays
@@ -249,7 +249,7 @@ pub struct TargetConfig {
     /// margin). Required for that kind.
     #[serde(default)]
     pub max_height: Option<u64>,
-    /// Local address this target's client binds for its connections (R-P5P9-60 H4), so a
+    /// Local address this target's client binds for its connections, so a
     /// run can give the harness its own loopback source without forwarders. Unset = the OS
     /// picks it.
     #[serde(default)]
@@ -267,7 +267,7 @@ pub enum TargetKind {
     KdaTxsViaCwd,
     /// kda-indexer native API: answers `/api/v1/accounts/{a}/balances` (the balances pair, A).
     KdaIndexerNative,
-    /// The node's `/local` (H-1: `details` reads only): the balances pair's B. The `url` is
+    /// The node's `/local` (`details` reads only): the balances pair's B. The `url` is
     /// ignored; the harness uses `[node]`.
     NodeLocal,
     /// kda-indexer GraphQL adapter (A of the GraphQL pairs): the `url` is the full endpoint.
@@ -344,8 +344,8 @@ fn d_out_dir() -> PathBuf {
     PathBuf::from("test-runs/compare")
 }
 
-/// H7's header-by-hash reads a second (one in flight), outside the node client's limiter
-/// (R-P5P9-65 (2)).
+/// The window referee's header-by-hash reads a second (one in flight), outside the node client's
+/// limiter.
 pub const HEADER_RPS: u32 = 1;
 
 impl CompareConfig {
@@ -451,9 +451,9 @@ impl CompareConfig {
         })
     }
 
-    /// The node client's rate (R-P5P9-65 (2)): `node_max_rps` less the one read a second of
-    /// H7's header-by-hash reads ([`HEADER_RPS`]), which the node client does not offer, so
-    /// the two together stay within `node_max_rps`. 0 (no limit) stays 0; at 1 the node
+    /// The node client's rate: `node_max_rps` less the one read a second of
+    /// the window referee's header-by-hash reads ([`HEADER_RPS`]), which the node client does not
+    /// offer, so the two together stay within `node_max_rps`. 0 (no limit) stays 0; at 1 the node
     /// client keeps 1.
     pub fn node_client_rps(&self) -> u32 {
         match self.node_max_rps {
@@ -562,7 +562,7 @@ max_height = 6000000
         assert!(toml::from_str::<CompareConfig>(&unknown).is_err());
     }
 
-    /// The CG-2 `field_rules` (R-P5P9-58), as recorded in the P7H report: they parse and
+    /// The `field_rules` of an early live run, as recorded in its report: they parse and
     /// validate, the matchers land on the right side, and a matcher a kind does not take, or
     /// a row rule on a dotted field, is refused at load.
     #[test]
@@ -574,7 +574,7 @@ field_rules = [
   { field = "result.transactionId",        rule = "ours_null", oracle = "0" },
   { field = "result.goodResult",           rule = "oracle_null", ours = "\"\"" },
   { field = "signers.scheme",              rule = "oracle_empty" },
-  # events.parameters: F9: keep ours (P7F-2 evidence, 23:10Z)
+  # events.parameters: keep ours (live evidence, 23:10Z)
   { field = "events.parameters",           rule = "json_numbers_by_value" },
   { field = "transfers.totalCount",        rule = "count_lower_bound" },
   { field = "transactions.totalCount",     rule = "count_lower_bound" },
@@ -611,8 +611,8 @@ field_rules = [
         }
     }
 
-    /// The CG-3 block (R-P5P9-60): CG-2's rules plus the three ruled normalisers, two rules
-    /// on one field where the ruling keeps both, and `source_addr` on a target.
+    /// A later live run's block: the earlier run's rules plus the three ruled normalisers, two
+    /// rules on one field where the ruling keeps both, and `source_addr` on a target.
     #[test]
     fn cg3_field_rules_and_source_addr_parse_and_validate() {
         let rules = r#"[graphql]

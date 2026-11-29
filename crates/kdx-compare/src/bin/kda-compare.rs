@@ -80,10 +80,11 @@ enum Cmd {
         #[arg(long, default_value_t = 5.0)]
         minutes: f64,
     },
-    /// R-P5P9-62: re-run the node-refereed rules (H7, H8, H9, `payload.data`) on the GraphQL
-    /// oracle-pair records a run left unexplained, from stored diff logs, with a node read
-    /// cap and rate. Prints per-class counts and every record still unexplained with its
-    /// evidence (JSON). Never asks the oracle. Exit 0 iff none is left unexplained.
+    /// Re-run the node-refereed rules (the window referee, the orderIndex check, the
+    /// creationTime-fraction rule, `payload.data`) on the GraphQL oracle-pair records a run left
+    /// unexplained, from stored diff logs, with a node read cap and rate. Prints per-class counts
+    /// and every record still unexplained with its evidence (JSON). Never asks the oracle. Exit 0
+    /// iff none is left unexplained.
     Referee {
         /// A diff log (`<out_dir>/diffs-YYYY-MM-DD.jsonl`); repeat for several days.
         #[arg(long = "log", required = true)]
@@ -92,14 +93,14 @@ enum Cmd {
         #[arg(long, default_value_t = kdx_compare::referee::DEFAULT_MAX_READS)]
         max_reads: usize,
         /// Reads per second at most, per target: the node's limiter, and each target's
-        /// (R-P5P9-95 m-9: a cap per target, not an aggregate).
+        /// (a cap per target, not an aggregate).
         #[arg(long, default_value_t = kdx_compare::referee::DEFAULT_RPS)]
         rps: u32,
     },
-    /// R-P5P9-86 (the leak line): the FV memory criterion over jemalloc `allocated` samples
+    /// (the leak line): the FV memory criterion over jemalloc `allocated` samples
     /// (`<YYYY-MM-DDTHH:MM:SSZ> <bytes>` per line). The first hour after `--start` is
     /// warm-up; after it, any rise over 100 MB above the lowest earlier sample fails, and so
-    /// does no sample after the warm-up. R-P5P9-95 m-11: each `--restart` begins its own
+    /// does no sample after the warm-up. Each `--restart` begins its own
     /// warm-up and baseline; the samples must cover each run after its warm-up up to the
     /// next start or `--end` with no gap over two `--interval-secs`, else the line was not
     /// measured. Exit 0 iff the line holds.
@@ -122,7 +123,7 @@ enum Cmd {
     },
     /// Parse and validate the config, then print it.
     CheckConfig,
-    /// P3 gate: per route and pair, requests compared, unexplained diffs, allowlisted hits,
+    /// The exit gate: per route and pair, requests compared, unexplained diffs, allowlisted hits,
     /// errors and p50/p99 per side over the summary files in `out_dir`. Exit 0 iff green.
     Summary {
         /// Start of the window, `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DD` (ten-minute buckets
@@ -134,8 +135,8 @@ enum Cmd {
         /// the routes the verdict covers.
         #[arg(long, default_value = "must")]
         routes: String,
-        /// `small` (R3E-13: every phase gate) or `full` (500/200/50, the final validation).
-        /// Required: the default changed from full to small in P5, so a command line
+        /// `small` (every phase gate) or `full` (500/200/50, the final validation).
+        /// Required: the default changed from full to small, so a command line
         /// without it must not pass a weaker gate silently.
         #[arg(long)]
         gate: String,

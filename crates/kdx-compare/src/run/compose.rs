@@ -1,21 +1,21 @@
-//! R-P5P9-86 on the REST oracle pairs (account against chainweb-data, /v1/txs against
+//! On the REST oracle pairs (account against chainweb-data, /v1/txs against
 //! kda-txs): the rules combined row by row, and the /v1/txs recent-window edge. Each has a
-//! stored-record form for `kda-compare referee` (R-P5P9-87, [`Ctx::rest_stored`]).
+//! stored-record form for `kda-compare referee` ([`Ctx::rest_stored`]).
 
 use super::*;
 use crate::config::TargetKind;
 
-/// R-P5P9-86: the record's one-sided rows, each explained by one rule; lists each rule and
+/// The record's one-sided rows, each explained by one rule; lists each rule and
 /// its row count (allowlist `rest-compose`).
 pub(crate) const REST_COMPOSE_PATH: &str = "/~rest-compose";
 /// A coinbase row only ours lists, which the node's canonical block pays the account.
 pub(crate) const CWD_MISSING_COINBASE_PATH: &str = "/~cwd-missing-node-coinbase";
 /// Oracle-only rows at or below ours' lowest height while ours held its limit.
 pub(crate) const OURS_LIMIT_EDGE_PATH: &str = "/~ours-limit-edge";
-/// R-P5P9-86 v1txs: kda-txs behind at the recent-window edge.
+/// /v1/txs pairs: kda-txs behind at the recent-window edge.
 pub(crate) const KDATXS_EDGE_LAG_PATH: &str = "/~kdatxs-edge-lag";
 
-/// The v1txs edge's re-read delay (R-P5P9-86: 60 s).
+/// The v1txs edge's re-read delay (60 s).
 #[cfg(not(test))]
 const V1TXS_EDGE_REREAD: Duration = Duration::from_secs(60);
 #[cfg(test)]
@@ -25,7 +25,7 @@ fn max_height(v: &Value) -> Option<u64> {
     v.as_array()?.iter().filter_map(row_height).max()
 }
 
-/// R-P5P9-86 v1txs: the two pages do not overlap in height and the oracle's rows end lower
+/// /v1/txs pairs: the two pages do not overlap in height and the oracle's rows end lower
 /// (both sides hold rows).
 pub(crate) fn edge_shape(va: &Value, vb: &Value) -> bool {
     matches!((min_height(va), max_height(vb)), (Some(lo_a), Some(hi_b)) if hi_b < lo_a)
@@ -57,7 +57,7 @@ fn first_keys(rows: &[Value]) -> Vec<Value> {
 /// Two reads of one /v1/txs pair compared on their height overlap, as the compare does
 /// (normalized, numbers at f64 precision, a tx's events as a multiset). `Err`: no overlap,
 /// or a difference there.
-/// R-P5P9-95 I-3: or (`whole`) on every row of both reads.
+/// Or (`whole`) on every row of both reads.
 fn reads_agree(route: &RouteKind, a: &Value, b: &Value, whole: bool) -> Result<usize, String> {
     let (mut a, mut b) = (a.clone(), b.clone());
     normalize(route, &mut a);
@@ -95,7 +95,7 @@ fn reads_agree(route: &RouteKind, a: &Value, b: &Value, whole: bool) -> Result<u
     }
 }
 
-/// R-P5P9-95 I-3, live: the re-reads (`ra` ours, `rb` kda-txs) agree only when no row only
+/// Live: the re-reads (`ra` ours, `rb` kda-txs) agree only when no row only
 /// kda-txs listed in the first reads (`va`, `vb`) is still listed by kda-txs' re-read while
 /// ours' re-read lacks it; and, when kda-txs' re-read reaches ours' top, on every row (else
 /// on their height overlap).
@@ -138,7 +138,7 @@ fn pct_segment(s: &str) -> String {
 }
 
 impl Ctx {
-    /// R-P5P9-86 (REST account records where several rules apply): every one-sided row of
+    /// (REST account records where several rules apply): every one-sided row of
     /// `va` (ours) and `vb` (chainweb-data or kda-txs) is explained by exactly one rule's own
     /// check, or nothing moves (`Err`, with why):
     /// - a user row only ours lists: in ours' block on the node's `/poll`, with an event
@@ -168,9 +168,9 @@ impl Ctx {
         if only_a.is_empty() && only_b.is_empty() {
             return Err("no one-sided row".into());
         }
-        // R-P5P9-95 m-6: a row only ours lists that ours lists more than once settles nothing
+        // A row only ours lists that ours lists more than once settles nothing
         // (each copy would pass the node check on its own).
-        // R-P5P9-105: a self-transfer (from = to, the same requestKey and idx) is listed
+        // A self-transfer (from = to, the same requestKey and idx) is listed
         // twice by contract, as sender and as receiver (cwd does the same), so its two copies
         // count as two rows. A third copy, or two of any other row, is a duplicate.
         let mut copies: HashMap<RowKey, (usize, bool)> = HashMap::new();
@@ -190,14 +190,14 @@ impl Ctx {
         let mut floor: Vec<Value> = Vec::new();
         for r in &only_b {
             let h = row_height(r);
-            // R-P5P9-95 m-6: below ours' lowest height by position; at it, only inside the
+            // Below ours' lowest height by position; at it, only inside the
             // lag horizon (`horizon`: ours' tip less 1,440; `None`: never).
             let placed = match (h, lowest) {
                 (Some(h), Some(m)) if h < m => true,
                 (Some(h), Some(m)) if h == m => horizon.is_some_and(|f| h >= f),
                 _ => false,
             };
-            // R-P5P9-105 (#1966): at ours' own floor height, with ours full, the row counts
+            // At ours' own floor height, with ours full, the row counts
             // as below the cut when the node places it canonical at that height (below).
             let at_floor = full_a && !placed && h.is_some() && h == lowest;
             if at_floor {
@@ -299,11 +299,11 @@ impl Ctx {
         Ok(out)
     }
 
-    /// R-P5P9-105 (REST #1966): each oracle-only row at ours' floor height (at most
+    /// Each oracle-only row at ours' floor height (at most
     /// `FLOOR_CHECKS` live, `REFEREE_FLOOR_CHECKS` in the referee, both in `graphql_window`)
     /// is canonical there on the node: its `/poll` entry is in the row's block at the row's
     /// height. One read of the run's budget per chain chunk; a coinbase row is placed by its
-    /// block's coinbase output instead (R-P5P9-116, two reads per height).
+    /// block's coinbase output instead (two reads per height).
     pub(super) async fn node_places_at_floor(
         &self,
         req: &Request,
@@ -331,7 +331,7 @@ impl Ctx {
             }
             by_chain.entry(c).or_default().push((rk, bh, h));
         }
-        // R-P5P9-116 (REST #1854): a coinbase row has no `/poll` entry. It is placed by its
+        // A coinbase row has no `/poll` entry. It is placed by its
         // block instead: the node's canonical header at the row's (chain, height) is the
         // row's block, and that block's coinbase output has the TRANSFER "" -> the row's
         // `toAccount` of the row's exact amount. Two counted reads per (chain, height, block);
@@ -497,7 +497,7 @@ impl Ctx {
         Ok(())
     }
 
-    /// R-P5P9-86 v1txs, live: the pages do not overlap and kda-txs' rows end lower, so both
+    /// /v1/txs pairs, live: the pages do not overlap and kda-txs' rows end lower, so both
     /// sides are read once more after 60 s. Oracle lag when the re-read agrees on its
     /// overlap, or shows the same shape with kda-txs further on and every row of the first
     /// reads (`va`, `vb`) node-canonical. `Err`: why not.
@@ -538,7 +538,7 @@ impl Ctx {
         }
     }
 
-    /// R-P5P9-92 (9), R-P5P9-93: the stored form's read of `t` now, one read of the run's
+    /// The stored form's read of `t` now, one read of the run's
     /// budget (the referee's `--max-reads`) per page; past it, why, its own reason.
     async fn read_now_charged(&self, req: &Request, t: &Target) -> Result<(Value, bool), String> {
         let cap = || {
@@ -565,8 +565,8 @@ impl Ctx {
         Ok((p.items, p.truncated))
     }
 
-    /// R-P5P9-86 v1txs with R-P5P9-87, the stored form: every stored row of both sides is
-    /// node-canonical. R-P5P9-95 I-3: and ours' window floor at the record's height (ours'
+    /// /v1/txs pairs, the stored form: every stored row of both sides is
+    /// node-canonical. And ours' window floor at the record's height (ours'
     /// highest stored row) lies above every kda-txs-only row: ours' newest `limit` transfer
     /// rows, coinbases included, read now from ours' `/txs/account` bounded by `maxheight`
     /// (coin only). Ours with fewer rows has no floor, and a read the API does not bound by
@@ -643,14 +643,14 @@ impl Ctx {
         )
     }
 
-    /// R-P5P9-86 with R-P5P9-87: a stored REST record (an account pair against
+    /// A stored REST record (an account pair against
     /// chainweb-data, a /v1/txs pair against kda-txs) settled by its stored form. A /v1/txs
     /// record of the edge shape is settled by [`Ctx::v1txs_edge_stored`]; any other record by
     /// the stored rows: normalized, the node's orphans moved out, the rows combined by
     /// [`Ctx::rest_compose`] (ours full when it holds the request's limit; the lag horizon
-    /// from the record's tip of ours, R-P5P9-96 (2a)), the rest diffed and classified. There is no live window drop: a recent row the oracle lacks must pass
-    /// the node check. Returns the unexplained entries, the explaining ids and a note;
-    /// `Err` when the record has no stored form.
+    /// from the record's tip of ours), the rest diffed and classified. There is no live window
+    /// drop: a recent row the oracle lacks must pass the node check. Returns the unexplained
+    /// entries, the explaining ids and a note; `Err` when the record has no stored form.
     pub(crate) async fn rest_stored(
         &self,
         rec: &DiffRecord,
@@ -726,9 +726,9 @@ impl Ctx {
         };
         let full_a = limit.is_some_and(|l| len_of(&raw_a) >= l);
         let lowest = min_height(&raw_a);
-        // R-P5P9-96 (2a): a record that carries ours' tip and ours' lowest listed height
+        // A record that carries ours' tip and ours' lowest listed height
         // bounds an oracle-only row at ours' lowest height by the lag horizon from that tip,
-        // as live does. Without them (CG-5's records), or with a lowest height that is not
+        // as live does. Without them (a live run's records), or with a lowest height that is not
         // the stored page's, there is no horizon and such a row stays unexplained.
         let horizon = match (rec.a_tip_height, rec.a_lowest_height) {
             (Some(t), Some(m)) if Some(m) == lowest && t > ORACLE_HORIZON => {
@@ -777,7 +777,7 @@ impl Ctx {
     }
 }
 
-/// R-P5P9-116: the block's coinbase output pays the row exactly: a coin TRANSFER from the
+/// The block's coinbase output pays the row exactly: a coin TRANSFER from the
 /// empty account to the row's `toAccount` of the row's amount (exact decimal), and the row
 /// itself is from the empty account.
 fn coinbase_row_matches(payload: &Value, r: &Value) -> Result<(), String> {

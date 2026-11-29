@@ -24,7 +24,7 @@ pub enum RouteKind {
     Stats,
     Search,
     Coins,
-    /// Native `/api/v1/accounts/{a}/balances` against `/local` (H-1).
+    /// Native `/api/v1/accounts/{a}/balances` against `/local`.
     Balances,
     V1Txs,
     Other,
@@ -124,7 +124,7 @@ fn v1txs_as_set(items: &mut [Value]) {
 }
 
 /// `/txs/txs` answers are sets: chainweb-data's query has no order, and a genesis request key
-/// has one row per chain (F4). Sorted by chain, height and block.
+/// has one row per chain. Sorted by chain, height and block.
 fn txs_as_set(items: &mut [Value]) {
     items.sort_by_cached_key(|v| {
         (
@@ -224,7 +224,7 @@ fn events_key(v: &Value) -> SortKey {
     vec![field(v, "height")]
 }
 
-/// `/txs/search` rows within one height as a set (fv-checklist T-item, R3E-8): rows of one
+/// `/txs/search` rows within one height as a set (a harness checklist item): rows of one
 /// height (adjacent, `height desc`) are ordered by their canonical text; rows across heights
 /// keep their order. Returns whether the order changed.
 pub fn height_ties_as_set(items: &mut [Value]) -> bool {
@@ -338,7 +338,7 @@ mod refspec_tests {
         assert_eq!(a.to_string(), b.to_string());
     }
 
-    /// F4: /txs/txs rows compare as a set (chainweb-data's query has no order).
+    /// /txs/txs rows compare as a set (chainweb-data's query has no order).
     #[test]
     fn txs_rows_as_set() {
         let mut a = json!([

@@ -1,4 +1,4 @@
-//! FVH-H (R-P5P9-97, R-P5P9-98): the CG-5 re-referee's harness leftovers and the owner's
+//! A live re-referee's harness leftovers and the owner's
 //! exact-decimal rule. Each case is the record's shape; each is RED without its fix.
 
 use super::*;
@@ -14,7 +14,7 @@ fn txs(more: bool, rows: &[(&str, u64)]) -> crate::graphql::Answer {
     )
 }
 
-/// R-P5P9-97 W (#404's records): ours' newest-first cut list lies wholly above the frozen
+/// (#404's records): ours' newest-first cut list lies wholly above the frozen
 /// oracle's ceiling, and an oracle-only row the node calls canonical sits below ours' lowest
 /// row. It is below our window, not "without a height to place". With ours complete the
 /// row stays a diff.
@@ -71,7 +71,7 @@ async fn h_w_rows_below_ours_when_ours_is_wholly_above_the_ceiling() {
     );
 }
 
-/// The node's `/poll` entries for R-P5P9-98's case: x1 moves `{"decimal":"14988.000000000000"}`,
+/// The node's `/poll` entries for this case: x1 moves `{"decimal":"14988.000000000000"}`,
 /// x2 `{"decimal":"14989.000000000000"}` (not ours' value).
 fn r98_node() -> NodeMock {
     let mut node = NodeMock::default();
@@ -93,10 +93,10 @@ fn r98_row(rk: &str, amount: &str, index: Option<u64>) -> Value {
     e
 }
 
-/// R-P5P9-98, live: ours "14988", the oracle "14988.000000000000" and the node
+/// Live: ours "14988", the oracle "14988.000000000000" and the node
 /// `{"decimal":"14988.000000000000"}` are equal as exact decimals → explained, on the X path
-/// (an indexed row, #744) and in H7's row identity (a row without an index, T #531). A node
-/// value that differs (14989) leaves both unexplained.
+/// (an indexed row, #744) and in the window referee's row identity (a row without an index, T
+/// #531). A node value that differs (14989) leaves both unexplained.
 #[tokio::test]
 async fn h_r98_exact_decimal_equality_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +136,7 @@ async fn h_r98_exact_decimal_equality_live() {
     }
 }
 
-/// R-P5P9-98, stored: the same record from the diff log, refereed → explained; with the
+/// Stored: the same record from the diff log, refereed → explained; with the
 /// node's other value → unexplained.
 #[tokio::test]
 async fn h_r98_exact_decimal_equality_stored() {
@@ -176,7 +176,7 @@ async fn h_r98_exact_decimal_equality_stored() {
     assert_eq!((rep.explained, rep.unexplained), (0, 2), "{rep:?}");
 }
 
-/// R-P5P9-105 (decimal chain): the X arm reads the row's chain from `block.chainId` or a
+/// (decimal chain): the X arm reads the row's chain from `block.chainId` or a
 /// top-level `chainId`, as a string or a JSON number. The Transfers-f3be2db0 shape (#531:
 /// `block { chainId height }`, chain a number) and the QTransfersByAccount shape (#744:
 /// top-level `chainId` 0 and a Transfer relay id) are explained on the node; a row that
@@ -242,7 +242,7 @@ async fn i_x_the_decimal_arm_reads_the_chain_as_a_number_or_nested() {
     }
 }
 
-/// R-P5P9-97 W, M #2046 and X: our QTransfersByAccount document selects each row's chain
+/// M #2046 and X: our QTransfersByAccount document selects each row's chain
 /// and height (the oracle's schema has both), so the count walk can bound ours' rows and
 /// the X arm can read the node's TRANSFER.
 #[test]

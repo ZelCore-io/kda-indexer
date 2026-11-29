@@ -31,7 +31,7 @@ Steps:
      pass, 1 = fail, 2 = the check itself could not run (or another run holds the lock:
      "busy"), 3 = inconclusive (too few requests compared; not a pass).
 
-Classes (the G4 triage classes): equal; legacy-equal (kda-compare's legacy-cmd with no
+Classes (the triage classes of the 24-hour traffic replay): equal; legacy-equal (kda-compare's legacy-cmd with no
 difference: the node re-encoded an old tx's cmd, every compared field agrees); (a) allowlisted (a documented, accepted difference);
 (d) known-gap; (c) timing: a tip race or a balance row read while the drain had it stale
 (the harness's skew/reorg rules), or a difference the re-check finds equal or allowlisted
@@ -661,7 +661,7 @@ def summary_text(rep):
         rep["replay"].get("not_run", 0), rep.get("skipped_local", 0))]
     c = rep["replay"]["classes"]
     out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in ORDER + ["not-run"] if c.get(k))
-               + "  (G4: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
+               + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
     for r, pc in sorted(rep["replay"]["per_route"].items()):
         bad = pc.get("unexplained", 0) + pc.get("ours-error", 0)
         out.append("  %-4s %-40s %s" % ("ok" if not bad else "FAIL", r,

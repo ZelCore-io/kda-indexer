@@ -118,7 +118,7 @@ note = "recent tx with 13 events"
 [[seed]]
 kind = "height"
 value = "TODO-owner"
-note = "first block with events (B3)"
+note = "first block with events"
 
 [[seed]]
 kind = "request_key"
@@ -150,7 +150,7 @@ kind = "height"
 value = "TODO-owner"
 note = "reorged block seen in the tail"
 
-# --- P5: WIZ_TRANSFER (free.wiz-arena) events carry (id, from, to) params. chainweb-data reads
+# --- WIZ_TRANSFER (free.wiz-arena) events carry (id, from, to) params. chainweb-data reads
 # params[2] as the amount and makes no transfer row for a `k:` receiver; v2 does the same.
 # `acct` postings keep the TRANSFER-only rule, so the id is never an account. ---
 [[seed]]
@@ -183,9 +183,9 @@ value = "83"
 token = "free.wiz-arena"
 note = "the NFT id of a WIZ_TRANSFER: no transfer row, no acct posting, in both implementations"
 
-# --- P5: cross-chain pact ids (the starter's request key) for /txs/search?pactid. The route is
-# a P6 should route (allowlist search-route-p6 until then); P5's `pact` postings were checked
-# against chainweb-data for these five in run 5B. ---
+# --- Cross-chain pact ids (the starter's request key) for /txs/search?pactid. The route is
+# a should-route (allowlist search-route-p6 until then); the `pact` postings were checked
+# against chainweb-data for these five in a live run. ---
 [[seed]]
 kind = "pact_id"
 value = "-SIVsJMn4kCVznZKkBBmEPUbsbMBTO9oTP69jd03v9g"

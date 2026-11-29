@@ -1,5 +1,5 @@
 //! Embeds the short git sha (`KDX_GIT_SHA`) that the harness logs at start and its summary
-//! prints (R-P5P9-88 (3a)); "unknown" outside a checkout. R-P5P9-95 m-13: a tree with
+//! prints; "unknown" outside a checkout. A tree with
 //! changes against `HEAD` adds `-dirty`, and the git paths are asked of git, so a worktree
 //! (whose `.git` is a file) reruns this too ([`build_git`], tested with the crate).
 

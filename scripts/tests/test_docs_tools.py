@@ -171,7 +171,7 @@ class ChangeTests(unittest.TestCase):
         self.assertNotIn('id="b"', svg)
 
     def test_main_refuses_unplain_ids_and_file_names(self):
-        # F-59: a quote in an id would break out of the SVG attribute; a path in `file`
+        # A quote in an id would break out of the SVG attribute; a path in `file`
         # would write outside the output dir.
         root = tempfile.mkdtemp()
         for chart, mid in (({"id": 'c" onload="x', "file": "c.svg"}, "a"),
@@ -369,7 +369,7 @@ class DataValidationTests(unittest.TestCase):
         self.assertTrue(self.problems(ms, [self.chart([])]))
 
     def test_ids_and_file_names_are_plain(self):
-        # F-59: ids land in SVG attributes and `file` is joined to the output dir.
+        # Ids land in SVG attributes and `file` is joined to the output dir.
         for bad in ('a"b', "a b", "<x>", "a'b"):
             self.assertTrue(self.problems([metric("a", 1, 2)], [self.chart(["a"], id=bad)]), bad)
             self.assertTrue(self.problems([metric(bad, 1, 2)]), bad)

@@ -1,5 +1,6 @@
-//! FVH-H part 2 (R-P5P9-97, R-P5P9-100): the CG-5 re-referee's leftovers M #1997 / T #2005,
-//! W #567, T #332, U, Q #37 and N #178. Each case is the record's shape, live and stored, and
+//! A live re-referee's leftovers, part 2: a one-height-only copy of a key, an orderIndex
+//! mapping, a cross-chain transfer, a walked list longer than its count, a repeated chain account
+//! and a capped block listing. Each case is the record's shape, live and stored, and
 //! each is RED without its fix.
 
 use super::*;
@@ -38,9 +39,9 @@ fn h2_missing(path: &str, b: Value) -> DiffEntry {
 }
 
 // ---------------------------------------------------------------------------------------------
-// M #1997 / T #2005
+// A key listed at a height with no block hash
 
-/// The node's `/poll` for M #1997's shape: x0 and m in block B100 at 100, or m at `mh`.
+/// The node's `/poll` for that shape: x0 and m in block B100 at 100, or m at `mh`.
 fn m_node(mh: u64) -> NodeMock {
     let mut node = NodeMock::default();
     let (k, v) = h7_xfer_poll("x0", "B100", 100, "s", "r", json!(1.0));
@@ -50,7 +51,7 @@ fn m_node(mh: u64) -> NodeMock {
     node
 }
 
-/// M #1997's rows: ours lists m once at 100 (no block hash, only a height); the oracle lists
+/// The rows: ours lists m once at 100 (no block hash, only a height); the oracle lists
 /// it there too and again at 99 with another receiver (its orphan copy).
 fn m_rows() -> (Vec<Value>, Vec<Value>) {
     let x0 = h7_xrow("x0", 100, json!(1.0), Some(("s", "r")));
@@ -59,7 +60,7 @@ fn m_rows() -> (Vec<Value>, Vec<Value>) {
     (vec![x0.clone(), m.clone()], vec![x0, m, orphan])
 }
 
-/// R-P5P9-97 M #1997 (and T #2005): ours' row selects no block hash, but it lists the key at
+/// (The same holds for a second record.) Ours' row selects no block hash, but it lists the key at
 /// the node's height on the node's chain. The oracle's height-only copy at another height is
 /// an orphan by height. When the node places the key at another height than ours' row, the
 /// copy stays a diff.
@@ -96,9 +97,9 @@ async fn h2_m_ours_listed_at_the_nodes_height_without_a_hash() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// W #567
+// orderIndex mapping
 
-/// W #567's node: w's transaction in B100 at 100 holds TRANSFER events at [0, 1, 4, 5]; the
+/// The node for the orderIndex case: w's transaction in B100 at 100 holds TRANSFER events at [0, 1, 4, 5]; the
 /// row is the third of them (event 4, the oracle's 2). B100 is the only block at 100, so
 /// the oracle's extra row q in X100 is an orphan by block.
 fn w_node() -> NodeMock {
@@ -140,11 +141,11 @@ fn w_page(rows: Vec<Value>, count: u64) -> Value {
         "pageInfo": {"hasNextPage": false}, "edges": rows}}})
 }
 
-/// R-P5P9-97 W #567: the count walk takes H8's mapped index. The oracle numbers w's
+/// The count walk takes the orderIndex check's mapped index. The oracle numbers w's
 /// transfer 2 (its rank among the node's TRANSFER events), ours 4 (the node's event index).
-/// H8 maps the first page's row, and now the walk's rows too, so the walk's one-sided rows
-/// are the oracle's orphan alone and the counts differ by it. When the oracle's rank does not
-/// hold the row's content on the node, the row stays unmapped and the record unexplained.
+/// The orderIndex check maps the first page's row, and now the walk's rows too, so the walk's
+/// one-sided rows are the oracle's orphan alone and the counts differ by it. When the oracle's rank
+/// does not hold the row's content on the node, the row stays unmapped and the record unexplained.
 #[tokio::test]
 async fn h2_w_the_count_walk_takes_h8s_mapped_index() {
     for (rank, explained) in [(2, true), (3, false)] {
@@ -175,12 +176,12 @@ async fn h2_w_the_count_walk_takes_h8s_mapped_index() {
     }
 }
 
-/// R-P5P9-105 (H8 in H7, #567's shape): H8's mapping applies to every oracle row of H7's
-/// window pass, not only to the keys H8's first pass reads ([`ORDER_INDEX_READS`] of them).
-/// 21 keys, each with the node's TRANSFER indexes [0, 1, 4, 5]: ours numbers each row 4,
-/// the oracle 2 (its rank). Every row is mapped 2 → 4 → explained. When the last key's
-/// oracle rank (3) is not the node's TRANSFER with the row's content, it stays unmapped →
-/// unexplained.
+/// (the orderIndex check in the window referee, the same shape): the orderIndex check's mapping
+/// applies to every oracle row of the window referee's window pass, not only to the keys the
+/// orderIndex check's first pass reads ([`ORDER_INDEX_READS`] of them). 21 keys, each with the
+/// node's TRANSFER indexes [0, 1, 4, 5]: ours numbers each row 4, the oracle 2 (its rank). Every
+/// row is mapped 2 → 4 → explained. When the last key's oracle rank (3) is not the node's TRANSFER
+/// with the row's content, it stays unmapped → unexplained.
 ///
 /// [`ORDER_INDEX_READS`]: crate::graphql_window::ORDER_INDEX_READS
 #[tokio::test]
@@ -236,9 +237,9 @@ async fn i_w_h8s_mapping_applies_to_every_oracle_row_in_h7() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// T #332
+// Cross-chain transfer
 
-/// T #332's node: the receive leg k1 on chain 0 (continuation step 1 of pact P1) holds the
+/// The cross-chain case's node: the receive leg k1 on chain 0 (continuation step 1 of pact P1) holds the
 /// receiving TRANSFER "" → r 1.5 and TRANSFER_XCHAIN_RECD from chain 1; the source leg P1 on
 /// chain 1 holds TRANSFER s → "" 1.5 and TRANSFER_XCHAIN s → r 1.5 to `target`.
 fn t_node(target: &str) -> NodeMock {
@@ -276,7 +277,7 @@ fn t_row(x: Value) -> Value {
     e
 }
 
-/// R-P5P9-97 T #332 (R-P5P9-91 (2)): an ours-only receive-leg transfer's
+/// An ours-only receive-leg transfer's
 /// `crossChainTransfer` is checked against the source leg, read by the continuation's pact
 /// id on the chain its TRANSFER_XCHAIN_RECD names: ours' link (chain 1, s → "") is the
 /// source leg's → explained, live and stored. A wrong sender, or a source leg whose
@@ -327,7 +328,7 @@ async fn h2_t_a_receive_legs_link_is_checked_against_the_source_leg() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// U #432 / #2045
+// Walked list longer than its count
 
 /// The stored referee over a QH7 record whose first pages differ by their totalCount alone
 /// (ours `na`, the oracle `nb`), ours and the oracle answering the walk with these rows.
@@ -358,7 +359,7 @@ async fn walk_referee(
     e2_referee(cfg, dir.path(), &[rec]).await
 }
 
-/// R-P5P9-97 U (#2045's shape): the oracle's walked list holds one row more than its own
+/// (A second record of this shape.) The oracle's walked list holds one row more than its own
 /// totalCount (3 rows, count 2), its two one-sided rows orphans on the node, and ours'
 /// count equals ours' walked rows. With every one-sided row settled, the count difference
 /// is the oracle's self-inconsistency → explained by its own hit. Two rows more than its
@@ -393,7 +394,7 @@ async fn h2_u_the_oracles_list_one_row_over_its_own_count() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Q #37
+// Repeated chain account
 
 fn q_body(rows: Vec<Value>) -> Value {
     json!({"data": {"nonFungibleAccount": {"id": "N", "accountName": "k:a",
@@ -404,7 +405,7 @@ fn q_row(chain: &str) -> Value {
     json!({"id": format!("C{chain}"), "chainId": chain, "accountName": "k:a"})
 }
 
-/// The stored referee over Q #37's record: ours lists chain 8 once, the oracle `oracle`;
+/// The stored referee over the repeated-chain-account record: ours lists chain 8 once, the oracle `oracle`;
 /// ours' chain 8 holds `tokens`, and the node's `get-balance` on chain 8 answers `balance`.
 async fn q_referee(
     oracle: Vec<Value>,
@@ -476,7 +477,7 @@ async fn q_referee_node(
     e2_referee_capped(cfg, dir.path(), &[rec], max_reads).await
 }
 
-/// R-P5P9-97 Q #37, review B1: the node reads of the repeated rows are the run's reads. Ours
+/// The node reads of the repeated rows are the run's reads. Ours
 /// lists chains 8 and 9 once and the oracle repeats both, so each takes one `get-balance`
 /// (the chain graph is the run's first read). A cap of three reads leaves one for each and
 /// the record is explained, the reads counted. A cap of two spends the budget on chain 8's
@@ -503,7 +504,7 @@ async fn h2_q_chain_dupes_reads_count_against_the_run_cap() {
     assert!(still.contains("node read cap"), "{still}");
 }
 
-/// R-P5P9-97 Q #37: the oracle repeats ours' one chain-8 row 8 times (same id). Ours lists
+/// The oracle repeats ours' one chain-8 row 8 times (same id). Ours lists
 /// it once and the node confirms it (marmalade-v2's `get-balance` of a token ours lists on
 /// chain 8 is above zero): the copies are oracle duplicates → explained by their own hit,
 /// not the Q known gap. Without the node's balance, without a token of ours, or with copies
@@ -539,7 +540,7 @@ async fn h2_q_oracle_duplicates_of_a_chain_row_ours_lists_once() {
     assert_eq!((rep.explained, rep.unexplained), (0, 1), "unlike: {rep:?}");
 }
 
-/// R-P5P9-105 Q (#37's shape): ours lists chain 8 once and the oracle repeats it 8 times.
+/// (the same shape): ours lists chain 8 once and the oracle repeats it 8 times.
 /// The tokens are marmalade v1's: marmalade-v2's `get-balance` answers "No value found in
 /// table marmalade-v2.ledger_ledger" and `marmalade.ledger`'s gives 1 → explained, with
 /// both reads taken from the run's budget. Both zero → unexplained.
@@ -582,9 +583,9 @@ async fn i_q_the_holding_check_tries_marmalade_v1_after_v2() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// N #178
+// Capped block listing
 
-/// The stored referee over N #178's record (QTransactionsByBlock, our own document): a block
+/// The stored referee over the capped-block-listing record (QTransactionsByBlock, our own document): a block
 /// of 219 txs; ours lists `ours`, the oracle the node's first 200.
 async fn n_referee(ours: Vec<String>) -> crate::referee::Report {
     let dir = tempfile::tempdir().unwrap();
@@ -631,7 +632,7 @@ async fn n_referee(ours: Vec<String>) -> crate::referee::Report {
     e2_referee(cfg, dir.path(), &[rec]).await
 }
 
-/// R-P5P9-97 N #178, stored: ours lists the node's block order reversed (t218..t019), every
+/// Stored: ours lists the node's block order reversed (t218..t019), every
 /// oracle row is in the node's block. The referee applies N's reverse-order arm to the stored
 /// root-scoped list → explained. A shuffled order stays unexplained.
 #[tokio::test]
@@ -650,9 +651,9 @@ async fn h2_n_the_stored_records_reverse_order_arm() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Part 1's F and P #977, through their calling paths
+// Part 1's cases, through their calling paths
 
-/// R-P5P9-97 F, through H7 and our longer read (part 1 tested the helper alone): the stored
+/// Through the window referee and our longer read (part 1 tested the helper alone): the stored
 /// Transfers-8c8a0f56 shape, a root list without `pageInfo` and `first` 2. The oracle's w
 /// sits at our boundary height; our longer read (also without `pageInfo`) lists it after our
 /// page → explained. When our longer read lacks w, it stays unexplained.
@@ -702,7 +703,7 @@ async fn h2_f_our_longer_read_without_page_info_through_h7() {
     }
 }
 
-/// R-P5P9-97 P #977, through the referee (part 1 tested the helper alone): ours' first page
+/// Through the referee (part 1 tested the helper alone): ours' first page
 /// answered `errors` (request deadline exceeded, TIMEOUT) with no data, stored as `/data`
 /// Type and `/errors` Extra, for a ruled P key → the first-page fault marker, a KNOWN-GAP P
 /// record. The same answer for an account outside P's keys stays unexplained.
