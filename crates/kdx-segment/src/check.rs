@@ -105,7 +105,7 @@ pub fn check_with(dir: &Path, deep: bool, dict: Option<&dyn Dict>) -> Result<Che
             }
         };
         rep.files_ok += 1;
-        // F-31: `range.toml` must describe this manifest entry and list every required file
+        // `range.toml` must describe this manifest entry and list every required file
         // (the shallow check hashes only what it lists).
         if info.entry() != *e || info.network != m.network {
             rep.errors.push(format!(

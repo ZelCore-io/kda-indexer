@@ -448,7 +448,7 @@
    "interim": true
   },
   {
-   "id": "corr-unexplained-cg5",
+   "id": "corr-unexplained-final",
    "group": "correctness",
    "label": "Unexplained differences at the end of gate CG-5",
    "unit": "records",
@@ -822,7 +822,7 @@
    "date": "2026-11-16",
    "source": "Unexplained records after each re-check round of gate CG-5 (the stored records of the 3-hour window, re-refereed after each harness fix), 2026-11-15 to 2026-11-16.",
    "interim": true,
-   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-cg5."
+   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
    "id": "proc-cg5-unexplained-round-2",
@@ -836,7 +836,7 @@
    "date": "2026-11-16",
    "source": "Unexplained records after each re-check round of gate CG-5 (the stored records of the 3-hour window, re-refereed after each harness fix), 2026-11-15 to 2026-11-16.",
    "interim": true,
-   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-cg5."
+   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
    "id": "proc-cg5-unexplained-round-3",
@@ -850,7 +850,7 @@
    "date": "2026-11-16",
    "source": "Unexplained records after each re-check round of gate CG-5 (the stored records of the 3-hour window, re-refereed after each harness fix), 2026-11-15 to 2026-11-16.",
    "interim": true,
-   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-cg5."
+   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
    "id": "proc-cg5-unexplained-round-4",
@@ -864,7 +864,7 @@
    "date": "2026-11-16",
    "source": "Unexplained records after each re-check round of gate CG-5 (the stored records of the 3-hour window, re-refereed after each harness fix), 2026-11-15 to 2026-11-16.",
    "interim": true,
-   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-cg5."
+   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
    "id": "proc-cg5-unexplained-round-5",
@@ -878,7 +878,7 @@
    "date": "2026-11-16",
    "source": "Unexplained records after each re-check round of gate CG-5 (the stored records of the 3-hour window, re-refereed after each harness fix), 2026-11-15 to 2026-11-16.",
    "interim": true,
-   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-cg5."
+   "note": "Step 1 is the count from the original window read; the final step (0) is corr-unexplained-final."
   },
   {
    "id": "proc-replay-unique",

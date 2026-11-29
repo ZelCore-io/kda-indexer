@@ -1,5 +1,5 @@
-//! `segments add-index` (FIX-2 T4). A fixture store is written twice from the same blocks:
-//! once by today's writer, once the way a build before FIX-2 wrote it (writer flag
+//! `segments add-index`. A fixture store is written twice from the same blocks:
+//! once by today's writer, once the way a build before the sender index wrote it (writer flag
 //! `legacy_segments`: no `sndr.pst`, no `kf.fil`; hot tail without family-6 rows or
 //! `Meta sndr_hot`). add-index must turn the second into the first byte for byte, survive a
 //! kill at each commit point (the next writer start recovers, a rerun completes), do nothing
@@ -29,7 +29,7 @@ fn fixture(dir: &Path, legacy: bool) {
     );
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     if legacy {
-        // The tail of a build before FIX-2: no family-6 rows, no `Meta sndr_hot`.
+        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`.
         let mut txn = c.hot.rw().unwrap();
         kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Sndr).unwrap();
         txn.commit().unwrap();
@@ -129,7 +129,7 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
 
     let rep = add_index::run(&b.join("segments"), &hot(&b), opts(2, false)).unwrap();
     assert!(rep.ok(), "{rep:?}");
-    // PR #48: segment files written outside the freezer clear the stored-counts marker.
+    // Segment files written outside the freezer clear the stored-counts marker.
     assert!(!kdx_hot::rowcount::marker_set(&hot(&b).ro().unwrap()).unwrap());
     let m = kdx_segment::Manifest::load(&b.join("segments"))
         .unwrap()
@@ -154,7 +154,7 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
     assert!(ready(&b));
 }
 
-/// FIX-2 fix 2, the rollback that skipped `hot drop-family sndr`: an older binary extended
+/// The rollback that skipped `hot drop-family sndr`: an older binary extended
 /// the tail without family-6 rows while `Meta sndr_hot` stayed 1. After the re-upgrade the
 /// freezer derives every step's `sndr` postings from the records (not from the gappy hot
 /// rows) and add-index runs the hot backfill although `sndr_hot` already says 1: the store
@@ -306,7 +306,7 @@ fn a_sender_missing_from_the_dictionary_fails_the_entry_and_swaps_nothing() {
     check_deep(&b, "filter only");
 }
 
-/// M2: an entry with a committed swap pending is refused, never rebuilt over: its rebuild
+/// An entry with a committed swap pending is refused, never rebuilt over: its rebuild
 /// dir (the new files readers already take, and the journal) stays as it is.
 #[test]
 fn an_entry_with_a_pending_swap_is_refused() {
@@ -330,7 +330,7 @@ fn an_entry_with_a_pending_swap_is_refused() {
     }
 }
 
-/// M1: a swap that fails after its journal is committed is reported as committed and
+/// A swap that fails after its journal is committed is reported as committed and
 /// failed (not "nothing swapped"); recovery then completes it.
 #[test]
 fn a_swap_that_fails_after_its_commit_is_reported_as_committed() {

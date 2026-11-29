@@ -1,10 +1,10 @@
-//! Finding fixtures served through the real routes (plan Task 13, T-3): a store populated by
+//! Regression fixtures served through the real routes: a store populated by
 //! the tail writer from the captured mainnet blocks (`tests/fixtures/chain0_3125000.json.zst`),
 //! then asked over the compat and native routers.
 //!
-//! - G1: a genesis-block tx is served by `/txs/tx` and `/txs/txs` but not listed by
-//!   `/txs/recent` (ruling R3E-1).
-//! - R3E-8: within a height our order is the node's payload order (the native block tx list),
+//! - A genesis-block tx is served by `/txs/tx` and `/txs/txs` but not listed by
+//!   `/txs/recent`.
+//! - Within a height our order is the node's payload order (the native block tx list),
 //!   whatever order chainweb-data happens to return.
 
 mod common;
@@ -118,7 +118,7 @@ fn payload_keys(pool: &[Value], i: usize) -> Vec<String> {
         .collect()
 }
 
-/// G1: the genesis block of chain 0 holds user txs. `/txs/tx` and `/txs/txs` serve them (as
+/// The genesis block of chain 0 holds user txs. `/txs/tx` and `/txs/txs` serve them (as
 /// chainweb-data does); the list routes do not show them.
 #[tokio::test]
 async fn g1_genesis_txs_are_served_by_txs_txs_and_hidden_from_lists() {
@@ -171,7 +171,7 @@ async fn g1_genesis_txs_are_served_by_txs_txs_and_hidden_from_lists() {
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
-/// R3E-8: a block's txs come back in the node's payload order from the native routes, in the
+/// A block's txs come back in the node's payload order from the native routes, in the
 /// ascending default and reversed with `order=desc`.
 #[tokio::test]
 async fn r3e8_same_height_order_is_the_node_order() {
@@ -221,7 +221,7 @@ async fn r3e8_same_height_order_is_the_node_order() {
     assert_eq!(keys(&body), rev);
 }
 
-/// M-7 follow-up: after `rebuild-range` swapped a range with other content it marks the code
+/// After `rebuild-range` swapped a range with other content it marks the code
 /// index stale (`stale_from_height`); until a search rebuild clears the mark, native
 /// `/search/code` answers `partial: true`, though the index is fully built and not lagging.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -345,7 +345,7 @@ async fn search_serves_fallback_index_hits_marked_truncated() {
     assert_eq!(truncated.as_deref(), Some(&b"true"[..]));
 }
 
-/// The review's minor 6: a full, current index answers completely, with no truncated
+/// A full, current index answers completely, with no truncated
 /// header; the same index marked stale still serves its hits, marked truncated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_full_index_header_absent_and_stale_index_serves_hits() {
@@ -359,7 +359,7 @@ async fn search_full_index_header_absent_and_stale_index_serves_hits() {
     assert_eq!(truncated.as_deref(), Some(&b"true"[..]), "stale: marked");
 }
 
-/// The review's minor 6: a fallback index that leaves the tx's body out has no hit for the
+/// A fallback index that leaves the tx's body out has no hit for the
 /// pattern, so the bounded scan runs and finds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_without_index_hits_falls_back_to_the_scan() {
@@ -376,7 +376,7 @@ async fn search_without_index_hits_falls_back_to_the_scan() {
     assert_eq!(hit_heights(&rows, &rk, &pat), [r as u64], "{pat}: {rows:?}");
 }
 
-/// S-3 (T-3): a captured mainnet block (chain 0, height 4,500,122: two `exec` txs of
+/// A captured mainnet block (chain 0, height 4,500,122: two `exec` txs of
 /// `free.radio02` and two `cont` txs, step 1 of cross-chain coin transfers with SPV
 /// proofs), served at height 3 after three pool blocks. `pactid` lists exactly the cont tx
 /// of that defpact; `search` matches the exec txs by their own code and never a cont tx,
@@ -483,13 +483,13 @@ fn exec_pattern(pool: &[Value], ids: std::ops::Range<usize>) -> (usize, String, 
     .expect("a pool block with an exec tx")
 }
 
-/// P6 I-1 and I-2 end to end, through the tail, the freezer, the search stage and the routes.
+/// Search indexing end to end, through the tail, the freezer, the search stage and the routes.
 ///
-/// - I-1: a body recurs in a hot block between the rebuild's census and its pass 1, so its
+/// - A body recurs in a hot block between the rebuild's census and its pass 1, so its
 ///   doc keeps the census `last_h`. After freezes move the hot floor above the recurrence,
 ///   `/txs/search?search=` still lists the recurring tx (readers expand from
 ///   `rebuilt_through_height + 1`, the census frontier, not from pass 1's checkpoint).
-/// - I-2: the running stage holds buffered docs when a rebuild (as `search rebuild` beside
+/// - The running stage holds buffered docs when a rebuild (as `search rebuild` beside
 ///   `run`) swaps a new index in; its next commit writes nothing into the new index, which
 ///   still opens and serves native `/search/code` afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -572,10 +572,10 @@ async fn search_stage_end_to_end_recurrence_after_freeze_and_swap() {
         .collect();
     assert!(
         heights.contains(&8),
-        "I-1: the recurrence at 8 (frozen below {frontier}) is missing: {heights:?} for {pat}"
+        "the recurrence at 8 (frozen below {frontier}) is missing: {heights:?} for {pat}"
     );
     assert!(heights.contains(&(r as u64)), "{heights:?}");
-    // I-2: new bodies reach the stage's buffer; then a rebuild swaps a new index in, at
+    // New bodies reach the stage's buffer; then a rebuild swaps a new index in, at
     // least a second after the first (`built_at` is in seconds), and the stage stops.
     apply_linear(
         &ctx,
@@ -594,11 +594,8 @@ async fn search_stage_end_to_end_recurrence_after_freeze_and_swap() {
     let s = served();
     for q in [new_pat.as_str(), pat.as_str()] {
         let (st, body) = get(&s, &format!("/api/v1/search/code?q={q}&limit=5")).await;
-        assert_eq!(st, StatusCode::OK, "I-2: {q}: {body}");
+        assert_eq!(st, StatusCode::OK, "{q}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert!(
-            !v["items"].as_array().unwrap().is_empty(),
-            "I-2: {q}: {body}"
-        );
+        assert!(!v["items"].as_array().unwrap().is_empty(), "{q}: {body}");
     }
 }

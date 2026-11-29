@@ -1,5 +1,5 @@
 //! `serve`: the read-only API process (native, compat, GraphQL, admin) over a data dir another
-//! process writes (P3: beside run E; later read replicas). Read-only MDBX open, no `LOCK`,
+//! process writes (beside run E; later read replicas). Read-only MDBX open, no `LOCK`,
 //! no ingest. Node tips come from a light `/cut` poll; the node is optional.
 
 use std::path::Path;
@@ -106,7 +106,7 @@ pub fn spawn_textfile(cfg: &Config, stop: CancellationToken) {
 /// How often `serve` looks for ranges swapped under it.
 pub const SWAP_WATCH: Duration = Duration::from_secs(60);
 
-/// F-16: `serve` keeps the segment files it opened. After a `rebuild-range` swap or a
+/// `serve` keeps the segment files it opened. After a `rebuild-range` swap or a
 /// `segments add-index` it can pair an old index with a new file, so the operator must
 /// restart it (docs/operations.md). This makes a missed restart visible: once a minute it
 /// stats each range's `range.toml` and logs an error, once per range, for every range in the
@@ -142,7 +142,7 @@ pub fn spawn_swap_watch(store: Arc<Store>, stop: CancellationToken) {
 }
 
 /// Build the API over a store (shared by `serve` and `run`). The search routes read the code
-/// index in `data_dir/search/` and share one search gate (S-5).
+/// index in `data_dir/search/` and share one search gate.
 pub fn api(
     cfg: &Config,
     store: Arc<Store>,
@@ -172,13 +172,13 @@ pub fn api(
     }
     api.state()
         .set_key_modules(cfg.balances.key_modules.clone());
-    // GraphQL (spec §5.3) on `api.graphql`; subscriptions come from the committed-block feed
-    // (GQ-6), which polls the store, so `serve` and replicas have them as `run` does.
+    // GraphQL (spec §5.3) on `api.graphql`; subscriptions come from the committed-block feed,
+    // which polls the store, so `serve` and replicas have them as `run` does.
     let gs = cfg.graphql.settings(&cfg.network);
     let feed = kdx_graphql::BlockFeed::spawn(api.state(), gs.feed_poll, gs.feed_ring_bytes);
     let pact = pact_pass(cfg, &gs, &api.state())?;
     if let Some(p) = &pact {
-        // B1: a request naming the passthrough's fields may run its timeout past `deadline`.
+        // A request naming the passthrough's fields may run its timeout past `deadline`.
         api.state()
             .set_graphql_extra_deadline(p.settings().timeout + Duration::from_secs(1));
     }
@@ -208,8 +208,8 @@ fn miss_reader(
         return Ok(None);
     }
     let mut c = cfg.clone();
-    // The reader's own node bucket and slots are the caps and never queue a read (PR #56
-    // I-1); the client under it must not queue either: no rate of its own, as many
+    // The reader's own node bucket and slots are the caps and never queue a read;
+    // the client under it must not queue either: no rate of its own, as many
     // connections as the reader has slots.
     c.ingest.max_rps = 0;
     c.ingest.node_concurrency = m.max_in_flight.max(1) as usize;
@@ -237,7 +237,7 @@ fn miss_reader(
     ))))
 }
 
-/// The `pactQuery` / `gasLimitEstimate` passthrough (B1): its own node client on `node.url`
+/// The `pactQuery` / `gasLimitEstimate` passthrough: its own node client on `node.url`
 /// and `network` (never a client-given URL), with the passthrough's concurrency, rate and
 /// body cap, so it neither shares nor drains ingest's node budget.
 fn pact_pass(
@@ -249,7 +249,7 @@ fn pact_pass(
     if !p.enabled {
         return Ok(None);
     }
-    // M4: the network's chains from the store's chain graph when it has one (the node's own
+    // The network's chains from the store's chain graph when it has one (the node's own
     // graph), else the configured network's count.
     let mut settings = gs.pact.clone();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -1,4 +1,4 @@
-//! `reconcile-balances --rewalk` (PR #26 review N-6, N-7): the command path under the data-dir
+//! `reconcile-balances --rewalk`: the command path under the data-dir
 //! lock. Refused while the lock is held, for an unknown name and for `coin` (nothing written);
 //! otherwise it marks the listed modules' posting holders and queues their history walk, and
 //! a second run marks nothing new and queues the same set.
@@ -108,7 +108,7 @@ fn rewalk_marks_queues_and_refuses_unknown_and_a_held_lock() {
     }
 
     // `coin` (zero rows gap Q): only its history walk is queued; its posting holders are not
-    // marked (N-6).
+    // marked.
     let out = rewalk(&cfg(), dir.path(), &names(&["coin"])).unwrap();
     assert_eq!(out["posting_rows_marked"], 0, "{out}");
     assert_eq!(out["rewalk_queued"], 1, "{out}");
@@ -123,7 +123,7 @@ fn rewalk_marks_queues_and_refuses_unknown_and_a_held_lock() {
     assert!(balances::rewalk_pending(&txn).unwrap().contains(&coin));
 }
 
-/// N-11: the history walk only walks tracked tokens that are not marked not fungible, so the
+/// The history walk only walks tracked tokens that are not marked not fungible, so the
 /// command refuses an untracked module (nothing written) and makes a not-fungible one active
 /// again (saying so) instead of reporting a walk that would end at once with nothing read.
 #[test]
@@ -180,7 +180,7 @@ fn json_names(v: &[&str]) -> serde_json::Value {
     serde_json::json!(v)
 }
 
-/// A D3 pass done at height 0: tracking a token in the setup queues no history walk.
+/// A token receivers pass (D3) done at height 0: tracking a token in the setup queues no history walk.
 fn no_walk_on_tracking(txn: &mut kdx_hot::RwTxn<'_>) {
     txn.set_meta(
         balances::meta::BALANCES_SEED_TOKEN_RECEIVERS,

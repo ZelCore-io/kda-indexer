@@ -1,4 +1,4 @@
-//! Property tests for the segment formats (plan Task 13, T-1): keys.ef, posting lists, adjacent
+//! Property tests for the segment formats: keys.ef, posting lists, adjacent
 //! refs, the rk/bh index (PtrHash and sorted), block files, the manifest and file checksums.
 //! Each property checks against a plain reference (`BTreeSet`, `BTreeMap`, a prefix-sum, the
 //! `blake3` crate), never against the code under test.
@@ -145,7 +145,7 @@ fn wide_lists() -> impl Strategy<Value = (u32, BTreeMap<u64, BTreeSet<u32>>)> {
     })
 }
 
-/// m3: the wide generator does reach what it is for (fixed seed, 64 samples): Roaring lists
+/// The wide generator does reach what it is for (fixed seed, 64 samples): Roaring lists
 /// with a container key above 2, and Elias-Fano lists in a universe over 4M.
 #[test]
 fn wide_lists_reach_high_roaring_containers_and_large_ef_universes() {
@@ -238,7 +238,7 @@ props! {
             // Oldest first (m5, `inspect postings --oldest`): ascending.
             let asc: Vec<u64> = set.iter().map(|&v| base + v as u64).collect();
             prop_assert_eq!(pf.list(*e).unwrap().oldest_first().collect::<Vec<_>>(), asc);
-            // Any bound: the lazy walk equals the filtered full decode (R4), with and without
+            // Any bound: the lazy walk equals the filtered full decode, with and without
             // a memo, and from the container edges (the first two and the top one).
             let mut bs: Vec<u32> = bounds.iter().map(|b| b % (r + 2)).collect();
             let top = (r >> 16) << 16;
@@ -499,7 +499,7 @@ props! {
         let ik: Vec<IndexKey> = all.iter().enumerate().map(|(i, k)| IndexKey::new(k, i as u32)).collect();
         write_index(&p, ik, false).unwrap();
         let good = std::fs::read(&p).unwrap();
-        // Truncation is always refused (M5).
+        // Truncation is always refused.
         std::fs::write(&p, &good[..cut.index(good.len())]).unwrap();
         prop_assert!(Index::open(&p).is_err());
         // A flip in magic, version, kind or key count is refused; any other flip opens at most,
@@ -687,14 +687,14 @@ props! {
         wrong.tx_count += 1;
         prop_assert!(m2.replace_span(wrong).is_err());
         prop_assert_eq!(m2, manifest_of(&es));
-        // So is one with the wrong block count (F-54).
+        // So is one with the wrong block count.
         let mut m3 = manifest_of(&es);
         let mut wrong = merged.clone();
         wrong.block_count += 1;
         prop_assert!(m3.replace_span(wrong).is_err());
         prop_assert_eq!(m3, manifest_of(&es));
         // An inverted span (a later entry's start, an earlier entry's end) is an error, not
-        // a slice panic, and leaves the manifest as it was (F-54).
+        // a slice panic, and leaves the manifest as it was.
         if a < b {
             let mut m4 = manifest_of(&es);
             let inv = RangeEntry {
@@ -831,7 +831,7 @@ fn sucds_fuzz_paths(name: &str, data: &[u8], dir: &std::path::Path) {
 
 #[test]
 fn damaged_elias_fano_data_is_refused_not_a_crash() {
-    // M-6 (R-P5P9-25): sucds' `deserialize_from` trusts stored lengths, so a damaged keys.ef
+    // The sucds `deserialize_from` trusts stored lengths, so a damaged keys.ef
     // or Elias-Fano posting list panicked inside sucds or aborted the process on a huge
     // `Vec::with_capacity`. `kdx_segment::ef` now checks the bytes first. The fixtures are the
     // fuzz findings (each crashed before the fix). Run in a child process, so an abort fails

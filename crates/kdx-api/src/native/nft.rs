@@ -1,7 +1,7 @@
-//! NFT holdings from the additive `NftBalances` table (plan Task 11): `/nft/accounts/{a}`.
+//! NFT holdings from the additive `NftBalances` table: `/nft/accounts/{a}`.
 //! Rows come from marmalade v2 `RECONCILE` events (`source: "event"`) or from `/local`
 //! `get-balance` (`source: "local"`); only balances above zero are listed. `stale: true` when
-//! the row is also in `NftDirty`. A store without the tables (A-1) answers an empty list.
+//! the row is also in `NftDirty`. A store without the tables answers an empty list.
 
 use axum::extract::Path;
 use axum::extract::Query;

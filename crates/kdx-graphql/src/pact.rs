@@ -1,5 +1,5 @@
-//! `pactQuery` and `gasLimitEstimate`: client Pact run through the node's `/local` (B1,
-//! owner-approved 2026-11-26), answered the way stock (hack-a-chain `indexer-kadena`)
+//! `pactQuery` and `gasLimitEstimate`: client Pact run through the node's `/local`,
+//! answered the way stock (hack-a-chain `indexer-kadena`)
 //! answers them.
 //!
 //! Stock behaviour copied (fixtures in `tests/data/pact/`, captured from stock):
@@ -49,7 +49,7 @@ pub const GAS_NODE: &str =
 /// Stock's `gasLimitEstimate` error for an input that is not JSON or fails its schema.
 pub const GAS_PARSE: &str =
     "[ERROR][GAS][PARSER] Unable to parse input as JSON. Please see the README for the accepted input format.";
-/// Our refusal of a command holding a duplicate JSON key (fix round 1, M1).
+/// Our refusal of a command holding a duplicate JSON key.
 pub const GAS_DUP_KEYS: &str = "[ERROR][GAS][INPUT] The command holds a duplicate JSON key";
 /// Stock's `gasLimitEstimate` error for an input of no known shape.
 pub const GAS_UNKNOWN: &str =
@@ -115,7 +115,7 @@ fn query_size(q: &PactQuery) -> usize {
 /// One request's share of the passthrough, for all its fields and aliases (and the
 /// operations of a batch): the items asked for so far, and its one place among the
 /// requests inside ([`PactPass::enter`]), released when the request ends; and its one time
-/// cap, set when its first Pact field starts (secpass B M-8).
+/// cap, set when its first Pact field starts.
 #[derive(Debug, Clone, Default)]
 pub struct PactBudget {
     used: Arc<AtomicUsize>,
@@ -131,7 +131,7 @@ pub struct PactPass {
     /// Requests inside the passthrough (2 × `max_in_flight`): past it a request is refused at
     /// once, so waiting requests cannot hold the API's in-flight slots.
     requests: Arc<Semaphore>,
-    /// Per-client buckets (`None` when `per_ip_rps` is 0): the API's limiter (I3).
+    /// Per-client buckets (`None` when `per_ip_rps` is 0): the API's limiter.
     rate: Option<kdx_api::limits::RateLimiter>,
 }
 
@@ -228,7 +228,7 @@ impl PactPass {
         )
     }
 
-    /// I1: a Pact field is about to call the node, so the request may now run to the
+    /// A Pact field is about to call the node, so the request may now run to the
     /// passthrough's timeout (plus the answer margin). Only here is the request's shared
     /// deadline extended, never past the ceiling the guard set.
     fn extend_deadline(&self, ctx: &Context<'_>) {
@@ -254,9 +254,9 @@ impl PactPass {
     }
 
     /// The per-request item budget (checked, not yet charged), then the per-IP bucket, then
-    /// the budget charged: a field the bucket refuses spends none of the request's items
-    /// (secpass B M-10). With the per-IP limit on, a request with no peer address (never one
-    /// the HTTP server takes) is refused rather than sharing one bucket (M-9).
+    /// the budget charged: a field the bucket refuses spends none of the request's items.
+    /// With the per-IP limit on, a request with no peer address (never one
+    /// the HTTP server takes) is refused rather than sharing one bucket.
     fn admit(&self, ctx: &Context<'_>, n: usize, field: Field) -> async_graphql::Result<()> {
         let max = self.settings.max_items;
         let budget = ctx.data_opt::<PactBudget>();
@@ -399,7 +399,7 @@ impl PactPass {
         }
         self.admit(ctx, items.len(), Field::Query)?;
         let _in = self.enter(ctx, Field::Query)?;
-        // Only when an item will call the node (secpass B M-6), as for gas estimates.
+        // Only when an item will call the node, as for gas estimates.
         if items.iter().any(|q| self.query_runs(q)) {
             self.extend_deadline(ctx);
         }
@@ -563,7 +563,7 @@ impl PactPass {
         sigs: Vec<String>,
         verify: bool,
     ) -> async_graphql::Result<GasPlan> {
-        // M1: a key given twice anywhere could read one way here (serde_json keeps the last)
+        // A key given twice anywhere could read one way here (serde_json keeps the last)
         // and another way at the node; such a command never reaches it.
         let parsed: Option<Value> = serde_json::from_str(cmd).ok();
         if parsed.is_some() && serde_json::from_str::<NoDupKeys>(cmd).is_err() {

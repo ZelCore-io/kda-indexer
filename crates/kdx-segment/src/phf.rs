@@ -80,7 +80,7 @@ pub trait KeyIndex {
     fn candidates(&self, key: &Hash32, out: &mut Vec<u32>);
 }
 
-/// Env switch forcing the sorted fallback (Review Focus 4 check).
+/// Env switch forcing the sorted fallback (for testing).
 pub fn debug_fallback_env() -> bool {
     std::env::var("KDX_DEBUG_RK_FALLBACK").is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -376,7 +376,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// F-15: the vendored constructor itself refuses saved parts that do not fit `(n,
+    /// The vendored constructor itself refuses saved parts that do not fit `(n,
     /// params)`, so no caller can build a PtrHash whose lookups read past `pilots` or
     /// `remap` (both are indexed without bounds checks). An empty one is refused too: its
     /// lookups would read `remap[0]` of an empty remap.
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(idx.get(&kdx_types::blake2b_256(b"x")), None);
     }
 
-    /// Corrupt PtrHash files fail `open` with an error (review M5): pilot/remap counts that
+    /// Corrupt PtrHash files fail `open` with an error: pilot/remap counts that
     /// do not match the key count, huge lengths, bad alpha/lambda.
     #[test]
     fn corrupt_ptrhash_file_is_rejected() {

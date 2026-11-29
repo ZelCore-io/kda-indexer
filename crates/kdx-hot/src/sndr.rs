@@ -1,4 +1,4 @@
-//! The `sndr` posting family in the hot store (FIX-2): backfill over an existing tail and the
+//! The `sndr` posting family in the hot store: backfill over an existing tail and the
 //! rollback that removes it.
 //!
 //! New tail blocks get their `TailPostings` family-6 rows and `UndoOp::Posting{family: 6}`
@@ -157,7 +157,7 @@ pub fn drop_family(txn: &mut RwTxn<'_>, family: Family) -> Result<DropStats> {
         );
     }
     let f = family as u8;
-    // Postings removed outside the tail: readers walk until `reconcile-counts` (PR #48).
+    // Postings removed outside the tail: readers walk until `reconcile-counts`.
     crate::rowcount::clear_ready(txn)?;
     let mut st = DropStats::default();
     loop {

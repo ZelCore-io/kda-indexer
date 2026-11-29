@@ -47,7 +47,7 @@ use crate::tables::Table;
 pub const READY: &str = "holders_ready";
 /// Meta key prefix of the per-chain tip the table follows (`holders_at@<chain>`).
 pub const AT_PREFIX: &str = "holders_at@";
-/// Meta key of the TxNum frontier the table follows (u64; review I-1 of PR #54).
+/// Meta key of the TxNum frontier the table follows (u64).
 pub const TXNUM_AT: &str = "holders_txnum";
 
 /// Record that the table follows the store's current `next_txnum`, in the write txn that
@@ -165,7 +165,7 @@ pub fn untouch_tx(txn: &mut RwTxn<'_>, key: TxKey) -> Result<usize> {
     Ok(rows.len())
 }
 
-/// Remove every entry whose first transfer is at `from` or above (secpass A m-2: a backfill
+/// Remove every entry whose first transfer is at `from` or above (a backfill
 /// resume drops the rows of a range whose MDBX commit landed but whose manifest commit did
 /// not, with the names that range interned). Exact only when no tail tx is stored (the
 /// caller's `no_tail`): such a row did not exist before the range, since [`touch`] keeps the
@@ -302,7 +302,7 @@ pub enum Order {
 /// Up to `limit` holders of `module` on `chains`, in `order`, strictly past `cursor` (the
 /// [`Holder::order`] of the previous page's edge). One bounded seek per chain: at most
 /// `limit` holders read per chain, so a page costs `chains × limit` reads whatever the module's
-/// size. A damaged key is skipped and not counted (secpass B M-16), at most `limit` of them per
+/// size. A damaged key is skipped and not counted, at most `limit` of them per
 /// chain, so a damaged table cannot end a page early nor make it read more than `2 × limit`
 /// keys per chain. `check` runs before each chain and every 64 keys (the request deadline).
 pub fn page(
@@ -779,7 +779,7 @@ mod tests {
         }
     }
 
-    /// Review M-6 of PR #54: a row whose first transfer came from backfill keeps it through a
+    /// A row whose first transfer came from backfill keeps it through a
     /// tail apply and unwind of a later transfer on the same row; a row the tail created and
     /// backfill later lowered survives the unwind of the tail's tx; a row only the unwound tx
     /// named goes. `HolderByTx` lists exactly the current firsts.
@@ -833,7 +833,7 @@ mod tests {
         assert!(ready(&ro).unwrap());
     }
 
-    /// Secpass B M-16: a damaged key in the page's range is skipped, not counted, so the page
+    /// A damaged key in the page's range is skipped, not counted, so the page
     /// still holds `limit` holders and the paging does not end early.
     #[test]
     fn a_damaged_key_does_not_end_the_page_early() {
@@ -856,7 +856,7 @@ mod tests {
         }
     }
 
-    /// Review I-1 of PR #54: a range backfilled (or frozen) by a build without the
+    /// A range backfilled (or frozen) by a build without the
     /// `holders_txnum` stamp moves `next_txnum` but no tip: `ready` is false and `guard`
     /// clears the marker. This build's writers stamp in the txn that moves it.
     #[test]

@@ -1,4 +1,4 @@
-//! Property tests of the GraphQL adapter (plan Task 13, T-1): Relay ids and cursors survive
+//! Property tests of the GraphQL adapter: Relay ids and cursors survive
 //! a round trip and never panic on a flipped or cut token, and aliases and fragments count
 //! toward complexity. The complexity test compares the walker with a counter written here.
 
@@ -156,7 +156,7 @@ props! {
         let cut = t[..cut.index(t.len() + 1)].to_owned();
         for m in [flipped, cut] {
             match PageCursor::decode(&m) {
-                // No checksum (R-P5P9-25): a flipped token may be another cursor, a well-formed one.
+                // No checksum: a flipped token may be another cursor, a well-formed one.
                 Ok(d) => prop_assert_eq!(PageCursor::decode(&d.encode()).unwrap(), d),
                 Err(e) => prop_assert!(is_bad_input(&e), "{:?}", e),
             }

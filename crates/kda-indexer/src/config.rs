@@ -38,13 +38,13 @@ pub struct Config {
     pub metrics: MetricsConfig,
     #[serde(default)]
     pub log: LogConfig,
-    /// `[dex_usd]`: the DIA KDA/USD feed for the DEX USD fields (B3). Off by default.
+    /// `[dex_usd]`: the DIA KDA/USD feed for the DEX USD fields. Off by default.
     #[serde(default)]
     pub dex_usd: DexUsdConfig,
 }
 
 /// `[dex_usd]`: poll DIA's KDA/USD quotation (stock's source) and store an hourly rate for
-/// the DEX USD fields (`kdx_ingest::dia`). Owner-approved outside dependency (B3). Off (the
+/// the DEX USD fields (`kdx_ingest::dia`). An approved outside dependency. Off (the
 /// default): the DEX USD fields answer 0, as stock does without a KDA/USD price.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -206,7 +206,7 @@ impl Default for BackfillConfig {
     }
 }
 
-/// `[storage]`: MDBX hot store geometry (spec section 3.3, B9).
+/// `[storage]`: MDBX hot store geometry (spec section 3.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageConfig {
@@ -476,7 +476,7 @@ impl Default for ApiConfig {
 
 impl ApiConfig {
     /// Parsed listen addresses, one or more per listener. Native and admin must be loopback
-    /// or private (decision Q4); compat and graphql may be any address (they bind loopback
+    /// or private; compat and graphql may be any address (they bind loopback
     /// until the load-balancer host config adds a private LAN address).
     ///
     /// Refused: an empty list, a placeholder, an address listed twice (within a listener or
@@ -583,7 +583,7 @@ impl ApiConfig {
     }
 }
 
-/// `[graphql]`: limits of the GraphQL listener (plan GQ-9, GQ-13). The address is
+/// `[graphql]`: limits of the GraphQL listener. The address is
 /// `api.graphql`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -591,7 +591,7 @@ pub struct GraphqlConfig {
     /// Page size when a connection gets neither `first` nor `last`.
     pub default_page: u32,
     /// Page size of the legacy cost model (`check-ops`) only; served pages, subscription
-    /// `quantity` and NFT holdings have the fixed 1,000-row safety cap (FIX-3 part D).
+    /// `quantity` and NFT holdings have the fixed 1,000-row safety cap.
     pub max_page: u32,
     /// Read-budget model only; stock's depth limit (9) is what refuses.
     pub max_depth: u32,
@@ -628,15 +628,15 @@ pub struct GraphqlConfig {
     /// at most one). Unset: half the heavy read slots, at least two.
     pub count_walk_slots: Option<u32>,
     /// Serve sender lists (`transactions(accountName)`, `FungibleChainAccount.transactions`,
-    /// REST `role=sender`) from the `sndr` postings once the sender index is complete
-    /// (FIX-2). `false` forces the old path (the account's postings filtered on
+    /// REST `role=sender`) from the `sndr` postings once the sender index is complete.
+    /// `false` forces the old path (the account's postings filtered on
     /// `meta.sender`, bounded by the 1 s scan window); kept for the on-host equivalence check.
     pub sender_index: bool,
     /// `networkInfo.networkHost`: a public name for clients, never the node URL.
     pub network_host: String,
     /// Automatic persisted queries. Not built: `true` is refused.
     pub apq: bool,
-    /// `[graphql.pact]`: the `pactQuery` / `gasLimitEstimate` node passthrough (B1).
+    /// `[graphql.pact]`: the `pactQuery` / `gasLimitEstimate` node passthrough.
     pub pact: PactConfig,
     /// `[graphql.account_miss]`: the node read on a missed account row (gap Q).
     pub account_miss: AccountMissConfig,
@@ -759,7 +759,7 @@ impl AccountMissConfig {
 }
 
 /// `[graphql.pact]`: client Pact run through the node's `/local` (`node.url`, `network`),
-/// as stock does (B1, owner-approved 2026-11-26). Never `/send`.
+/// as stock does. Never `/send`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PactConfig {
@@ -788,7 +788,7 @@ pub struct PactConfig {
     pub node_rps: u32,
 }
 
-/// Chains of a Chainweb network (M4): 20 on every network chainweb runs today. The store's
+/// Chains of a Chainweb network: 20 on every network chainweb runs today. The store's
 /// chain graph, when it has one, overrides this at `serve` (`cmd::serve::pact_pass`).
 pub fn network_chains(_network: &str) -> u8 {
     20
@@ -982,7 +982,7 @@ pub struct SearchConfig {
     pub max_candidates: u32,
     pub max_scan_heights: u32,
     pub timeout_ms: u64,
-    /// Code index mode (S-1): `auto` (decided by the projection at rebuild), `full`, `fallback`.
+    /// Code index mode: `auto` (decided by the projection at rebuild), `full`, `fallback`.
     pub mode: String,
     /// Fallback mode: bodies shorter than this many bytes (and not a module or interface) are
     /// not indexed. 0 = derive it from the projection.
@@ -1039,9 +1039,9 @@ impl Default for SearchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BalancesConfig {
-    /// Run the balance seed and the `/local` reconciler inside `run` (B-5).
+    /// Run the balance seed and the `/local` reconciler inside `run`.
     pub enabled: bool,
-    /// `/local` calls started per second (B-1; also the reconciler node client's rate).
+    /// `/local` calls started per second (also the reconciler node client's rate).
     pub local_rps: u32,
     /// `/local` calls in flight.
     pub local_concurrency: u32,
@@ -1056,20 +1056,20 @@ pub struct BalancesConfig {
     /// use `node.url`. Every node listed is trusted for state like `node.url` (`/local` has
     /// no state proof): list only nodes you run.
     pub local_urls: Vec<url::Url>,
-    /// Dirty keys of one non-coin module that take a batch slot before the others get theirs
-    /// (I-7): the fair share. Room left in a seed batch is topped up beyond it.
+    /// Dirty keys of one non-coin module that take a batch slot before the others get theirs:
+    /// the fair share. Room left in a seed batch is topped up beyond it.
     pub module_share: u32,
-    /// Most `Balances` rows of one non-coin module (I-7).
+    /// Most `Balances` rows of one non-coin module.
     pub module_rows: u32,
-    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin` (F-14:
-    /// anyone can deploy one). `reconcile-balances --status` shows it, the largest module's
+    /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin`
+    /// (anyone can deploy one). `reconcile-balances --status` shows it, the largest module's
     /// row count and the capped modules.
     pub fungible_module_rows: u32,
-    /// Most `Balances` rows of one account (I-7; `coin` rows are always kept).
+    /// Most `Balances` rows of one account (`coin` rows are always kept).
     pub account_rows: u32,
     /// Hours after which a module's fungible check and a not-fungible verdict are re-done.
     pub recheck_hours: u32,
-    /// Modules `GET /keys/{pubkey}/accounts` lists without `token` (M-1, SEC-2). Any module
+    /// Modules `GET /keys/{pubkey}/accounts` lists without `token`. Any module
     /// can implement fungible-v2 and report a balance under any key, so only the ones listed
     /// here are governance-trusted; others appear only when asked for by `token`.
     pub key_modules: Vec<String>,
@@ -1077,7 +1077,7 @@ pub struct BalancesConfig {
     /// The node blocks its cut for about 14 minutes while it answers a `keys` of a huge table
     /// (`free.crankk01.crankk01-token-table`, Nov 2026), so even a first read must not happen.
     pub keylist_skip: Vec<String>,
-    /// Worker threads that read and decode the D3 history walk's frozen slices (marks are
+    /// Worker threads that read and decode the token receivers (D3) history walk's frozen slices (marks are
     /// still applied in TxNum order, one write txn per slice). 0: the cores less 2, at least 1.
     pub history_walk_threads: u32,
     /// Reconcile batches one refill takes keys for (1..=32; 1: a refill every batch). The
@@ -1109,7 +1109,7 @@ impl Default for BalancesConfig {
     }
 }
 
-/// Most `/local` calls per second (B-1, H-1), per node.
+/// Most `/local` calls per second, per node.
 pub const MAX_LOCAL_RPS: u32 = 50;
 
 /// Default `balances.local_batch_keys`. 25 `coin.details` reads stay far under the call's
@@ -1121,7 +1121,7 @@ pub const DEFAULT_LOCAL_BATCH_KEYS: u32 = 25;
 pub const MAX_LOCAL_URLS: usize = 8;
 
 impl BalancesConfig {
-    /// Value ranges (M-6): `local_rps` 0 would turn both `/local` rate limiters off.
+    /// Value ranges: `local_rps` 0 would turn both `/local` rate limiters off.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (1..=MAX_LOCAL_RPS).contains(&self.local_rps),
@@ -1259,7 +1259,7 @@ impl Config {
             "backfill.step_heights must be at least 10 (got {})",
             b.step_heights
         );
-        // F-45: 0 is a multiple of every step (plan_units looped forever on it), and the
+        // 0 is a multiple of every step (plan_units looped forever on it), and the
         // backfill plans ranges in u32 heights.
         anyhow::ensure!(
             b.range_heights >= b.step_heights && u32::try_from(b.range_heights).is_ok(),
@@ -1274,7 +1274,7 @@ impl Config {
             self.ingest.node_concurrency > 0,
             "ingest.node_concurrency must be > 0"
         );
-        // Owner ruling (audit F-45): 0 is refused, not taken as "no limit".
+        // Decided: 0 is refused, not taken as "no limit".
         anyhow::ensure!(self.ingest.max_rps > 0, "ingest.max_rps must be > 0");
         kdx_segment::manifest::check_network(&self.network).context("network")?;
         if let Some(pin) = &self.node.p2p_cert_sha256 {
@@ -1349,7 +1349,7 @@ impl Config {
             g.ws_subs_per_conn <= g.ws_subs_per_ip.min(100)
                 && g.ws_subs_per_conn.saturating_add(2) <= a.rate_burst,
             "graphql.ws_subs_per_conn must be <= ws_subs_per_ip (max 100), and \
-             ws_subs_per_conn + 2 (the ws opening borrow, R-P5P9-57) <= api.rate_burst"
+             ws_subs_per_conn + 2 (the ws opening borrow) <= api.rate_burst"
         );
         anyhow::ensure!(
             g.ws_subs_per_ip <= g.ws_subs_per_48 && g.ws_subs_per_48 <= g.ws_subs_max,
@@ -1371,7 +1371,7 @@ pub const MAX_BATCH_SIZE: u32 = 1000;
 mod balances_tests {
     use super::*;
 
-    /// B1 fix round 1 (M2, I3, M4): the passthrough is off unless an operator turns it on,
+    /// The passthrough is off unless an operator turns it on,
     /// has a global node rate by default, and takes its chains from the network.
     #[test]
     fn pact_defaults_off_with_a_node_rate() {
@@ -1382,9 +1382,9 @@ mod balances_tests {
         assert_eq!(p.settings(7).chains, 7);
     }
 
-    /// Secpass B I-1: the per-client default is a tenth of the node rate with a one-account
+    /// The per-client default is a tenth of the node rate with a one-account
     /// burst, and a per-client rate that could turn a cache generation over within the absent
-    /// TTL is refused. Secpass B M-11: the Pact node rate is bounded like the miss read's.
+    /// TTL is refused. The Pact node rate is bounded like the miss read's.
     #[test]
     fn per_client_limits_leave_the_node_budget_to_others() {
         let m = AccountMissConfig::default();
@@ -1457,7 +1457,7 @@ mod balances_tests {
         assert_eq!(s.slot_wait, std::time::Duration::from_millis(150));
     }
 
-    /// `[graphql]` defaults are the plan's GQ-9 values; bad values are refused.
+    /// `[graphql]` defaults are the planned values; bad values are refused.
     #[test]
     fn graphql_values_are_validated() {
         let ok = GraphqlConfig::default();
@@ -1495,7 +1495,7 @@ mod balances_tests {
         }
     }
 
-    /// M-6: `local_rps` 0 (no limit) or above the B-1 budget, and zero concurrency, are refused.
+    /// `local_rps` 0 (no limit) or above the `/local` rate budget, and zero concurrency, are refused.
     #[test]
     fn balances_values_are_validated() {
         let ok = BalancesConfig::default();
@@ -1650,7 +1650,7 @@ mod api_tests {
         }
     }
 
-    /// Task 10: a listener takes one address or an array; every address is in `Binds`.
+    /// A listener takes one address or an array; every address is in `Binds`.
     #[test]
     fn listeners_take_a_string_or_an_array() {
         let a = api(r#"
@@ -1692,7 +1692,7 @@ mod api_tests {
         assert!(text.contains(r#"graphql = ["127.0.0.1:31363"]"#), "{text}");
     }
 
-    /// Task 10: a public address on native or admin, in any position, is refused, as are empty
+    /// A public address on native or admin, in any position, is refused, as are empty
     /// lists, placeholders, repeats and a wildcard next to another address on its port.
     #[test]
     fn bad_listener_lists_are_refused() {
@@ -1763,7 +1763,7 @@ mod ws_bound_tests {
         toml::from_str::<Config>(&text)?.validate()
     }
 
-    /// FIX-4 part B (B1): `api.v1txs_deadline_ms` defaults to 30,000 (kda-txs' own ceiling),
+    /// `api.v1txs_deadline_ms` defaults to 30,000 (kda-txs' own ceiling),
     /// reaches the settings, and below 100 is refused as `deadline_ms` is.
     #[test]
     fn v1txs_deadline_ms_defaults_reaches_settings_and_is_bounded() {
@@ -1787,7 +1787,7 @@ mod ws_bound_tests {
         assert!(format!("{e:#}").contains("v1txs_deadline_ms"), "{e:#}");
     }
 
-    /// `graphql.count_budget_ms` is retired (GQ-10: `totalCount` is exact): a file that still
+    /// `graphql.count_budget_ms` is retired (`totalCount` is exact): a file that still
     /// sets it loads and validates, and nothing reads it.
     #[test]
     fn count_budget_ms_is_accepted_and_ignored() {
@@ -1849,7 +1849,7 @@ mod ws_bound_tests {
         }
     }
 
-    /// `graphql.sender_index` (FIX-2) defaults to true and parses `false`.
+    /// `graphql.sender_index` defaults to true and parses `false`.
     #[test]
     fn sender_index_parses_and_defaults() {
         let parse = |g: &str| {
@@ -1945,7 +1945,7 @@ mod ws_bound_tests {
         }
     }
 
-    /// The ws opening borrow is `ws_subs_per_conn + 2` (R-P5P9-57): the bound keeps it inside
+    /// The ws opening borrow is `ws_subs_per_conn + 2`: the bound keeps it inside
     /// `api.rate_burst`, and a connection never holds more than its client may.
     #[test]
     fn ws_subs_per_conn_is_bounded_by_the_burst_and_the_client_cap() {
@@ -1953,7 +1953,7 @@ mod ws_bound_tests {
         let burst = "rate_burst = 40";
         cfg(burst, "ws_subs_per_conn = 38").expect("38 + 2 = rate_burst passes");
         let e = cfg(burst, "ws_subs_per_conn = 39").expect_err("39 + 2 > rate_burst");
-        assert!(format!("{e:#}").contains("R-P5P9-57"), "{e:#}");
+        assert!(format!("{e:#}").contains("opening borrow"), "{e:#}");
         let e = cfg(burst, "ws_subs_per_conn = 41\nws_subs_per_ip = 40")
             .expect_err("more than the client's cap");
         assert!(format!("{e:#}").contains("ws_subs_per_conn"), "{e:#}");
@@ -2018,7 +2018,7 @@ mod validate_tests {
         );
     }
 
-    /// F-45: values that `config check` passed but that hang or fail at run time.
+    /// Values that `config check` passed but that hang or fail at run time.
     #[test]
     fn zero_and_out_of_range_values_are_refused() {
         check("", "", "").expect("defaults pass");
@@ -2037,7 +2037,7 @@ mod validate_tests {
             "ranges_in_flight",
         );
         refused("", "", "[ingest]\nnode_concurrency = 0", "node_concurrency");
-        // Owner ruling: 0 is refused rather than meaning "no limit".
+        // Decided: 0 is refused rather than meaning "no limit".
         refused("", "", "[ingest]\nmax_rps = 0", "ingest.max_rps");
         check("", "", "[ingest]\nmax_rps = 1").expect("1 passes");
     }

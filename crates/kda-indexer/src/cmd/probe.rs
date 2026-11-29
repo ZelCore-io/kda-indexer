@@ -1,4 +1,4 @@
-//! `probe` command: node route availability (B1), network id (B2), batch behaviour and limits (B11).
+//! `probe` command: node route availability, network id, batch behaviour and limits.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -455,7 +455,7 @@ fn print_summary(r: &ProbeReport, path: &std::path::Path) {
             x.ms
         );
     }
-    println!("block route (B1): {}", r.block_route);
+    println!("block route: {}", r.block_route);
     println!("header/branch items (expect 10): {}", r.branch_items);
     println!(
         "block page over 1000 heights: {} items, next token: {}",
@@ -463,7 +463,7 @@ fn print_summary(r: &ProbeReport, path: &std::path::Path) {
     );
     let b = &r.batch;
     println!(
-        "batch (B11): dup returned once={} ({} entries for [h1,h1,h2]); missing hash: {}; mixed order present flags: {:?}",
+        "batch: dup returned once={} ({} entries for [h1,h1,h2]); missing hash: {}; mixed order present flags: {:?}",
         b.dup_hashes_returned_once,
         b.dup_entries_returned,
         b.missing_hash_behaviour,

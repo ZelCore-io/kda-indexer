@@ -1,6 +1,6 @@
 #![no_main]
 //! A POST body (any bytes) to `/graphql` over an empty store: JSON parse, batch and size
-//! caps, document parse, validation and the GQ-9 limits, then execution against no data.
+//! caps, document parse, validation and the query limits, then execution against no data.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

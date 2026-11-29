@@ -179,7 +179,7 @@ pub fn digest(
     Ok(())
 }
 
-/// `segments add-index [--jobs N] [--only sndr|filter] [--dry-run]` (FIX-2): add `sndr.pst`
+/// `segments add-index [--jobs N] [--only sndr|filter] [--dry-run]`: add `sndr.pst`
 /// and `kf.fil` to every entry that lacks them, then the hot sender backfill. Offline: takes
 /// the data-dir lock (the service must be stopped). Prints the JSON report; exit 1 when an
 /// entry or the hot pass failed (the rest is kept; a rerun resumes).

@@ -1,4 +1,4 @@
-//! B5 census: the exact set of distinct CodeHash prefixes (the `code` posting family's
+//! Census of the exact set of distinct CodeHash prefixes (the `code` posting family's
 //! entities) with the first and last range that holds each, by a k-way merge of every range's
 //! `code.pst` entity directory plus the hot store's `TailPostings` family 4.
 //!

@@ -1,5 +1,5 @@
 //! kdx-api: the read layer over the hot store and the frozen segments (spec §4.4–§4.5, §5),
-//! cursor tokens and (from P3 Task 2) the HTTP server, limits and admin endpoints.
+//! cursor tokens and the HTTP server, limits and admin endpoints.
 
 pub mod admin;
 pub mod compat;
@@ -51,9 +51,9 @@ pub enum ApiError {
 /// The limiter behind an [`ApiError::Busy`] 503.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limiter {
-    /// The client's heavy-read queue is full (H-1; with `Retry-After: 1`).
+    /// The client's heavy-read queue is full (with `Retry-After: 1`).
     HeavyQueue,
-    /// No `/v1/txs` slot came within the normal deadline (S-1).
+    /// No `/v1/txs` slot came within the normal deadline.
     V1txsSlots,
     /// `api.max_in_flight` requests run.
     InFlight,
@@ -121,7 +121,7 @@ mod clear_on_drop_tests {
 
     use crate::ClearOnDrop;
 
-    /// F-49: the flag clears when the worker ends, a panic included.
+    /// The flag clears when the worker ends, a panic included.
     #[test]
     fn clears_on_panic_and_on_return() {
         let f = AtomicBool::new(true);

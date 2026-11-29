@@ -1,7 +1,7 @@
-//! Fungible tokens from the additive `Tokens` table (spec §3.9, plan Task 9): `/tokens` and
+//! Fungible tokens from the additive `Tokens` table (spec §3.9): `/tokens` and
 //! `/tokens/{module}`. A module is listed once it is the module of a `TRANSFER` event (an
-//! `xfer` posting), unless it is marked not fungible (R-P5P9-8 #2). `holders` counts reconciled rows with a balance above zero; it is
-//! approximate (`holders_approx: true`). A store without the table (A-1) lists nothing.
+//! `xfer` posting), unless it is marked not fungible. `holders` counts reconciled rows with a balance above zero; it is
+//! approximate (`holders_approx: true`). A store without the table lists nothing.
 
 use std::collections::BinaryHeap;
 
@@ -45,8 +45,8 @@ fn unhex(s: &str) -> Option<String> {
     String::from_utf8(b?).ok()
 }
 
-/// Fungible tokens by module name, paged (M-5): `limit` 1..=100 (default 20), `cursor` =
-/// `next_cursor`. Modules marked not fungible (R-P5P9-8 #2) are left out.
+/// Fungible tokens by module name, paged: `limit` 1..=100 (default 20), `cursor` =
+/// `next_cursor`. Modules marked not fungible are left out.
 #[utoipa::path(
     get,
     path = "/api/v1/tokens",

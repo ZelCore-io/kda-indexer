@@ -41,7 +41,7 @@ impl<'a> ViewDict<'a> {
 
     /// Ids of the event names (qualified, `module.NAME`, as interned) containing `needle`,
     /// within `module` when given, at most `cap`; the bool is true when more matched. The
-    /// walk stops at the first match past `cap` (F-20).
+    /// walk stops at the first match past `cap`.
     pub fn event_names(&self, needle: &str, module: Option<&str>, cap: usize) -> (Vec<u32>, bool) {
         let k = DictKind::EventName;
         let mut out = Vec::new();
@@ -103,7 +103,7 @@ mod tests {
     use kdx_hot::HotDict;
     use kdx_types::{DictKind, DictMut};
 
-    /// F-20: `event_names` filters by module inside the walk and stops at `cap + 1`
+    /// `event_names` filters by module inside the walk and stops at `cap + 1`
     /// matches (the bool says more matched).
     #[test]
     fn event_names_filter_by_module_and_stop_past_the_cap() {

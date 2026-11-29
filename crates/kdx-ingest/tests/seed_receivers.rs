@@ -106,7 +106,7 @@ fn store() -> (tempfile::TempDir, kdx_ingest::Ctx) {
     apply_linear(&c, &pool, &branch(&all, 0, 0, 0), 5);
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     apply_repro(&c, 24);
-    // The pass's own marks only (the tail marks D3 rows itself since fix round 1).
+    // The pass's own marks only (the tail marks D3 rows itself).
     clear_marks(&c);
     (d, c)
 }
@@ -235,7 +235,7 @@ fn put_row(c: &kdx_ingest::Ctx, name: &str) {
     put_row_with(c, name, false);
 }
 
-/// Like [`put_row`], with the row's `unverified` flag (I-5) set as given.
+/// Like [`put_row`], with the row's `unverified` flag set as given.
 fn put_row_with(c: &kdx_ingest::Ctx, name: &str, unverified: bool) {
     let mut d = c.dict.lock().unwrap();
     let mut txn = c.hot.rw().unwrap();
@@ -261,7 +261,7 @@ fn put_row_with(c: &kdx_ingest::Ctx, name: &str, unverified: bool) {
 
 #[test]
 fn keys_that_already_have_a_balances_row_are_not_marked() {
-    // M2 (b): a row the tail keeps fresh is correct; only absent keys are marked.
+    // A row the tail keeps fresh is correct; only absent keys are marked.
     let (_d, c) = store();
     put_row(&c, LEGACY);
     let rep = run(&c);
@@ -272,7 +272,7 @@ fn keys_that_already_have_a_balances_row_are_not_marked() {
 
 #[test]
 fn absent_keys_are_marked() {
-    // N2: no Balances row at all: both receivers are marked, nothing is skipped.
+    // No Balances row at all: both receivers are marked, nothing is skipped.
     let (_d, c) = store();
     let rep = run(&c);
     assert!(dirty(&c, LEGACY) && dirty(&c, XRECV));
@@ -281,7 +281,7 @@ fn absent_keys_are_marked() {
 
 #[test]
 fn an_unverified_row_is_marked_like_an_absent_key() {
-    // N1/N2: the last re-read of an unverified row failed; the tail will not refresh it, so
+    // The last re-read of an unverified row failed; the tail will not refresh it, so
     // the pass marks it. A verified row is still skipped.
     let (_d, c) = store();
     put_row_with(&c, LEGACY, true);
@@ -294,7 +294,7 @@ fn an_unverified_row_is_marked_like_an_absent_key() {
 
 #[test]
 fn a_dry_run_counts_skipped_keys_like_a_real_run() {
-    // N2: a verified row is `skipped_existing`, an unverified one is a would-be mark.
+    // A verified row is `skipped_existing`, an unverified one is a would-be mark.
     let setup = || {
         let (d, c) = store();
         put_row(&c, LEGACY);
@@ -364,7 +364,7 @@ fn a_dry_run_counts_without_writing() {
 
 #[test]
 fn the_pass_refuses_a_store_without_a_tail() {
-    // L3: names interned before a backfill resume could be truncated and their ids reused.
+    // Names interned before a backfill resume could be truncated and their ids reused.
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     for ch in 0..kdx_segment::SLOT_WIDTH as u8 {
@@ -382,7 +382,7 @@ fn the_pass_refuses_a_store_without_a_tail() {
 
 #[test]
 fn the_pass_refuses_a_store_whose_backfill_is_incomplete() {
-    // L3: MDBX ahead of the segment manifest (a range committed, its manifest not).
+    // MDBX ahead of the segment manifest (a range committed, its manifest not).
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     let f = txn.frozen_frontier().unwrap();
@@ -396,7 +396,7 @@ fn the_pass_refuses_a_store_whose_backfill_is_incomplete() {
 
 #[test]
 fn a_tx_whose_cmd_is_not_json_is_counted_and_kept_in_meta() {
-    // L1: never silent; `--status` shows the stored count.
+    // Never silent; `--status` shows the stored count.
     let (_d, c) = store();
     let mut txn = c.hot.rw().unwrap();
     let (k, v) = txn
@@ -604,8 +604,7 @@ fn the_token_pass_marks_credits_no_transfer_names_and_discovers_tokens() {
     for (a, m) in rows {
         assert!(dirty_in(&c, a, m), "{a} {m} not marked: {rep:?}");
     }
-    // Discovered modules are only queued; the node's describe-module check tracks them
-    // (review M1).
+    // Discovered modules are only queued; the node's describe-module check tracks them.
     assert!(!tracked(&c, "kaddex.skdx") && !tracked(&c, "free.wiza"));
     let q = balances::discovered_queue(&c.hot.ro().unwrap(), 100).unwrap();
     let names: Vec<&str> = q.iter().map(|(m, _, _)| m.as_str()).collect();
@@ -794,7 +793,7 @@ fn a_resumed_token_pass_keeps_its_cumulative_drop_counts() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1 (review H1, H2, M3): the pass on a store whose tail marked no D3 rows.
+// The pass on a store whose tail marked no D3 rows.
 // ---------------------------------------------------------------------------------------------
 
 /// Drop every dirty and seed mark, like a store whose tail predates the live D3 marking.
@@ -1000,7 +999,7 @@ fn a_resumed_pass_ignores_a_stale_cap_hit_list() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: live tail marks (ruling R-P5P9-192), discovery (M1), history walk (M2).
+// Live tail marks, discovery, history walk.
 // ---------------------------------------------------------------------------------------------
 
 /// A chain-0 block at `height` with the given txs (from [`d3_tx`] / [`xchain_finish`]).
@@ -1212,7 +1211,7 @@ fn a_spoofed_modref_is_never_tracked_and_discovery_is_capped_per_namespace() {
     let after_tail = balances::discovered_queue(&c.hot.ro().unwrap(), 10_000)
         .unwrap()
         .len();
-    // One namespace holds at most a few queue entries (security review).
+    // One namespace holds at most a few queue entries.
     assert_eq!(after_tail, balances::D3_DISCOVER_PER_NAMESPACE);
     let rep = seed_receivers::run(&c.hot, &c.dict, &c.segdir, &d3_opts(false), &|| false).unwrap();
     assert!(
@@ -1236,7 +1235,7 @@ fn a_spoofed_modref_is_never_tracked_and_discovery_is_capped_per_namespace() {
         .is_empty());
 }
 
-/// F-52: a failure after `persist` aborts the txn; the dictionary must then match MDBX again
+/// A failure after `persist` aborts the txn; the dictionary must then match MDBX again
 /// (no id for a name that never reached `DictFwd`/`DictRev`).
 #[test]
 fn a_failed_discovery_check_reloads_the_dictionary() {
@@ -1299,7 +1298,7 @@ fn a_token_tracked_after_the_pass_gets_its_history_walked() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1, security review: exec rows are charged to the sender; discovery per namespace.
+// Exec rows are charged to the sender; discovery per namespace.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -1442,10 +1441,10 @@ fn a_discovery_dropped_at_a_quota_is_requeued_by_the_next_pass() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2 (ruling R-P5P9-195).
+// Receivers pass edge cases.
 // ---------------------------------------------------------------------------------------------
 
-/// Re-review N1: a discovered module name past the key limit (an `n_x.tok` event naming a
+/// A discovered module name past the key limit (an `n_x.tok` event naming a
 /// 3,000-char `n_x` module in a modref-shaped object) neither halts the tail nor the pass: it
 /// is dropped and counted.
 #[test]
@@ -1468,7 +1467,7 @@ fn a_long_discovered_module_name_halts_neither_the_tail_nor_the_pass() {
         .all(|(m, _, _)| m.len() <= kdx_decode::receivers::MAX_MODULE_LEN));
 }
 
-/// Review (a): `requeue_pending` resumes after the last key it scanned, so entries the queue
+/// `requeue_pending` resumes after the last key it scanned, so entries the queue
 /// keeps refusing (one namespace over its quota, sorting first) cannot freeze the rest.
 #[test]
 fn refused_pending_entries_cannot_freeze_the_rest_of_the_list() {
@@ -1634,7 +1633,7 @@ fn a_history_walk_starts_at_0_without_a_known_deploy() {
     }
 }
 
-/// Re-review N2: the history walk of a newly tracked token runs in bounded slices whose
+/// The history walk of a newly tracked token runs in bounded slices whose
 /// cursor is persisted with their marks; a new walker resumes at that cursor, not at 0.
 #[test]
 fn a_queued_history_walk_progresses_in_slices_and_resumes_from_its_cursor() {
@@ -1690,7 +1689,7 @@ fn a_queued_history_walk_progresses_in_slices_and_resumes_from_its_cursor() {
     );
 }
 
-/// Re-review N2 / review M2: only a token first seen below the D3 done height needs a
+/// Only a token first seen below the D3 done height needs a
 /// history walk; one first seen at or above it is covered by the tail and the next pass.
 #[test]
 fn a_token_first_seen_above_the_d3_flag_queues_no_walk() {
@@ -1713,12 +1712,12 @@ fn a_token_first_seen_above_the_d3_flag_queues_no_walk() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R-G4-01 (b): a tracked token passed as a bare module reference (Hyperlane `mailbox.dispatch`).
+// A tracked token passed as a bare module reference (Hyperlane `mailbox.dispatch`).
 // ---------------------------------------------------------------------------------------------
 
 const KBNS: &str = "n_e5950000000000000000000000000000000000ab";
 
-/// G4 row #1 (chain 2, 7,432,682, here chain 0): `(<ns>.mailbox.dispatch <ns>.kb-USDC 1
+/// A mainnet tx (chain 2, 7,432,682, here chain 0): `(<ns>.mailbox.dispatch <ns>.kb-USDC 1
 /// "<remote recipient>" 97.841352)` burns the sender's kb-USDC with no kb-USDC event. The tail
 /// and the hourly pass mark (sender, kb-USDC); a crafted tx over the per-tx cap is counted.
 #[test]
@@ -1771,7 +1770,7 @@ fn a_bridge_dispatch_marks_the_sender_in_the_tail_and_the_pass_and_counts_the_ca
         .unwrap();
     let cap = kdx_decode::receivers::MAX_MODREF_PAIRS_PER_TX as u64;
     assert_eq!(capped, 41 - cap, "sender + 40 strings over a cap of {cap}");
-    // The pass counts the same rows for the same tx (review M5).
+    // The pass counts the same rows for the same tx.
     clear_marks(&c);
     let rep = seed_receivers::run(&c.hot, &c.dict, &c.segdir, &d3_opts(false), &|| false).unwrap();
     assert_eq!(rep.modref_capped, 41 - cap, "pass {rep:?}");
@@ -2071,7 +2070,7 @@ fn a_coin_rewalk_begins_at_the_events_fork_and_marks_created_accounts() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PR #66 review C1: a resumed first pass clears only the rewalk keys of the tokens it walked
+// A resumed first pass clears only the rewalk keys of the tokens it walked
 // from 0.
 // ---------------------------------------------------------------------------------------------
 
@@ -2173,14 +2172,14 @@ fn resumed_first_pass(drop_start: bool) -> (tempfile::TempDir, kdx_ingest::Ctx) 
     (d, c)
 }
 
-/// PR #66 review C1: the resumed first pass clears the rewalk keys of its start list.
+/// The resumed first pass clears the rewalk keys of its start list.
 #[test]
 fn a_resumed_first_pass_clears_its_start_list_and_deletes_it() {
     let (_d, c) = resumed_first_pass(false);
     assert!(!rewalk_names(&c).contains(&"coin".to_owned()));
 }
 
-/// PR #66 review C1: a cursor of an older build has no start list; the pass clears nothing.
+/// A cursor of an older build has no start list; the pass clears nothing.
 #[test]
 fn a_resumed_first_pass_without_a_start_list_clears_no_rewalk_key() {
     let (_d, c) = resumed_first_pass(true);

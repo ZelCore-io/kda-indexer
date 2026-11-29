@@ -1,4 +1,4 @@
-//! Checked reads of a stored sucds `EliasFano` (sec M-6, R-P5P9-25).
+//! Checked reads of a stored sucds `EliasFano`.
 //!
 //! `EliasFano::deserialize_from` trusts every stored length: a damaged file panics inside
 //! sucds, or aborts the process on a huge `Vec::with_capacity`. Nothing here hands stored
@@ -146,7 +146,7 @@ pub fn values(b: &[u8]) -> Result<Decoded> {
     );
     // `ones < high.len`, and `high.len` is backed by stored words: the capacity is bounded.
     let mut values = Vec::with_capacity(ones);
-    // F-33: `hi << low_len` drops bits once `hi > u64::MAX >> low_len`. The largest high part
+    // `hi << low_len` drops bits once `hi > u64::MAX >> low_len`. The largest high part
     // the bits can spell is `high.len - ones` (the last value at the last bit); only a
     // universe near 2^64 lets it reach that bound, and only then does each value pay for the
     // check.
@@ -169,7 +169,7 @@ pub fn values(b: &[u8]) -> Result<Decoded> {
 }
 
 /// The values of `high`/`low` into `values`. With `CHECK`, each high part is checked to
-/// survive the shift (F-33); without it the caller has shown none can overflow.
+/// survive the shift; without it the caller has shown none can overflow.
 fn decode_high<const CHECK: bool>(
     high: &Bits<'_>,
     low: &Bits<'_>,

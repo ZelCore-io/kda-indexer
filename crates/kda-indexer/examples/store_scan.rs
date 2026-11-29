@@ -1,13 +1,14 @@
-//! Read-only measurements for audit PR-1 (F-14 limits, F-01 history). Opens the hot store
-//! read-only (`HotStore::open_ro`, like `reconcile-balances --status`: no data-dir lock, every
-//! read in a short txn) and the frozen segments without filters; writes nothing.
+//! Read-only store measurements (balance row and guard limits, cross-chain account history).
+//! Opens the hot store read-only (`HotStore::open_ro`, like `reconcile-balances --status`: no
+//! data-dir lock, every read in a short txn) and the frozen segments without filters; writes
+//! nothing.
 //!
 //! ```text
-//! audit_pr1_scan hot  <data dir>   # F-14: per-module Balances rows, stored guard sizes
-//! audit_pr1_scan f01  <data dir>   # F-01: frozen ranges holding an affected event
+//! store_scan hot   <data dir>   # per-module Balances rows, stored guard sizes
+//! store_scan xchain <data dir>   # frozen ranges holding an affected cross-chain event
 //! ```
 //!
-//! F-01 counts: an *affected event* is a 4-param `TRANSFER_XCHAIN` / `TRANSFER_XCHAIN_RECD`
+//! `xchain` counts: an *affected event* is a 4-param `TRANSFER_XCHAIN` / `TRANSFER_XCHAIN_RECD`
 //! (amount in `p[2]`, chain id string in `p[3]`) with a side that is an indexable account but
 //! not a principal (the pre-fix `event_accounts` posted only principals for these). A tx whose
 //! `acct` account set grows under the fixed rule is a *changed tx*; a range holding one needs
@@ -33,14 +34,14 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let (mode, dir) = match (a.get(1), a.get(2)) {
         (Some(m), Some(d)) => (m.as_str(), Path::new(d)),
-        _ => anyhow::bail!("usage: audit_pr1_scan hot|f01 <data dir>"),
+        _ => anyhow::bail!("usage: store_scan hot|xchain <data dir>"),
     };
     let hs = HotStore::open_ro(&dir.join("hot"))?;
     let dict = HotDict::load(&hs.ro()?)?.mem().clone();
     match mode {
         "hot" => hot(&hs, &dict),
-        "f01" => f01(&dir.join("segments"), dict),
-        _ => anyhow::bail!("mode must be hot or f01"),
+        "xchain" => xchain(&dir.join("segments"), dict),
+        _ => anyhow::bail!("mode must be hot or xchain"),
     }
 }
 
@@ -190,7 +191,7 @@ struct RangeCount {
     new_names: u64,
 }
 
-fn f01(segdir: &Path, dict: MemDict) -> anyhow::Result<()> {
+fn xchain(segdir: &Path, dict: MemDict) -> anyhow::Result<()> {
     let xchain: HashSet<u32> = dict
         .names(DictKind::EventName)
         .iter()

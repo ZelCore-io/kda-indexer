@@ -104,7 +104,7 @@ mod tests {
 
     use super::*;
 
-    /// F-52 (M-5): the gap Q feed, a real background writer, stops itself and the process
+    /// The gap Q feed, a real background writer, stops itself and the process
     /// after a failed dictionary reload, and the failure is recorded so the command fails.
     #[tokio::test]
     async fn the_feed_stops_the_process_after_a_failed_reload() {

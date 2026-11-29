@@ -1,4 +1,4 @@
-//! The block feed end to end (plan Task 14, Review Focus 5): a real store, the real polling
+//! The block feed end to end: a real store, the real polling
 //! feed and the real subscriptions, driven through a scripted reorg, a freezer step and a
 //! deeper reorg. `newBlocks` emits every canonical block once; `newBlocksFromDepth` never
 //! emits an orphan and emits each released canonical block once.

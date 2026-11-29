@@ -20,7 +20,7 @@ pub async fn bodies(
                 .map(str::to_owned)
                 .context("header without payloadHash")
                 .and_then(|ph| {
-                    // F-10: the hash goes into a node URL; only a real hash may.
+                    // The hash goes into a node URL; only a real hash may.
                     kdx_types::Hash32::from_b64url(&ph)
                         .with_context(|| format!("chain {chain}: invalid payloadHash {ph:?}"))?;
                     Ok(ph)
@@ -46,7 +46,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// F-10: a header whose `payloadHash` is not a 32-byte base64url hash is refused before
+    /// A header whose `payloadHash` is not a 32-byte base64url hash is refused before
     /// any request (the base points at a closed port, so a request would be a transport error).
     #[tokio::test]
     async fn bad_payload_hash_is_refused() {

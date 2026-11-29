@@ -1,4 +1,4 @@
-//! `search rebuild` and the S-1 projection (`--dry-run`), plan Task 8.
+//! `search rebuild` and the size projection (`--dry-run`).
 //!
 //! Pass 0 is the census. Pass 1 walks the ranges oldest to newest on `build_threads`: for
 //! each census key whose first range is this range, the first tx of its `code` posting list
@@ -35,9 +35,9 @@ use crate::manifest::{dir_bytes, now_secs, SearchManifest, FORMAT};
 use crate::schema::{create, open, to_doc, writer, Doc, Fields};
 use crate::{exec_code, is_module, new_dir, search_dir, Mode, ModeSel, TANTIVY_VERSION};
 
-/// S-1: full mode when the projection is at most this.
+/// Full mode when the projection is at most this.
 pub const FULL_LIMIT_BYTES: u64 = 40_000_000_000;
-/// S-1: the fallback threshold is the smallest length whose projection is at most this.
+/// The fallback threshold is the smallest length whose projection is at most this.
 pub const FALLBACK_TARGET_BYTES: u64 = 30_000_000_000;
 /// One body in `SAMPLE_EVERY` per range for the projection (1%).
 const SAMPLE_EVERY: usize = 100;
@@ -55,7 +55,7 @@ pub struct BuildOpts {
     pub stop: Arc<AtomicBool>,
 }
 
-/// S-1 projection. `bytes_per_code_byte` comes from the trial index; bodies of the 1% sample
+/// Size projection. `bytes_per_code_byte` comes from the trial index; bodies of the 1% sample
 /// scale to the census count. The per-byte model charges each doc's fixed overhead in
 /// proportion to the trial's average length, so for a fallback set (long bodies) it
 /// over-estimates.
@@ -223,7 +223,7 @@ fn open_segments(data_dir: &Path) -> Result<Segments> {
     Segments::open_without_filters(&segments_dir(data_dir), Arc::new(MemDict::new()))
 }
 
-/// The S-1 projection: census, 1% body sample per range, trial index of the first
+/// The size projection: census, 1% body sample per range, trial index of the first
 /// `trial_docs` bodies (in a private `search.dryrun-*` temp dir, removed afterwards).
 pub fn estimate(data_dir: &Path, seg: &Segments, c: &Census, o: &BuildOpts) -> Result<Estimate> {
     let t0 = Instant::now();
@@ -240,7 +240,7 @@ pub fn estimate(data_dir: &Path, seg: &Segments, c: &Census, o: &BuildOpts) -> R
             Ok(true)
         })?;
     }
-    // Trial index, in a private temp dir (F-34): two dry runs at once never remove each
+    // Trial index, in a private temp dir: two dry runs at once never remove each
     // other's trial; it is removed when `tmp` drops.
     let tmp = tempfile::Builder::new()
         .prefix("search.dryrun-")
@@ -453,18 +453,18 @@ fn hot_pass(
 /// exact up to there. Hot heights are not: pass 1 runs for hours after the census's hot walk,
 /// a body can recur in a hot block meanwhile, and neither the hot pass nor the tail stage
 /// adds a doc for a body the index already holds. Readers keep those heights in their upper
-/// window, also after a later freeze moves them into a segment. (The first P6 cut used
+/// window, also after a later freeze moves them into a segment. (The first version used
 /// `built_through_height` here, the lowest tail checkpoint at the hot pass: recurrences
 /// between the census and the hot pass were lost after the next freeze.)
 pub fn rebuilt_through(c: &Census) -> u32 {
     c.frontier.saturating_sub(1)
 }
 
-/// Whether a periodic rebuild is due (R-P5P9-9 #5): `every_secs` since the index's
+/// Whether a periodic rebuild is due: `every_secs` since the index's
 /// `built_at`, or readers' upper expansion window (`tip − rebuilt_through_height`, the
 /// heights every hit walks) at `window_heights` or more. 0 turns either rule off. A manifest
 /// without `rebuilt_through_height` expands from `first_h`: its window counts from 0. A
-/// manifest marked stale by `rebuild-range` (`stale_from_height`, M-7) is always due.
+/// manifest marked stale by `rebuild-range` (`stale_from_height`) is always due.
 pub fn rebuild_due(
     m: &SearchManifest,
     now: u64,
@@ -486,7 +486,7 @@ pub fn rebuild(o: &BuildOpts, hot: &HotStore) -> Result<RebuildReport> {
     rebuild_with(o, hot, &mut || {})
 }
 
-/// [`rebuild`], calling `after_census` between the census and pass 1 (P6 I-1: the end-to-end
+/// [`rebuild`], calling `after_census` between the census and pass 1 (the end-to-end
 /// test commits a recurring body there, as the tail does during a long pass 1).
 #[doc(hidden)]
 pub fn rebuild_with(
@@ -510,7 +510,7 @@ pub fn rebuild_with(
         ModeSel::Fallback(l) if l > 0 => (Mode::Fallback { min_len: l }, None),
         _ => {
             let e = estimate(&o.data_dir, &seg, &c, o)?;
-            tracing::info!(estimate = %serde_json::to_string(&e)?, "search rebuild: S-1 projection");
+            tracing::info!(estimate = %serde_json::to_string(&e)?, "search rebuild: size projection");
             (e.mode(), Some(e))
         }
     };
@@ -712,7 +712,7 @@ mod tests {
         HotStore::open(&dir.join("hot"), g).unwrap()
     }
 
-    /// I-1: a body that recurs in a hot block between the census and the hot pass keeps the
+    /// A body that recurs in a hot block between the census and the hot pass keeps the
     /// doc's census `last_h`. `rebuilt_through_height` stays below the recurrence, so the
     /// readers' upper window (`min(rebuilt_through + 1, hot floor)`) still covers it after the
     /// next freeze moves the hot floor above it; the hot pass's checkpoint would not.
@@ -824,7 +824,7 @@ mod tests {
             .len()
     }
 
-    /// F-34: a symlink planted at `search.lock` is refused too.
+    /// A symlink planted at `search.lock` is refused too.
     #[test]
     fn rebuild_lock_never_follows_a_symlink() {
         let d = tempfile::tempdir().unwrap();
@@ -834,7 +834,7 @@ mod tests {
         assert!(!target.exists());
     }
 
-    /// F-34: `mark_stale` waits for the swap lock, so a swap in progress cannot drop the mark
+    /// `mark_stale` waits for the swap lock, so a swap in progress cannot drop the mark
     /// (it would rename another manifest over the one just marked).
     #[test]
     fn mark_stale_waits_for_the_swap_lock() {
@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(m.stale_from_height, Some(7));
     }
 
-    /// F-34: the dry run's trial index is a private temp dir: a second dry run (or anything
+    /// The dry run's trial index is a private temp dir: a second dry run (or anything
     /// else) at `search.dryrun/` is left alone, and the trial leaves nothing behind.
     #[test]
     fn dry_run_trial_dir_is_private() {
@@ -897,7 +897,7 @@ mod tests {
         assert!(!target.exists());
     }
 
-    /// I-2: a rebuild that swaps `search/` while the stage holds docs never gets the stage's
+    /// A rebuild that swaps `search/` while the stage holds docs never gets the stage's
     /// writes. A swap requested during a stage commit waits for it; a stage commit after the
     /// swap writes nothing.
     #[test]
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn a_manifest_marked_stale_by_rebuild_range_is_due() {
-        // M-7: `rebuild-range` swapped changed content under the index.
+        // `rebuild-range` swapped changed content under the index.
         let d = tempfile::tempdir().unwrap();
         let t = search_dir(d.path());
         std::fs::create_dir_all(&t).unwrap();

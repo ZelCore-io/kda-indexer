@@ -31,10 +31,10 @@ pub enum FileKind {
     /// `pact` postings (format v2).
     Pact,
     Range,
-    /// `sndr` postings (FIX-2). Optional: not in [`FileKind::ALL`] (the required set); a
+    /// `sndr` postings. Optional: not in [`FileKind::ALL`] (the required set); a
     /// range has it only when its `range.toml` lists it.
     Sndr,
-    /// `kf.fil`, the range's block-hash and request-key filters (FIX-2). Optional like
+    /// `kf.fil`, the range's block-hash and request-key filters. Optional like
     /// [`FileKind::Sndr`].
     KeyFilter,
 }

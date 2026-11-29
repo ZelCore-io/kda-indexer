@@ -1,4 +1,4 @@
-//! Sushi DEX ledger (stock-gap B2): the store side of stock's DEX fields (`pools`, `pool`,
+//! Sushi DEX ledger: the store side of stock's DEX fields (`pools`, `pool`,
 //! `poolTransactions`, `liquidityPositions`, `dexMetrics`, `tokenPrice(s)`, `tokens`).
 //!
 //! Stock (indexer-kadena `90a4be1`, `services/pair.ts`, `pair-service.ts`) indexes one DEX:
@@ -38,7 +38,7 @@
 //! `coin leg / token leg` of a swap, taken by the reader (which must treat a zero leg as no
 //! price).
 //!
-//! **Tables** (additive, rule A-1; integers big-endian; `pair` = `token0:token1` utf-8;
+//! **Tables** (additive; integers big-endian; `pair` = `token0:token1` utf-8;
 //! `ev` = `TxKey u64 ‖ event index u16`, the event's place in its tx):
 //!
 //! | Table | Key | Value |

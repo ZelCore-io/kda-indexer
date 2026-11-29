@@ -1,12 +1,12 @@
 //! `/stats` (chainweb-data `statsHandler`): `{"transactionCount":N,"coinsInCirculation":X}`.
 //!
 //! chainweb-data answers a Postgres row estimate; this is the exact user-tx count of the
-//! served store, genesis txs included (chainweb-data's transactions table holds them, G1).
+//! served store, genesis txs included (chainweb-data's transactions table holds them).
 //! `X` is the circulating supply at the highest stored height and the current time, on
-//! mainnet01 only (the supply tables are mainnet's, R9); `null` on other networks. The key order is the
+//! mainnet01 only (the supply tables are mainnet's); `null` on other networks. The key order is the
 //! record's field order, not alphabetical (chainweb-data encodes the record directly).
 //!
-//! The count walks every hot tx key, so a request never makes it (R-P5P9-75): a background
+//! The count walks every hot tx key, so a request never makes it: a background
 //! task ([`run_refresh`], started and stopped with the server) recounts [`REFRESH_EVERY`]
 //! after each count ended, and a request answers the last count with its age in `x-count-age`
 //! (counted from the start of that count).
@@ -57,7 +57,7 @@ pub struct TxCount {
 
 /// Exact user-tx count of what `view` serves: frozen ranges (`tx_count - block_count`,
 /// one coinbase per block) plus the hot rows at or above the split. The walk stops with an
-/// error at its next check (every 4096 keys) once `stop` is cancelled (R-P5P9-76).
+/// error at its next check (every 4096 keys) once `stop` is cancelled.
 pub fn user_tx_count(view: &View, stop: &CancellationToken) -> ApiResult<u64> {
     let frozen: u64 = view
         .seg
@@ -172,7 +172,7 @@ impl CountCache {
 
     /// True once per [`WARN_EVERY`] while a count of `age` is older than
     /// [`STALE_AFTER_INTERVALS`] refresh intervals: a refresh that never ends logs nothing
-    /// itself (M-5).
+    /// itself.
     fn stale_warn_due(&self, age: Duration, now: Instant) -> bool {
         age > REFRESH_EVERY * STALE_AFTER_INTERVALS
             && Self::once_per_window(&self.stale_warned, now)
@@ -285,7 +285,7 @@ pub fn stats(view: &View) -> ApiResult<Option<(u64, Option<f64>)>> {
 
 /// When a `/stats` request stops waiting for the first count: a margin (250 ms, or a
 /// tenth of a short deadline) before the request guard's own timeout of the same length,
-/// so the answer is this handler's 503 with `Retry-After`, not the guard's 504 (F-22).
+/// so the answer is this handler's 503 with `Retry-After`, not the guard's 504.
 fn wait_until(start: Instant, deadline: Duration) -> Instant {
     let margin = Duration::from_millis(250).min(deadline / 10);
     start + deadline - margin
@@ -474,7 +474,7 @@ mod tests {
         );
     }
 
-    /// I-1: a cancelled token ends the walk with an error, not a count.
+    /// A cancelled token ends the walk with an error, not a count.
     #[test]
     fn a_cancelled_token_stops_the_walk() {
         let (_d, store) = crate::testutil::store();
@@ -505,7 +505,7 @@ mod tests {
         Ok(1)
     }
 
-    /// I-1: shutdown while a count runs: the runtime drop (which waits for blocking work, as
+    /// Shutdown while a count runs: the runtime drop (which waits for blocking work, as
     /// `#[tokio::main]` does at exit) returns within one check interval, not after the walk.
     #[test]
     fn a_count_in_progress_is_abandoned_on_shutdown() {
@@ -554,7 +554,7 @@ mod tests {
         );
     }
 
-    // ---- STATS-FIX (R-P5P9-75): the count is refreshed in the background ----
+    // ---- The count is refreshed in the background ----
 
     fn slow_count(_: &View, _: &CancellationToken) -> ApiResult<u64> {
         std::thread::sleep(Duration::from_millis(1500));
@@ -665,7 +665,7 @@ mod tests {
         assert!(took < Duration::from_millis(1200), "{took:?}");
     }
 
-    /// F-22: behind the request guard (whose timeout is the same deadline) the not-ready
+    /// Behind the request guard (whose timeout is the same deadline) the not-ready
     /// answer is still the handler's 503 with `Retry-After`, not the guard's 504.
     #[tokio::test]
     async fn startup_503_is_not_overtaken_by_the_guard() {
@@ -686,7 +686,7 @@ mod tests {
         assert!(r.headers().contains_key(header::RETRY_AFTER));
     }
 
-    /// F-22: the wait ends a margin before the guard's deadline: 250 ms, or a tenth of a
+    /// The wait ends a margin before the guard's deadline: 250 ms, or a tenth of a
     /// short deadline.
     #[test]
     fn the_wait_ends_before_the_deadline() {
@@ -730,9 +730,9 @@ mod tests {
             "{\"transactionCount\":42,\"coinsInCirculation\":null}"
         );
     }
-    // ---- STATS-FIX-2 (R-P5P9-76) ----
+    // ---- Stopping the count refresh ----
 
-    /// M-1: the age counts from the start of the count (the snapshot's age).
+    /// The age counts from the start of the count (the snapshot's age).
     #[tokio::test]
     async fn the_age_counts_from_the_start_of_the_count() {
         let cache: &'static CountCache = Box::leak(Box::new(CountCache::with_counter(long_count)));
@@ -755,7 +755,7 @@ mod tests {
         }
     }
 
-    /// M-2: while no count exists, a failed refresh is retried after `retry`, not `every`.
+    /// While no count exists, a failed refresh is retried after `retry`, not `every`.
     #[tokio::test]
     async fn a_failed_first_count_is_retried_soon() {
         let cache: &'static CountCache = Box::leak(Box::new(CountCache::with_counter(flaky)));
@@ -779,7 +779,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    /// M-3a: while a refresh is running (holding no lock), a request answers 200 at once
+    /// While a refresh is running (holding no lock), a request answers 200 at once
     /// with the old count and its age.
     #[tokio::test]
     async fn a_request_during_a_running_refresh_answers_the_old_count() {
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(cache.peek(Instant::now()).unwrap().n, 99);
     }
 
-    /// M-5: the stale-count WARN is due only for an old count, and once per window.
+    /// The stale-count WARN is due only for an old count, and once per window.
     #[test]
     fn a_stale_count_warns_once_per_window() {
         let c = CountCache::new();
@@ -834,8 +834,8 @@ mod tests {
         .unwrap()
     }
 
-    /// M-3b, M-6: `Api::serve` starts the refresh task (so `/stats` reaches 200) and the
-    /// compat CORS layer exposes `x-count-age` (and, F-48, the next and truncation headers).
+    /// `Api::serve` starts the refresh task (so `/stats` reaches 200) and the
+    /// compat CORS layer exposes `x-count-age` (and the next and truncation headers).
     #[tokio::test]
     async fn serve_starts_the_refresh_and_exposes_the_age() {
         let cache: &'static CountCache = Box::leak(Box::new(CountCache::with_counter(counted)));
@@ -878,7 +878,7 @@ mod tests {
             .find(|l| l.starts_with("access-control-expose-headers:"))
             .unwrap_or_default();
         assert!(expose.contains("x-count-age"), "{out}");
-        // F-48: a browser also needs to see that a search was cut short.
+        // A browser also needs to see that a search was cut short.
         assert!(
             expose.contains(super::super::SEARCH_TRUNCATED.as_str()),
             "{out}"

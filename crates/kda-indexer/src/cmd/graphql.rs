@@ -1,4 +1,4 @@
-//! `graphql print-schema` and `graphql check-ops` (P7 Task 2). Both run without a config or
+//! `graphql print-schema` and `graphql check-ops`. Both run without a config or
 //! store, with the default `[graphql]` limits.
 
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub async fn check_doc(schema: &kdx_graphql::KdxSchema, text: &str) -> Verdict {
     for e in &resp.errors {
         match code(e).as_deref() {
             Some(kdx_graphql::limits::CHECK_PASSED) => {}
-            // `LIMIT`, or a refusal of the stock indexer's limits (FIX-3 part C: stock's
+            // `LIMIT`, or a refusal of the stock indexer's limits (stock's
             // code, with `extensions.limit` naming it).
             _ if e
                 .extensions
@@ -53,7 +53,7 @@ pub async fn check_doc(schema: &kdx_graphql::KdxSchema, text: &str) -> Verdict {
     }
     if invalid.is_empty() {
         // A page over the safety cap passes validation and stock's gate but is refused by
-        // the resolver when served (FIX-3 part E, M4).
+        // the resolver when served.
         let rows = async_graphql::parser::parse_query(text)
             .ok()
             .and_then(|d| {
@@ -160,7 +160,7 @@ mod tests {
             Verdict::Limit("complexity".into())
         );
         // Stock's gate passes 4000, but a page over the 1,000-row safety cap is refused when
-        // served (`page`): check-ops says so (FIX-3 part E, M4).
+        // served (`page`): check-ops says so.
         assert_eq!(
             check_doc(
                 &s,

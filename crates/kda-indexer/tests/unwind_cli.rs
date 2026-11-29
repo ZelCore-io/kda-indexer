@@ -1,4 +1,4 @@
-//! `unwind --chain C --to H` (Task 14): the CLI's unwind followed by a re-apply of the same
+//! `unwind --chain C --to H`: the CLI's unwind followed by a re-apply of the same
 //! blocks through the tail writer gives the original `hot stats --digest`; `--to` below the
 //! frozen frontier is refused and changes nothing. Real mainnet blocks from the shared
 //! stateful harness of kdx-ingest.

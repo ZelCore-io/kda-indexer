@@ -288,7 +288,7 @@ fn entries(
     limit: usize,
     cap: usize,
 ) -> ApiResult<Vec<u8>> {
-    // The kept records share one budget of the body cap (F-21).
+    // The kept records share one budget of the body cap.
     entries_in(view, account, namespace, limit, cap, KeepBudget::new(cap))
 }
 
@@ -320,7 +320,7 @@ pub(crate) fn entries_in(
         let Some(b) = view.block(k.chain(), k.height())? else {
             continue;
         };
-        // The walk already loaded the tx and rendered its output (R4); reuse both.
+        // The walk already loaded the tx and rendered its output; reuse both.
         let d = match full {
             Some((r, out)) => shapes::tx_detail_with(view, &r, &b, out)?,
             None => match view.tx(k)? {

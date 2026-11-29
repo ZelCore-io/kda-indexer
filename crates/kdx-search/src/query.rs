@@ -1,4 +1,4 @@
-//! Candidate query (plan Task 8 `Searcher::candidates`, S-4): the AND of the 3-grams of the
+//! Candidate query (`Searcher::candidates`): the AND of the 3-grams of the
 //! pattern's literal runs (at least 3 chars each) as a prefilter, then the stored code of each
 //! prefilter hit verified with the LIKE matcher.
 //!
@@ -58,7 +58,7 @@ impl Window {
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
     /// The pattern has no literal run of 3 or more chars: the index cannot narrow it (compat
-    /// runs the bounded scan, native answers 400; S-4).
+    /// runs the bounded scan, native answers 400).
     #[error("no_index_path: the pattern has no literal run of 3 or more characters")]
     NoIndexPath,
     #[error("timeout: the search deadline passed")]
@@ -357,7 +357,7 @@ mod tests {
         .unwrap();
     }
 
-    /// I-3: more matching bodies than `max_candidates`, written oldest first over several
+    /// More matching bodies than `max_candidates`, written oldest first over several
     /// segments: the cap keeps the newest, and a narrow window near the tip finds its bodies.
     #[test]
     fn the_cap_keeps_the_newest_bodies_and_windows_prune() {
@@ -412,7 +412,7 @@ mod tests {
             lows(&s.candidates(&p, early, far).unwrap()),
             vec![120, 110, 100, 90, 80, 70, 60, 50, 40, 30]
         );
-        // M-2: a passed deadline stops verification at once.
+        // A passed deadline stops verification at once.
         let past = Instant::now() - Duration::from_millis(1);
         assert!(matches!(
             s.candidates(&p, Window::ALL, past),

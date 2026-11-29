@@ -1,4 +1,4 @@
-//! Per-request DataLoaders (GQ-5, Tasks 3–5). Each batch is one `ApiState::read` (a fresh
+//! Per-request DataLoaders. Each batch is one `ApiState::read` (a fresh
 //! `View` on the blocking pool, one read permit) of at most [`MAX_BATCH_KEYS`] keys; no
 //! `View` lives across an `.await`, and every batch of a request shares its deadline
 //! ([`crate::deadline`]).

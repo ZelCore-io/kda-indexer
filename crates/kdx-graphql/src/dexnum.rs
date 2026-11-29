@@ -1,4 +1,4 @@
-//! Exact non-float decimals for the DEX fields (B3): an arbitrary-precision magnitude in
+//! Exact non-float decimals for the DEX fields: an arbitrary-precision magnitude in
 //! base-10⁹ limbs with a fixed [`SCALE`] of fractional digits. Products and quotients
 //! truncate past `SCALE` digits; [`Dec::round`] rounds half away from zero for output. No
 //! operation panics: division by zero answers `None`.

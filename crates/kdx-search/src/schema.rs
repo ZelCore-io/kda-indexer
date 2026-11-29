@@ -1,4 +1,4 @@
-//! Index schema, tokenizer and the document writer (plan Task 8 "Schema").
+//! Index schema, tokenizer and the document writer.
 //!
 //! | Field | Type | Options |
 //! |---|---|---|
@@ -209,7 +209,7 @@ impl SearchWriter {
     }
 
     /// The buffered docs into the index, commit, then merge small segments and wait.
-    /// On an error the buffered docs and the pending set stay (F-35) and the writer is
+    /// On an error the buffered docs and the pending set stay and the writer is
     /// rolled back, so a retry on the same writer adds them again.
     pub fn commit(&mut self) -> Result<()> {
         let added = (|| -> Result<()> {
@@ -246,7 +246,7 @@ impl SearchWriter {
 mod commit_tests {
     use super::*;
 
-    /// F-35: a commit that fails keeps the buffered docs (and the pending set), so a caller
+    /// A commit that fails keeps the buffered docs (and the pending set), so a caller
     /// that retries on the same writer loses nothing.
     #[test]
     fn a_failed_commit_keeps_the_buffered_docs() {

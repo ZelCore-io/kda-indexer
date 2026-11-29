@@ -1,11 +1,11 @@
-//! Postgres `LIKE` matching for the compat routes and the code search verifier (spec §3.8,
-//! S-4). Pure: no I/O.
+//! Postgres `LIKE` matching for the compat routes and the code search verifier (spec §3.8).
+//! Pure: no I/O.
 
 /// Postgres `LIKE '%' || needle || '%'`: `%` any run, `_` one character, `\` escapes.
 pub struct Like {
     plain: Option<String>,
     pat: Vec<Tok>,
-    /// The `%`-separated pieces of `pat`, compiled once (F-53).
+    /// The `%`-separated pieces of `pat`, compiled once.
     pieces: Vec<Piece>,
 }
 
@@ -77,7 +77,7 @@ impl Like {
         // The pattern is `%`-separated pieces with `%` at both ends (`new` adds them), so
         // matching each piece at its leftmost place after the previous one is exact: a later
         // place never leaves more room for the rest. Every piece is found in one pass over
-        // the rest of `s`, so a match is O(N × pieces) (F-53).
+        // the rest of `s`, so a match is O(N × pieces).
         let mut at = 0;
         for piece in &self.pieces {
             match piece.find(&s[at..]) {
@@ -90,7 +90,7 @@ impl Like {
 
     /// Maximal runs of literal characters, in pattern order (wildcards split runs; an escaped
     /// wildcard is a literal). Every string the pattern matches contains each run, so the
-    /// n-grams of the runs are a superset prefilter for an n-gram index (S-4).
+    /// n-grams of the runs are a superset prefilter for an n-gram index.
     pub fn literal_runs(&self) -> Vec<String> {
         if let Some(p) = &self.plain {
             return if p.is_empty() {
@@ -200,7 +200,7 @@ impl Piece {
 mod tests {
     use super::Like;
 
-    /// F-53: a long literal run before a `%` is found with a substring search, not by
+    /// A long literal run before a `%` is found with a substring search, not by
     /// retrying the run at every character (O(N×M)): 4 MiB of `a` against `a{200}b%c` would
     /// be ~800M character steps that way.
     #[test]
@@ -213,7 +213,7 @@ mod tests {
         assert!(took < std::time::Duration::from_millis(250), "{took:?}");
     }
 
-    /// F-53 review: a piece mixing `_` with literals is matched by Shift-And in one pass,
+    /// A piece mixing `_` with literals is matched by Shift-And in one pass,
     /// not re-checked from every start: `a{200}_b%c` over 4 MiB of `a` would be ~800M steps.
     /// Not one wall-clock number on its own (a debug build runs several times slower than the
     /// release one the bound was first set in): the time must scale linearly from 2 MiB to
@@ -255,7 +255,7 @@ mod tests {
         }
     }
 
-    /// The matcher before F-53 (greedy with backtracking to the last `%`), as the reference.
+    /// The earlier matcher (greedy with backtracking to the last `%`), as the reference.
     fn reference(needle: &str, s: &str) -> bool {
         #[derive(Clone, Copy, PartialEq)]
         enum T {

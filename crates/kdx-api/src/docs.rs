@@ -314,7 +314,7 @@ mod tests {
         assert!(!js.contains("http://") && !js.contains("https://"), "{js}");
     }
 
-    /// M4: the spec of the other listener is offered, labelled: its "Try it out" calls this
+    /// The spec of the other listener is offered, labelled: its "Try it out" calls this
     /// origin, which does not serve those routes.
     #[tokio::test]
     async fn the_initializer_labels_the_spec_of_the_other_listener() {
@@ -323,7 +323,7 @@ mod tests {
         assert!(js.contains("data-primary"), "{js}");
     }
 
-    /// M1: assets are revalidated with an `ETag` (a 304 costs no body) instead of cached
+    /// Assets are revalidated with an `ETag` (a 304 costs no body) instead of cached
     /// for a day, so an upgrade never leaves a browser with a mismatched bundle.
     #[tokio::test]
     async fn assets_revalidate_with_an_etag() {
@@ -509,7 +509,7 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// S3: with `api.max_body_mb = 1` the 1.7 MB bundle is still served on a real listener.
+    /// With `api.max_body_mb = 1` the 1.7 MB bundle is still served on a real listener.
     #[tokio::test]
     async fn the_bundle_is_served_under_a_one_megabyte_body_cap() {
         let mut cfg = crate::server::tests::settings(4);

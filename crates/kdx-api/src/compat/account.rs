@@ -32,16 +32,16 @@ pub struct Src {
     /// Keys-only mode (`/v1/txs`): rows are not rendered, the tx of each is recorded.
     keys: Option<Vec<KeyRow>>,
     /// Keys-only mode: rendered outputs kept for the caller, so it does not render them
-    /// a second time (R4).
+    /// a second time.
     outs: HashMap<TxKey, Value>,
-    /// Keys-only mode: what the kept records may hold (F-21).
+    /// Keys-only mode: what the kept records may hold.
     budget: KeepBudget,
 }
 
 /// A row of a keys-only page: the tx key and, for its first row, the record and its
 /// rendered output.
 ///
-/// Byte budget of the records a keys-only page keeps (F-21): kept rows hold at most `cap`
+/// Byte budget of the records a keys-only page keeps: kept rows hold at most `cap`
 /// estimated bytes (the response body cap); past it a row keeps only its key and the
 /// writer reads it again. Once the estimate of every row passes twice the cap the body
 /// cannot fit, and the request fails early with the body-cap answer.
@@ -297,7 +297,7 @@ pub async fn handler(
 mod tests {
     use super::*;
 
-    /// F-21: retained rows fit a byte budget of the body cap; past it only keys are kept,
+    /// Retained rows fit a byte budget of the body cap; past it only keys are kept,
     /// and once the estimate passes twice the cap the request fails early.
     #[test]
     fn keep_budget() {
@@ -309,7 +309,7 @@ mod tests {
         assert!(matches!(k.admit(51), Err(crate::ApiError::Unavailable(_))));
     }
 
-    /// F-21: the size estimate counts string content, keys and scalars.
+    /// The size estimate counts string content, keys and scalars.
     #[test]
     fn json_size_estimate() {
         let v = serde_json::json!({"ab": ["xyz", 1, null], "c": {"d": "e"}});

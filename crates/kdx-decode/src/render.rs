@@ -244,7 +244,7 @@ pub fn render_miner_bytes(r: &BlockRecord, dict: &dyn Dict) -> Result<Vec<u8>> {
     }
 }
 
-/// Round-trip comparison (Task 5 definition): top-level object keys compared
+/// Round-trip comparison: top-level object keys compared
 /// order-insensitively, every nested value compared as `serde_json::to_string`
 /// (order and number text exact). Returns the first differing path, or None.
 pub fn compare_json(original: &Value, rendered: &Value) -> Option<String> {

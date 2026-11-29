@@ -6,7 +6,7 @@
 //! - [`build_schema`] builds the executable schema; [`router`] serves it at `/graphql`.
 //! - Every resource limit (depth, complexity, batch, sizes, deadline) is in [`limits`] and
 //!   [`http`]; a refusal answers a GraphQL error with `extensions.code = "LIMIT"`.
-//! - Resolvers never hold a `View` across an `.await` (GQ-5): each store access is one
+//! - Resolvers never hold a `View` across an `.await`: each store access is one
 //!   `ApiState::read`.
 
 use std::sync::Arc;
@@ -45,14 +45,14 @@ pub use http::router;
 pub type KdxSchema =
     Schema<types::dex::QueryRoot, EmptyMutation, types::subscription::Subscription>;
 
-/// `[graphql]` settings (plan GQ-9; the config file maps onto this).
+/// `[graphql]` settings (the config file maps onto this).
 #[derive(Debug, Clone)]
 pub struct GraphqlSettings {
     /// Page size when a connection gets neither `first` nor `last`.
     pub default_page: usize,
     /// Page size of the legacy cost model ([`limits::analyze`]) only. Served pages, a
-    /// subscription's `quantity` and NFT holdings are bounded by [`MAX_PAGE_ROWS`] (FIX-3
-    /// part D).
+    /// subscription's `quantity` and NFT holdings are bounded by
+    /// [`MAX_PAGE_ROWS`].
     pub max_page: usize,
     /// Depth of the read-budget model ([`limits::analyze`]); not enforced: stock's depth
     /// limit is ([`stock_limits`]).
@@ -71,26 +71,26 @@ pub struct GraphqlSettings {
     pub max_body_bytes: usize,
     pub ws_subs_per_conn: usize,
     /// Subscriptions per client (an IPv4 address or an IPv6 /64, as the rate limiter keys
-    /// it), over all its connections (M-2).
+    /// it), over all its connections.
     pub ws_subs_per_ip: usize,
-    /// Subscriptions per IPv6 /48 (M-2).
+    /// Subscriptions per IPv6 /48.
     pub ws_subs_per_48: usize,
     pub ws_subs_max: usize,
     pub ws_conns_per_ip: usize,
-    /// Connections per IPv6 /48 (M-2).
+    /// Connections per IPv6 /48.
     pub ws_conns_per_48: usize,
-    /// Connections per process (M-2: sized apart from `ws_subs_max`).
+    /// Connections per process (sized apart from `ws_subs_max`).
     pub ws_conns_max: usize,
     pub ws_init: Duration,
     pub ws_idle: Duration,
-    /// How often the server pings a websocket peer (audit F-25), [`ws::WS_PING`].
+    /// How often the server pings a websocket peer, [`ws::WS_PING`].
     pub ws_ping: Duration,
-    /// A websocket peer that sends no frame (not even a pong) this long is closed (audit
-    /// F-25), [`ws::WS_SILENCE`].
+    /// A websocket peer that sends no frame (not even a pong) this long is closed,
+    /// [`ws::WS_SILENCE`].
     pub ws_silence: Duration,
     pub ws_tx_wait: Duration,
     pub feed_poll: Duration,
-    /// Byte budget of the decoded blocks the feed's broadcast ring holds (M-3).
+    /// Byte budget of the decoded blocks the feed's broadcast ring holds.
     pub feed_ring_bytes: usize,
     /// `networkInfo.networkId`.
     pub network_id: String,
@@ -111,22 +111,22 @@ pub struct GraphqlSettings {
     /// How long a `totalCount` walk the stored counts cannot answer runs at most
     /// ([`txlist::COUNT_SCAN_WINDOW`]; tests lower it).
     pub count_window: Duration,
-    /// `pactQuery` / `gasLimitEstimate` limits (B1).
+    /// `pactQuery` / `gasLimitEstimate` limits.
     pub pact: pact::PactSettings,
 }
 
 /// Hard safety cap of the rows of one list page (`first`/`last`), of a subscription's
-/// `quantity` and of an account's NFT holdings (FIX-3 part D, S3). It applies after stock's
+/// `quantity` and of an account's NFT holdings. It applies after stock's
 /// complexity gate: a page above it is refused (`LIMIT`, `extensions.limit = "page"`), where
 /// stock answers it slowly or times out; holdings are cut at it.
 pub const MAX_PAGE_ROWS: usize = 1000;
 
-/// Most NFT holdings of one account served (FIX-3 part E, S1). Above it the first
+/// Most NFT holdings of one account served. Above it the first
 /// `MAX_NFT_HOLDINGS` are served with a partial-data `LIMIT` error
 /// (`extensions.limit = "nft_holdings"`), never cut silently.
 pub const MAX_NFT_HOLDINGS: usize = 10_000;
 
-/// Request body cap (plan GQ-9: body ≤ 128 KB).
+/// Request body cap (body ≤ 128 KB).
 pub const MAX_BODY_BYTES: usize = 128 * 1024;
 
 impl Default for GraphqlSettings {
@@ -174,7 +174,7 @@ pub struct Gql {
     pub settings: GraphqlSettings,
     pub feed: Option<BlockFeed>,
     pub ws: ws::WsState,
-    /// The P6 search context (code index and gate) `transactionsByPactCode` runs on; `None`
+    /// The code search context (code index and gate) `transactionsByPactCode` runs on; `None`
     /// answers that field `NOT_SUPPORTED`.
     pub search: Option<Arc<kdx_api::search::SearchCtx>>,
     /// The node `/local` passthrough; `None` answers `pactQuery` / `gasLimitEstimate`
@@ -207,13 +207,13 @@ pub struct ReqCtx {
     pub deadline: Instant,
 }
 
-/// An HTTP request's shared deadline (B1 fix round 1, I1): the outer timers of the guard
+/// An HTTP request's shared deadline: the outer timers of the guard
 /// and the handler follow it; a Pact field that runs extends it ([`crate::pact`]).
 #[derive(Debug, Clone)]
 pub struct RequestRun(pub kdx_api::RunDeadline);
 
 /// The client address of an HTTP request or a websocket connection (`trusted_proxies`
-/// applied). Per-client gates (the search gate, S-5) refuse an operation without one.
+/// applied). Per-client gates (the search gate) refuse an operation without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientIp(pub std::net::IpAddr);
 
@@ -239,7 +239,7 @@ pub fn build_schema(
     build(Some(state), settings, feed, None, None, None, false)
 }
 
-/// The schema over a store, with the P6 search context for `transactionsByPactCode`.
+/// The schema over a store, with the code search context for `transactionsByPactCode`.
 pub fn build_schema_with_search(
     state: Arc<ApiState>,
     settings: GraphqlSettings,
@@ -250,7 +250,7 @@ pub fn build_schema_with_search(
 }
 
 /// The schema with no store (`graphql print-schema`).
-/// [`build_schema_with_search`] plus the node `/local` passthrough (B1); `store` may be
+/// [`build_schema_with_search`] plus the node `/local` passthrough; `store` may be
 /// `None` (tests).
 pub fn build_schema_full(
     state: Option<Arc<ApiState>>,
@@ -322,7 +322,7 @@ fn build(
     .extension(limits::Limits)
     .extension(flags::Flags)
     .extension(ws::WsOps)
-    // Parser recursion cap. No `limit_directives` (C-1): its walk expands fragments with no
+    // Parser recursion cap. No `limit_directives`: its walk expands fragments with no
     // visit cap; `limits` counts directives inside its own bounded walk, which runs first.
     .limit_recursive_depth(limits::PARSER_RECURSION);
     if !introspection {

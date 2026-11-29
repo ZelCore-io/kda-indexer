@@ -1,6 +1,6 @@
 //! `snapshot --out DIR`: a consistent copy of a data dir that can run beside a live `run`.
 //!
-//! Order (plan R-8): begin a fresh read txn T on the hot store, then read
+//! Order: begin a fresh read txn T on the hot store, then read
 //! `segments/manifest.json`, then check that T sees every dictionary name the manifest's
 //! segments refer to (frontier at or below T's frozen frontier, or `dict_lens@<frontier>` in
 //! T, the check `Store::view` makes), then `copy_compact(T)` the hot store and drop T, then
@@ -13,7 +13,7 @@
 //! the hot copy are taken again; files linked earlier stay valid (immutable, named by range).
 //! T is never reused across manifest reads.
 //!
-//! Then `search/` (P6): its `manifest.json` and tantivy's `meta.json` are read once and the
+//! Then `search/`: its `manifest.json` and tantivy's `meta.json` are read once and the
 //! files of the segments `meta.json` lists are linked (or copied); a file a tantivy commit or
 //! merge removed first makes the step start over (the step holds the search swap lock, so no
 //! rebuild swap, stage commit or merge runs meanwhile). The search manifest is read before the
@@ -110,7 +110,7 @@ pub fn snapshot(a: &SnapshotArgs) -> anyhow::Result<SnapshotReport> {
     snapshot_as(rustix::process::geteuid().as_raw(), a)
 }
 
-/// [`snapshot`] run with the effective uid `euid` (FV-2: tests pass 0 without being root).
+/// [`snapshot`] run with the effective uid `euid` (tests pass 0 without being root).
 fn snapshot_as(euid: u32, a: &SnapshotArgs) -> anyhow::Result<SnapshotReport> {
     // Debug hook `KDX_DEBUG_SLEEP_AT=snapshot-after-manifest:<secs>`: widen the window between
     // the manifest read and the links (a merge can delete step files in it).
@@ -121,7 +121,7 @@ fn snapshot_as(euid: u32, a: &SnapshotArgs) -> anyhow::Result<SnapshotReport> {
             (p == "snapshot-after-manifest").then(|| n.parse::<u64>().ok())?
         })
         .map(Duration::from_secs);
-    // Before anything is opened or created (the hot store open creates its lock file). F-43:
+    // Before anything is opened or created (the hot store open creates its lock file):
     // a symlinked data dir counts with the link's owner, as `tree_owners` counts the rest.
     let owner = owner_uid(&a.data_dir).with_context(|| format!("stat {}", a.data_dir.display()))?;
     let below = if euid == 0 {
@@ -205,7 +205,7 @@ fn refuse_root(euid: u32, data_owner: u32, below: &[(PathBuf, u32)]) -> anyhow::
     Ok(())
 }
 
-/// FV-3: the owners of what a root run reads and writes by path besides the data dir itself:
+/// The owners of what a root run reads and writes by path besides the data dir itself:
 /// `segments/`, `hot/`, `search/`, and `--out` when it exists (even empty). A symlink counts
 /// with its own owner and, when that is root, its target's. Missing paths are left out.
 fn tree_owners(a: &SnapshotArgs) -> anyhow::Result<Vec<(PathBuf, u32)>> {
@@ -240,7 +240,7 @@ fn owner_uid(p: &Path) -> io::Result<u32> {
 
 /// Refuses an `--out` inside the data dir or not empty before creating anything, then creates
 /// it. Returns the topmost directory this created (None: `--out` existed, empty). Run as root
-/// (`euid` 0), an existing `--out` is accepted only when root owns it (Review PRE-F M-1: the
+/// (`euid` 0), an existing `--out` is accepted only when root owns it (the
 /// owner is read where the directory is accepted, so one created after [`tree_owners`] ran is
 /// refused too).
 fn prepare_out(out: &Path, data_dir: &Path, euid: u32) -> anyhow::Result<Option<PathBuf>> {
@@ -407,7 +407,7 @@ fn snapshot_into(
     // Every file placed so far, with the bytes `place` reported for it.
     let mut have: HashMap<PathBuf, u64> = HashMap::new();
     let (mut merge_reads, mut name_waits) = (0usize, 0usize);
-    // m14: no `rebuild-range` swap runs while segment files are placed, so a range's files
+    // No `rebuild-range` swap runs while segment files are placed, so a range's files
     // all come from one side of its swap (a data dir we cannot lock still gets `resolve`).
     let swap_guard = lock_or_warn(
         kdx_segment::swap::swap_lock(&src_seg, false),
@@ -451,10 +451,10 @@ fn snapshot_into(
         let info = hot_info(&txn)?;
         drop(txn);
         let mut missing = false;
-        // F-02: every file this read lists, optional ones included; what is kept.
+        // Every file this read lists, optional ones included; what is kept.
         let mut listed: HashSet<PathBuf> = HashSet::new();
         if let Some(m) = &m {
-            // Optional files (FIX-2) a range lists but does not have are not a moving store:
+            // Optional files a range lists but does not have are not a moving store:
             // the copy is read without them, as the source is.
             let optional: HashSet<PathBuf> = m
                 .entries
@@ -489,7 +489,7 @@ fn snapshot_into(
             bail!("segment files kept changing under the snapshot ({MAX_ATTEMPTS} manifest reads)");
         }
     };
-    // Files of an earlier manifest read that the final one no longer lists (F-02: the final
+    // Files of an earlier manifest read that the final one no longer lists (the final
     // read's list includes the optional files its ranges have, so those stay).
     for (f, n) in &have {
         if listed.contains(f) {
@@ -538,13 +538,13 @@ fn snapshot_into(
     Ok(rep)
 }
 
-/// A swap lock as taken (`r`), for the step `doing`. FV-1: a symlink planted at the lock
+/// A swap lock as taken (`r`), for the step `doing`. A symlink planted at the lock
 /// path (`ELOOP` anywhere in the cause chain; the open never follows it) fails the snapshot,
 /// since without the lock a swap already in progress could pair files from both sides. Any
 /// other cause (a read-only data dir where the lock file cannot be created, say) is logged and
 /// the step runs on without the lock. A writer that already holds the lock (or, after EACCES,
 /// one run as another user) can then swap meanwhile; that needs write access as the service
-/// user, and `segments check` on restore catches a mixed set (Review PRE-F M-3).
+/// user, and `segments check` on restore catches a mixed set.
 fn lock_or_warn(r: anyhow::Result<fs::File>, doing: &str) -> anyhow::Result<Option<fs::File>> {
     match r {
         Ok(f) => Ok(Some(f)),
@@ -755,7 +755,7 @@ mod tests {
     /// writes the new manifest bytes.
     #[test]
     fn snapshot_waits_for_a_segment_swap_in_progress() {
-        // m14: a snapshot placing files across a `rebuild-range` commit point could pair old
+        // A snapshot placing files across a `rebuild-range` commit point could pair old
         // and new files of one range. The swap holds `segments.swap.lock` exclusively; the
         // snapshot takes it shared before reading the manifest, so it waits.
         let tmp = tempfile::tempdir().unwrap();
@@ -856,7 +856,7 @@ mod tests {
         want.push("manifest.json".into());
         want.sort();
         assert_eq!(have, want);
-        // F-02: the files of the first read's range `a` were placed, then pruned, and are
+        // The files of the first read's range `a` were placed, then pruned, and are
         // not counted.
         assert_eq!(rep.files, want.len() - 1);
         assert_eq!(
@@ -870,7 +870,7 @@ mod tests {
         assert!(out.join("SNAPSHOT.json").is_file());
     }
 
-    /// I2: a backfill range commits its names after T began and its manifest before the
+    /// A backfill range commits its names after T began and its manifest before the
     /// manifest read. That read is refused (T cannot see the names), nothing is copied from
     /// T, and T plus the manifest are taken again; the hot copy then holds the names.
     #[test]
@@ -927,7 +927,7 @@ mod tests {
         );
     }
 
-    /// I2 and M5: a manifest whose names never reach the hot store is refused after
+    /// A manifest whose names never reach the hot store is refused after
     /// `MAX_NAME_WAITS` reads; the snapshot leaves nothing behind (a directory it created is
     /// removed, an existing empty one is emptied). An `--out` inside the data dir is refused
     /// before anything is created.
@@ -997,7 +997,7 @@ mod tests {
         super::refuse_root(1002, 1001, &[]).unwrap();
     }
 
-    /// F-43: a data dir that is a symlink counts with the link's owner (not the root-owned
+    /// A data dir that is a symlink counts with the link's owner (not the root-owned
     /// directory it points to): run as root, a link the service user owns is refused.
     #[test]
     fn root_is_refused_on_a_symlinked_data_dir_it_does_not_own() {
@@ -1017,7 +1017,7 @@ mod tests {
         assert!(!tmp.path().join("out").exists());
     }
 
-    /// FV-3: root on a root-owned data dir is refused when `segments/` or the existing
+    /// Root on a root-owned data dir is refused when `segments/` or the existing
     /// `--out` is not root-owned; the refusal names them. Other users are never refused.
     #[test]
     fn root_is_refused_below_a_root_owned_data_dir_it_does_not_own() {
@@ -1040,7 +1040,7 @@ mod tests {
         super::refuse_root(1001, 1001, &[(seg, 5), (out, 6)]).unwrap();
     }
 
-    /// FV-2: the root refusal at its call site. Run as euid 0 on a data dir root does not own
+    /// The root refusal at its call site. Run as euid 0 on a data dir root does not own
     /// (the test user's; chowned away from root when the tests run as root), the snapshot
     /// fails with the refusal before it opens or creates anything: no `<data>/hot/`, no
     /// `--out`, no `segments.swap.lock`.
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(fs::symlink_metadata(data.join("segments.swap.lock")).is_err());
     }
 
-    /// FV-3: as root the snapshot runs only on a data dir whose whole tree root owns. Run as
+    /// As root the snapshot runs only on a data dir whose whole tree root owns. Run as
     /// euid 0 on a tree another uid owns (the test user's), the refusal names `segments/` and
     /// the existing `--out` next to the data dir, and the run leaves `--out` empty and
     /// creates nothing in the data dir. When the tests run as root, the data dir stays
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(fs::symlink_metadata(data.join("segments.swap.lock")).is_err());
     }
 
-    /// FV-3 (Review PRE-F M-2): `hot/` and `search/` are part of the tree a root run owns: a
+    /// `hot/` and `search/` are part of the tree a root run owns: a
     /// root-owned data dir whose `hot/` or `search/` another uid owns is refused, naming it
     /// (the test user's own directory, chowned to 65534 when the tests run as root).
     #[test]
@@ -1133,7 +1133,7 @@ mod tests {
         }
     }
 
-    /// FV-3 (Review PRE-F M-1): as root an existing `--out`, even an empty one, is accepted
+    /// As root an existing `--out`, even an empty one, is accepted
     /// only when root owns it; the owner is read where the directory is accepted, so one
     /// created after the early owner check is refused too. Other users, and a `--out` that
     /// does not exist yet, are unaffected.
@@ -1184,7 +1184,7 @@ mod tests {
         (hs, args)
     }
 
-    /// F-02: the optional files a range lists (`sndr.pst`, `kf.fil`) are placed and kept; the
+    /// The optional files a range lists (`sndr.pst`, `kf.fil`) are placed and kept; the
     /// report counts every kept file and its bytes.
     #[test]
     fn listed_optional_files_are_kept_and_counted() {
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(fs::read(dst.join("ok2")).unwrap(), b"ok");
     }
 
-    /// FV-1: a symlink planted at either swap lock path of the data dir is not followed (the
+    /// A symlink planted at either swap lock path of the data dir is not followed (the
     /// target is never created) and fails the snapshot: without the lock a swap already in
     /// progress could pair files from both sides. The run leaves nothing under `--out`.
     #[test]
@@ -1341,7 +1341,7 @@ mod tests {
         }
     }
 
-    /// FV-1: any other cause of a lock-open failure keeps warn-and-run, so a data dir where
+    /// Any other cause of a lock-open failure keeps warn-and-run, so a data dir where
     /// the lock files cannot be created can still be snapshotted: a directory at each lock
     /// path (`EISDIR`, also as root), and a read-only data dir (`EACCES`; root creates the
     /// lock files anyway).

@@ -1,23 +1,23 @@
-//! Current balances from the additive hot tables (spec §3.9, plan Task 9):
-//! `/accounts/{a}/balances` and `/keys/{pk}/accounts`. A store without the tables (A-1)
+//! Current balances from the additive hot tables (spec §3.9):
+//! `/accounts/{a}/balances` and `/keys/{pk}/accounts`. A store without the tables
 //! answers empty lists.
 //!
 //! - `as_of_height` is the node tip of the row's last `/local` read (for
 //!   an absent row, the chain's tail height at the call).
-//! - `stale: true` when the row is also in `BalanceDirty` (B-3): a block changed it after that
+//! - `stale: true` when the row is also in `BalanceDirty`: a block changed it after that
 //!   read, or a reorg unwound one; or when the row is `unverified` (its re-read after a change
-//!   failed or was parked, I-5).
+//!   failed or was parked).
 //! - Every row that exists on chain is listed at any balance, 0 included, as stock lists it
-//!   (owner ruling 2026-11-26; one rule on every balance list, native and GraphQL). Rows the
+//!   (decided 2026-11-26; one rule on every balance list, native and GraphQL). Rows the
 //!   node reported absent are left out unless dirty. A dirty key with no row yet
-//!   (the seed backlog, a new account; M-4) is listed with `balance`, `guard` and
+//!   (the seed backlog, a new account) is listed with `balance`, `guard` and
 //!   `as_of_height` null and `stale: true`.
-//! - Rows of a module marked not fungible (R-P5P9-8 #2) are left out.
+//! - Rows of a module marked not fungible are left out.
 //! - `/accounts/{a}/balances` is paged by (module id, chain): `limit` 1..=100 (default 100),
 //!   `cursor` = `next_cursor`; rows left out are skipped before `limit`, so a page with a
 //!   `next_cursor` is full (unless the walk hit [`MAX_BALANCE_WALK`] keys).
 //! - `/keys/{pk}/accounts` lists only rows of `coin` and of modules confirmed `fungible-v2`
-//!   on the row's chain (I-6): another module's guard is the module's word, not the chain's.
+//!   on the row's chain: another module's guard is the module's word, not the chain's.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -64,7 +64,7 @@ fn row_json(
     }))
 }
 
-/// A dirty key with no usable row (M-4).
+/// A dirty key with no usable row.
 /// Keys one `/accounts/{a}/balances` page reads at most (listed or not).
 const MAX_BALANCE_WALK: usize = 10_000;
 
@@ -145,11 +145,11 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
         };
         // Keys are walked in batches until `limit` items are listed and one more listed item
         // is seen (it sets `next_cursor`), so rows left out (absent, other chain,
-        // hidden module) never make a page short while it carries a cursor (review minor 1).
+        // hidden module) never make a page short while it carries a cursor.
         // The walk stops after `MAX_BALANCE_WALK` keys; that page carries a cursor at the
         // last key read.
         // Keys per table scan: at least `BALANCE_BATCH`, so a small `limit` over many
-        // left-out rows does not take three scans per handful of keys (N-13).
+        // left-out rows does not take three scans per handful of keys.
         let n = (limit as usize + 1).max(BALANCE_BATCH);
         let mut hidden: HashMap<u32, bool> = HashMap::new();
         let mut items = Vec::new();
@@ -222,7 +222,7 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
             }
         }
         // At the walk cap, resume after the last key read, whether or not the page is full:
-        // every key up to it was listed on this page or left out (N-13).
+        // every key up to it was listed on this page or left out.
         if at_cap {
             last = resume_after(last, &from[..from.len() - 1]);
         }
@@ -235,13 +235,13 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
     .await
 }
 
-/// The cursor after a walk cut at its cap: the last key read (secpass B M-12: an
+/// The cursor after a walk cut at its cap: the last key read (an
 /// unparsable key keeps the last listed row, so paging does not end early).
 fn resume_after(last: Option<(u32, u8)>, key: &[u8]) -> Option<(u32, u8)> {
     balances::parse_bal_key(key).map_or(last, |(_, m, c)| Some((m, c)))
 }
 
-/// Accounts whose guard holds the key (inline keysets and resolved keyset references, B-4),
+/// Accounts whose guard holds the key (inline keysets and resolved keyset references),
 /// with the balances whose guard holds it. Paged by account: `cursor` is the `next_cursor`.
 #[utoipa::path(
     get,
@@ -259,7 +259,7 @@ pub async fn key_accounts(st: St, path: PathS, q: QueryQ) -> Response {
         (Ok(p), Ok(q)) => (p, q),
         (Err(e), _) | (_, Err(e)) => return e.into_response(),
     };
-    // M-1 (SEC-2): a module that merely implements fungible-v2 can list any balance under
+    // A module that merely implements fungible-v2 can list any balance under
     // any key, so by default only the governance-trusted `key_modules` are listed; another
     // module only when asked for by `token`, and marked `trusted: false`.
     let key_modules = st.0.key_modules();
@@ -386,7 +386,7 @@ fn key_account(k: &[u8]) -> ApiResult<u32> {
 mod cursor_parse_tests {
     use super::{key_account, parse_bal_cursor};
 
-    /// F-49: a `KeyAccounts` key shorter than 20 bytes is a 500, not a panic.
+    /// A `KeyAccounts` key shorter than 20 bytes is a 500, not a panic.
     #[test]
     fn short_key_accounts_key_is_an_error() {
         let mut k = vec![0u8; 20];
@@ -588,7 +588,7 @@ mod key_accounts_tests {
         assert!(rows(&v).is_empty(), "{v}");
     }
 
-    /// Owner ruling 2026-11-26 (stock compatibility): a row that exists on chain is listed at
+    /// Decided (stock compatibility): a row that exists on chain is listed at
     /// any balance, 0 included, on `/accounts/{a}/balances` (with or without `chain`) and on
     /// `/keys/{pk}/accounts`; a row the node reported absent is not.
     #[tokio::test]
@@ -647,7 +647,7 @@ mod key_accounts_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// N-13: a full page that stops at the walk cap carries a cursor at the last key read,
+    /// A full page that stops at the walk cap carries a cursor at the last key read,
     /// not at its last item: the next page does not re-walk the skipped keys.
     #[tokio::test]
     async fn a_full_page_at_the_walk_cap_keeps_its_progress() {
@@ -766,7 +766,7 @@ mod key_accounts_tests {
         assert_eq!(m["stale"], true, "{v}");
     }
 
-    /// Secpass B M-12: at the walk cap, an unparsable last key keeps the last listed row as
+    /// At the walk cap, an unparsable last key keeps the last listed row as
     /// the cursor instead of ending the paging; a good key moves it.
     #[test]
     fn a_malformed_key_at_the_cap_keeps_the_cursor() {

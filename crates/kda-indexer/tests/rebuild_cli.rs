@@ -1,7 +1,7 @@
-//! `rebuild-range` through the CLI (Task 16 Step 2): the process is killed (SIGKILL) at each
+//! `rebuild-range` through the CLI: the process is killed (SIGKILL) at each
 //! phase of the swap; every time the store still opens, passes `segments check --deep` and
 //! holds the same content. A clean run afterwards recovers and swaps. Each run compresses at
-//! a zstd level other than the stored files' (I-2: alternating 1 and 5, the freeze uses 3),
+//! a zstd level other than the stored files' (alternating 1 and 5, the freeze uses 3),
 //! so every rebuilt file differs from the one it replaces and a mixed old/new set fails the
 //! per-file blake3 of `range.toml` in `segments check --deep`. The node is the local stand-in
 //! of the shared harness.
@@ -144,6 +144,6 @@ fn rebuild_range_killed_at_each_phase_leaves_a_checkable_store() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("rebuild.") || n.starts_with(".swap-"))
         .collect();
-    // m8: the recovery of the last kill finished that swap a second time.
+    // The recovery of the last kill finished that swap a second time.
     assert!(left.is_empty(), "{left:?}");
 }

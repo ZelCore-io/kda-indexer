@@ -1,5 +1,5 @@
 #![no_main]
-//! Saved index parts (PtrHash and sorted): open, then look keys up (M5). The first 32 bytes
+//! Saved index parts (PtrHash and sorted): open, then look keys up. The first 32 bytes
 //! of the input are the key looked up; the rest is the file.
 
 use kdx_segment::phf::{Index, KeyIndex};

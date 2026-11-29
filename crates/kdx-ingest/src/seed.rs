@@ -1,4 +1,4 @@
-//! The balance seed (ruling B-2, plan Task 9): mark every known `(account, module, chain)`
+//! The balance seed: mark every known `(account, module, chain)`
 //! dirty once, so the reconciler reads it from the node.
 //!
 //! - Rows: every `xfer` entity `(account, module)` on each chain its postings touch, and every
@@ -8,7 +8,7 @@
 //! - `Tokens.first_height` from the oldest `xfer` posting per module.
 //! - Order: the hot `TailPostings` first, then the segments (opened after the hot pass, so a
 //!   block the freezer moves meanwhile is seen in one of the two). Blocks the tail applies
-//!   later are marked by the tail itself (B-3).
+//!   later are marked by the tail itself.
 //! - Marks are inserted with height 0 and never overwrite a tail mark.
 //! - Batches of [`BATCH`] rows per write txn, each with the resume cursor in `Meta
 //!   balances_seed_cursor` (range start, range end, family, entity index). A rerun redoes the
@@ -162,7 +162,7 @@ pub fn mark_modules(
     modules: &HashSet<u32>,
     stop: &dyn Fn() -> bool,
 ) -> Result<SeedReport> {
-    // N-15: no module (`--rewalk coin` alone) has no postings to mark.
+    // No module (`--rewalk coin` alone) has no postings to mark.
     if modules.is_empty() {
         return Ok(SeedReport::default());
     }
@@ -193,7 +193,7 @@ fn walk(
         Some(set) if fam == Family::Xfer as u8 => set.contains(&(entity as u32)),
         Some(set) => coin.is_some_and(|c| set.contains(&c)),
     };
-    // N-15: `acct` postings only give `coin` rows; a run without `coin` skips the family.
+    // `acct` postings only give `coin` rows; a run without `coin` skips the family.
     let families: &[u8] = match only {
         Some(set) if !coin.is_some_and(|c| set.contains(&c)) => &[Family::Xfer as u8],
         _ => &[Family::Xfer as u8, Family::Acct as u8],
@@ -366,7 +366,7 @@ mod tests {
         );
     }
     /// `reconcile-balances --rewalk` re-marks the posting holders of the listed modules only
-    /// (D3 gap group 2: `free.wiza` keys whose marks were dropped), and leaves the seed's own
+    /// (`free.wiza` keys whose marks were dropped), and leaves the seed's own
     /// state alone.
     #[test]
     fn mark_modules_marks_only_the_listed_modules() {
@@ -412,7 +412,7 @@ mod tests {
         assert!(txn.meta(meta::BALANCES_SEED_CURSOR).unwrap().is_none());
     }
 
-    /// N-15: a run for no module reads nothing, and a run without `coin` does not read the
+    /// A run for no module reads nothing, and a run without `coin` does not read the
     /// `acct` postings (only `coin` rows come from them). `stop` is polled once per chunk read.
     #[test]
     fn mark_modules_reads_only_the_families_it_needs() {

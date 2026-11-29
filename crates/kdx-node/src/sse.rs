@@ -45,7 +45,7 @@ impl SseParser {
                 }
                 return Ok(out);
             };
-            // F-11: a delimited event is held to the same cap as an undelimited one.
+            // A delimited event is held to the same cap as an undelimited one.
             if end > self.max_event {
                 return Err(EventTooLarge);
             }
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(p.push(&[b'a'; 65]), Err(EventTooLarge));
     }
 
-    /// F-11: an oversized event that arrives with its separator in the same chunk is refused,
+    /// An oversized event that arrives with its separator in the same chunk is refused,
     /// not parsed; events up to the cap still pass.
     #[test]
     fn oversized_delimited_event_in_one_chunk() {

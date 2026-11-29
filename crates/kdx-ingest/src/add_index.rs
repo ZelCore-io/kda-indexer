@@ -1,5 +1,5 @@
-//! `segments add-index` (FIX-2): add `sndr.pst` and `kf.fil` to the ranges and steps of a
-//! store written before FIX-2, then the hot sender backfill. Offline: the caller holds the
+//! `segments add-index`: add `sndr.pst` and `kf.fil` to the ranges and steps of a
+//! store written before the sender index, then the hot sender backfill. Offline: the caller holds the
 //! data-dir lock; this holds `segments.swap.lock` exclusively for the whole run.
 //!
 //! Per manifest entry that lacks either file, is listed but missing (a rollback's old binary
@@ -350,7 +350,7 @@ pub fn add_entry(
 ) -> Result<EntryReport> {
     let t0 = Instant::now();
     // A committed swap's rebuild dir holds the files readers already take: never rebuild
-    // over it (M2). `run` recovers pending swaps at startup, so this is a guard.
+    // over it. `run` recovers pending swaps at startup, so this is a guard.
     if swap::pending(segdir, e.start) {
         bail!(
             "a committed swap of this entry is pending (the next writer start or add-index \
@@ -394,7 +394,7 @@ pub fn add_entry(
     rep.swapped = true;
     swap::commit_journal(segdir, e.start, &serde_json::to_vec_pretty(&rep)?)?;
     // Past the journal the swap is committed: a failure from here on is reported as such
-    // (M1), never as "nothing swapped". The next writer start or add-index run finishes it.
+    // and never as "nothing swapped". The next writer start or add-index run finishes it.
     let fin = (|| -> Result<()> {
         swap::finish(segdir, e.start, &names, &|| crash_at("add-index-mid-swap"))?;
         crash_at("add-index-before-cleanup");
@@ -580,7 +580,7 @@ fn within_acct(acct: &Postings, ent: u64, list: &[u32], first: u64) -> Result<()
 }
 
 /// The hot sender backfill (`kdx_hot::sndr::backfill`), one write txn. It runs even when
-/// `Meta sndr_hot` is already 1 (FIX-2 fix 2): it is idempotent and takes seconds, and a tail
+/// `Meta sndr_hot` is already 1: it is idempotent and takes seconds, and a tail
 /// an older binary extended after a rollback without `hot drop-family sndr` still says 1
 /// while its newer rows lack their `sndr` postings. A dry run only counts the tail's txs.
 fn hot_pass(hot: &HotStore, dict: &kdx_hot::HotDict, dry_run: bool) -> HotReport {

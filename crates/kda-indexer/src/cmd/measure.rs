@@ -1,4 +1,4 @@
-//! `measure` command: record sizes and compression variants (spec §3.10 row 1, B7, B12).
+//! `measure` command: record sizes and compression variants (spec §3.10 row 1): cross-era dictionary and `cmd` overhead.
 //!
 //! Input is one or two `--records-out` files from `dump`. Every size is computed on the real
 //! record bytes; nothing is estimated except where a line says so.
@@ -343,7 +343,7 @@ fn load(path: &Path) -> anyhow::Result<Loaded> {
     Ok(l)
 }
 
-/// Copy of the tx stream with `cmd` removed from every user record (B12).
+/// Copy of the tx stream with `cmd` removed from every user record.
 fn without_cmd(txs: &[Rec]) -> anyhow::Result<Vec<Rec>> {
     txs.iter()
         .map(|r| {
@@ -431,7 +431,7 @@ fn analyze(l: &Loaded, baseline: f64, text: &mut String) -> anyhow::Result<Value
         l.n_legacy
     );
 
-    // B12: same layout without cmd.
+    // Same layout without cmd.
     let nocmd = without_cmd(&l.txs)?;
     let nc_in = eval(&nocmd, chosen.lay, chosen.level, &Dicts::InSample);
     let nc_ho = eval(&nocmd, chosen.lay, chosen.level, &Dicts::HoldOut);
@@ -440,13 +440,13 @@ fn analyze(l: &Loaded, baseline: f64, text: &mut String) -> anyhow::Result<Value
     let ov_ho = ov(per(chosen_ho.user(), nu), per(nc_ho.user(), nu));
     let _ = writeln!(
         text,
-        "B12 cmd overhead (full - no-cmd): {ov_in:.1} B/tx in-sample, {ov_ho:.1} hold-out; no-cmd B/tx {:.1} / {:.1}",
+        "cmd overhead (full - no-cmd): {ov_in:.1} B/tx in-sample, {ov_ho:.1} hold-out; no-cmd B/tx {:.1} / {:.1}",
         per(nc_in.user(), nu),
         per(nc_ho.user(), nu)
     );
     let _ = writeln!(
         text,
-        "B12 cmd overhead by class (in-sample): non-legacy {:.1}, legacy {:.1}",
+        "cmd overhead by class (in-sample): non-legacy {:.1}, legacy {:.1}",
         per(chosen_in.by_class[1] - nc_in.by_class[1], n_ok),
         per(chosen_in.by_class[2] - nc_in.by_class[2], l.n_legacy)
     );
@@ -577,7 +577,7 @@ in-sample = dictionary trained on the same input (<=20,000 records), hold-out = 
         None => None,
     };
 
-    // B7 cross-era dictionary.
+    // Cross-era dictionary.
     let mut cross = Value::Null;
     if let Some(b) = &b {
         use std::fmt::Write as _;
@@ -609,7 +609,7 @@ in-sample = dictionary trained on the same input (<=20,000 records), hold-out = 
         let a_with_b = bpt(&a, &db);
         let _ = writeln!(
             text,
-            "\n== B7 cross-era dictionary (chosen layout, user B/tx) =="
+            "\n== cross-era dictionary (chosen layout, user B/tx) =="
         );
         let _ = writeln!(
             text,

@@ -1,5 +1,5 @@
 //! `/txs/search` (chainweb-data `searchTxs`): `search` finds txs whose own exec code contains
-//! the pattern (`LIKE '%search%'`, `%` and `_` wildcards, ruling S-4); `pactid` lists the
+//! the pattern (`LIKE '%search%'`, `%` and `_` wildcards); `pactid` lists the
 //! `cont` txs of a defpact.
 //!
 //! `search`: `[TxSummary]`, height desc then requestKey desc, limit 10 (max 250), offset up
@@ -13,13 +13,13 @@
 //! there is more to read.
 //! Genesis-block txs are listed, as chainweb-data does (6E-F); the other compat list routes
 //! hide them. chainweb-data also matches `cont` txs through their initial tx's code; this route does
-//! not (S-3, allowlist class `search-cont-history`).
+//! not (allowlist class `search-cont-history`).
 //!
 //! `pactid`: the `cont` txs whose `payload.cont.pactId` is the given one (the starter is
 //! excluded), successful first, then height desc (ties: request key ascending), limit 50
-//! (max 50, the newest 1,000 txs of the pact considered, R-P5P9-3); height and paging
+//! (max 50, the newest 1,000 txs of the pact considered); height and paging
 //! parameters are ignored and no `Chainweb-Next` is sent, as chainweb-data does. When that
-//! cap cut the walk the answer carries `X-Search-Truncated: true` (R-P5P9-48).
+//! cap cut the walk the answer carries `X-Search-Truncated: true`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use crate::ApiResult;
 
 /// `pactid` rows answered at most (chainweb-data's limit).
 pub const PACT_LIMIT: i128 = 50;
-/// Txs of one defpact read at most (R-P5P9-3): the newest ones.
+/// Txs of one defpact read at most: the newest ones.
 pub const PACT_CAP: usize = 1_000;
 
 /// Search transactions by code, or list a defpact
@@ -240,7 +240,7 @@ pub fn index_path(
         .index
         .built_through()
         .or(Some(s.manifest.built_through_height));
-    // A swapped range under the index (M-7) is treated like lag: compat scans, native says
+    // A swapped range under the index is treated like lag: compat scans, native says
     // `partial: true`, until a rebuild clears the mark.
     let stale = ctx
         .index
@@ -349,7 +349,7 @@ pub fn search_page(view: &View, ctx: &SearchCtx, raw: &str, pg: &Paging) -> ApiR
         }
         _ => (false, false),
     };
-    // Out of time already: the scan could not read a height either (N-02).
+    // Out of time already: the scan could not read a height either.
     if partial && no_hits && Instant::now() >= until {
         rejected("timeout");
         return Ok(empty(true));
@@ -364,7 +364,7 @@ pub fn search_page(view: &View, ctx: &SearchCtx, raw: &str, pg: &Paging) -> ApiR
 
 /// The page of `path`. A partial index whose hits list no row in the window (their bodies
 /// can sit wholly below `minheight`: `Window::admits` keeps every doc under an open upper
-/// bound) falls back to the scan, which finds the bodies a partial index misses (N-07).
+/// bound) falls back to the scan, which finds the bodies a partial index misses.
 fn scan_or_hits(
     view: &View,
     raw: &str,
@@ -524,7 +524,7 @@ fn pact_rows(
     Ok((rows.into_iter().map(|r| r.3).collect(), capped))
 }
 
-/// The `pactid` answer: `X-Search-Truncated: true` when the cap cut the walk (R-P5P9-48; an
+/// The `pactid` answer: `X-Search-Truncated: true` when the cap cut the walk (an
 /// additive header that chainweb-data clients ignore), no such header otherwise.
 fn pact_response(rows: Vec<Value>, capped: bool) -> Response {
     let mut resp = aeson(&Value::Array(rows));
@@ -625,7 +625,7 @@ mod tests {
         }
     }
 
-    /// R-P5P9-48 item 4: a `pactid` answer carries `X-Search-Truncated: true` exactly when
+    /// A `pactid` answer carries `X-Search-Truncated: true` exactly when
     /// the cap cut the walk (here a cap of 2 over 3 txs; the route uses PACT_CAP, 1,000).
     #[test]
     fn pactid_cap_sends_the_truncated_header() {
@@ -781,7 +781,7 @@ mod tests {
         }
     }
 
-    /// N-07: a partial index whose hits all lie below `minheight` does not answer an empty
+    /// A partial index whose hits all lie below `minheight` does not answer an empty
     /// page: the scan finds the recent body the index does not hold.
     #[test]
     fn partial_index_hits_below_minheight_fall_back_to_the_scan() {
@@ -833,7 +833,7 @@ mod tests {
         assert!(search_until(&past, 10_000) <= Instant::now());
     }
 
-    /// N-02: a scan out of time before its first height returns no cursor (one naming the
+    /// A scan out of time before its first height returns no cursor (one naming the
     /// page's own start would repeat forever), from a fresh query and from a row cursor.
     #[test]
     fn scan_cut_before_any_height_returns_no_cursor() {

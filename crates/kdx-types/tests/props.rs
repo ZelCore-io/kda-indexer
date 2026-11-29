@@ -1,4 +1,4 @@
-//! Property tests for the kdx-types codecs (plan Task 13, T-1). Every property compares with an
+//! Property tests for the kdx-types codecs. Every property compares with an
 //! independent reference (a formula, a `BTreeMap`, a regex, serde_json's own text).
 
 #[macro_use]
@@ -36,7 +36,7 @@ fn u64_edges() -> impl Strategy<Value = u64> {
     ]
 }
 
-/// M8 of the P9 review: a `get_u32` that always errors survived the uniform property.
+/// Regression: a `get_u32` that always errors survived the uniform property.
 #[test]
 fn get_u32_accepts_every_u32_and_refuses_one_more() {
     for v in [0u64, 1, 127, 128, 16_383, 16_384, u32::MAX as u64] {
@@ -66,7 +66,7 @@ props! {
     }
 
     fn varint_padded_encoding_is_refused(v in u64_edges(), pad in 1usize..4) {
-        // Canonical form only (L5): append zero-continuation padding after the shortest form.
+        // Canonical form only: append zero-continuation padding after the shortest form.
         let mut out = Vec::new();
         put_u64(&mut out, v);
         let last = out.len() - 1;
@@ -217,7 +217,7 @@ props! {
     }
 
     fn value_depth_is_bounded(n in 100usize..400) {
-        // L3: nesting beyond MAX_DEPTH is an error, never a stack overflow.
+        // Nesting beyond MAX_DEPTH is an error, never a stack overflow.
         let mut enc = vec![0x91u8; n];
         enc.push(0xc0);
         let r = value::from_slice(&enc, &dict());
@@ -560,7 +560,7 @@ props! {
         ch in proptest::collection::vec(prop_oneof![Just('a'), Just('b'), Just('é')], 12),
         edit in (any::<proptest::sample::Index>(), 0u8..3, prop_oneof![Just('a'), Just('b'), Just('_'), Just('é')]),
     ) {
-        // m1: a haystack instantiated from the needle (a match), then one char inserted,
+        // A haystack instantiated from the needle (a match), then one char inserted,
         // deleted or replaced, so both sides are often near the match boundary (a `_` that
         // matches zero or two chars, an escape that matches the wrong char).
         let mut hay: Vec<char> = Vec::new();
@@ -622,7 +622,7 @@ props! {
     }
 }
 
-/// m1: fixed near misses of `_` and of an escaped `_`.
+/// Fixed near misses of `_` and of an escaped `_`.
 #[test]
 fn like_underscore_near_misses() {
     for (needle, hay, want) in [
@@ -654,7 +654,7 @@ fn like_underscore_near_misses() {
 
 #[test]
 fn like_cost_is_bounded_by_pattern_times_text() {
-    // R5: the worst case for backtracking matchers, `%a%a%a..%b` over `aaaa..`, is O(n*m).
+    // The worst case for backtracking matchers, `%a%a%a..%b` over `aaaa..`, is O(n*m).
     let t = std::time::Instant::now();
     let pattern: String = "%a".repeat(300) + "%b";
     let hay = "a".repeat(3000);

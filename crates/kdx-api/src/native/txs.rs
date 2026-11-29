@@ -90,7 +90,7 @@ fn status_and_result(out: &Value) -> (&'static str, Value) {
     )
 }
 
-/// The summary `kind` of a payload. A JSON-null `cont` is absent (R-P5P9-60 D4),
+/// The summary `kind` of a payload. A JSON-null `cont` is absent,
 /// so an exec payload that also carries `"cont": null` stays "exec".
 fn payload_kind(payload: Option<&Value>) -> &'static str {
     match payload {
@@ -324,7 +324,7 @@ pub async fn get_tx(
     };
     run(st.0, move |view| {
         let rk = parse_hash(&rk, "request key")?;
-        // Genesis txs can share a request key across chains: list every copy (R-P5P9-5).
+        // Genesis txs can share a request key across chains: list every copy.
         let all = view.txs_by_rk(&rk)?;
         let mut items = Vec::with_capacity(all.len());
         for (k, r) in &all {
@@ -342,7 +342,7 @@ pub async fn get_tx(
     .await
 }
 
-/// Txs of one defpact read at most (R-P5P9-3): the newest ones; `truncated` says so.
+/// Txs of one defpact read at most: the newest ones; `truncated` says so.
 pub const DEFPACT_CAP: usize = 1_000;
 
 /// Every stored step of the defpact a tx starts or continues, ascending: the starting exec
@@ -432,7 +432,7 @@ fn output_pact(out: &Value) -> (Option<kdx_types::Hash32>, Option<Value>) {
 mod tests {
     use super::*;
 
-    /// R-P5P9-60 D4: an exec payload that also carries `"cont": null` stays
+    /// An exec payload that also carries `"cont": null` stays
     /// "exec"; a real continuation is still "cont".
     #[test]
     fn null_cont_kind_is_exec() {

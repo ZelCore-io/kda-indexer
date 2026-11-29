@@ -1,4 +1,4 @@
-//! Relay connections (GQ-9, GQ-10): page arguments with the clamp rule, cursors, `PageInfo`
+//! Relay connections: page arguments with the clamp rule, cursors, `PageInfo`
 //! from one extra probe item, and a lazily computed `totalCount`.
 
 use std::sync::Arc;
@@ -99,8 +99,8 @@ pub struct PageArgs {
     pub after: Option<String>,
 }
 
-/// The direction and size of the page stock's `getPaginationParams` serves (FIX-3 part D,
-/// P4; part E, B1): `first` and `last` by truthiness, so `0` (or absent) is the default page
+/// The direction and size of the page stock's `getPaginationParams` serves:
+/// `first` and `last` by truthiness, so `0` (or absent) is the default page
 /// forward without a cursor, while with a cursor the cursor's own count is taken as given
 /// (`first ?? default`, so `after` + `first: 0` serves 0 rows). The one function both
 /// [`PageArgs::parse`] and the read budget ([`crate::limits::budget`]) size a page with, so
@@ -142,7 +142,7 @@ impl PageArgs {
         }
     }
 
-    /// The page, read as stock's `getPaginationParams` reads it (FIX-3 part D, P4): `first`
+    /// The page, read as stock's `getPaginationParams` reads it: `first`
     /// and `last` by truthiness, so `0` is the default page (20, forward) without a cursor,
     /// while with a cursor the cursor's own count is taken as given (`first ?? 20`).
     /// `first` with `last`, negative counts, `after` with `last` or `before` with `first` are
@@ -215,7 +215,7 @@ pub fn finish<T, C: Fn(&T) -> String>(
     (edges, info)
 }
 
-/// `totalCount` of a connection (GQ-10): known up front, computed only when selected, or
+/// `totalCount` of a connection: known up front, computed only when selected, or
 /// not served. It is always exact, as stock's: a count that could not finish answers an
 /// error at the field (`COUNT_TIMEOUT`), never a partial number.
 pub type CountFn = dyn Fn() -> BoxFuture<'static, async_graphql::Result<u64>> + Send + Sync;
@@ -225,7 +225,7 @@ pub enum Total {
     #[default]
     Unsupported,
     Exact(u64),
-    /// Counted with the page, but the count failed (the deadline cut it; audit F-50).
+    /// Counted with the page, but the count failed (the deadline cut it).
     Failed(async_graphql::Error),
     Deferred(Arc<CountFn>),
 }
@@ -250,7 +250,7 @@ mod tests {
         GraphqlSettings::default()
     }
 
-    /// FIX-3 part C: no clamp (stock has none; its complexity gate bounds the page), and
+    /// No clamp (stock has none; its complexity gate bounds the page), and
     /// stock's 20 when `first`/`last` are absent.
     #[test]
     fn page_sizes_are_served_as_asked() {
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!((p.dir, p.n), (Dir::Forward, 20));
     }
 
-    /// FIX-3 part D (S3): a hard safety cap of [`crate::MAX_PAGE_ROWS`] rows per page, after
+    /// A hard safety cap of [`crate::MAX_PAGE_ROWS`] rows per page, after
     /// stock's gate; above it a `LIMIT` refusal named `page` (stock answers such pages slowly
     /// or times out).
     #[test]
@@ -296,7 +296,7 @@ mod tests {
         }
     }
 
-    /// FIX-3 part D (P4): stock's `getPaginationParams` reads `first`/`last` by truthiness, so
+    /// Stock's `getPaginationParams` reads `first`/`last` by truthiness, so
     /// `0` is the default page of 20 (forward) without a cursor; with a cursor stock takes
     /// `first ?? 20`, so 0 stays 0.
     #[test]

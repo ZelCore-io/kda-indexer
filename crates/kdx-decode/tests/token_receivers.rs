@@ -1,5 +1,5 @@
 //! D3: balance receivers no TRANSFER names, for every fungible module (coin included). Shapes
-//! follow the KDA-03 post-D2 evidence (account names replaced):
+//! follow the mainnet evidence (account names replaced):
 //! - (a) chain 0, height 49,220: an injected miner account
 //!   `<key>" (read-keyset "miner-keyset") 23045.23)(coin.coinbase "<key>`; the coinbase credits
 //!   `<key>`, a name the block never states on its own;
@@ -406,7 +406,7 @@ fn modref_discovery_is_capped_and_only_from_its_module_or_governed_namespace() {
     );
 }
 
-/// D3 gap group 1: a kaddex staking-migration batch tx (chain 2, height 2,895,667, 136
+/// Per-tx cap: a kaddex staking-migration batch tx (chain 2, height 2,895,667, 136
 /// events): the gas `coin.TRANSFER`, then 45 × (`kaddex.alchemist.WRAP` [skdx modref, amount,
 /// "kdx-bank", account], `kaddex.kdx.WRAP` ["kaddex.skdx", "kdx-bank", account, amount]), then
 /// 45 × `aggregator.PRIVILEGE-GUARD`. Amounts are `{"decimal": ..}` objects. The old per-tx cap
@@ -491,7 +491,7 @@ fn many_hostile_events_stay_under_the_ceiling() {
 // Well below the tail's per-emitter block cap (1,024).
 const _: () = assert!(MAX_EVENT_PAIRS_PER_TX <= 1024 / 2);
 
-/// Security review: events that yield no row (junk of an untracked emitter, TRANSFERs, events
+/// Events that yield no row (junk of an untracked emitter, TRANSFERs, events
 /// with nothing but amounts) cannot fund another event. One event naming many accounts keeps
 /// only its own allowance, however many junk events the tx carries.
 #[test]
@@ -519,7 +519,7 @@ fn junk_events_do_not_raise_another_events_allowance() {
         .all(|(a, _)| a.starts_with("k:victim-")));
 }
 
-/// D3 gap group 5: `free.kpepe` (chain 0, height 3,657,409). The deploy tx defines the module
+/// A token deployed and used in one tx: `free.kpepe` (chain 0, height 3,657,409). The deploy tx defines the module
 /// (namespace from `(read-msg 'ns)`) and runs its init unqualified, crediting `ROOT`, a literal
 /// of the code; the only event is the gas TRANSFER. A deploy counts as calling its own module.
 #[test]
@@ -556,7 +556,7 @@ fn a_deploy_tx_counts_as_calling_its_own_module() {
         "{:?}",
         r.exec_pairs
     );
-    // Security review: deploying a throwaway module gives no bigger cap to calls into another
+    // Deploying a throwaway module gives no bigger cap to calls into another
     // tracked token; that token keeps the normal exec cap.
     let mut lits = String::new();
     for i in 0..300 {
@@ -579,14 +579,14 @@ fn a_deploy_tx_counts_as_calling_its_own_module() {
     assert!(r.exec_pairs.is_empty(), "{:?}", r.exec_pairs);
 }
 
-/// D3 gap group 6 / G4 rows #4–#7: the Hyperlane bridge tokens (`kb-ETH`, `kb-USDC`,
+/// The Hyperlane bridge tokens (`kb-ETH`, `kb-USDC`,
 /// `kb-TONCOIN`, chain 4) finish a bridge-in on another chain with the defpact
 /// `(transfer-create-to-crosschain receiver receiver-guard amount target-chain)`
 /// (Kadena-ISS `syn-template.pact`): step 1 credits `args[0]`, not `args[1]` (the guard).
 /// Step 0 runs inside the mailbox's `process` and debits nobody.
 #[test]
 fn a_bridge_token_transfer_create_to_crosschain_finish_names_its_receiver() {
-    // Namespace hash replaced; the shape is the real `n_e595….kb-ETH` (G4 row #4, 5,706,420).
+    // Namespace hash replaced; the shape is the real `n_e595….kb-ETH` (height 5,706,420).
     const KB: &str = "n_e5950000000000000000000000000000000000ab.kb-ETH";
     let tokens = |m: &str| m == KB;
     let cmd = json!({"payload": {"cont": {"pactId": "p", "step": 1, "rollback": false,
@@ -650,7 +650,7 @@ fn only_the_exact_defpact_names_are_cross_chain_transfers() {
 
 const KBNS: &str = "n_e5950000000000000000000000000000000000ab";
 
-/// G4 row #1 (chain 2, 7,432,682): `(n_e595….mailbox.dispatch n_e595….kb-USDC 1
+/// A mainnet tx (chain 2, 7,432,682): `(n_e595….mailbox.dispatch n_e595….kb-USDC 1
 /// "<remote recipient>" 97.841352)` burns the sender's kb-USDC (`transfer-remote` debits
 /// `(at "sender" (chain-data))`). The token is a bare module reference, never called, and emits
 /// no event; the sender is only `meta.sender`. Rule 2b marks (sender, kb-USDC) and the call's
@@ -774,7 +774,7 @@ fn reference_rows_are_capped_per_tx_and_the_excess_is_counted() {
     assert_eq!(got[8], ("k:0000", toks[0].as_str()));
 }
 
-/// Review I1 (a): a reference bound through `let` (the call receives the bare `t`), or sitting
+/// A reference bound through `let` (the call receives the bare `t`), or sitting
 /// in a dead `if false` branch, still names the token: rule 2b marks the sender. Over-marking
 /// is safe; a missed debit is not.
 #[test]
@@ -804,7 +804,7 @@ fn a_let_bound_or_dead_branch_reference_still_marks_the_sender() {
     }
 }
 
-/// Review I1 (b): untracked module names placed before the real token never use up the
+/// Untracked module names placed before the real token never use up the
 /// reference cap; it applies to tracked tokens only.
 #[test]
 fn untracked_references_do_not_spend_the_reference_cap() {
@@ -831,8 +831,8 @@ fn untracked_references_do_not_spend_the_reference_cap() {
     assert_eq!(r.modref_capped, 0);
 }
 
-/// Review I1 (c): tracked references over the per-tx reference cap are dropped and counted one
-/// each, and a sender also named in the call's strings is counted once (review M1).
+/// Tracked references over the per-tx reference cap are dropped and counted one
+/// each, and a sender also named in the call's strings is counted once.
 #[test]
 fn dropped_references_and_rows_are_each_counted_once() {
     let toks: Vec<String> = (0..10).map(|i| format!("{KBNS}.kb-T{i}")).collect();
@@ -871,7 +871,7 @@ fn dropped_references_and_rows_are_each_counted_once() {
     assert_eq!(r.modref_capped, 16);
 }
 
-/// G4 rows #2–#3 (`kb-USDT`, chain 2): the bridge-in `handle` emits
+/// `kb-USDT` (chain 2): the bridge-in `handle` emits
 /// `RECEIVED_TRANSFER_REMOTE [origin, recipient, amount]` and no TRANSFER. Rule 3 names the
 /// recipient once the token is tracked (the pending history walk).
 #[test]
@@ -936,7 +936,7 @@ fn only_a_code_reference_counts_for_rule_2b() {
     }
 }
 
-/// Review I2: one call passing thousands of distinct names plus 64 long strings must not copy
+/// One call passing thousands of distinct names plus 64 long strings must not copy
 /// the strings once per name. The stored strings stay within calls x 64, whatever the number
 /// of names; the rows are unchanged (the tracked token still gets its sender and strings).
 #[test]
@@ -981,7 +981,7 @@ fn many_names_in_one_call_do_not_copy_its_strings_per_name() {
     assert_eq!(r.modref_capped, 64 - 15);
 }
 
-/// Zero rows (owner ruling 2026-11-26, gap Q): `coin.create-account` after the events fork
+/// Zero rows (decided 2026-11-26): `coin.create-account` after the events fork
 /// writes a row at 0 and emits no event naming the account (only the gas TRANSFER of the
 /// payer), so no posting reaches it. The exec's strings count for coin (mainnet chain 0,
 /// height 2,273,485 shape; account name replaced), so the created row is read and stored.
@@ -1018,7 +1018,7 @@ fn a_coin_create_account_after_the_events_fork_names_its_account() {
     );
 }
 
-/// PR #47 review minor 1: rule 2c never marks `result.data` strings (`Write succeeded`) or a
+/// Rule 2c never marks `result.data` strings (`Write succeeded`) or a
 /// keyset's predicate (`keys-all`, in data or code): they are never accounts.
 #[test]
 fn a_coin_create_account_marks_no_result_text_or_keyset_predicate() {
@@ -1039,7 +1039,7 @@ fn a_coin_create_account_marks_no_result_text_or_keyset_predicate() {
     }
 }
 
-/// PR #47 review minor 2: rule 2c reads the code literals before the data strings, so a batch
+/// Rule 2c reads the code literals before the data strings, so a batch
 /// create-account whose data holds more keys than the cap still marks every account named in
 /// the code.
 #[test]
@@ -1172,7 +1172,7 @@ fn a_symbol_key_stops_at_a_comment() {
     );
 }
 
-/// Secpass A I-2: literal-only calls (the account and the guard both stated in the code, the
+/// Literal-only calls (the account and the guard both stated in the code, the
 /// form a call that never runs can take for parse gas alone) give at most
 /// [`MAX_COIN_CREATE_LITERALS_PER_TX`] (64, as before #56).
 #[test]
@@ -1199,7 +1199,7 @@ fn literal_only_creates_are_capped_at_64() {
     );
 }
 
-/// Secpass A I-2: the data form (the account, or its `(read-keyset k)` guard, read from a
+/// The data form (the account, or its `(read-keyset k)` guard, read from a
 /// distinct key of `exec.data`, which the sender pays bytes for) keeps the 1,000 cap. A data
 /// key backs one call only: reusing one keyset for every call is the literal form.
 #[test]
@@ -1258,7 +1258,7 @@ fn data_backed_creates_keep_the_1000_cap() {
     );
 }
 
-/// PR #59 fix round 2: a keyset entry backs a call only when the matched key is a 64-char
+/// A keyset entry backs a call only when the matched key is a 64-char
 /// lowercase hex ed25519 key. A 3-char key costs the sender 3 bytes, not a name's worth, so
 /// 1,000 short names (`k:<key>` or the bare key), each with its own keyset, stay at the
 /// 64 literal cap.
@@ -1284,7 +1284,7 @@ fn a_short_keyset_key_backs_nothing() {
     }
 }
 
-/// PR #59 review P-1: an `exec.data` entry backs a literal call only when it is a keyset
+/// An `exec.data` entry backs a literal call only when it is a keyset
 /// whose `keys` name the account (the bare key, or `k:` + a key). An empty object, or one
 /// keyset value copied under every key, costs a few bytes per name and backs nothing: such
 /// calls, even in code that never runs, stay under the 64 literal cap.

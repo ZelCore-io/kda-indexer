@@ -1,4 +1,4 @@
-//! GQ-15: `NonFungibleTokenBalance.guard` and `.info` answer from `NftDetails`; a holding with
+//! `NonFungibleTokenBalance.guard` and `.info` answer from `NftDetails`; a holding with
 //! no usable details gets an error on that field only, never a `null` account.
 
 use std::sync::Arc;
@@ -186,7 +186,7 @@ async fn nft_guard_and_info_resolve_and_missing_details_error_per_field() {
     assert_eq!(v["errors"].as_array().map(Vec::len), Some(2), "{v}");
 }
 
-/// FIX-3 part D (P4): an account's holdings are all returned, as stock returns them (up to
+/// An account's holdings are all returned, as stock returns them (up to
 /// the 1,000-row safety cap), not cut at `max_page`.
 #[tokio::test]
 async fn holdings_are_not_cut_at_max_page() {
@@ -227,7 +227,7 @@ async fn big_holder(n: usize, q: &str) -> Value {
     serve(&d, hot, q, GraphqlSettings::default()).await
 }
 
-/// FIX-3 part E (S1): holdings are served up to 10,000; above it the first 10,000 come with
+/// Holdings are served up to 10,000; above it the first 10,000 come with
 /// a partial-data `LIMIT` error named `nft_holdings` at the field, never cut silently.
 #[tokio::test]
 async fn holdings_over_the_cap_are_served_with_a_limit_error() {

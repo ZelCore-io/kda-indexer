@@ -39,7 +39,7 @@ fn header_of(ev: &Value) -> Option<(u8, u64, String)> {
     ))
 }
 
-/// Highest an SSE event may name above the current target (F-37). The target is the
+/// Highest an SSE event may name above the current target. The target is the
 /// node's last `/cut` entry or a newer SSE header, so a real event is a few heights above it;
 /// one far above is ignored (the next `/cut` poll still moves the target).
 const SSE_MAX_AHEAD: u64 = CATCHUP_HEIGHTS as u64;
@@ -62,7 +62,7 @@ fn offer_sse(tx: &watch::Sender<Target>, height: u64, hash: String) {
     });
 }
 
-/// A `/cut` entry (F-37). At or above the target it replaces it (unless identical). Below
+/// A `/cut` entry. At or above the target it replaces it (unless identical). Below
 /// it, it replaces it only when the previous poll of this chain gave the same entry: the
 /// node's cut really is lower (its chain moved down, or the target came from an SSE header
 /// the node never adopted), not a poll that raced a new block. `last` is this chain's entry
@@ -260,7 +260,7 @@ async fn follower(
             }
             Ok(Some((outcome, mut hs, prepared, merkle_bad, merkle_seen))) => {
                 backoff = 1;
-                // R-5 strict: commit the blocks before the bad one, then halt the chain.
+                // Strict Merkle rule: commit the blocks before the bad one, then halt the chain.
                 hs.truncate(prepared.len());
                 if merkle_bad.is_some() && prepared.is_empty() {
                     if out.send(merkle_halt(chain)).await.is_ok() {
@@ -333,7 +333,7 @@ fn merkle_halt(chain: u8) -> Batch {
     }
 }
 
-/// Ruling R-5, tail side (strict). Every block's Merkle outcome is returned for counting
+/// Merkle mismatch rule, tail side (strict). Every block's Merkle outcome is returned for counting
 /// (the caller counts after its batch reaches the writer). The first block
 /// whose payload does not verify is fetched again once (single payload); if it still does not
 /// verify, the blocks before it are returned with its height, and the caller commits them and
@@ -520,7 +520,7 @@ fn log_progress(ctx: &Ctx, blocks: u64, reorgs: u32) {
 /// Run the tail until `shutdown` (or until every follower has stopped: `--until`, halts).
 pub async fn run(ctx: Arc<Ctx>, shutdown: CancellationToken) -> Result<()> {
     let keep = u32::try_from(ctx.opts.finality_depth)? + 1;
-    // PR #48 review I-1: stored counts a build without them left behind are not trusted.
+    // Stored counts a build without them left behind are not trusted.
     crate::row_counts::startup_guard(&ctx.hot)?;
     let cut = ctx.node.cut().await.context("tail: /cut")?;
     let tip_h = cut.hashes.values().map(|e| e.height).min().unwrap_or(0);
@@ -655,7 +655,7 @@ mod tests {
         tx.borrow().clone()
     }
 
-    /// F-37: SSE offers only move the target up, and never further than `SSE_MAX_AHEAD`
+    /// SSE offers only move the target up, and never further than `SSE_MAX_AHEAD`
     /// above it, so one absurd event cannot park the chain on an unreachable height.
     #[test]
     fn sse_offers_are_monotonic_and_bounded() {
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(target(&tx), Some((7, "x".into())));
     }
 
-    /// F-37: a `/cut` entry at or above the target replaces it at once; a lower one (the
+    /// A `/cut` entry at or above the target replaces it at once; a lower one (the
     /// node's chain moved down, or an SSE event named a header the node never adopted)
     /// replaces it when two consecutive polls agree, so one stale cut does not rewind it.
     #[test]

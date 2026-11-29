@@ -49,12 +49,12 @@ pub struct Batch {
     /// The follower stopped this chain; counted, nothing applied.
     pub halted: bool,
     /// One of `counters::HALT_REASONS` when `halted`: `reorg` (deeper than allowed), `poison`
-    /// (block cannot be indexed) or `merkle` (payload Merkle mismatch after one refetch, R-5).
+    /// (block cannot be indexed) or `merkle` (payload Merkle mismatch after one refetch).
     pub halt_reason: &'static str,
 }
 
-/// A block that cannot be indexed (decode/build failure). The writer halts only its chain
-/// (review M6); every other commit error stops the tail.
+/// A block that cannot be indexed (decode/build failure). The writer halts only its chain;
+/// every other commit error stops the tail.
 #[derive(Debug)]
 pub struct PoisonBlock {
     pub chain: u8,

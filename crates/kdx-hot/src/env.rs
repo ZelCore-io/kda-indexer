@@ -2,7 +2,7 @@
 //!
 //! `Meta` keys: `format_version` (u64), `network` (utf-8), `chain_graph` (JSON of the node's
 //! `ChainGraph`), `frozen_frontier` (u32: every height below it is in segments), `next_txnum`
-//! (u64), `geometry` (JSON of `Geometry` plus the page size, B9).
+//! (u64), `geometry` (JSON of `Geometry` plus the page size).
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -19,7 +19,7 @@ use crate::tables::{Table, Tables};
 /// (`pact` postings, chainweb-data's transfer rule) and opens with `MAX_DBS` 64.
 pub const FORMAT_VERSION: u64 = 2;
 
-/// MDBX named-database slots (27 tables in use with the additive P6 tables; room for P7).
+/// MDBX named-database slots (27 tables in use, the additive tables included; room for more).
 pub const MAX_DBS: usize = 64;
 
 /// The error for a hot store in another format version.
@@ -30,13 +30,13 @@ pub fn format_refusal(found: u64) -> String {
     )
 }
 
-/// MDBX page size (B9: 4 KB pages on Ceph RBD, matching the block device and ext4).
+/// MDBX page size (4 KB pages on Ceph RBD, matching the block device and ext4).
 pub const PAGE_SIZE: usize = 4096;
 
 const GIB: usize = 1 << 30;
 const MIB: usize = 1 << 20;
 
-/// Map geometry from `[storage]` (B9). Growth steps of 256 MB keep remaps rare on Ceph; the
+/// Map geometry from `[storage]`. Growth steps of 256 MB keep remaps rare on Ceph; the
 /// upper bound only reserves address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
@@ -60,7 +60,7 @@ pub mod meta {
     pub const FROZEN_FRONTIER: &str = "frozen_frontier";
     pub const NEXT_TXNUM: &str = "next_txnum";
     pub const GEOMETRY: &str = "geometry";
-    /// u64 1 when every hot tx carries its `sndr` posting (FIX-2, `sndr::backfill`).
+    /// u64 1 when every hot tx carries its `sndr` posting (`sndr::backfill`).
     pub const SNDR_HOT: &str = "sndr_hot";
     /// The first height of a store started with `run --start-height` (dev): a partial store,
     /// with no all-time counters.
@@ -125,7 +125,7 @@ impl HotStore {
                 put(crate::holders::READY, &0u64.to_be_bytes())?;
                 put(crate::holders::TXNUM_AT, &0u64.to_be_bytes())?;
                 // An empty store: the (empty) row counts are exact, and every writer keeps
-                // them from block 0, backfill included (secpass A I-1; `rowcount.rs`).
+                // them from block 0, backfill included (`rowcount.rs`).
                 put(crate::rowcount::READY, &0u64.to_be_bytes())?;
                 put(crate::rowcount::TXNUM_AT, &0u64.to_be_bytes())?;
                 // And the (empty) token chain list is the one `Holders` gives (`token_chains.rs`).
@@ -156,7 +156,7 @@ impl HotStore {
 
     /// Open an existing hot store read-only (`serve`, `inspect`, `hot stats`): MDBX read-only
     /// mode, no geometry set, no write txn, no table created. Refuses a missing store, a
-    /// missing base table or another `format_version`; a missing additive table (A-1) reads
+    /// missing base table or another `format_version`; a missing additive table reads
     /// as empty. `rw()` on it errors. The geometry reported
     /// is the default (the real one is in `Meta geometry`).
     pub fn open_ro(dir: &Path) -> Result<HotStore> {
@@ -177,7 +177,7 @@ impl HotStore {
             for t in Table::all() {
                 match txn.open_db(Some(&t.name())) {
                     Ok(db) => dbis.push((t, db.dbi())),
-                    // A-1: a store written before an additive table existed reads it as empty.
+                    // A store written before an additive table existed reads it as empty.
                     Err(reth_libmdbx::Error::NotFound) if t.is_additive() => {}
                     Err(e) => {
                         return Err(anyhow::Error::from(e)

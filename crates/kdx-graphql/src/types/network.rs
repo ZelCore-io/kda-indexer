@@ -1,4 +1,4 @@
-//! `NetworkInfo` and `GraphConfiguration` (Task 3).
+//! `NetworkInfo` and `GraphConfiguration`.
 
 use async_graphql::{ComplexObject, Context, Object, Result, SimpleObject};
 use kdx_decode::header;
@@ -67,8 +67,7 @@ impl CountersOfEachChain {
 }
 
 /// One chain's stored counters. A chain with no row (one the chain graph added after the
-/// counters were built) or a damaged row is not ready, never a `0` served as exact (secpass
-/// B M-15).
+/// counters were built) or a damaged row is not ready, never a `0` served as exact.
 fn chain_counts(
     rows: &std::collections::BTreeMap<u8, Option<kdx_hot::chaincount::Counts>>,
     chain: u8,
@@ -195,7 +194,7 @@ pub struct GraphConfiguration {
 }
 
 impl GraphConfiguration {
-    /// GQ-13: the package version; full history from height 0.
+    /// The package version; full history from height 0.
     pub fn current() -> GraphConfiguration {
         GraphConfiguration {
             minimum_block_height: Some(BigInt::new(0)),
@@ -207,7 +206,7 @@ impl GraphConfiguration {
 /// Seconds between blocks on one chain (chainweb's block delay).
 pub const BLOCK_SECONDS: f64 = 30.0;
 
-/// `networkInfo` (GQ-13): ids from config; `coinsInCirculation` and `transactionCount` from
+/// `networkInfo`: ids from config; `coinsInCirculation` and `transactionCount` from
 /// the `/stats` code path; `totalDifficulty` is the sum over chains of the tip block's
 /// `weight` (cumulative difficulty) and `networkHashRate` the sum over chains of the tip
 /// block's difficulty divided by the 30 s block time. `None` on an empty store.
@@ -316,7 +315,7 @@ mod tests {
         );
     }
 
-    /// Secpass B M-15: a chain with no counters row, or a damaged one, is not ready.
+    /// A chain with no counters row, or a damaged one, is not ready.
     #[test]
     fn a_missing_or_damaged_chain_row_is_not_ready() {
         let c = Counts {

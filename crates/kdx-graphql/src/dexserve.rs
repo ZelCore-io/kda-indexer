@@ -1,4 +1,4 @@
-//! Serving stock's DEX surface (stock-gap plan B3, part 2) from the Sushi ledger that
+//! Serving stock's DEX surface from the Sushi ledger that
 //! `kdx_hot::dex` stores, with USD values from the hourly DIA KDA/USD rate
 //! (`kdx_hot::dex_usd`). Stock source: indexer-kadena `pool-db-repository.ts`,
 //! `dex-metrics-db-repository.ts`, `liquidity-position-db-repository.ts`,
@@ -1748,7 +1748,7 @@ mod paging_tests {
     }
 
     /// Stock's `getPaginationParams`: `first: 0` / `last: 0` is the default page, with a
-    /// cursor or without (M-1: stock-exact; the served budget prices it at the default page).
+    /// cursor or without (stock-exact; the served budget prices it at the default page).
     #[test]
     fn a_zero_page_is_the_default_page() {
         let it = items();

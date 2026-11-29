@@ -1,4 +1,4 @@
-//! `BlockFeed` (GQ-6, Task 6): new canonical blocks per chain for subscriptions, polled from
+//! `BlockFeed`: new canonical blocks per chain for subscriptions, polled from
 //! the committed tail checkpoints, so `serve` and replicas (no writer in their process) have
 //! subscriptions too.
 //!
@@ -12,10 +12,10 @@
 //!   or a fork deeper than the ring, is a gap: one [`FeedItem::Gap`] and the feed resumes
 //!   from the new tip.
 //! - The block records (no txs) of the last [`RECENT`] heights per chain stay in memory for
-//!   `…FromDepth` releases, pruned per chain (M4). A tick
+//!   `…FromDepth` releases, pruned per chain. A tick
 //!   reads every moved chain before it caches, publishes tips or sends anything, and drops
 //!   the cached heights a rollback, reorg or gap made stale.
-//! - The ring is byte-bounded (M-3): the feed keeps an estimate of the decoded blocks among
+//! - The ring is byte-bounded: the feed keeps an estimate of the decoded blocks among
 //!   the last [`CAPACITY`] items that are still alive. Before a block would take it past
 //!   the budget ([`RING_BYTES`] by default), the feed sends [`FeedItem::Pad`] items until the
 //!   oldest held blocks leave the ring. Only a receiver that has not read those blocks lags
@@ -42,7 +42,7 @@ pub const MAX_PER_TICK: u64 = 200;
 pub const RING: usize = 64;
 /// Recent canonical blocks kept per chain for depth releases.
 pub const RECENT: u64 = 256;
-/// Default byte budget of the decoded blocks the broadcast ring holds (M-3).
+/// Default byte budget of the decoded blocks the broadcast ring holds.
 pub const RING_BYTES: usize = 64 << 20;
 
 /// One new canonical block with its txs (coinbase first).
@@ -60,7 +60,7 @@ pub enum FeedItem {
     Block(Arc<FeedBlock>),
     /// Blocks of `chain` were skipped (catch-up or deep fork).
     Gap(u8),
-    /// No content: sent to push old blocks out of the ring past its byte budget (M-3).
+    /// No content: sent to push old blocks out of the ring past its byte budget.
     /// Receivers skip it.
     Pad,
 }
@@ -71,10 +71,10 @@ struct Inner {
     /// Per chain, by height: block records only (txs are loaded again on release), so the
     /// cache stays a few MB in the dense era.
     recent: Mutex<HashMap<u8, BTreeMap<u64, Arc<BlockRecord>>>>,
-    /// The order of the feed's state changes (tests assert it, L-1).
+    /// The order of the feed's state changes (tests assert it).
     #[cfg(test)]
     log: Mutex<Vec<&'static str>>,
-    /// Every send goes through it (M-3).
+    /// Every send goes through it.
     ring: Mutex<Ring>,
 }
 
@@ -94,7 +94,7 @@ impl Inner {
     fn note(&self, _what: &'static str) {}
 }
 
-/// The byte account of the broadcast ring (M-3).
+/// The byte account of the broadcast ring.
 struct Ring {
     /// Items sent into the channel: its tail position (a send with no receiver stores
     /// nothing and is not counted).
@@ -126,7 +126,7 @@ impl Ring {
     /// Room for `need` more bytes: pads until the oldest held blocks leave the ring (the
     /// channel overwrites position `p` when it sends `p + CAPACITY`). At most [`CAPACITY`]
     /// pads in all, with the block's own send evicting the last block that must go, so a
-    /// receiver that has read every block sent so far never lags (audit F-29); a block over
+    /// receiver that has read every block sent so far never lags; a block over
     /// the whole budget leaves the ring holding only itself.
     fn make_room(&mut self, tx: &broadcast::Sender<FeedItem>, need: usize) {
         loop {
@@ -137,7 +137,7 @@ impl Ring {
             let Some(&(oldest, _, n)) = self.held.front() else {
                 return;
             };
-            // Audit F-29: the block's own send, which follows, overwrites position
+            // The block's own send, which follows, overwrites position
             // `sent - CAPACITY`. When `oldest` is the last block that must go, pad only up to
             // it and let that send evict it; one pad more would make a receiver that has read
             // everything lag.
@@ -249,7 +249,7 @@ impl BlockFeed {
         BlockFeed::detached_with(RING_BYTES)
     }
 
-    /// A detached feed whose ring holds at most `ring_bytes` of decoded blocks (M-3).
+    /// A detached feed whose ring holds at most `ring_bytes` of decoded blocks.
     pub fn detached_with(ring_bytes: usize) -> BlockFeed {
         let (tx, _) = broadcast::channel(CAPACITY);
         BlockFeed {
@@ -270,7 +270,7 @@ impl BlockFeed {
     }
 
     /// Start polling `state` every `poll`; the ring holds at most `ring_bytes` of decoded
-    /// blocks (M-3).
+    /// blocks.
     pub fn spawn(state: Arc<ApiState>, poll: Duration, ring_bytes: usize) -> BlockFeed {
         let feed = BlockFeed::detached_with(ring_bytes);
         let weak = Arc::downgrade(&feed.inner);
@@ -313,7 +313,7 @@ impl BlockFeed {
         self.send(item);
     }
 
-    /// Send `item`, within the ring's byte budget (M-3).
+    /// Send `item`, within the ring's byte budget.
     fn send(&self, item: FeedItem) {
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         let block = match &item {
@@ -336,7 +336,7 @@ impl BlockFeed {
             .set(i64::try_from(ring.bytes).unwrap_or(i64::MAX));
     }
 
-    /// Approximate bytes of decoded blocks the ring holds (M-3).
+    /// Approximate bytes of decoded blocks the ring holds.
     pub fn ring_bytes(&self) -> usize {
         let mut ring = self.inner.ring.lock().unwrap_or_else(|e| e.into_inner());
         ring.prune();
@@ -412,10 +412,10 @@ enum Step {
 
 /// Sent `(height, hash)` per chain, oldest first.
 type Sent = HashMap<u8, Vec<(u64, Hash32)>>;
-/// Consecutive failed reads per chain (M-4).
+/// Consecutive failed reads per chain.
 type Fails = HashMap<u8, u32>;
 
-/// Consecutive failed reads after which a chain resumes from its tip with a `Gap` (M-4).
+/// Consecutive failed reads after which a chain resumes from its tip with a `Gap`.
 pub const MAX_CHAIN_FAILS: u32 = 30;
 
 #[cfg(test)]
@@ -467,8 +467,8 @@ async fn step(
     let tips = state.read_status(|v| v.chain_tips()).await?;
     // Read every moved chain first. Nothing is cached, published or sent until all reads
     // are done, so a subscriber woken by one chain's block never sees another chain's new
-    // tip while its reorged heights still hold the orphaned blocks (I-5).
-    // M-4: one chain's failed read skips that chain only (its tip is not published either),
+    // tip while its reorged heights still hold the orphaned blocks.
+    // One chain's failed read skips that chain only (its tip is not published either),
     // and after MAX_CHAIN_FAILS in a row the chain resumes from its tip with a Gap.
     let mut moved = Vec::new();
     let mut skipped = Vec::new();
@@ -614,7 +614,7 @@ mod tests {
         })
     }
 
-    /// M-3: a receiver that never reads holds at most the ring's byte budget of decoded
+    /// A receiver that never reads holds at most the ring's byte budget of decoded
     /// blocks (counted by the blocks still alive, not only the estimate); it gets the lag
     /// error, and a receiver that keeps up gets every block and never lags.
     #[test]
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(feed.ring_bytes(), 0);
     }
 
-    /// Audit F-29: when the one held block is the newest and it plus the next block exceed
+    /// When the one held block is the newest and it plus the next block exceed
     /// the budget, the next block's own send evicts it, so a caught-up receiver never lags.
     #[test]
     fn a_caught_up_receiver_never_lags_on_over_budget_blocks() {
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(got, [0, 1, 2, 3]);
     }
 
-    /// I-5: a subscriber woken by one chain's new block never sees another chain's new tip
+    /// A subscriber woken by one chain's new block never sees another chain's new tip
     /// while that chain's reorged height still holds the orphaned block.
     #[tokio::test]
     async fn tips_move_only_after_the_replacements_are_cached() {
@@ -735,7 +735,7 @@ mod tests {
             .unwrap();
         let (tip, at1) = seen.await.unwrap();
         assert_eq!((tip, at1), (2, Some(hash(5, 1, 1))));
-        // L-1: assert the order itself, not only what an observer happens to see. Within the
+        // Assert the order itself, not only what an observer happens to see. Within the
         // tick every cache change (the stale height dropped, the replacements stored) comes
         // before the tips are published, and the tips before the first item is sent.
         let log = feed.inner.log.lock().unwrap().clone();
@@ -757,7 +757,7 @@ mod tests {
         assert_eq!(log.iter().filter(|x| **x == "tips").count(), 1, "{log:?}");
     }
 
-    /// M-4: a chain whose reads fail is skipped alone: the other chains keep delivering,
+    /// A chain whose reads fail is skipped alone: the other chains keep delivering,
     /// and after MAX_CHAIN_FAILS failures in a row the failing chain gets a Gap.
     #[tokio::test]
     async fn one_failing_chain_does_not_stop_the_others() {
@@ -805,7 +805,7 @@ mod tests {
         }
     }
 
-    /// M4: the recent cache keeps block records only (never a block's txs) and prunes each
+    /// The recent cache keeps block records only (never a block's txs) and prunes each
     /// chain on its own.
     #[test]
     fn recent_keeps_records_only_and_prunes_per_chain() {

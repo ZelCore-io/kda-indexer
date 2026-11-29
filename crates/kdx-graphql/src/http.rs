@@ -1,4 +1,4 @@
-//! `/graphql` over HTTP (GQ-17): `POST` (one operation or a batch, JSON) and `GET`
+//! `/graphql` over HTTP: `POST` (one operation or a batch, JSON) and `GET`
 //! (GraphQL-over-HTTP query parameters). The websocket upgrade on the same path is
 //! [`crate::ws`]. The listener's guard middleware (in-flight cap, per-IP rate, deadline,
 //! response cap) wraps all of it; this layer adds the body, batch and size caps, the extra
@@ -23,7 +23,7 @@ use serde::Deserialize;
 use crate::error::{limit, server, Code};
 use crate::{KdxSchema, ReqCtx};
 
-/// Past the passthrough's timeout, time to answer a `pactQuery` that timed out (B1).
+/// Past the passthrough's timeout, time to answer a `pactQuery` that timed out.
 pub(crate) const PACT_MARGIN: Duration = Duration::from_secs(1);
 /// Time kept back from the request deadline to answer `TIMEOUT` as GraphQL before the
 /// guard's 504.
@@ -133,7 +133,7 @@ async fn post_handler(
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
     let s = &crate::gql_settings(&schema);
-    // I2: the body read is bounded by the request's normal deadline (nothing has extended
+    // The body read is bounded by the request's normal deadline (nothing has extended
     // it yet), so a slow sender cannot hold the in-flight slot past it.
     let read = run.run(
         DEADLINE_MARGIN,
@@ -287,7 +287,7 @@ async fn execute(
                 .into_response();
         }
     }
-    // The read budget is per batch (FIX-3 part E, B1): the sum of its operations', refused
+    // The read budget is per batch: the sum of its operations', refused
     // as a whole above the ceiling before any of them runs. A single request is priced by
     // the limits extension.
     if let BatchRequest::Batch(b) = &batch {
@@ -302,9 +302,9 @@ async fn execute(
             return error_body(StatusCode::OK, e);
         }
     }
-    // Store reads stop at the request's normal deadline (from arrival, I2). The outer timer
-    // follows the shared deadline, which only a Pact field that actually runs extends
-    // (I1): naming the fields in a comment, a string, an unused fragment, an operation not
+    // Store reads stop at the request's normal deadline (from arrival). The outer timer
+    // follows the shared deadline, which only a Pact field that actually runs extends:
+    // naming the fields in a comment, a string, an unused fragment, an operation not
     // selected or another batch member buys nothing.
     let deadline = run
         .get()
@@ -350,12 +350,12 @@ async fn execute(
     }
 }
 
-/// The HTTP status stock (Apollo Server 4) answers a refusal of its limits with (FIX-3 part
-/// C): 500 for the complexity check (thrown in `didResolveOperation`), 400 for a validation
-/// error such as the depth rule, and for any other validation or parse error (FIX-4 part B
-/// item 5: `GRAPHQL_VALIDATION_FAILED`, `GRAPHQL_PARSE_FAILED`); 500 for a request-level
+/// The HTTP status stock (Apollo Server 4) answers a refusal of its limits with:
+/// 500 for the complexity check (thrown in `didResolveOperation`), 400 for a validation
+/// error such as the depth rule, and for any other validation or parse error
+/// (`GRAPHQL_VALIDATION_FAILED`, `GRAPHQL_PARSE_FAILED`); 500 for a request-level
 /// error async-graphql raises without
-/// a code, such as a missing or mistyped variable (FIX-4 item 3: stock answers 500
+/// a code, such as a missing or mistyped variable (stock answers 500
 /// `INTERNAL_SERVER_ERROR`). Everything else keeps ours (200).
 fn stock_status(r: &Response) -> StatusCode {
     let code = |e: &async_graphql::ServerError| {

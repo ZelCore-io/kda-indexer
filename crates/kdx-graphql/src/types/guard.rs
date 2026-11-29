@@ -1,4 +1,4 @@
-//! Guards (GQ-14, Task 5): the `IGuard` interface and its three shapes.
+//! Guards: the `IGuard` interface and its three shapes.
 
 use async_graphql::{Interface, SimpleObject};
 
@@ -52,7 +52,7 @@ pub enum IGuard {
     UserGuard(UserGuard),
 }
 
-/// Map a stored guard (the node's JSON) onto the schema's shapes (GQ-14): an inline keyset is
+/// Map a stored guard (the node's JSON) onto the schema's shapes: an inline keyset is
 /// a `KeysetGuard`; a keyset reference resolved on the row's chain (`resolved`) is a
 /// `KeysetGuard` whose `raw` is the stored reference; a user guard is a `UserGuard`; anything
 /// else (capability, module, pact guards, an unresolved reference) is a `RawGuard`. `raw` is

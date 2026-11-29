@@ -86,7 +86,7 @@ pub async fn list(
         } else {
             // Only param filters (the check above guarantees one): the candidates are the
             // txs touching the first one's value as an account. A value that is no known
-            // account matches nothing: 200 with no items, on purpose (F-47).
+            // account matches nothing: 200 with no items, on purpose.
             match params.first().and_then(|(_, v)| d.account_id(v)) {
                 Some(id) => (Family::Acct, u64::from(id)),
                 None => return list_response(view, vec![], None),
@@ -142,7 +142,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    /// F-47: with only `param{N}` filters, a value that is no known account answers 200 with
+    /// With only `param{N}` filters, a value that is no known account answers 200 with
     /// no items (not a 400), and the spec says so.
     #[tokio::test]
     async fn param_only_unknown_account_is_an_empty_200() {

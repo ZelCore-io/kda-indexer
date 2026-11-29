@@ -1,4 +1,4 @@
-//! N-01: the oldest-first walk of a Roaring list is lazy. Taking a few entries from a list
+//! The oldest-first walk of a Roaring list is lazy. Taking a few entries from a list
 //! of millions allocates a bounded amount (no whole-list `Vec`), and a seek to a minimum
 //! value starts there without walking the entries below it.
 

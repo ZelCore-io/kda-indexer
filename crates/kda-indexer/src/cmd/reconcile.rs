@@ -1,5 +1,5 @@
 //! `kda-indexer reconcile-balances`: manual reruns of the balance seed and full re-reads, and
-//! the reconcile status (plan Task 9). `run` seeds and reconciles by itself (B-5); `--seed`
+//! the reconcile status. `run` seeds and reconciles by itself; `--seed`
 //! and `--all` take the data dir lock, so they run while the service is stopped. `--seed`
 //! also runs the receivers passes when pending (D1, then the token receivers pass D3);
 //! `--seed --dry-run` only counts what they would mark (read-only, no lock). `--status` only reads.
@@ -16,17 +16,17 @@ use crate::config::Config;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     /// Re-mark the posting holders of these modules and queue their D3 history walk now
-    /// (D3 gaps: tokens whose rows a fixed rule missed).
+    /// (tokens whose rows a fixed rule missed).
     Rewalk(Vec<String>),
-    /// Run (or resume) the seed walk (B-2). Marks rows dirty; the next `run` reads them.
+    /// Run (or resume) the seed walk. Marks rows dirty; the next `run` reads them.
     Seed,
     /// The receivers pass (D1) as a count only: candidates and would-be-marked rows; writes
     /// nothing (read-only store, no data dir lock).
     SeedDryRun,
     /// Mark every `Balances` row dirty (height 0; a tail mark is kept), and put the keys
-    /// parked for unusable answers (`balances_parked_invalid/`, H-1) back in the seed backlog.
+    /// parked for unusable answers (`balances_parked_invalid/`) back in the seed backlog.
     All,
-    /// Run the NFT history fill again (plan Task 11).
+    /// Run the NFT history fill again.
     NftFill,
     /// Dirty rows, rate, ETA, seed state.
     Status,
@@ -133,8 +133,8 @@ pub async fn run(cfg: &Config, data_dir: &Path, mode: Mode) -> anyhow::Result<()
 /// name and queue their D3 history walk now. Unknown names are refused before anything is
 /// written. `coin` queues only its history walk from the events fork (rule 2c: accounts
 /// `coin.create-account` made, never funded, that no event names; zero rows gap Q); its
-/// posting holders are not marked (N-6: millions; the tail and `--seed`/`--all` keep them).
-/// The walk reads only tracked tokens not marked not fungible (N-11): a module with no
+/// posting holders are not marked (millions; the tail and `--seed`/`--all` keep them).
+/// The walk reads only tracked tokens not marked not fungible: a module with no
 /// `Tokens` row is refused before anything is written, and one marked not fungible is made
 /// active again (listed as `reactivated`; failing answers mark it again).
 /// Returns the JSON report the command prints.
@@ -213,7 +213,7 @@ fn module_ids(hs: &HotStore, names: &[String]) -> anyhow::Result<Vec<u32>> {
     Ok(out)
 }
 
-/// A receivers pass (D1 or D3), or its dry run; fails when it could not read some txs (L1).
+/// A receivers pass (D1 or D3), or its dry run; fails when it could not read some txs.
 fn receivers(
     cfg: &Config,
     hs: &HotStore,
@@ -249,7 +249,7 @@ fn receivers(
     Ok(())
 }
 
-/// F-14 status: the non-coin module with the most `Balances` rows (`coin` has no cap) and the modules flagged at
+/// Row-cap status: the non-coin module with the most `Balances` rows (`coin` has no cap) and the modules flagged at
 /// their row cap (`Tokens` rows, read in chunks of short txns).
 #[derive(Default)]
 struct ModuleCaps {
@@ -327,7 +327,7 @@ fn eta_secs(dirty: u64, stats: &Value) -> Option<u64> {
 }
 
 fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
-    // F-46: no read txn spans the Balances scan (it pins MDBX pages while `run` writes).
+    // No read txn spans the Balances scan (it pins MDBX pages while `run` writes).
     // The first short txn reads the progress counters, the scan pages in its own short txns,
     // and a second short txn reads the rest.
     let (dirty, stats, rows) = {
@@ -389,7 +389,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "seed_receivers_in_progress": txn
             .meta(meta::BALANCES_SEED_RECEIVERS_CURSOR)?
             .is_some(),
-        // D1 L1: txs the receivers pass could not read; must be 0 (see its logs otherwise).
+        // D1: txs the receivers pass could not read; must be 0 (see its logs otherwise).
         "seed_receivers_errors": txn
             .meta(meta::BALANCES_SEED_RECEIVERS_ERRORS)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
@@ -402,7 +402,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
             .is_some(),
         "d3_discover_queued": kdx_hot::balances::discovered_queue(&txn, kdx_hot::balances::D3_DISCOVER_QUEUE_MAX)?.len(),
         "d3_rewalk_pending": kdx_hot::balances::rewalk_pending(&txn)?.len(),
-        // H-1: keys parked after repeated unusable `details` answers; `--all` re-queues them.
+        // Keys parked after repeated unusable `details` answers; `--all` re-queues them.
         "parked_invalid": kdx_hot::balances::parked_invalid(&txn)?.len(),
         "d3_discover_pending": kdx_hot::balances::discover_pending(&txn, kdx_hot::balances::D3_DISCOVER_PENDING_MAX)?.len(),
         "seed_token_receivers_dropped": txn
@@ -411,7 +411,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "seed_token_receivers_errors": txn
             .meta(meta::BALANCES_SEED_TOKEN_RECEIVERS_ERRORS)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
-        // F-14: row caps per module and over-size guards (stored as null).
+        // Row caps per module and over-size guards (stored as null).
         "fungible_module_rows_cap": cfg.balances.fungible_module_rows,
         "untrusted_module_rows_cap": cfg.balances.module_rows,
         "largest_module_rows": caps.largest,
@@ -419,7 +419,7 @@ fn status(cfg: &Config, hs: &HotStore) -> anyhow::Result<()> {
         "guards_capped": txn
             .meta(meta::GUARDS_CAPPED)?
             .and_then(|v| v.try_into().ok().map(u64::from_be_bytes)),
-        // D3 gap groups 3 and 4: the key listing of tracked tokens (tokens listed clean, in
+        // Token rows no tx names: the key listing of tracked tokens (tokens listed clean, in
         // progress, with a failed chain waiting for its retry, given up over their failure
         // budget; totals of keys listed and marked, failures, last failure).
         "keylist_tokens": kl,

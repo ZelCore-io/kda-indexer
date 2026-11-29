@@ -15,9 +15,9 @@
 //! | `Undo` | chain u8, height u32 | encoded `Vec<UndoOp>` (`undo.rs`) |
 //! | `Counters` | name (utf-8) | u64 |
 //!
-//! Additive tables (rule A-1, P6; layouts in `balances.rs` and `nft.rs`): `Balances`,
+//! Additive tables (layouts in `balances.rs` and `nft.rs`): `Balances`,
 //! `BalanceDirty`, `BalanceSeed`, `Guards`, `KeyAccounts`, `Tokens`, `NftBalances`, `NftDirty`,
-//! `NftDetails` (P7, GQ-15), `TokenSwaps` (`prices.rs`), `RowCounts` (`rowcount.rs`), `ChainCounters`
+//! `NftDetails`, `TokenSwaps` (`prices.rs`), `RowCounts` (`rowcount.rs`), `ChainCounters`
 //! (`chaincount.rs`), the Sushi DEX tables `DexPairs`, `DexEvents`, `DexByTx`, `DexLp`, `DexAgg`,
 //! `DexUsd` (`dex.rs`) and `Holders`, `HolderFirst`, `HolderByTx` (`holders.rs`), `TokenChains` (`token_chains.rs`).
 //! `HotStore::open` creates them;
@@ -43,7 +43,7 @@ pub enum Table {
     Defpacts,
     Undo,
     Counters,
-    // Additive (A-1).
+    // Additive.
     Balances,
     BalanceDirty,
     BalanceSeed,
@@ -100,7 +100,7 @@ impl Table {
         v
     }
 
-    /// Tables added after format v2 without a version bump (rule A-1): optional on a
+    /// Tables added after format v2 without a version bump: optional on a
     /// read-only open, empty when missing.
     pub fn additive() -> [Table; 22] {
         [
@@ -189,7 +189,7 @@ impl Tables {
         self.dbi_opt(t)
             .expect("every base table is opened at HotStore::open")
     }
-    /// `None` only for an additive table absent from a store opened read-only (A-1).
+    /// `None` only for an additive table absent from a store opened read-only.
     pub fn dbi_opt(&self, t: Table) -> Option<u32> {
         self.dbis.iter().find(|(x, _)| *x == t).map(|(_, d)| *d)
     }

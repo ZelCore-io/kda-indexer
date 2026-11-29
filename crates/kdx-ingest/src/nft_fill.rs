@@ -1,8 +1,8 @@
-//! NFT history fill and `NftDirty` reconcile (ruling N-1, plan Task 11).
+//! NFT history fill and `NftDirty` reconcile.
 //!
 //! - **Fill** ([`run`], once per store and per trusted ledger, in `run` before the balance seed;
 //!   `Meta nft_filled` and `nft_filled_ledgers`; a ledger added to `[nft] ledgers` later is
-//!   walked on the next start, M-9; a failed fill never holds up the balances, M-8):
+//!   walked on the next start; a failed fill never holds up the balances):
 //!   an ascending walk of the `evt` postings of every ledger event name (a module on the trusted
 //!   ledger allowlist, `kdx_hot::nft::is_ledger`: `marmalade-v2.ledger`, `marmalade.ledger`). The hot `TailPostings` come first, then the
 //!   segments (a block frozen meanwhile is seen in one of the two, or in both: replaying an
@@ -13,7 +13,7 @@
 //! - **Dirty reconcile** ([`step`], called by the reconciler loop): `NftDirty` rows are read
 //!   with `{ledger}.get-balance` through the shared [`LocalClient`] and stored as source 2.
 //!   A cursor walks the table in key order and wraps, so a row that keeps failing at the node
-//!   never blocks the others. Branch check (D2, as in `reconcile`): an answer clears its mark
+//!   never blocks the others. Branch check (as in `reconcile`): an answer clears its mark
 //!   only when its `metaData.prevBlockHash` equals our stored header at its height; otherwise
 //!   the mark stays (served `stale`), and a row we hold is not replaced by an answer known to
 //!   come from another branch. An absent answer carries no hash and stays height-only.
@@ -52,13 +52,13 @@ pub struct FillReport {
     pub effects: u64,
     pub filled_height: Option<u32>,
     /// Events whose module or event name was not in the dictionary snapshot, so they could not
-    /// be classified (F-56). Expected 0; otherwise rerun the fill.
+    /// be classified. Expected 0; otherwise rerun the fill.
     pub unresolved_events: u64,
     pub stopped: bool,
     pub secs: f64,
 }
 
-/// Trusted ledgers whose history the fill has not walked on this store (M-9): all of
+/// Trusted ledgers whose history the fill has not walked on this store: all of
 /// `configured` before the first fill, afterwards the ones added since. A store filled before
 /// the walked set was stored counts as filled for [`nft::DEFAULT_LEDGERS`].
 pub fn pending_for(txn: &impl Txn, configured: &[String]) -> Result<Vec<String>> {
@@ -143,7 +143,7 @@ fn apply_batch(
 }
 
 /// Run the fill for every trusted ledger, or only the ledgers in `only` (a ledger added to
-/// `[nft] ledgers` after an earlier fill, M-9: its own events only). `stop` is polled between
+/// `[nft] ledgers` after an earlier fill: its own events only). `stop` is polled between
 /// batches.
 pub fn run(
     hot: &HotStore,
@@ -190,7 +190,7 @@ pub fn run(
         }
     }
 
-    // Segment pass, oldest first (TxNum order). Fresh snapshot (F-56): names the tail
+    // Segment pass, oldest first (TxNum order). Fresh snapshot: names the tail
     // interned during the hot pass resolve too.
     let dict: Arc<MemDict> = Arc::new(HotDict::load(&hot.ro()?)?.mem().clone());
     let segs = Segments::open_without_filters(segdir, dict.clone())?;
@@ -244,10 +244,10 @@ pub fn run(
 pub struct StepStats {
     pub ok: u64,
     pub absent: u64,
-    /// A delivered but unusable answer, or a B-1 refusal: the mark is dropped.
+    /// A delivered but unusable answer, or a module-name refusal: the mark is dropped.
     pub dropped: u64,
     pub node_errors: u64,
-    /// Of `ok`: answers not read on the block we hold at their height (D2); the mark is kept.
+    /// Of `ok`: answers not read on the block we hold at their height (the branch check); the mark is kept.
     pub other_branch: u64,
 }
 
@@ -268,7 +268,7 @@ struct Item {
 }
 
 enum Outcome {
-    /// Balance, the tip height read, and its hash (`metaData.prevBlockHash`, D2).
+    /// Balance, the tip height read, and its hash (`metaData.prevBlockHash`, for the branch check).
     Found(String, u32, Option<String>),
     Absent,
     Dropped,
@@ -326,7 +326,7 @@ fn write_local(txn: &mut RwTxn<'_>, it: &Item, balance: String, as_of: u32) -> R
 }
 
 /// Delete the dirty mark only when it is still the exact mark read for the call and, with an
-/// answer, not above its `as_of` (SR-1, I-5, M-3): a mark raised or rewritten meanwhile (a new
+/// answer, not above its `as_of`: a mark raised or rewritten meanwhile (a new
 /// event, a reorg) survives.
 fn clear_if_covered(txn: &mut RwTxn<'_>, it: &Item, as_of: Option<u32>) -> Result<()> {
     let same = txn
@@ -385,7 +385,7 @@ pub async fn step(
     for (it, out) in items.iter().zip(outcomes) {
         match out {
             Outcome::Found(balance, as_of, prev) => {
-                // D2 (review M2): only an answer read on the block we hold at its height
+                // Branch check: only an answer read on the block we hold at its height
                 // clears the mark. Off our branch the mark stays (the row is served stale and
                 // re-read when the cursor comes round); an answer known to come from another
                 // branch does not replace a row we hold.
@@ -427,7 +427,7 @@ mod tests {
 
     use super::*;
 
-    /// F-56: an event whose module or event name is not in the dictionary snapshot is
+    /// An event whose module or event name is not in the dictionary snapshot is
     /// counted, so a fill that missed names shows it.
     #[test]
     fn unresolved_event_names_are_counted() {
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(rep.effects, 0);
     }
 
-    /// M-9: a ledger added to the configured set after the fill is pending (its history gets
+    /// A ledger added to the configured set after the fill is pending (its history gets
     /// walked); a store filled before the set was stored counts the default ledgers as done.
     #[test]
     fn a_ledger_added_after_the_fill_is_pending() {
@@ -472,7 +472,7 @@ mod tests {
         assert!(pending_for(&hot.ro().unwrap(), &more).unwrap().is_empty());
     }
 
-    /// SR-1, I-5, M-3: a dropped (or answered) NFT row keeps a mark rewritten after the read,
+    /// A dropped (or answered) NFT row keeps a mark rewritten after the read,
     /// even at the same height (a reorg); the exact mark read is deleted.
     #[test]
     fn a_rewritten_nft_mark_survives_drop_and_clear() {
@@ -517,7 +517,7 @@ mod tests {
         assert!(read(&hot).is_none());
     }
 
-    /// M2 (D2 review): a `get-balance` answer read on another branch than the header we hold
+    /// A `get-balance` answer read on another branch than the header we hold
     /// at its height keeps the row's dirty mark (served `stale`); the same read on our branch
     /// clears it.
     #[tokio::test]

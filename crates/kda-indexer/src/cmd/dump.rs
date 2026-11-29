@@ -1,7 +1,7 @@
 //! `dump` command: fetch a bounded height range, decode, run the consistency checks, build
 //! records with one shared `MemDict`, encode, decode back and check the round trip: values
-//! (Task 5 definition) and the exact Merkle leaf bytes the node served (tx objects, outputs,
-//! coinbase, minerData). `--merkle` also recomputes the payload Merkle roots (B8) from the
+//! and the exact Merkle leaf bytes the node served (tx objects, outputs,
+//! coinbase, minerData). `--merkle` also recomputes the payload Merkle roots from the
 //! served leaves and from the built records, and prints the outcome per block.
 //!
 //! Heights stay `ingest.finality_depth` below the lowest cut height, so no block that can
@@ -39,7 +39,7 @@ use crate::config::Config;
 
 const SLAB: u64 = 100;
 const BAND: u64 = 100_000;
-/// `--merkle` era width (Task 1 Step 2 sweeps 250k-height eras).
+/// `--merkle` era width (a full sweep uses 250k-height eras).
 const MERKLE_ERA: u64 = 250_000;
 
 pub struct DumpArgs {
@@ -103,7 +103,7 @@ struct MerkleSum {
     mismatches: Vec<MerkleMismatch>,
 }
 
-/// `--index` counters (Task 2 of P2).
+/// `--index` counters.
 #[derive(Default, Serialize)]
 struct IndexSum {
     /// Postings per family name.
@@ -163,7 +163,7 @@ struct Summary {
     /// Leaves whose typed fields did not reproduce the node's bytes, so the record keeps
     /// the raw bytes (`raw_tx`, `raw_output`, `raw_miner`): the pre-fallback byte mismatches.
     raw_slots: RawSlots,
-    /// Best-effort parse fallbacks (C1/H1): content serde_json cannot represent.
+    /// Best-effort parse fallbacks: content serde_json cannot represent.
     unrepresentable: Unrepr,
     /// Payload consistency check failures (claimed payloadHash, hash == reqKey) and linkage.
     verify_failures: u64,
@@ -391,7 +391,7 @@ pub async fn run(cfg: &Config, args: DumpArgs) -> anyhow::Result<()> {
         sum.dict_sizes.insert(format!("{k:?}"), dict.len(k));
     }
     sum.requests = nc.stats().iter().map(|r| r.count).sum();
-    // `--merkle` always leaves a summary file (Task 1 probe evidence).
+    // `--merkle` always leaves a summary file.
     let summary_out = args.summary_out.clone().or_else(|| {
         args.merkle.then(|| {
             PathBuf::from(format!(
@@ -400,12 +400,12 @@ pub async fn run(cfg: &Config, args: DumpArgs) -> anyhow::Result<()> {
             ))
         })
     });
-    // F-58: the index's round-trip failures count before the summary is written.
+    // The index's round-trip failures count before the summary is written.
     if let Some(ix) = &sum.index {
         sum.round_trip_failures += ix.adj_ref_round_trip_failures;
         eprintln!("index: {}", serde_json::to_string_pretty(ix)?);
     }
-    // After the index count above, so the printed summary matches the file (F-58).
+    // After the index count above, so the printed summary matches the file.
     print_summary(&sum, args.json);
     if let Some(p) = &summary_out {
         if let Some(d) = p.parent() {

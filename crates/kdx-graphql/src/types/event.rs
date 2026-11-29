@@ -1,5 +1,5 @@
-//! `Event` (Task 4): one event of a loaded tx, as chainweb-data stores it (coinbase events
-//! carry the node's coinbase request key and order index 0, R-P5P9-57 F4).
+//! `Event`: one event of a loaded tx, as chainweb-data stores it (coinbase events
+//! carry the node's coinbase request key and order index 0).
 
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ impl Event {
         BigInt::new(i128::from(self.ord_idx()))
     }
     /// The parameters as aeson text with the oracle's number layout (`0.00000236`, not
-    /// `2.36e-6`): kadscan reads this field (R-P5P9-57 F9). `parameters` keeps the node's
+    /// `2.36e-6`): kadscan reads this field. `parameters` keeps the node's
     /// numbers (no captured kadscan document requests it).
     async fn parameter_text(&self) -> String {
         let mut b = Vec::new();

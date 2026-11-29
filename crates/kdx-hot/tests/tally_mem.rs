@@ -1,4 +1,4 @@
-//! `reconcile-counts` memory per key (PR #48 review I-3): the live heap of a [`Tally`] and the
+//! `reconcile-counts` memory per key: the live heap of a [`Tally`] and the
 //! peak while the write turns it into sorted runs one kind at a time, counted by a wrapping
 //! allocator. A measurement, not a check: `cargo test -p kdx-hot --test tally_mem --
 //! --ignored --nocapture`.

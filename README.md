@@ -19,7 +19,7 @@ traffic. Before that it was validated against chainweb-data, the GraphQL indexer
   (interim) and slowest 1% <!--m:lat-rest-account-p99-->−46 s (about 95× faster, −99%)<!--/m--> (interim)
   against chainweb-data. chainweb-data failed or timed out on 338 more request pairs, which are excluded
   from its latency.
-- <!--m:corr-unexplained-cg5-->0<!--/m--> unexplained differences (interim) from chainweb-data, the
+- <!--m:corr-unexplained-final-->0<!--/m--> unexplained differences (interim) from chainweb-data, the
   GraphQL indexer and the node at the end of the last comparison window before release
   (15 November 2026; the last record was accepted on node evidence).
 - In the 24-hour replay of real production traffic (November 2026), every difference from the

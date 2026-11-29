@@ -1,4 +1,4 @@
-//! FIX-2 T1: the `sndr` posting family (6) in the hot store, on real mainnet blocks
+//! The `sndr` posting family (6) in the hot store, on real mainnet blocks
 //! (`common/mod.rs`): the tail writes it with undo ops and unwinds it like every other
 //! family; `kdx_hot::sndr::drop_family` turns a tail into exactly what a tail without the
 //! family holds; `kdx_hot::sndr::backfill` turns that back into exactly what the tail writes.
@@ -85,7 +85,7 @@ fn linear(n: usize) -> Vec<Place> {
 /// The tail as an older binary writes it: the same blocks through `tail::apply`, with the
 /// `sndr` postings removed from the index entries.
 fn apply_without_sndr(c: &kdx_ingest::Ctx, pool: &[Value], places: &[Place]) {
-    // A build before FIX-2 never set the readiness key a fresh store now gets.
+    // A build before the sender index never set the readiness key a fresh store now gets.
     let mut txn = c.hot.rw().unwrap();
     txn.del(Table::Meta, kdx_hot::env::meta::SNDR_HOT.as_bytes())
         .unwrap();
@@ -317,7 +317,7 @@ fn a_freeze_moves_sndr_rows_into_the_step() {
     );
 }
 
-/// FIX-2 fix 2: the freezer derives every step's `sndr` postings from the records, never
+/// The freezer derives every step's `sndr` postings from the records, never
 /// from the hot family-6 rows. A store whose rows are gone while `Meta sndr_hot = 1` says
 /// ready (a rollback that skipped `hot drop-family sndr`) still freezes complete `sndr`
 /// files, byte for byte those of a store whose rows are intact.

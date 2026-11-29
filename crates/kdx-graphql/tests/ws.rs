@@ -1,4 +1,4 @@
-//! Websocket subscriptions (Task 6, GQ-9): delivery from the block feed, and every
+//! Websocket subscriptions: delivery from the block feed, and every
 //! websocket limit: subscriptions per connection, connections per client, the
 //! `connection_init` timeout, the idle close, the message size cap and the per-message rate
 //! tokens. Slots return to zero when a client goes away.
@@ -284,7 +284,7 @@ async fn message_cap_and_rate_tokens() {
     init(&mut a).await;
     let big = "x".repeat(70 * 1024);
     let _ = a.send(Message::Text(big.into())).await;
-    // L-3: with a close frame (1009), not a dropped connection (1006).
+    // With a close frame (1009), not a dropped connection (1006).
     assert_eq!(recv(&mut a).await.err(), Some(1009));
     // Each message takes a rate token: out of tokens closes 4429.
     let s = server(GraphqlSettings::default(), 10).await;
@@ -311,7 +311,7 @@ async fn message_cap_and_rate_tokens() {
     assert_eq!(closed, Some(4429));
 }
 
-/// I-4: a gap inside a batch is reported after the blocks before it, and the blocks queued
+/// A gap inside a batch is reported after the blocks before it, and the blocks queued
 /// behind it still arrive.
 #[tokio::test]
 async fn gap_inside_a_batch_loses_nothing() {
@@ -397,8 +397,8 @@ async fn sizes(ws: &mut Ws, n: usize, field: &str) -> BTreeMap<String, Vec<Vec<i
     got
 }
 
-/// I-1, M3: a message carries at most its priced blocks: one per subscribed chain without
-/// `quantity`, and the newest `quantity` with it (FIX-3 part D: `max_page` no longer clamps
+/// A message carries at most its priced blocks: one per subscribed chain without
+/// `quantity`, and the newest `quantity` with it (`max_page` no longer clamps
 /// it; the safety cap is 1,000).
 #[tokio::test]
 async fn messages_carry_at_most_their_priced_blocks() {
@@ -434,7 +434,7 @@ async fn messages_carry_at_most_their_priced_blocks() {
     assert_eq!(got["2"], [vec![2, 3]]);
 }
 
-/// I-1: an `events` message carries at most the default page of events; the rest follow.
+/// An `events` message carries at most the default page of events; the rest follow.
 #[tokio::test]
 async fn events_messages_carry_at_most_the_priced_events() {
     let s = server(GraphqlSettings::default(), 1000).await;
@@ -454,7 +454,7 @@ async fn events_messages_carry_at_most_the_priced_events() {
     assert_eq!(lens, [20, 20, 5]);
 }
 
-/// I-1: a subscriber that falls more than the feed's buffer behind gets one gap error and
+/// A subscriber that falls more than the feed's buffer behind gets one gap error and
 /// stays open from the feed's tail.
 #[tokio::test]
 async fn lagging_subscriber_gets_a_gap_and_stays_open() {
@@ -484,7 +484,7 @@ async fn lagging_subscriber_gets_a_gap_and_stays_open() {
     assert_eq!(got["1"], [vec![1]]);
 }
 
-/// I-2: a query over the websocket is refused before it runs (only subscriptions there).
+/// A query over the websocket is refused before it runs (only subscriptions there).
 #[tokio::test]
 async fn queries_over_the_socket_are_refused() {
     let s = server(GraphqlSettings::default(), 1000).await;
@@ -573,7 +573,7 @@ async fn refused(ws: &mut Ws, id: &str, reason: &str) {
     );
 }
 
-/// M-2 with the default caps: one client holds at most `ws_subs_per_ip` (40) subscriptions
+/// With the default caps, one client holds at most `ws_subs_per_ip` (40) subscriptions
 /// over all its connections; the /64s of one IPv6 /48 share `ws_conns_per_48` (30)
 /// connections and `ws_subs_per_48` (120) subscriptions; other clients are still served.
 #[tokio::test]
@@ -651,7 +651,7 @@ async fn quiet(ws: &mut Ws, ms: u64) -> bool {
         .is_err()
 }
 
-/// R-P5P9-57, the CG soak shape with the production burst (40): one client opens two
+/// The soak shape with the production burst (40): one client opens two
 /// connections and fills each to `ws_subs_per_conn` (20) in one burst, 42 messages in all.
 /// Both stay open with all 40 subscriptions (before the fix one was closed 4429).
 #[tokio::test]
@@ -670,7 +670,7 @@ async fn two_opening_bursts_fill_the_client_cap_without_a_close() {
     assert_eq!(active_subscriptions(&s.schema), 40);
 }
 
-/// R-P5P9-57 on a bucket another connection of the client just drained: a burst of
+/// The opening borrow on a bucket another connection of the client just drained: a burst of
 /// `connection_init` and exactly `ws_subs_per_conn` subscribes is accepted; subscribe
 /// `cap + 1` is refused by the cap (LIMIT `ws_subscriptions_per_connection`) and the
 /// connection stays and delivers; a flood after the opening burst is still closed 4429.
@@ -748,7 +748,7 @@ async fn opening_burst_on_a_drained_bucket_then_cap_then_flood() {
     assert!(wait_for(|| active_subscriptions(&s.schema) == 0).await);
 }
 
-/// R-P5P9-57: a fresh client's flood on one connection is closed 4429 with the production
+/// A fresh client's flood on one connection is closed 4429 with the production
 /// burst, as is a flood spread over the client's connections (the borrow is one floor per
 /// client, not a grant per connection).
 #[tokio::test]
@@ -838,7 +838,7 @@ async fn flood_from_a_full_bucket_is_closed_at_message_rate_burst_plus_one() {
     assert_eq!(accepted, BURST, "messages answered before the close");
 }
 
-/// FIX-3 part C: stock's `onSubscribe` refuses a subscription over 4,000 by its formula with
+/// Stock's `onSubscribe` refuses a subscription over 4,000 by its formula with
 /// its websocket text (no `[ERROR]` prefix).
 #[tokio::test]
 async fn complexity_over_4000_is_refused_with_stock_s_socket_text() {
@@ -865,7 +865,7 @@ async fn complexity_over_4000_is_refused_with_stock_s_socket_text() {
     assert_eq!(errors[0]["extensions"]["limit"], "complexity", "{m}");
 }
 
-/// FIX-3 part D (S3, P4): a subscription `quantity` is served up to the 1,000-row safety cap
+/// A subscription `quantity` is served up to the 1,000-row safety cap
 /// (stock has no cap); above it the subscription is refused with a `LIMIT` named `page`.
 #[tokio::test]
 async fn quantity_above_the_safety_cap_is_refused() {
@@ -896,7 +896,7 @@ async fn quantity_above_the_safety_cap_is_refused() {
     assert_eq!(errors[0]["extensions"]["limit"], "page", "{m}");
 }
 
-/// Audit F-07 (option B): the depth rule runs over the socket too (stock runs none there), so
+/// The depth rule runs over the socket too (stock runs none there), so
 /// a subscription deeper than 9 is refused with the depth error; a shallow one still opens.
 #[tokio::test]
 async fn depth_over_9_is_refused_over_the_socket() {
@@ -950,7 +950,7 @@ async fn connect_with_protocol(s: &Server, proto: &str) -> Result<(Ws, Option<St
     }
 }
 
-/// Audit F-26: the subprotocol is chosen once, in the server's order and exact case, over
+/// The subprotocol is chosen once, in the server's order and exact case, over
 /// every offered value, so the wire and the session agree in both offer orders; an
 /// upper-case offer is refused with 400.
 #[tokio::test]
@@ -991,7 +991,7 @@ fn pinging() -> GraphqlSettings {
     }
 }
 
-/// Audit F-25: a peer that stops answering (sends no frame, not even a pong) is closed after
+/// A peer that stops answering (sends no frame, not even a pong) is closed after
 /// `ws_silence` although its subscription is active, and its slots return.
 #[tokio::test]
 async fn a_silent_peer_is_closed_and_its_slots_return() {
@@ -1019,7 +1019,7 @@ async fn a_silent_peer_is_closed_and_its_slots_return() {
     drop(a);
 }
 
-/// Audit F-25: a peer that answers the server's pings stays open with an active
+/// A peer that answers the server's pings stays open with an active
 /// subscription, past `ws_silence` and `ws_idle`.
 #[tokio::test]
 async fn a_peer_answering_pings_stays_open() {
@@ -1048,7 +1048,7 @@ async fn a_peer_answering_pings_stays_open() {
     assert_eq!(active_subscriptions(&s.schema), 1);
 }
 
-/// Audit F-25 (controller ruling): a client Ping makes the server queue a Pong, so client
+/// A client Ping makes the server queue a Pong, so client
 /// Pings (and Pongs no server ping asked for) are charged: a flood of them is closed 4429.
 #[tokio::test]
 async fn a_client_ping_or_pong_flood_is_closed_for_rate() {

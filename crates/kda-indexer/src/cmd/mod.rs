@@ -54,7 +54,7 @@ pub fn node_client(cfg: &Config) -> anyhow::Result<NodeClient> {
 }
 
 /// The node client of the balance reconciler: `[balances] local_rps` and
-/// `local_concurrency` instead of the `[ingest]` budget (B-1).
+/// `local_concurrency` instead of the `[ingest]` budget.
 pub fn local_node_client(cfg: &Config) -> anyhow::Result<NodeClient> {
     let mut c = cfg.clone();
     c.ingest.max_rps = cfg.balances.local_rps;
@@ -69,7 +69,7 @@ pub fn local_node_client(cfg: &Config) -> anyhow::Result<NodeClient> {
 pub fn lock_data_dir(data_dir: &Path) -> anyhow::Result<File> {
     std::fs::create_dir_all(data_dir).with_context(|| format!("create {}", data_dir.display()))?;
     let p = data_dir.join("LOCK");
-    // F-44: a symlink planted at `LOCK` is not followed (a root-run command would otherwise
+    // A symlink planted at `LOCK` is not followed (a root-run command would otherwise
     // create or lock its target).
     let f = kdx_segment::files::open_lock_file(&p)?;
     match f.try_lock() {
@@ -88,7 +88,7 @@ pub fn lock_data_dir(data_dir: &Path) -> anyhow::Result<File> {
 mod tests {
     use super::lock_data_dir;
 
-    /// F-44: a symlink planted at `<data_dir>/LOCK` is not followed (its target is neither
+    /// A symlink planted at `<data_dir>/LOCK` is not followed (its target is neither
     /// created nor locked); the command fails instead.
     #[test]
     fn a_symlinked_lock_file_is_not_followed() {

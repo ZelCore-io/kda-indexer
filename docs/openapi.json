@@ -626,7 +626,7 @@
         "tags": [
           "balances"
         ],
-        "summary": "Accounts whose guard holds the key (inline keysets and resolved keyset references, B-4),\nwith the balances whose guard holds it. Paged by account: `cursor` is the `next_cursor`.",
+        "summary": "Accounts whose guard holds the key (inline keysets and resolved keyset references),\nwith the balances whose guard holds it. Paged by account: `cursor` is the `next_cursor`.",
         "operationId": "key_accounts",
         "parameters": [
           {
@@ -1049,7 +1049,7 @@
         "tags": [
           "tokens"
         ],
-        "summary": "Fungible tokens by module name, paged (M-5): `limit` 1..=100 (default 20), `cursor` =\n`next_cursor`. Modules marked not fungible (R-P5P9-8 #2) are left out.",
+        "summary": "Fungible tokens by module name, paged: `limit` 1..=100 (default 20), `cursor` =\n`next_cursor`. Modules marked not fungible are left out.",
         "operationId": "list",
         "parameters": [
           {

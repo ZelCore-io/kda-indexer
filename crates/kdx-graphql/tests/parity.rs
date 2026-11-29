@@ -1,11 +1,11 @@
-//! Schema parity (GQ-3, Review Focus 1): our SDL against the vendored Kadena schema, both
+//! Schema parity: our SDL against the vendored Kadena schema, both
 //! normalised (sorted, descriptions dropped). Names, arguments, argument defaults, types and
 //! nullability, interfaces, union members and deprecations must be identical, except for the
-//! pinned ZelCore extensions (`tests/extensions.txt`, R-P5P9-16): our schema is Kadena's
+//! pinned ZelCore extensions (`tests/extensions.txt`): our schema is Kadena's
 //! plus those additive lines, with one relaxed argument (`RELAXED`). Wire formats that follow
 //! the oracle (strings for `gasLimit`, `ttl`, `gas`, `transactionId`, `gasPrice`,
-//! `Transfer.amount`, `Block.nonce`, `Block.flags`; a number for `Block.difficulty`;
-//! R-P5P9-19, R-P5P9-60) change no type in the SDL, so nothing is pinned for them here;
+//! `Transfer.amount`, `Block.nonce`, `Block.flags`; a number for `Block.difficulty`)
+//! change no type in the SDL, so nothing is pinned for them here;
 //! `docs/graphql.md` lists them.
 
 use std::collections::BTreeSet;
@@ -116,7 +116,7 @@ fn normalise(sdl: &str) -> BTreeSet<String> {
 /// Kadena's schema stays valid (a non-null variable may fill a nullable argument).
 const RELAXED: &[&str] = &["arg Query.events(qualifiedEventName): String! = -"];
 
-/// The ZelCore extension lines (R-P5P9-16), normalised; listed in `docs/graphql.md`. Any
+/// The ZelCore extension lines, normalised; listed in `docs/graphql.md`. Any
 /// other difference from the vendored schema fails.
 const EXTENSIONS: &str = include_str!("extensions.txt");
 

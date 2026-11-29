@@ -1,4 +1,4 @@
-//! Search limits and the code index handle (spec §3.8, plan Task 10, rulings S-4 and S-5).
+//! Search limits and the code index handle (spec §3.8).
 //!
 //! One [`SearchGate`] covers every search route: `/txs/search?search`, `/txs/events?search`
 //! and the native `/search/code` and `/search/events`. A global semaphore of
@@ -405,7 +405,7 @@ const RECHECK: Duration = Duration::from_secs(5);
 /// Heights the index's `built_through_height` may trail the data tip before the routes stop
 /// trusting it alone (the stage commits every `commit_secs`; blocks come every ~30 s per
 /// chain). Past it, compat `/txs/search` serves the index hits marked truncated (the bounded
-/// scan only when there is none) and native `/search/code` answers `partial: true` (M-1).
+/// scan only when there is none) and native `/search/code` answers `partial: true`.
 pub const LAG_MARGIN: u32 = 20;
 
 /// The index trails the data tip by more than [`LAG_MARGIN`]: bodies first seen above
@@ -425,7 +425,7 @@ pub struct SearchIndex {
     checked: Mutex<Option<Instant>>,
     /// `built_through_height` of the manifest last read (`u64::MAX`: none).
     built_through: std::sync::atomic::AtomicU64,
-    /// `stale_from_height` of the manifest last read (`u64::MAX`: none; M-7).
+    /// `stale_from_height` of the manifest last read (`u64::MAX`: none).
     stale_from: std::sync::atomic::AtomicU64,
 }
 
@@ -452,7 +452,7 @@ impl SearchIndex {
     }
 
     /// `stale_from_height` of the manifest last read: a `rebuild-range` swap changed content
-    /// from there on after the index was built (M-7).
+    /// from there on after the index was built.
     pub fn stale_from(&self) -> Option<u32> {
         u32::try_from(self.stale_from.load(std::sync::atomic::Ordering::Relaxed)).ok()
     }
@@ -516,7 +516,7 @@ impl SearchIndex {
 
 /// True when the index alone answers `p` completely: full mode, or fallback mode where every
 /// body the pattern can match is long enough to be indexed (a body containing the pattern
-/// has at least its literal characters). Otherwise the compat route scans (S-1, S-4).
+/// has at least its literal characters). Otherwise the compat route scans.
 pub fn index_covers(m: &SearchManifest, raw: &str) -> bool {
     match m.mode() {
         kdx_search::Mode::Full => true,
@@ -529,7 +529,7 @@ pub fn index_covers(m: &SearchManifest, raw: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// M-1: an index trailing the tip by more than the margin is not trusted alone.
+    /// An index trailing the tip by more than the margin is not trusted alone.
     #[test]
     fn lagging_index() {
         use super::{lagging, LAG_MARGIN};

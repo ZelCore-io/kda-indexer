@@ -96,7 +96,7 @@ pub fn utc_secs(secs: i64) -> String {
 /// A Pact `ParsedInteger` (meta `creationTime`, `ttl`, `gasLimit`, cont `step`): a JSON
 /// number, a string holding a number (`"600"`), or `{"int": ...}`. Pact accepts all three
 /// in a command, so stored commands carry all three. A fraction rounds like Haskell
-/// `round` (F2: chainweb-data and kda-txs show 1692638383.532 as ...:44).
+/// `round` (chainweb-data and kda-txs show 1692638383.532 as ...:44).
 pub fn parsed_integer(v: &Value) -> Option<i64> {
     let s = match v {
         Value::Number(n) => n.to_string(),
@@ -172,7 +172,7 @@ pub fn write_aeson(v: &Value, out: &mut Vec<u8>) {
 }
 
 /// [`write_aeson`] with each number's text rendered by `num` (the GraphQL adapter renders
-/// numbers as the oracle does, R-P5P9-57 F9).
+/// numbers as the oracle does).
 pub fn write_aeson_with(v: &Value, out: &mut Vec<u8>, num: &dyn Fn(&str) -> String) {
     match v {
         Value::Null => out.extend_from_slice(b"null"),
@@ -372,7 +372,7 @@ pub fn transfer_detail(r: &TxRecord, b: &BlockRecord, evs: &[Ev], t: &Transfer) 
 // ---------------------------------------------------------------------------------------
 // TxDetail
 
-/// The continuation of a payload. A JSON-null `cont` is absent (R-P5P9-60 D4):
+/// The continuation of a payload. A JSON-null `cont` is absent:
 /// an exec payload that also carries `"cont": null` is still an exec.
 pub(crate) fn cont_of(payload: &Value) -> Option<&Value> {
     payload.get("cont").filter(|c| !c.is_null())
@@ -424,7 +424,7 @@ fn continuation_history(view: &View, pact: &Hash32) -> ApiResult<(Option<String>
     let mut cur = Some(*pact);
     for _ in 0..8 {
         let Some(rk) = cur.take() else { break };
-        // Genesis txs count: chainweb-data's join sees them (G1).
+        // Genesis txs count: chainweb-data's join sees them.
         let Some((_, r)) = view.tx_by_rk(&rk)? else {
             break;
         };
@@ -634,7 +634,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// F1: Pact accepts `gasLimit`/`ttl` as a number, a numeric string or `{"int": n}`.
+    /// Pact accepts `gasLimit`/`ttl` as a number, a numeric string or `{"int": n}`.
     #[test]
     fn parsed_integer_forms() {
         assert_eq!(parsed_integer(&json!(600)), Some(600));
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(parsed_integer(&json!({"int": "600"})), Some(600));
         assert_eq!(parsed_integer(&json!(600.0)), Some(600));
         assert_eq!(parsed_integer(&json!("x")), None);
-        // F2: rounded like Haskell `round`, not floored.
+        // Rounded like Haskell `round`, not floored.
         assert_eq!(parsed_integer(&json!(1692638383.532)), Some(1692638384));
         assert_eq!(parsed_integer(&json!(1692638383.4)), Some(1692638383));
         assert_eq!(parsed_integer(&json!(2.5)), Some(2));
@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(parsed_decimal_text(&json!(1e-8)).as_deref(), Some("1e-8"));
     }
 
-    /// R-P5P9-60 D4: an exec payload that also carries `"cont": null` keeps its
+    /// An exec payload that also carries `"cont": null` keeps its
     /// exec data; a real continuation still wins.
     #[test]
     fn null_cont_is_absent() {
@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(aeson_number("0.00000334"), "3.34e-6");
         assert_eq!(aeson_number("0.90404266"), "0.90404266");
         assert_eq!(aeson_number("1.0"), "1.0");
-        // R12: huge exponents fall back to the raw text instead of overflowing.
+        // Huge exponents fall back to the raw text instead of overflowing.
         assert_eq!(
             aeson_number("1.5e-9223372036854775808"),
             "1.5e-9223372036854775808"
@@ -749,7 +749,7 @@ mod tests {
         );
     }
 
-    /// F1 (finding fixture): a command whose `meta.gasLimit` is absent or `null` renders
+    /// Regression fixture: a command whose `meta.gasLimit` is absent or `null` renders
     /// `gasLimit: null`, not 0; present values render as integers in every Pact spelling.
     #[test]
     fn f1_gas_limit_null_and_spellings() {
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(int_of(Some(&json!(true))), Value::Null);
     }
 
-    /// F3 (finding fixture): `meta.gasPrice` as the node serves it (a JSON number, a numeric
+    /// Regression fixture: `meta.gasPrice` as the node serves it (a JSON number, a numeric
     /// string or `{"decimal": ..}`) renders as aeson prints the double.
     #[test]
     fn f3_gas_price_meta_number_forms() {

@@ -1,11 +1,11 @@
-//! Shared harness of the stateful equivalence tests (Task 14). Also included by
+//! Shared harness of the stateful equivalence tests. Also included by
 //! `crates/kda-indexer/tests/unwind_cli.rs` through `#[path]`.
 //!
 //! The pool is 24 consecutive mainnet blocks of chain 0 (heights 3,125,000..3,125,023, 0-21
 //! user txs each), captured as served by a node. Tests place pool blocks at synthetic heights
 //! on a single-chain graph: the header's `height`, `hash` and `parent` are rewritten, the
 //! payload is kept, so every block still passes the payload Merkle check (the header hash is
-//! never recomputed, ruling R-6). Block `i` of the pool is placed at most once per branch.
+//! never recomputed). Block `i` of the pool is placed at most once per branch.
 
 #![allow(dead_code)]
 
@@ -204,7 +204,7 @@ pub fn apply_fork(ctx: &Ctx, pool: &[Value], fork_height: u32, depth: u32, place
 /// `kda-indexer hot stats --digest`), with the replay-neutral exclusions spelled out:
 /// - `Meta` and the additive tables (balances, NFT, marks) have no digest there either;
 /// - dictionary tables are returned separately by [`dict_rows`]: names interned by undone
-///   blocks stay by design (review M1), so they are compared as a subset;
+///   blocks stay by design, so they are compared as a subset;
 /// - `Counters` rows at 0 (left by an undo) and the reorg bookkeeping counters (`reorg*`).
 pub fn digest(hot: &HotStore) -> BTreeMap<String, (usize, String)> {
     let ro = hot.ro().unwrap();

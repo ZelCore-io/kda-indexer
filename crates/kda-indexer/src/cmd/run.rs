@@ -62,7 +62,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     kdx_ingest::disk::ensure_free(&data_dir, cfg.backfill.min_free_gb)?;
     let token = CancellationToken::new();
     signals(token.clone())?;
-    // A background writer whose dictionary reload failed (F-52) stops the process.
+    // A background writer whose dictionary reload failed stops the process.
     kdx_ingest::ctx::set_process_stop(token.clone());
     super::notify::spawn_watchdog(&[Component::Ingest, Component::Api]);
     super::notify::spawn_api_heartbeat(token.clone());
@@ -76,7 +76,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         &kdx_ingest::ctx::hot_dir(&data_dir),
         o.geometry,
     )?);
-    // PR #48 review I-1: clear the stored-counts marker before serving when a build without
+    // Clear the stored-counts marker before serving when a build without
     // stored counts moved the tips (logged with the chain and heights).
     kdx_ingest::row_counts::startup_guard(&hot)?;
     kdx_ingest::holders_fill::startup_guard(&hot)?;
@@ -251,7 +251,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     stop_api(api, token, r).await
 }
 
-/// Stage 8 (balances, B-5) from `[balances]`: its own node client and options, or None when
+/// Stage 8 (balances) from `[balances]`: its own node client and options, or None when
 /// disabled.
 fn balances_opts(
     cfg: &Config,
@@ -267,7 +267,7 @@ fn balances_opts(
         },
         // Room for every read node's calls in flight once keys go `local_batch_keys` a call,
         // capped at 1,024 rows: one write txn per batch, committed after its slowest call,
-        // and the tail, the receivers pass and the tip share wait behind it (PR #67 I5).
+        // and the tail, the receivers pass and the tip share wait behind it.
         batch: (b.local_batch_keys as usize * 80).clamp(256, 1024),
         seed: true,
         caps: kdx_ingest::reconcile::Caps {
@@ -372,7 +372,7 @@ async fn stop_api(
 }
 
 /// Runs the backfill `bf` while the API task `api` serves. `Some`: the backfill finished and
-/// the API still serves. `None`: stopped by a signal during the backfill. F-18: when the run
+/// the API still serves. `None`: stopped by a signal during the backfill. When the run
 /// ends here the API task is joined first, so an API that failed (it cancels the token: a
 /// bind or serve error) makes the run fail and systemd (`Restart=on-failure`) restarts it.
 async fn backfill_with_api<T>(
@@ -458,7 +458,7 @@ async fn follow(
         search_stop.clone(),
     ));
     // One-off fills (each resumable; new blocks keep their tables themselves): the swap price
-    // history (`lastTokenPriceInKda`), the Sushi DEX ledger (stock-gap B2) and the token chain
+    // history (`lastTokenPriceInKda`), the Sushi DEX ledger and the token chain
     // list (`tokens`). A failure is recorded and retried with backoff ([`supervise_fill`]);
     // ingest goes on without them.
     let price_stop = token.child_token();
@@ -480,12 +480,12 @@ async fn follow(
         price_stop.clone(),
         token_chains_fill,
     ));
-    // DEX USD feed (B3): DIA's KDA/USD rate, polled into `DexUsd` when `[dex_usd]` is on.
+    // DEX USD feed: DIA's KDA/USD rate, polled into `DexUsd` when `[dex_usd]` is on.
     // Failures are logged and keep the last good rate; ingest never waits on it.
     if let Some(d) = dia {
         tokio::spawn(kdx_ingest::dia::run(ctx.hot.clone(), d, price_stop.clone()));
     }
-    // Stage 8: balance seed (when absent) and `/local` reconciler (B-5). Its errors are
+    // Stage 8: balance seed (when absent) and `/local` reconciler. Its errors are
     // logged; ingest goes on without it.
     let bal_stop = token.child_token();
     let bal = balances.map(|(node, o)| {
@@ -565,7 +565,7 @@ async fn follow(
         reorg_depth_max = txn.counter(kdx_ingest::apply::counters::REORG_DEPTH_MAX)?,
         "run: stopped"
     );
-    // F-52: a writer that stopped the process after a failed dictionary reload cancelled the
+    // A writer that stopped the process after a failed dictionary reload cancelled the
     // token like a signal; the run still fails, so systemd (`Restart=on-failure`) restarts it.
     kdx_ingest::ctx::fail_on_reload_failure(res, kdx_ingest::ctx::reload_failure())
 }
@@ -714,7 +714,7 @@ mod tests {
 
     use super::backfill_with_api;
 
-    /// F-18: the API fails (say, its address is taken) while the backfill runs. The API task
+    /// The API fails (say, its address is taken) while the backfill runs. The API task
     /// cancels the token; `run` must end with that error, so systemd restarts it.
     #[tokio::test]
     async fn an_api_failure_during_backfill_is_an_error() {
@@ -743,7 +743,7 @@ mod tests {
         assert!(r.unwrap().is_none());
     }
 
-    /// F-52: a writer whose dictionary reload failed cancels the process token, which stops
+    /// A writer whose dictionary reload failed cancels the process token, which stops
     /// the run as a signal does; the recorded failure still makes `run` end with an error, so
     /// systemd restarts it.
     #[tokio::test]

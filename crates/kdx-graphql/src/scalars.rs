@@ -1,9 +1,9 @@
 //! Custom scalars of the Kadena schema. Output formats follow Kadena graph's scalar
 //! resolvers (graphql-scalars `BigInt`, `DateTime`, `NonNegativeFloat` for `Decimal`) until
-//! captured responses say otherwise (GQ-8):
+//! captured responses say otherwise:
 //! - `BigInt`: a JSON number while it is a safe integer (|n| < 2^53), else a string. The
 //!   deployed oracle serializes some `BigInt` fields as strings (`gasLimit`, `ttl`, `gas`,
-//!   `transactionId`) and `Block.difficulty` always as a number (R-P5P9-19); a value carries
+//!   `transactionId`) and `Block.difficulty` always as a number; a value carries
 //!   the wire form its field needs (`BigInt::text`, `BigInt::number`);
 //! - `DateTime`: `YYYY-MM-DDTHH:MM:SS.mmmZ` (JavaScript `toISOString`);
 //! - `Decimal`: a JSON number carrying the exact decimal text (no float rounding); the oracle
@@ -236,8 +236,8 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<DateTime> {
     Some(DateTime(secs * 1_000_000 + micros))
 }
 
-/// Largest exponent magnitude a decimal text may carry, and the longest plain expansion
-/// (SR7-4): beyond it the text is refused on input (`Decimal::new`, so `BAD_USER_INPUT`) and
+/// Largest exponent magnitude a decimal text may carry, and the longest plain expansion:
+/// beyond it the text is refused on input (`Decimal::new`, so `BAD_USER_INPUT`) and
 /// left as written on output (`plain`), never expanded.
 const MAX_EXP: i64 = 1000;
 const MAX_PLAIN: usize = 1100;
@@ -327,7 +327,7 @@ fn trim_zeros(t: String) -> String {
 /// A JSON number's text as JavaScript's `Number.prototype.toString` lays it out, over the
 /// exact digits (no rounding to f64): plain notation for 1e-7 < |x| < 1e21 (`2.36e-6` is
 /// `0.00000236`, `1.0e-5` is `0.00001`, `5.0` is `5`), exponent notation beyond
-/// (`1e-7`, `1.5e+21`). The oracle renders event parameters this way (R-P5P9-57 F9).
+/// (`1e-7`, `1.5e+21`). The oracle renders event parameters this way.
 /// A text that is not a plain JSON number is returned as is.
 pub fn js_number(t: &str) -> String {
     let (neg, body) = match t.strip_prefix('-') {
@@ -397,7 +397,7 @@ pub struct Decimal {
 
 impl Decimal {
     /// A decimal from its text; `None` unless it is a plain JSON number whose exponent (if
-    /// any) is at most 1000 in magnitude (SR7-4). Serialized as a JSON number.
+    /// any) is at most 1000 in magnitude. Serialized as a JSON number.
     pub fn new(text: &str) -> Option<Decimal> {
         exponent(text)?;
         Number::from_str(text).ok().map(|_| Decimal {
@@ -408,7 +408,7 @@ impl Decimal {
 
     /// The same decimal serialized as a JSON string (the oracle's `Transfer.amount`), in
     /// plain notation (`0.00000236`, never `2.36e-6`) and without trailing fraction zeros
-    /// (`26.57382000` is `26.57382`, R-P5P9-57).
+    /// (`26.57382000` is `26.57382`).
     pub fn into_text(mut self) -> Decimal {
         self.as_string = true;
         self.text = trim_zeros(plain(&self.text));
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn js_number_layout() {
-        // R-P5P9-57 F9: the oracle's event-parameter numbers (JavaScript layout).
+        // The oracle's event-parameter numbers (JavaScript layout).
         for (i, o) in [
             ("2.36e-6", "0.00000236"),
             ("1.0e-5", "0.00001"),

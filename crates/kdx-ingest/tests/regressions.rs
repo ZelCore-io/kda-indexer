@@ -1,12 +1,11 @@
-//! Finding fixtures B (Task 14): P5/P6 review items that changed code, as regression tests
-//! where a test can express them. The others are listed in the run report with the existing
-//! tests that already cover them.
+//! Regression tests for code changes that a test can express. Changes that existing tests
+//! already cover are not repeated here.
 
 mod common;
 
 use common::*;
 
-/// Review M4 (P5): on `resume`, a Merkle spool of a range the manifest lists (a crash came
+/// On `resume`, a Merkle spool of a range the manifest lists (a crash came
 /// between the manifest commit and the append) is appended to `merkle-unverified.jsonl`
 /// after the earlier lines; a spool of an unlisted range is dropped with `etl/`.
 #[test]
@@ -36,7 +35,7 @@ fn resume_recovers_the_spools_of_listed_ranges_only() {
 
 #[test]
 fn hot_digest_sees_tail_txs_rows_without_a_header() {
-    // m11: `hot_digest` ignored `TailTxs` rows whose block has no `Headers` row (an undo that
+    // `hot_digest` ignored `TailTxs` rows whose block has no `Headers` row (an undo that
     // removed the header but not the txs), so `hot stats --digest` could not see them.
     use kdx_hot::Txn;
     let pool = pool();

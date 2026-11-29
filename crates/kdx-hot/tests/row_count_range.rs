@@ -1,4 +1,4 @@
-//! The row counts' per-range resume blob (`rowcount::RANGE`, PR #59 review m-b and m-c).
+//! The row counts' per-range resume blob (`rowcount::RANGE`).
 
 use kdx_decode::rowcount::CountKind;
 use kdx_hot::rowcount::{self, Tally, MAX_RANGE_ROWS, RANGE};
@@ -12,7 +12,7 @@ fn tally(rows: &[(u64, (u64, u64))]) -> Tally {
     t
 }
 
-/// m-c: a subtraction below zero on any row changes no row (computed first, then written),
+/// A subtraction below zero on any row changes no row (computed first, then written),
 /// keeps the blob and reports false so the caller clears the marker; an exact one subtracts
 /// every row and drops the blob.
 #[test]
@@ -36,7 +36,7 @@ fn undo_range_writes_nothing_unless_every_row_subtracts() {
     t.commit().unwrap();
 }
 
-/// m-b: a range over the cap stores no blob (and drops an older one), so its resume clears
+/// A range over the cap stores no blob (and drops an older one), so its resume clears
 /// the marker instead of reading a 100s-of-MB Meta value.
 #[test]
 fn a_range_over_the_cap_stores_no_blob() {

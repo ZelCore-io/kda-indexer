@@ -1,8 +1,8 @@
-//! Stateful equivalence (Task 14) on real mainnet blocks (see `common/mod.rs`):
+//! Stateful equivalence on real mainnet blocks (see `common/mod.rs`):
 //! - apply then undo to a random height = apply only the prefix;
 //! - a reorg through the follower's fork batch = a linear apply of the winning branch, and
-//!   the balance dirty marks cover every fungible TRANSFER side of either branch (B-3), with
-//!   a fresh mark sequence on every key the winner touches (M-3);
+//!   the balance dirty marks cover every fungible TRANSFER side of either branch, with
+//!   a fresh mark sequence on every key the winner touches;
 //! - the freezer is replay-deterministic: a history with reorgs, other commit sizes and
 //!   freezer ticks in between freezes and merges to the same segment files as a linear apply,
 //!   and ten merged steps carry the same blocks as one wide step.
@@ -21,7 +21,7 @@ use kdx_hot::{HotDict, Table, Txn};
 use kdx_types::{Dict, DictKind};
 
 const CASES: u64 = 12;
-/// Seeds of the ignored `_long` twins (T-1 long mode, `cargo test -- --ignored long`); they
+/// Seeds of the ignored `_long` twins (long mode, `cargo test -- --ignored long`); they
 /// follow the default seeds, so a long run covers 1..=512.
 const LONG_CASES: u64 = 500;
 const LONG: std::ops::RangeInclusive<u64> = CASES + 1..=CASES + LONG_CASES;
@@ -112,7 +112,7 @@ fn a_reorg_with_the_same_payloads_equals_the_linear_apply_long() {
     reorg_cases(false, LONG);
 }
 
-/// General: a random loser. Equal modulo dictionary ids, with full mark coverage (B-3, M-3).
+/// General: a random loser. Equal modulo dictionary ids, with full mark coverage.
 #[test]
 fn a_reorg_equals_the_linear_apply_of_the_winner_and_marks_both_branches() {
     reorg_cases(true, 1..=CASES);
@@ -124,8 +124,8 @@ fn a_reorg_equals_the_linear_apply_of_the_winner_and_marks_both_branches_long() 
     reorg_cases(true, LONG);
 }
 
-/// 9B-1, as ruled (R-P5P9-29): names that only the losing branch interned keep their ids
-/// (by design, review M1), so the winner's new names get later ids than in a linear apply
+/// 9B-1, as ruled: names that only the losing branch interned keep their ids
+/// (by design), so the winner's new names get later ids than in a linear apply
 /// and the hot bytes differ; the name-resolved digest (`hot stats --digest`) is equal.
 #[test]
 fn a_reorg_with_new_names_on_the_loser_is_content_equal_to_the_linear_apply() {
@@ -202,7 +202,7 @@ fn reorg_cases(general: bool, seeds: std::ops::RangeInclusive<u64>) {
             assert_same_state(&r.hot, &l.hot, &what);
         }
 
-        // B-3: every side of either branch is marked after the reorg.
+        // Every side of either branch is marked after the reorg.
         let after = marks(&r.hot);
         let mut both = lose.clone();
         both.extend(&win);
@@ -210,7 +210,7 @@ fn reorg_cases(general: bool, seeds: std::ops::RangeInclusive<u64>) {
             assert!(after.contains_key(&k[..]), "{what}: no mark for {name}");
             sides_checked += 1;
         }
-        // M-3: a key the winner touches carries a newer mark sequence than before the reorg,
+        // A key the winner touches carries a newer mark sequence than before the reorg,
         // even where the height did not rise, so a reconciler answer read before it cannot
         // clear it.
         for (k, name) in side_keys(&r.hot, &pool, &win) {

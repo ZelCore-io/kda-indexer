@@ -1,8 +1,8 @@
 #![no_main]
 //! `keys.ef`: the Elias-Fano slot table and its lookups.
 //!
-//! A crash inside `sucds` (`Vec::with_capacity` on a damaged length) is the known finding for
-//! the P9 fix round (R-P5P9-25).
+//! A crash inside `sucds` (`Vec::with_capacity` on a damaged length) is a known
+//! finding.
 
 use kdx_segment::keys::Keys;
 use libfuzzer_sys::fuzz_target;

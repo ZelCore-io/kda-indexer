@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(v["gql"][1]["variables"]["x"], 2);
     }
 
-    /// Security review: an oversized body is never kept for the queue (only its length), and
+    /// An oversized body is never kept for the queue (only its length), and
     /// a burst of large-bodied lines never holds more than `queue_max_bytes` in the queue.
     #[test]
     fn oversized_body_is_never_queued_and_queue_bytes_are_capped() {

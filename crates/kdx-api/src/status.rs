@@ -46,7 +46,7 @@ impl Status {
     pub async fn load(st: &Arc<ApiState>) -> ApiResult<Status> {
         let node_known = st.tips.get().is_some();
         // Stale tips still judge lag for a grace period: a node restart does not make the
-        // served data unready (R10).
+        // served data unready.
         let last = st
             .tips
             .last()
@@ -93,7 +93,7 @@ impl Status {
         if self.chains.is_empty() {
             return Some("store holds no chain tips".into());
         }
-        // A halted chain serves data frozen in time: not ready (R10).
+        // A halted chain serves data frozen in time: not ready.
         let halted: Vec<String> = self
             .chains
             .iter()
@@ -183,7 +183,7 @@ mod tests {
         }
     }
 
-    /// R10: stale tips within the grace keep readiness; a halted chain is not ready.
+    /// Stale tips within the grace keep readiness; a halted chain is not ready.
     #[test]
     fn readiness() {
         assert_eq!(st(Some(5), false, 0).not_ready(20), None);

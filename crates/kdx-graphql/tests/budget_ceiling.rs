@@ -1,4 +1,4 @@
-//! FIX-3 part E (B1): the read budget's safety ceiling sits at least 10x above the budget of
+//! The read budget's safety ceiling sits at least 10x above the budget of
 //! every real document in the repository (the compare suite's documents), priced with no
 //! variables bound, so every page variable costs the most the resolver serves.
 //!

@@ -742,7 +742,7 @@ mod tests {
         async fn bang(&self) -> async_graphql::Result<i32> {
             Err(coded("bang"))
         }
-        /// Non-null fields failing with this indexer's own errors (I-1).
+        /// Non-null fields failing with this indexer's own errors.
         async fn conn(&self) -> Conn {
             Conn
         }
@@ -939,7 +939,7 @@ mod tests {
         }
     }
 
-    /// I-1: errors this indexer raises itself (count timeout, caps, deadlines, readiness) on a
+    /// Errors this indexer raises itself (count timeout, caps, deadlines, readiness) on a
     /// non-null field null that field in place and keep the rest of the page; every other
     /// error still bubbles to the nearest nullable parent.
     #[tokio::test]
@@ -981,7 +981,7 @@ mod tests {
     }
 
     /// An abstract type without `__typename`: the runtime type is inferred when only one
-    /// possible type's fields cover the object's keys (#57 M4).
+    /// possible type's fields cover the object's keys.
     #[tokio::test]
     async fn union_without_typename_restores_failed_nullable() {
         let s = schema(true);
@@ -1020,7 +1020,7 @@ mod tests {
         assert_eq!(keys(&pets[1]), ["__typename", "barks", "name"]);
     }
 
-    /// The real schema (the probe from the DEX review: these orders varied run to run).
+    /// The real schema (these orders varied run to run).
     #[tokio::test]
     async fn real_schema_root_order() {
         let f = crate::testutil::store();

@@ -1,4 +1,4 @@
-//! `Transfer` (Task 4): a transfer of a loaded tx (chainweb-data's `mkTransfer` rule, as
+//! `Transfer`: a transfer of a loaded tx (chainweb-data's `mkTransfer` rule, as
 //! compat). `crossChainTransfer` is preloaded with the page when the operation selects it,
 //! else read on demand.
 
@@ -107,9 +107,9 @@ impl Transfer {
     async fn chain_id(&self) -> BigInt {
         BigInt::new(i128::from(self.d.key().chain()))
     }
-    /// The tx's `meta.creationTime` (whole seconds), as the oracle sends it (R-P5P9-57 F3);
+    /// The tx's `meta.creationTime` (whole seconds), as the oracle sends it;
     /// a coinbase transfer (no command) has its block's time cut to whole seconds, as the
-    /// oracle sends it (.916 and .004 both give .000; R-P5P9-60 D3).
+    /// oracle sends it (.916 and .004 both give .000).
     async fn creation_time(&self) -> DateTime {
         self.d.meta_creation_time().unwrap_or_else(|| {
             let micros = self.d.block.creation_time as i64;
@@ -129,7 +129,7 @@ impl Transfer {
                     .map_err(from_api)?
             }
         };
-        // The other half's other half is this transfer (M-5): a nested
+        // The other half's other half is this transfer: a nested
         // `crossChainTransfer` answers from it, with no store read.
         let me = Some((self.d.clone(), self.i));
         Ok(half.map(|(d, i)| Transfer::new(d, i, Some(me))))

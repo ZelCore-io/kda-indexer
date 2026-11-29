@@ -19,11 +19,11 @@ use crate::types::{Cut, CutEntry, NodeError, NodeInfo, Page, Result, StatRow};
 pub const USER_AGENT: &str = "kda-indexer/0.1";
 const HEADER_ACCEPT: &str = "application/json;blockheader-encoding=object";
 const DEFAULT_BATCH_LIMIT: u32 = 50;
-/// Most pages one paginated header walk follows (F-36).
+/// Most pages one paginated header walk follows.
 const MAX_PAGES: usize = 10_000;
 /// Most headers `header_branch_since` accepts; it has no lower height to derive a bound from.
 const MAX_SINCE_HEADERS: u64 = 1_000_000;
-/// Most bytes of a `header/updates` error body read (F-12).
+/// Most bytes of a `header/updates` error body read.
 const MAX_ERROR_BODY: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -131,7 +131,7 @@ fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
         .map_err(|e| NodeError::Decode(format!("{e}; body starts: {}", body_prefix(body))))
 }
 
-/// F-10: a payload hash goes into a URL path, so it may only hold unpadded base64url
+/// A payload hash goes into a URL path, so it may only hold unpadded base64url
 /// characters, 1 to 43 of them (a real hash is 43; nothing here can leave the path segment).
 /// The ingest checks the full `Hash32` form before it calls the client.
 fn check_payload_hash(h: &str) -> Result<()> {
@@ -248,7 +248,7 @@ impl NodeClient {
         e.1 += secs;
     }
 
-    /// F-10: an error, not a panic, when `path` does not join.
+    /// An error, not a panic, when `path` does not join.
     fn root_url(&self, path: &str) -> Result<Url> {
         self.route
             .base
@@ -700,7 +700,7 @@ impl NodeClient {
     }
 
     /// [`Self::local`] sent once (no retry), with `timeout` for this request in place of the
-    /// client's (PR #27 H-1: a heavy read the node cannot answer in time must cost one request,
+    /// client's (a heavy read the node cannot answer in time must cost one request,
     /// not three, and the caller decides when to try again).
     pub async fn local_once(&self, chain: u8, cmd: &Value, timeout: Duration) -> Result<Value> {
         let url = self.chain_url(chain, "pact/api/v1/local")?;
@@ -715,7 +715,7 @@ impl NodeClient {
     /// the body for any HTTP status, the body capped at the client's `max_body_bytes`
     /// ([`NodeError::TooLarge`] past it). The URL is the client's fixed base, network and a
     /// chain number: no caller text reaches it. GraphQL's `pactQuery` / `gasLimitEstimate`
-    /// passthrough (B1).
+    /// passthrough.
     pub async fn local_raw(
         &self,
         chain: u8,
@@ -759,7 +759,7 @@ impl NodeClient {
             .map_err(|_| NodeError::Transport("semaphore closed".into()))?;
         self.shared.limiter.acquire().await;
         let t0 = Instant::now();
-        // F-12: the stream client has no overall timeout; connecting and the response
+        // The stream client has no overall timeout; connecting and the response
         // headers get the request timeout.
         let send = self
             .route
@@ -808,7 +808,7 @@ fn span(min: u64, max: u64) -> u64 {
     max.saturating_sub(min).saturating_add(1)
 }
 
-/// Follow `next` tokens (F-36): at most [`MAX_PAGES`] pages and `max_items` items; a repeated
+/// Follow `next` tokens: at most [`MAX_PAGES`] pages and `max_items` items; a repeated
 /// token or an empty page that still has a `next` token is an error.
 async fn paginate<F, Fut>(what: &str, max_items: u64, mut page: F) -> Result<Vec<Value>>
 where
@@ -945,7 +945,7 @@ mod tests {
             .expect("call did not finish in 10 s")
     }
 
-    /// F-36: an A→B→A token cycle ends with a decode error in all three walkers.
+    /// An A→B→A token cycle ends with a decode error in all three walkers.
     #[tokio::test]
     async fn pagination_token_cycle_is_an_error() {
         let (base, _) = mock(|_, i| {
@@ -967,7 +967,7 @@ mod tests {
         ));
     }
 
-    /// F-36: an endless stream of distinct tokens stops at the item bound of the range, and
+    /// An endless stream of distinct tokens stops at the item bound of the range, and
     /// an empty page that still has a `next` token is an error.
     #[tokio::test]
     async fn pagination_is_bounded() {
@@ -987,7 +987,7 @@ mod tests {
         ));
     }
 
-    /// F-10: a payload hash that is not 32 bytes of unpadded base64url never reaches a URL.
+    /// A payload hash that is not 32 bytes of unpadded base64url never reaches a URL.
     #[tokio::test]
     async fn payload_hash_is_checked_before_the_url() {
         let (base, n) = mock(|_, _| Reply::Json("{}".into()));
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 0, "no request may be sent");
     }
 
-    /// F-12: a node that accepts the SSE connection but sends no headers times out.
+    /// A node that accepts the SSE connection but sends no headers times out.
     #[tokio::test]
     async fn header_updates_connect_times_out() {
         let (base, _) = mock(|_, _| Reply::Hang);
@@ -1018,7 +1018,7 @@ mod tests {
         ));
     }
 
-    /// F-12: an error answer's body is read capped and under the timeout.
+    /// An error answer's body is read capped and under the timeout.
     #[tokio::test]
     async fn header_updates_error_body_is_capped() {
         let (base, _) = mock(|_, _| {
@@ -1034,7 +1034,7 @@ mod tests {
         ));
     }
 
-    /// PR #27 H-1: the key listing's `/local` read is sent once, with its own timeout: a node
+    /// The key listing's `/local` read is sent once, with its own timeout: a node
     /// that never answers costs one request and that timeout (the generic `local` retries a
     /// timeout three times), and a slow answer inside it is taken even past the client's
     /// default timeout (300 ms here).
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 
-    /// B1: `local_raw` posts to the fixed chain URL with both flags in the query, once (a
+    /// `local_raw` posts to the fixed chain URL with both flags in the query, once (a
     /// timeout costs one request, never three), and refuses a body past `max_body_bytes`.
     #[tokio::test]
     async fn local_raw_flags_single_try_and_body_cap() {

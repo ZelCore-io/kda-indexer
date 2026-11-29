@@ -1,7 +1,7 @@
-//! `node(id)` and `nodes(ids)` (Task 3): decode a Relay id (`ids.rs`) and load the object
+//! `node(id)` and `nodes(ids)`: decode a Relay id (`ids.rs`) and load the object
 //! through the same paths as the root queries. An id that cannot be read (it does not
-//! decode, or its key is not a well-formed key of its type) is `null`, as stock answers
-//! (FIX-4 item 5); so is an object that is not stored.
+//! decode, or its key is not a well-formed key of its type) is `null`, as stock answers;
+//! so is an object that is not stored.
 
 use std::borrow::Cow;
 
@@ -92,7 +92,7 @@ async fn tx(
 }
 
 /// The tx an event or transfer id names: a user tx by request key, or the block's coinbase
-/// (whose rows carry the node's coinbase `reqKey`, R-P5P9-57 F4; ids issued before it carry
+/// (whose rows carry the node's coinbase `reqKey`; ids issued before it carry
 /// compat's `<coinbase>`, still accepted).
 async fn row_tx(ctx: &Context<'_>, block_hash: String, rk: String) -> Result<Option<Arc<TxData>>> {
     if Hash32::from_b64url(&rk).is_ok() {
@@ -135,7 +135,7 @@ pub async fn node(ctx: &Context<'_>, id: &ID) -> Result<Option<Node>> {
 
 /// The id is the only input: a key the lookup refuses as malformed (`BAD_USER_INPUT`) is an
 /// unreadable id, `null`. A lookup that finds several copies of a tx is an answer about
-/// stored data, not about the id: it keeps its error (FIX-4 part C, M-3).
+/// stored data, not about the id: it keeps its error.
 fn unreadable_is_null<T>(r: Result<Option<T>>) -> Result<Option<T>> {
     match r {
         Err(e) if is_bad_input(&e) && e.message != super::tx::MANY_COPIES => Ok(None),
@@ -179,7 +179,7 @@ async fn lookup(ctx: &Context<'_>, key: NodeKey) -> Result<Option<Node>> {
             request_key,
         } => row_tx(ctx, block_hash, request_key).await?.and_then(|d| {
             // Fungible transfers, then the NFT transfers `transfers(isNFT: true)` lists under
-            // the same id form (audit F-51).
+            // the same id form.
             let fungible = (0..d.trs.len()).map(|i| Transfer::new(d.clone(), i, None));
             let nfts = (0..d.nfts.len()).map(|i| Transfer::nft(d.clone(), i));
             fungible
@@ -255,7 +255,7 @@ async fn lookup(ctx: &Context<'_>, key: NodeKey) -> Result<Option<Node>> {
                                 item,
                             }))
                         }
-                        // Past the cap: unknown, not absent (part E, S1).
+                        // Past the cap: unknown, not absent.
                         None if cut => return Err(super::nft::holdings_cut()),
                         None => None,
                     }
@@ -369,7 +369,7 @@ mod tests {
         r.data.into_json().unwrap()["node"].clone()
     }
 
-    /// Review of the F4 change (Important 2): coinbase event ids resolve by the node's
+    /// Coinbase event ids resolve by the node's
     /// coinbase reqKey (new ids) and by compat's `<coinbase>` (ids issued before it); a
     /// user-tx id resolves its tx, and one that misses falls through to the block's
     /// coinbase, which does not match it, so it answers null.
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(node_rk(&f, &event_id("not-a-key")).await, Value::Null);
     }
 
-    /// FIX-4 part C (M-3): only a refused key is an unreadable id (`null`); a lookup that
+    /// Only a refused key is an unreadable id (`null`); a lookup that
     /// finds the object ambiguous (a genesis tx stored on several chains, named by a `Signer`
     /// id without a block) keeps its `BAD_USER_INPUT` error.
     #[test]

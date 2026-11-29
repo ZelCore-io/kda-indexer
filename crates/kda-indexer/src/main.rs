@@ -6,7 +6,7 @@ use kda_indexer::config::{Config, LogConfig};
 use tracing_subscriber::EnvFilter;
 
 /// jemalloc replaces glibc malloc, whose per-thread arenas kept freed memory resident (run
-/// MEM, R-P5P9-59). Linux and macOS only; the symbols are `_rjem_` prefixed, so nothing else
+/// MEM). Linux and macOS only; the symbols are `_rjem_` prefixed, so nothing else
 /// in the process is affected.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[global_allocator]
@@ -45,7 +45,7 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Probe node routes and limits (B1, B2, B11).
+    /// Probe node routes and limits.
     Probe {
         /// Call each client method once and print sizes (client smoke check).
         #[arg(long)]
@@ -79,7 +79,7 @@ enum Command {
         /// encoding round trip; print per-family posting counts.
         #[arg(long)]
         index: bool,
-        /// Recompute the payload Merkle roots (B8) per block from the served leaves and
+        /// Recompute the payload Merkle roots per block from the served leaves and
         /// from the built records; print verified / mismatch per block and write a summary
         /// JSON (default `test-runs/dump-merkle-<network>-<from>-<to>.json`).
         #[arg(long)]
@@ -178,7 +178,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Hot store maintenance (hidden; P2 development aid).
+    /// Hot store maintenance (hidden; development aid).
     #[command(hide = true)]
     Hot {
         #[command(subcommand)]
@@ -226,7 +226,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Balances (B-2…B-5): rerun the seed, mark every row dirty, or print the reconcile
+    /// Balances: rerun the seed, mark every row dirty, or print the reconcile
     /// status. `run` seeds and reconciles by itself; `--seed` and `--all` take the data dir
     /// lock (service stopped), `--status` only reads.
     ReconcileBalances {
@@ -242,7 +242,7 @@ enum Command {
         /// posting seed does not run.
         #[arg(long, requires = "seed")]
         dry_run: bool,
-        /// Run the NFT history fill again (ledger events; plan Task 11). The dirty rows it
+        /// Run the NFT history fill again (ledger events). The dirty rows it
         /// marks are read by the next `run`.
         #[arg(long, conflicts_with_all = ["seed", "all", "status"])]
         nft_fill: bool,
@@ -288,7 +288,7 @@ enum Command {
         /// Records file from `dump` (recent era).
         #[arg(long)]
         records: PathBuf,
-        /// Second records file (historical era) for the cross-era dictionary check (B7).
+        /// Second records file (historical era) for the cross-era dictionary check.
         #[arg(long)]
         records_b: Option<PathBuf>,
         /// JSON report path.
@@ -342,7 +342,7 @@ enum SearchAction {
         /// Data directory (default: `data_dir` from the config).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Census and S-1 projection only (distinct bodies, projected size, mode decision).
+        /// Census and size projection only (distinct bodies, projected size, mode decision).
         /// Nothing durable is written; the trial index in `search.dryrun/` is removed.
         #[arg(long)]
         dry_run: bool,
@@ -369,7 +369,7 @@ enum SearchAction {
 #[derive(Subcommand)]
 enum VerifyWhat {
     /// Recompute payload Merkle roots from stored records (leaves re-rendered) and compare
-    /// them with the stored roots and the `merkle_verified` bit (B8). Read-only; a fresh read
+    /// them with the stored roots and the `merkle_verified` bit. Read-only; a fresh read
     /// txn per chunk. Classes ok / ok_unflagged / bad_flagged / bad_legacy / bad_other;
     /// exit 1 on any bad_flagged, bad_other or render error.
     Merkle {
@@ -857,7 +857,7 @@ async fn main() -> anyhow::Result<()> {
             out,
         }),
     };
-    // F-52: a writer that stopped after a failed dictionary reload (run, backfill, rebuild,
+    // A writer that stopped after a failed dictionary reload (run, backfill, rebuild,
     // reconcile-balances) makes the command fail, never end "ok" with exit 0.
     kdx_ingest::ctx::fail_on_reload_failure(res, kdx_ingest::ctx::reload_failure())
 }

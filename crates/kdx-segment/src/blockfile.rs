@@ -239,7 +239,7 @@ impl BlockFile {
         if header.block_records == 0 {
             bail!("{}: block_records 0", path.display());
         }
-        // F-32: checked once here so `row()` and `record_spans` need no checks of their own.
+        // Checked once here so `row()` and `record_spans` need no checks of their own.
         // Every `row()` reserves `max_raw_row` bytes; a damaged header must not ask for more
         // than any real row holds.
         if header.max_raw_row > MAX_RAW_ROW {

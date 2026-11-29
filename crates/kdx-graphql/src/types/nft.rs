@@ -1,8 +1,8 @@
-//! Non-fungible accounts and token balances (GQ-15, Task 5), served from `NftBalances`
+//! Non-fungible accounts and token balances, served from `NftBalances`
 //! (balances above zero only, as native). `NonFungibleTokenBalance.guard` and `.info` come from
 //! `NftDetails`, which the reconciler fills with two fixed `/local` forms; resolvers never call
-//! the node. Details read before the balance row last moved are served (stale, as GQ-14 serves
-//! stale balances). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
+//! the node. Details read before the balance row last moved are served (stale, as stale
+//! balances are served). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
 //! only: `info` is `null`, and the non-null `guard` answers an empty `RawGuard` beside the
 //! error, so the account and its other holdings still answer (see `docs/graphql.md`).
 
@@ -33,13 +33,13 @@ pub struct NftItem {
     pub ledger: String,
     pub chain: u8,
     pub balance: String,
-    /// The holding's `NftDetails` guard row and its token's info row (GQ-15).
+    /// The holding's `NftDetails` guard row and its token's info row.
     pub holder: Option<HolderDetails>,
     pub info: Option<TokenDetails>,
 }
 
 /// The positive holdings of `account` (on `chain` when given), at most `cap`, in key order,
-/// and whether there are more (part E, S1: a cut list is never served as complete).
+/// and whether there are more (a cut list is never served as complete).
 pub fn nft_rows(
     view: &View,
     account: &str,
@@ -422,7 +422,7 @@ fn not_available(field: &str, status: Option<u8>) -> async_graphql::Error {
 
 /// `nonFungibleAccount` / `nonFungibleChainAccount` (`chain`): `null` when the account holds
 /// no token there. Every holding, as stock returns them, up to the safety cap
-/// [`crate::MAX_NFT_HOLDINGS`] (FIX-3 part D, P4; part E, S1), and whether they were cut
+/// [`crate::MAX_NFT_HOLDINGS`], and whether they were cut
 /// there ([`holdings_cut`] says so on the list field).
 pub async fn non_fungible(
     ctx: &Context<'_>,
@@ -440,8 +440,8 @@ pub async fn non_fungible(
     Ok((!items.is_empty()).then_some((account, items, cut)))
 }
 
-/// The partial-data error of a holdings list cut at [`crate::MAX_NFT_HOLDINGS`] (part E,
-/// S1): `LIMIT`, `extensions.limit = "nft_holdings"`.
+/// The partial-data error of a holdings list cut at [`crate::MAX_NFT_HOLDINGS`]:
+/// `LIMIT`, `extensions.limit = "nft_holdings"`.
 pub fn holdings_cut() -> async_graphql::Error {
     use async_graphql::ErrorExtensions;
     kdx_metrics::get().graphql_rejected("nft_holdings");

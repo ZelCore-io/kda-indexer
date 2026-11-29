@@ -1,5 +1,5 @@
 //! The `Query` root. `pactQuery` and `gasLimitEstimate` run client Pact through the node's
-//! `/local` ([`crate::pact`], B1, owner-approved 2026-11-26); without a node passthrough
+//! `/local` ([`crate::pact`]); without a node passthrough
 //! configured they answer `NOT_SUPPORTED`.
 
 use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
@@ -288,7 +288,7 @@ impl Query {
     }
 
     /// Node `/local` passthrough ([`crate::pact`]). No input runs no Pact: an empty list, as
-    /// stock answers (FIX-4 item 4).
+    /// stock answers.
     async fn gas_limit_estimate(
         &self,
         ctx: &Context<'_>,
@@ -417,7 +417,7 @@ impl Query {
         .await
     }
 
-    /// ZelCore extension: txs whose exec code contains `pactCode`, on the P6 bounded search.
+    /// ZelCore extension: txs whose exec code contains `pactCode`, on the bounded code search.
     async fn transactions_by_pact_code(
         &self,
         ctx: &Context<'_>,
@@ -472,7 +472,7 @@ impl Query {
         if module_name.len() > kdx_hot::prices::MAX_LIKE_PATTERN {
             return Ok(None);
         }
-        // The request's deadline, not only the slot's (N-06): a read that waited for its
+        // The request's deadline, not only the slot's: a read that waited for its
         // heavy slot must not scan past the time the client was promised.
         let dl = crate::deadline(ctx);
         let spent = move |view: &kdx_api::View| -> kdx_api::ApiResult<()> {
@@ -481,7 +481,7 @@ impl Query {
             }
             view.check_deadline()
         };
-        // `None`: the swap history fill has not finished (secpass A I-3).
+        // `None`: the swap history fill has not finished.
         let row = crate::gql(ctx)
             .state()?
             .read_heavy(move |view| {

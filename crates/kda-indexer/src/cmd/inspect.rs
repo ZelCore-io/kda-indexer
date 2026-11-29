@@ -1,5 +1,5 @@
 //! `inspect`: read records back from the hot store (tail) and the frozen segments, rendered
-//! as the node serves them, plus `inspect sample [--compare-node]` (spec Review Focus 5).
+//! as the node serves them, plus `inspect sample [--compare-node]`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -248,7 +248,7 @@ pub fn postings(
         )
     };
     if oldest {
-        // B3: ranges from the lowest up, each list oldest first; stops at `limit` without
+        // Ranges from the lowest up, each list oldest first; stops at `limit` without
         // touching later ranges.
         'ranges: for r in &s.seg.ranges {
             for t in r

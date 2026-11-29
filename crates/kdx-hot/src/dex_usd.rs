@@ -1,5 +1,5 @@
-//! `DexUsd`: the KDA/USD rate per hour, for the USD fields of the Sushi DEX surface (stock-gap
-//! plan B3). Key: hour u32 big-endian (unix seconds / 3,600). Value: the rate as canonical
+//! `DexUsd`: the KDA/USD rate per hour, for the USD fields of the Sushi DEX surface.
+//! Key: hour u32 big-endian (unix seconds / 3,600). Value: the rate as canonical
 //! decimal text (`Amount::to_text`), at most [`MAX_RATE_TEXT`] bytes.
 //!
 //! The rows come from the DIA feed (`kdx_ingest::dia`), one per hour in which a poll passed

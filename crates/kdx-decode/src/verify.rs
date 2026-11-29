@@ -1,5 +1,5 @@
 //! Consistency checks on a decoded block (spec §2.2 checks 1-2), parent linkage, and the
-//! payload Merkle check (check 3, B8).
+//! payload Merkle check (check 3).
 //!
 //! `verify_block` does not verify payload *contents*: the payload-hash check only compares
 //! the payload's own `payloadHash` claim with the header, and the tx checks compare fields of
@@ -126,7 +126,7 @@ pub fn merkle_check_roots(b: &DecodedBlock) -> MerkleRoots {
     )
 }
 
-/// Payload Merkle check (spec §2.2 check 3, B8): the computed transactions root against the
+/// Payload Merkle check (spec §2.2 check 3): the computed transactions root against the
 /// payload's `transactionsHash`, the computed outputs root against `outputsHash`, and
 /// `payload_root(computed …)` against the header's `payloadHash`. `legacy` (only computed on
 /// a mismatch) = some user tx's served `cmd` does not hash to its `hash` (`cmd_reencoded`).
@@ -154,7 +154,7 @@ pub fn verify_linkage(prev: &Header, next: &Header) -> Result<(), VerifyError> {
             prev.chain_id, next.chain_id
         )));
     }
-    // F-39: checked; a node height of `u64::MAX` must not wrap to 0.
+    // Checked; a node height of `u64::MAX` must not wrap to 0.
     if prev.height.checked_add(1) != Some(next.height) {
         return Err(VerifyError::Linkage(format!(
             "chain {}: height {} does not follow {}",
@@ -193,7 +193,7 @@ mod tests {
         }
     }
 
-    /// F-39: a height of `u64::MAX` does not wrap to 0 and pass as linked.
+    /// A height of `u64::MAX` does not wrap to 0 and pass as linked.
     #[test]
     fn linkage_at_the_height_limit() {
         assert!(verify_linkage(&header(5, 1, 0), &header(6, 2, 1)).is_ok());

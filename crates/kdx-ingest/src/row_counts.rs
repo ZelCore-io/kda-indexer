@@ -275,7 +275,7 @@ pub fn tally_both(
     Ok((t, rep))
 }
 
-/// Clear the readiness marker now (a run stopped anywhere leaves it cleared, review M-4).
+/// Clear the readiness marker now (a run stopped anywhere leaves it cleared).
 fn clear_marker(hot: &HotStore) -> Result<()> {
     let mut txn = hot.rw()?;
     rowcount::clear_ready(&mut txn)?;
@@ -283,7 +283,7 @@ fn clear_marker(hot: &HotStore) -> Result<()> {
     txn.commit()
 }
 
-/// Startup check of `run` and the tail (review I-1): a set marker whose counts do not follow
+/// Startup check of `run` and the tail: a set marker whose counts do not follow
 /// every chain's hot tip (a build without stored counts ran on this data dir) is cleared, and
 /// the reason logged. Returns it. Nothing is written on a read-only store.
 pub fn startup_guard(hot: &HotStore) -> Result<Option<String>> {
@@ -362,7 +362,7 @@ pub fn reconcile(
     chaincount::replace(&mut txn, &chains)?;
     // A partial store has no all-time counters to serve: one started at a height above 0
     // (`run --start-height`) or whose first range starts above 0 (`backfill --from H` into
-    // a new data dir, review I-1).
+    // a new data dir).
     let partial = txn.meta(crate::freezer::META_PARTIAL_FROM)?.is_some()
         || kdx_segment::manifest::Manifest::load(segdir)?
             .and_then(|m| m.entries.first().map(|e| e.start > 0))

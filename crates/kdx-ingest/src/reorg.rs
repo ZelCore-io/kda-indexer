@@ -171,7 +171,7 @@ impl ChainView {
 /// Fetch the branch ending in `upper` above the stored chain (at most `max` height) and
 /// classify it against `view`. An empty branch means `upper` is already stored.
 /// Linkage inside a `header/branch` answer: each header's parent is the previous hash and its
-/// height the previous height + 1 (checked, F-39: `u32::MAX` does not wrap to 0).
+/// height the previous height + 1 (checked: `u32::MAX` does not wrap to 0).
 fn check_linked(chain: u8, headers: &[Value]) -> Result<()> {
     for w in headers.windows(2) {
         if header_hash(&w[1], "parent")? != header_hash(&w[0], "hash")?
@@ -270,7 +270,7 @@ mod linkage_tests {
         Hash32([n; 32]).to_b64url()
     }
 
-    /// F-39: a branch from `u32::MAX` to 0 is not linked, even with matching hashes.
+    /// A branch from `u32::MAX` to 0 is not linked, even with matching hashes.
     #[test]
     fn branch_linkage_at_the_height_limit() {
         let a = json!({"height": 5, "hash": hv(1), "parent": hv(0)});

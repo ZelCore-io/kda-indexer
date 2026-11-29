@@ -1,4 +1,4 @@
-//! Fungible accounts (GQ-14, Task 5), served from the reconciled `Balances`, `Guards` and
+//! Fungible accounts, served from the reconciled `Balances`, `Guards` and
 //! `KeyAccounts` rows. `fungibleAccount`, `fungibleChainAccount(s)` and
 //! `FungibleAccount.chainAccounts` read the node once for an asked chain the store has no
 //! row for, as stock reads every chain live (gap Q, [`crate::miss`]); other resolvers never
@@ -10,8 +10,8 @@
 //!   ruling 2026-11-26: a row created and never funded, or funded and drained, is listed).
 //! - Rows of a module marked not fungible are never served (as native).
 //! - `…ByPublicKey` lists only rows whose guard holds the key, of `coin` (the default
-//!   `fungibleName`, SEC-2) or of a module confirmed `fungible-v2` on the row's chain (I-6).
-//!   At most [`MAX_KEY_ACCOUNTS`] matching accounts; a cut answer is flagged (L-2).
+//!   `fungibleName`) or of a module confirmed `fungible-v2` on the row's chain.
+//!   At most [`MAX_KEY_ACCOUNTS`] matching accounts; a cut answer is flagged.
 
 use async_graphql::{Context, Object, Result, ID};
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,7 +228,7 @@ pub async fn miner_chain_account(
             with_misses(ctx, &account, module, ok, &[chain], &mut rows).await;
         } else {
             // No node read to make (reads off, or a module the store does not serve): the
-            // zero below is unverified, so say so (PR #65 m-4).
+            // zero below is unverified, so say so.
             crate::flags::mark(ctx, crate::flags::Flag::NodeReadIncomplete);
         }
     }
@@ -246,7 +246,7 @@ pub async fn miner_chain_account(
 
 /// Accounts whose guard holds `pk`, with only those rows (on `chain` when given): at most
 /// [`MAX_KEY_ACCOUNTS`] of them, and `true` when the walk stopped before the key's last
-/// `KeyAccounts` row (L-2). The module filter runs on every candidate before the cut, so
+/// `KeyAccounts` row. The module filter runs on every candidate before the cut, so
 /// accounts of other modules (anyone can guard a spam account with any key) never crowd
 /// out the asked module's. The walk stops at the cap or after
 /// [`SCAN_WINDOW`](crate::txlist::SCAN_WINDOW) and answers what it found, flagged.
@@ -577,7 +577,7 @@ impl FungibleChainAccount {
         last: Option<i32>,
     ) -> Result<FungibleChainAccountTransactionsConnection> {
         let spec = ListSpec {
-            // The `sndr` postings on a sender-ready view (FIX-2), else `acct` + the filter.
+            // The `sndr` postings on a sender-ready view, else `acct` + the filter.
             source: SourceSpec::Sndr(self.account.clone()),
             filter: KeyFilter {
                 chain: Some(self.row.chain),
@@ -671,7 +671,7 @@ pub async fn fungible_account(
 }
 
 /// The `FungibleChainAccount` node: the stored row of the chain, served at 0 too (an id
-/// handed out before the account was drained still resolves, with its history; I-1).
+/// handed out before the account was drained still resolves, with its history).
 pub async fn fungible_chain_account_node(
     ctx: &Context<'_>,
     account: &str,
@@ -688,7 +688,7 @@ pub async fn fungible_chain_account_node(
 }
 
 /// `fungibleChainAccounts` (and `fungibleChainAccount` with one chain). `chain_ids` absent
-/// or empty means every chain (FIX-4 item 1: an undefined `$chainIds` reaches the resolver
+/// or empty means every chain (an undefined `$chainIds` reaches the resolver
 /// as absent, and stock reads `[]` as every chain too). The answer is always a list, `[]`
 /// when there are no rows, as stock answers.
 pub async fn fungible_chain_accounts(
@@ -762,7 +762,7 @@ pub async fn accounts_by_public_key(
 }
 
 // ---------------------------------------------------------------------------------------
-// ZelCore extension: Query.balance (R-P5P9-16)
+// ZelCore extension: Query.balance
 
 /// Fungible rows `balance(accountName)` reads for one account at most (all modules and
 /// chains); an account with more answers `LIMIT`.
@@ -815,15 +815,15 @@ pub const BALANCE_TOUCH_KEYS: usize = 10_000;
 
 /// Transfer keys one `balance(...)` request reads in all its zero-row probes, as a multiple
 /// of the per-module cap (`balance_touch_keys`): an account with thousands of zero rows in
-/// distinct modules does not read thousands of full per-module budgets on a normal read slot
-/// (N-12). A module probed after the total is spent is capped (its unresolved rows are kept).
+/// distinct modules does not read thousands of full per-module budgets on a normal read slot.
+/// A module probed after the total is spent is capped (its unresolved rows are kept).
 pub const BALANCE_TOUCH_MODULES: usize = 4;
 
 /// Chains among `want` on which the `xfer` posting list of `(a, m)` has a key, newest first,
 /// reading at most `cap` keys, and at most `*budget` (decreased by the keys read). Stops early
 /// once every wanted chain is found. The flag is true when a cap ended the walk with some
 /// wanted chain still unfound. `check` is the request's deadline, checked every 64 keys; a
-/// passed deadline (the walk's own or the request's) is an error, never a cap (N-12).
+/// passed deadline (the walk's own or the request's) is an error, never a cap.
 fn xfer_touched(
     view: &View,
     (a, m): (u32, u32),
@@ -891,15 +891,14 @@ pub async fn query_balance(
         .as_deref()
         .map(|m| crate::txlist::name_arg("module", m).map(str::to_owned))
         .transpose()?;
-    // At most 100 chain ids, each once; `[]` is every chain, as on the other chain lists
-    // (audit F-28).
+    // At most 100 chain ids, each once; `[]` is every chain, as on the other chain lists.
     let chains: Option<Vec<u8>> = chain_ids
         .as_deref()
         .map(|cs| super::block::chain_set(Some(cs)))
         .transpose()?;
     let g = gql(ctx);
     // The count and cursor rules of every connection (`PageArgs::parse`, with the real
-    // `after`/`before` flags; audit F-28); the cursor is our own.
+    // `after`/`before` flags); the cursor is our own.
     if first.is_some_and(|n| n < 0) || last.is_some_and(|n| n < 0) {
         return Err(bad_input("first and last must not be negative"));
     }
@@ -932,7 +931,7 @@ pub async fn query_balance(
         .transpose()?;
     let acct = account.clone();
     let touch_keys = g.settings.balance_touch_keys;
-    // The request's deadline as well as the read slot's (N-12).
+    // The request's deadline as well as the read slot's.
     let dl = crate::deadline(ctx);
     let check = move || -> ApiResult<()> {
         if std::time::Instant::now() >= dl {
@@ -991,7 +990,7 @@ pub async fn query_balance(
             // listed. Our transfer postings come only from node events, which start at the
             // events fork, as stock's TRANSFER rows do, so no height bound is needed.
             //
-            // Secpass A I-4 / B M-14: stock's rule is its `Balances` set (an event named exactly
+            // Stock's rule is its `Balances` set (an event named exactly
             // `TRANSFER`, stock's amount forms), which the holders table holds exactly: one
             // `HolderFirst` read per zero row. The `xfer` postings follow chainweb-data's wider
             // rule (a name ending in `TRANSFER`, more amount forms), so they are only the
@@ -1186,7 +1185,7 @@ pub async fn query_holders(
                 }
                 Ok(())
             };
-            // Review M-1 of PR #54: a row whose AccountId has no dictionary name (only on a
+            // A row whose AccountId has no dictionary name (only on a
             // damaged dictionary) is skipped and counted, and the page keeps filling past it,
             // so it is never cut short and `hasNextPage` stays right. Each round reads at most
             // `chains × (n + 1)` keys; the deadline bounds the rounds.
@@ -1210,7 +1209,7 @@ pub async fn query_holders(
                         continue;
                     };
                     // A marmalade ledger has no account-wide balance: stock's `details` read
-                    // fails there and it answers 0 (review M-3 of PR #54).
+                    // fails there and it answers 0.
                     let bal = if ledger {
                         "0".to_owned()
                     } else {
@@ -1340,7 +1339,7 @@ mod tests {
         }
     }
 
-    /// Stored (ours, stock) text pairs of equal value from the G4 replay's `balance(...)`
+    /// Stored (ours, stock) text pairs of equal value from the traffic replay's `balance(...)`
     /// records: ours' stored text now renders as stock's.
     #[test]
     fn balance_text_matches_stored_stock_pairs() {
@@ -1507,7 +1506,7 @@ mod by_key_tests {
         (accts.into_iter().map(|a| a.account).collect(), cut)
     }
 
-    /// L-2: rows of other modules never crowd the asked module out of the 100-account cut,
+    /// Rows of other modules never crowd the asked module out of the 100-account cut,
     /// and a cut answer says so.
     #[tokio::test]
     async fn module_filter_runs_before_the_cut_and_a_cut_is_flagged() {
@@ -1517,7 +1516,7 @@ mod by_key_tests {
         assert_eq!((k2.len(), cut), (super::MAX_KEY_ACCOUNTS, true));
     }
 
-    /// Owner ruling 2026-11-26 (stock compatibility): the `…ByPublicKey` lists hold every row
+    /// Decided (stock compatibility): the `…ByPublicKey` lists hold every row
     /// that exists on chain at any balance, so an account with every row at 0 is listed too.
     #[tokio::test]
     async fn rows_at_zero_are_listed_by_key() {

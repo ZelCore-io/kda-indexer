@@ -1,4 +1,4 @@
-//! The KDA/USD feed for the DEX USD fields (stock-gap plan B3): a background task polls DIA's
+//! The KDA/USD feed for the DEX USD fields: a background task polls DIA's
 //! KDA quotation (stock's endpoint, `price-updater.service.ts`:
 //! `https://api.diadata.org/v1/assetQuotation/Kadena/0x0000000000000000000000000000000000000000`)
 //! every 5 minutes and stores the last good rate of each hour in `DexUsd`
