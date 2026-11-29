@@ -180,7 +180,7 @@ pub fn list_response(view: &View, items: Vec<Value>, next: Option<String>) -> Ap
 }
 
 /// The native router. `search` is shared with the compat router: one gate covers every
-/// search route (S-5).
+/// search route.
 pub fn router(search: Arc<crate::search::SearchCtx>) -> Router<Arc<ApiState>> {
     let v1 = Router::new()
         .route("/status", get(crate::status::handler))

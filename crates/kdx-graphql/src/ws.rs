@@ -1,4 +1,4 @@
-//! Websocket subscriptions on `/graphql` (GQ-9, GQ-17, Task 6). Both subprotocols:
+//! Websocket subscriptions on `/graphql`. Both subprotocols:
 //! `graphql-transport-ws` and the legacy `graphql-ws`.
 //!
 //! Limits, each a security control on a public surface (every refusal counts in
@@ -7,8 +7,8 @@
 //!   IPv4 address or an IPv6 /64), `ws_conns_per_48` per IPv6 /48 and `ws_conns_max` per
 //!   process; an upgrade over any answers 429;
 //! - subscriptions: at most `ws_subs_per_conn` per connection, `ws_subs_per_ip` per client
-//!   over all its connections, `ws_subs_per_48` per IPv6 /48 and `ws_subs_max` per process
-//!   (M-2); a refused `subscribe` gets a `LIMIT` error, the connection stays;
+//!   over all its connections, `ws_subs_per_48` per IPv6 /48 and `ws_subs_max` per process;
+//!   a refused `subscribe` gets a `LIMIT` error, the connection stays;
 //! - `connection_init` must arrive within `ws_init`, else close 4408;
 //! - a connection with no subscription for `ws_idle` is closed (4000);
 //! - a message (or frame) over [`MAX_MESSAGE`] closes the connection;
@@ -23,7 +23,7 @@
 //! - only subscriptions run over the socket: a document with a query or mutation answers a
 //!   `NOT_SUPPORTED` error before anything runs (kadscan sends only subscriptions there);
 //! - every subscription message runs under one deadline (the HTTP request budget) that all
-//!   of its resolvers share, bounded by an outer timeout (I-2), and with a fresh
+//!   of its resolvers share, bounded by an outer timeout, and with a fresh
 //!   `crossChainTransfer` step budget of its own (one per message, as one per request).
 //!
 //! All slots are held by guards and released on close, error or task end.
@@ -67,7 +67,7 @@ pub const WS_SILENCE: Duration = Duration::from_secs(90);
 pub struct WsState {
     /// Connections per client and per IPv6 /48.
     ips: ConnLimiter,
-    /// Subscriptions per client and per IPv6 /48 (M-2).
+    /// Subscriptions per client and per IPv6 /48.
     client_subs: ConnLimiter,
     conns: Arc<Semaphore>,
     subs: Arc<Semaphore>,
@@ -102,7 +102,7 @@ pub fn active_subscriptions(schema: &KdxSchema) -> usize {
 #[derive(Clone)]
 pub struct ConnSubs(Arc<Semaphore>);
 
-/// The websocket rules of the schema (I-2): only subscriptions over a socket, and one
+/// The websocket rules of the schema: only subscriptions over a socket, and one
 /// deadline per subscription message.
 pub struct WsOps;
 
@@ -205,7 +205,7 @@ fn holds_miss_budget(d: &Data) -> bool {
 fn connection_data(per_conn: Arc<Semaphore>, ip: std::net::IpAddr) -> Data {
     let mut data = Data::default();
     data.insert(ConnSubs(per_conn));
-    // Per-client gates (search, S-5) key on it; operations over this socket carry it.
+    // Per-client gates (search) key on it; operations over this socket carry it.
     data.insert(crate::ClientIp(ip));
     data
 }
@@ -239,7 +239,7 @@ pub fn acquire(ctx: &Context<'_>) -> async_graphql::Result<SubSlot> {
         })?),
         None => None,
     };
-    // M-2: per client over all its connections, and per IPv6 /48 (the rate limiter's key;
+    // Per client over all its connections, and per IPv6 /48 (the rate limiter's key;
     // an unattributed in-process caller has no client).
     let client = match ctx.data_opt::<crate::ClientIp>() {
         Some(ip) => Some(gql(ctx).ws.client_subs.try_acquire(ip.0).ok_or_else(|| {
@@ -386,7 +386,7 @@ async fn drive(
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(INBOX);
 
     // Reader: one rate token per client message. Oversize, protocol errors and a client out
-    // of tokens stop the forwarding (L-3): the reason is kept for the close frame, and the
+    // of tokens stop the forwarding: the reason is kept for the close frame, and the
     // reader keeps draining what the client still sends, so the connection is closed with
     // a frame (1009, 1002, 4429) and not reset under unread data.
     //
@@ -557,7 +557,7 @@ async fn drive(
             sink.send(Message::Close(Some(frame))),
         )
         .await;
-        // Let the reader drain until the client answers the close (L-3), briefly.
+        // Let the reader drain until the client answers the close, briefly.
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut reader).await;
     }
     reader.abort();
@@ -654,7 +654,7 @@ mod tests {
         }
     }
 
-    /// I-2: every subscription message runs under one deadline of its own.
+    /// Every subscription message runs under one deadline of its own.
     /// Heavy reads inside a socket session take the client's own heavy slot
     /// first: with that client's queue full (one running, the rest waiting), a heavy read
     /// in its session is refused at once instead of taking a shared heavy slot.

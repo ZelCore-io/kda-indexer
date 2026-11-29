@@ -1,4 +1,4 @@
-//! Index schema, tokenizer and the document writer (plan Task 8 "Schema").
+//! Index schema, tokenizer and the document writer.
 //!
 //! | Field | Type | Options |
 //! |---|---|---|

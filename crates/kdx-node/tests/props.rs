@@ -1,5 +1,5 @@
-//! Property tests for the `/local` request builder and its input checks (plan Task 13, T-1,
-//! rule B-1): hostile names are data, never code; the module-name check and the decimal check
+//! Property tests for the `/local` request builder and its input checks:
+//! hostile names are data, never code; the module-name check and the decimal check
 //! accept exactly the documented sets (compared with regexes written from the docs).
 
 #[macro_use]
@@ -12,7 +12,7 @@ use kdx_node::local::{
 };
 use serde_json::{json, Map, Value};
 
-/// The four fixed code forms of B-1, with the module they are built for.
+/// The four fixed code forms, with the module they are built for.
 fn forms(module: &str) -> [(String, &'static [&'static str]); 4] {
     [
         (format!("({module}.details (read-msg \"a\"))"), &["a"]),
@@ -92,7 +92,7 @@ props! {
     }
 
     fn module_check_equals_the_documented_regex(m in "[A-Za-z0-9_.\\- \"()\\n\u{e9}]{0,14}") {
-        // B-1: `^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_\-]*)?$`.
+        // `^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_\-]*)?$`.
         let re = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_\-]*)?$").unwrap();
         prop_assert_eq!(valid_module(&m), re.is_match(&m), "module {:?}", m);
     }

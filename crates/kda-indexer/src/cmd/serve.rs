@@ -142,7 +142,7 @@ pub fn spawn_swap_watch(store: Arc<Store>, stop: CancellationToken) {
 }
 
 /// Build the API over a store (shared by `serve` and `run`). The search routes read the code
-/// index in `data_dir/search/` and share one search gate (S-5).
+/// index in `data_dir/search/` and share one search gate.
 pub fn api(
     cfg: &Config,
     store: Arc<Store>,
@@ -172,8 +172,8 @@ pub fn api(
     }
     api.state()
         .set_key_modules(cfg.balances.key_modules.clone());
-    // GraphQL (spec §5.3) on `api.graphql`; subscriptions come from the committed-block feed
-    // (GQ-6), which polls the store, so `serve` and replicas have them as `run` does.
+    // GraphQL (spec §5.3) on `api.graphql`; subscriptions come from the committed-block feed,
+    // which polls the store, so `serve` and replicas have them as `run` does.
     let gs = cfg.graphql.settings(&cfg.network);
     let feed = kdx_graphql::BlockFeed::spawn(api.state(), gs.feed_poll, gs.feed_ring_bytes);
     let pact = pact_pass(cfg, &gs, &api.state())?;
@@ -208,8 +208,8 @@ fn miss_reader(
         return Ok(None);
     }
     let mut c = cfg.clone();
-    // The reader's own node bucket and slots are the caps and never queue a read (PR #56
-    // I-1); the client under it must not queue either: no rate of its own, as many
+    // The reader's own node bucket and slots are the caps and never queue a read;
+    // the client under it must not queue either: no rate of its own, as many
     // connections as the reader has slots.
     c.ingest.max_rps = 0;
     c.ingest.node_concurrency = m.max_in_flight.max(1) as usize;

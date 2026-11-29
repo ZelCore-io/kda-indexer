@@ -51,9 +51,9 @@ pub enum ApiError {
 /// The limiter behind an [`ApiError::Busy`] 503.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limiter {
-    /// The client's heavy-read queue is full (H-1; with `Retry-After: 1`).
+    /// The client's heavy-read queue is full (with `Retry-After: 1`).
     HeavyQueue,
-    /// No `/v1/txs` slot came within the normal deadline (S-1).
+    /// No `/v1/txs` slot came within the normal deadline.
     V1txsSlots,
     /// `api.max_in_flight` requests run.
     InFlight,

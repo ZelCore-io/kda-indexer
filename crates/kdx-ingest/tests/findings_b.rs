@@ -36,7 +36,7 @@ fn resume_recovers_the_spools_of_listed_ranges_only() {
 
 #[test]
 fn hot_digest_sees_tail_txs_rows_without_a_header() {
-    // m11: `hot_digest` ignored `TailTxs` rows whose block has no `Headers` row (an undo that
+    // `hot_digest` ignored `TailTxs` rows whose block has no `Headers` row (an undo that
     // removed the header but not the txs), so `hot stats --digest` could not see them.
     use kdx_hot::Txn;
     let pool = pool();

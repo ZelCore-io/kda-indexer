@@ -82,7 +82,7 @@ tower-http = { version = "0.6", features = ["cors", "limit"] }
 # Code search (spec 3.8). Pinned exactly; only mmap and the zstd doc store.
 tantivy = { version = "=0.27.0", default-features = false, features = ["mmap", "zstd-compression"] }
 # GraphQL (spec 5.3). Pinned exactly; no default features (no GraphiQL, playground or
-# tracing). `dataloader` for the per-request loaders (GQ-5).
+# tracing). `dataloader` for the per-request loaders.
 async-graphql = { version = "=7.2.1", default-features = false, features = ["dataloader"] }
 async-graphql-axum = { version = "=7.2.1", default-features = false }
 async-graphql-parser = { version = "=7.2.1" }

@@ -14,7 +14,7 @@
 //!   value in `exec.data` (any depth; object keys are not values and are skipped) and every
 //!   string literal (`"..."`, or a `'symbol`) anywhere in `exec.code` (comments skipped).
 //!   From the events fork on, every `exec` credit has an event naming the account, so
-//!   `exec` txs there give nothing (review M2).
+//!   `exec` txs there give nothing.
 //!
 //! Over-inclusion only costs one `/local` read per extra `(account, chain)`: the answer is
 //! "no row", stored absent and never served. Under-inclusion leaves money missing, so the rule
@@ -158,7 +158,7 @@ fn data_strings(v: &Value, f: &mut impl FnMut(&str)) {
 
 /// Every string literal (`"..."` with `\"`/`\\` unescaped) and `'symbol` in `code`, wherever
 /// it sits: a `(use coin)` then bare `transfer`, a `let` binding or another module's call can
-/// carry the receiver (review M1). `;` comments are skipped.
+/// carry the receiver. `;` comments are skipped.
 fn code_literals(code: &str) -> Vec<String> {
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -253,11 +253,11 @@ pub struct TokenReceivers {
     pub exec_emitters: Vec<String>,
     /// Modules that may be fungible tokens, at most [`MAX_DISCOVERED_PER_TX`]: the module of
     /// a cross-chain defpact, and a `fungible-v2` modref named by its own module or a module of
-    /// the same governed namespace (review M1). A name here is only a claim (a plain object
+    /// the same governed namespace. A name here is only a claim (a plain object
     /// renders like a modref): it becomes a tracked token only after the node's
     /// `describe-module` lists `fungible-v2` on that chain (`seed_receivers` discovery queue).
     pub discovered: Vec<String>,
-    /// Discoverable names over [`MAX_MODULE_LEN`] bytes, dropped (re-review N1).
+    /// Discoverable names over [`MAX_MODULE_LEN`] bytes, dropped.
     pub discovered_too_long: u32,
     /// Rule 2b drops, each counted once (by the tail and the pass, never an error): tracked
     /// references over [`MAX_MODREFS_PER_TX`] and rows over [`MAX_MODREF_PAIRS_PER_TX`].
@@ -282,7 +282,7 @@ pub const MAX_EXEC_PAIRS_PER_TX: usize = 64;
 /// [`MAX_EXEC_PAIRS_PER_TX`] cap: the bulk creators send 200 calls per tx (mainnet chain 12,
 /// heights 1.55M-2.16M), each guarded by its own `(read-keyset "ks<i>")` of `exec.data`.
 /// Gas does not bound the count: a call in an untaken branch or an uncalled `defun` is
-/// collected for parse gas alone (secpass A I-2). What bounds a data-backed call is the
+/// collected for parse gas alone. What bounds a data-backed call is the
 /// `exec.data` entry it needs, which the sender pays bytes for.
 pub const MAX_COIN_CREATE_PER_TX: usize = 1_000;
 /// Literal-only `coin.create-account` calls (account and guard both stated in the code, no
@@ -298,8 +298,8 @@ pub const MAX_DEPLOY_EXEC_PAIRS: usize = 512;
 /// first, then the account-like string arguments of the calls passing it. The excess is
 /// dropped and counted ([`TokenReceivers::modref_capped`]).
 pub const MAX_MODREF_PAIRS_PER_TX: usize = 16;
-/// Tracked tokens kept per tx for rule 2b, counted after the tracked-token filter (review I1:
-/// untracked names never spend it); the rest are dropped and counted.
+/// Tracked tokens kept per tx for rule 2b, counted after the tracked-token filter
+/// (untracked names never spend it); the rest are dropped and counted.
 pub const MAX_MODREFS_PER_TX: usize = 8;
 /// Account-like strings read from one call for rule 2b (a memory bound only: rows over
 /// [`MAX_MODREF_PAIRS_PER_TX`] are counted in [`TokenReceivers::modref_capped`]).
@@ -308,9 +308,9 @@ const MAX_MODREF_STRINGS_PER_CALL: usize = 64;
 const MAX_DEPLOYED_PER_TX: usize = 4;
 /// Prefix of the budget key of exec-derived rows: `exec:<sender>` (a module name holds no `:`).
 pub const EXEC_BUCKET: &str = "exec:";
-/// Modules one tx may put forward as tokens (review M1).
+/// Modules one tx may put forward as tokens.
 pub const MAX_DISCOVERED_PER_TX: usize = 4;
-/// Longest discovered module name kept (bytes; re-review N1): a discovered name becomes an
+/// Longest discovered module name kept (bytes): a discovered name becomes an
 /// MDBX key (the discovery queue and pending list), whose limit is about 2 KB. Real module
 /// names are far shorter; a longer one is dropped and counted
 /// ([`TokenReceivers::discovered_too_long`]), never an error.
@@ -320,7 +320,7 @@ pub const MAX_MODULE_LEN: usize = 256;
 const MAX_REFS_PER_EVENT: usize = MAX_EVENT_PAIRS_PER_EVENT;
 
 /// Namespaces where anyone may deploy: a module there proves nothing about its neighbours
-/// (review L3: add any other namespace whose user guard is open).
+/// (add any other namespace whose user guard is open).
 pub const OPEN_NAMESPACES: &[&str] = &["free", "user"];
 
 /// `emitter` and `referenced` sit in the same governed namespace (only its owner deploys there).
@@ -330,7 +330,7 @@ fn same_governed_namespace(emitter: &str, referenced: &str) -> bool {
         (Some(a), Some(b)) if a == b && !OPEN_NAMESPACES.contains(&a.as_str()))
 }
 
-/// A module whose rows `/local` can read (B-1): `coin`, or `ident` / `ns.ident` with ASCII
+/// A module whose rows `/local` can read: `coin`, or `ident` / `ns.ident` with ASCII
 /// identifiers (the rule of `kdx_node::local::valid_module`; e.g. a non-ASCII name Pact 5
 /// cannot parse is never read, marked or tracked).
 pub fn readable_module(m: &str) -> bool {
@@ -495,7 +495,7 @@ pub struct D3Exec {
     pub refs: Vec<ModRef>,
     /// Rule 2b: the direct [`account_like`] string arguments of each qualified call of another
     /// module that passes a name, at most [`MAX_MODREF_STRINGS_PER_CALL`] per call, stored once
-    /// per call however many names it passes (review I2), so the size stays linear in the code.
+    /// per call however many names it passes, so the size stays linear in the code.
     pub ref_calls: Vec<Vec<String>>,
 }
 
@@ -630,7 +630,7 @@ pub fn d3_candidates(
         let coin_create = !coin && calls_coin_create(code);
         // From the events fork on, a token whose own events appear in the tx already has its
         // accounts named there (TRANSFER marks them; rule 3 the rest): only a token call that
-        // emitted nothing of the token at all needs the exec strings (dry run on KDA-03: without
+        // emitted nothing of the token at all needs the exec strings (dry run on mainnet: without
         // this, millions of extra reads).
         let data = cmd.pointer("/payload/exec/data");
         let keep = |m: &String| m != "coin" && (coin || !emitted.contains(m));
@@ -732,7 +732,7 @@ pub fn d3_candidates(
 ///    `exec.data` strings count for coin ([`D3Exec::coin_create`]: at most
 ///    [`MAX_EXEC_PAIRS_PER_TX`], never `result.data` or a keyset predicate).
 ///
-///    2b. **A tracked token named in code** (review I1: a dotted reference anywhere, bound
+///    2b. **A tracked token named in code** (a dotted reference anywhere, bound
 ///    through `let`, in a dead branch or a list, or the module of a qualified call) that
 ///    emitted nothing in the tx: `meta.sender` (a bridge `transfer-remote` burn), then the
 ///    direct string arguments of the qualified calls of another module passing it. At most
@@ -745,7 +745,7 @@ pub fn d3_candidates(
 ///    `fungible-v2` module reference gives them for the referenced module when the emitter is
 ///    that module, a module of the same governed namespace (D3 d: `kaddex.skdx` is only ever
 ///    minted that way, by `kaddex.alchemist`), or a tracked token naming another tracked
-///    token. Only the first two discover the referenced module (review M1). Strings inside a
+///    token. Only the first two discover the referenced module. Strings inside a
 ///    module reference are not accounts.
 ///
 /// Rows and discoveries of a module `/local` cannot read ([`readable_module`]) are dropped.
@@ -815,11 +815,11 @@ pub fn d3_filter(c: &D3Candidates, is_token: &dyn Fn(&str) -> bool) -> TokenRece
                 r.push_exec(s, m, &x.sender, &mut used, MAX_DEPLOY_EXEC_PAIRS);
             }
         }
-        // Rule 2b (review I1): a tracked token named anywhere in the code with no event of its
+        // Rule 2b: a tracked token named anywhere in the code with no event of its
         // own in the tx may have debited `meta.sender` (a bridge `transfer-remote` burn). Only
         // tracked names count toward the reference cap; each dropped reference and row is
         // counted once. Every kept token's sender row comes before any string row. Strings are
-        // attached here, for the kept tokens only (review I2).
+        // attached here, for the kept tokens only.
         let tracked: Vec<&ModRef> = x.refs.iter().filter(|(m, _)| is_token(m)).collect();
         let kept = tracked.len().min(MAX_MODREFS_PER_TX);
         r.modref_capped = r
@@ -866,7 +866,7 @@ pub fn d3_filter(c: &D3Candidates, is_token: &dyn Fn(&str) -> bool) -> TokenRece
     r
 }
 
-/// Rule 2b: every module named in code (review I1), first-seen order, each with the
+/// Rule 2b: every module named in code, first-seen order, each with the
 /// [`account_like`] string arguments of the calls that pass it directly.
 ///
 /// A name is any word outside strings, `'symbols` and `;` comments: a dotted identifier
@@ -880,7 +880,7 @@ pub fn d3_filter(c: &D3Candidates, is_token: &dyn Fn(&str) -> bool) -> TokenRece
 /// qualified function of another module (`(ns.mailbox.dispatch ns.kb-USDC 1 "<to>" 1.0)`).
 /// Such a call is stored once in the second list, with at most
 /// [`MAX_MODREF_STRINGS_PER_CALL`] strings, and each name it passes records the call's index
-/// (review I2: never a copy of the strings per name).
+/// (never a copy of the strings per name).
 fn modref_args(code: &str) -> (Vec<ModRef>, Vec<Vec<String>>) {
     struct Frame {
         head: Option<String>,
@@ -1139,14 +1139,14 @@ fn pact_tokens(code: &str) -> Vec<PactTok> {
 /// untaken `if` branch) is still collected: the account named is exact, but the row may not
 /// exist. A collected account only marks the row for the reconciler, which reads it from the
 /// node and hides an absent answer, but each one is interned and costs a node read, so the
-/// count is bounded by what the sender pays for (secpass A I-2):
+/// count is bounded by what the sender pays for:
 /// - data-backed calls, at most [`MAX_COIN_CREATE_PER_TX`] in all: the account is a
 ///   `read-msg` / `read-string` of `exec.data`, or a literal whose guard is
 ///   `(read-keyset k)` naming an `exec.data` keyset under a key no earlier call used, whose
 ///   `keys` name the account: the bare key, or `k:` + a key (the bulk creators' form), the
 ///   key a 64-char lowercase hex ed25519 key. Any
 ///   other entry (`{}`, a keyset of other keys, one value copied under many keys) costs the
-///   sender a few bytes, not a name's worth, and backs nothing (PR #59 review P-1);
+///   sender a few bytes, not a name's worth, and backs nothing;
 /// - literal-only calls, at most [`MAX_COIN_CREATE_LITERALS_PER_TX`] of them.
 ///
 /// Distinct, [`account_like`], first-seen order.
@@ -1229,7 +1229,7 @@ pub fn coin_create_accounts(code: &str, data: Option<&Value>) -> Vec<String> {
 
 /// Whether `ks` is a keyset object whose `keys` name `account` through a 64-char lowercase
 /// hex ed25519 key: the bare key is the account, or `k:` + the key is. A short key costs the
-/// sender a few bytes, not a name's worth, so it backs nothing (PR #59 fix round 2).
+/// sender a few bytes, not a name's worth, so it backs nothing.
 fn keyset_names(ks: &Value, account: &str) -> bool {
     let bare = account.strip_prefix("k:").unwrap_or(account);
     is_ed25519_hex(bare)

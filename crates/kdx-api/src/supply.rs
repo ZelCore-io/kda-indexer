@@ -186,7 +186,7 @@ fn unix_secs(now: SystemTime) -> i64 {
 }
 
 /// chainweb-data's `/coins` text: `show` of the Haskell `Decimal` that `getCirculatingCoins`
-/// returns (ruling C-1). Data.Decimal prints exactly its number of places: a sum keeps the
+/// returns. Data.Decimal prints exactly its number of places: a sum keeps the
 /// larger count of its terms, a product is normalized (trailing zeros dropped), and a CSV
 /// literal keeps the places it was written with.
 pub fn circulating_text(height: u64, now: SystemTime) -> String {

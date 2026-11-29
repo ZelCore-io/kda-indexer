@@ -94,7 +94,7 @@ pub struct Genesis {
     pub network: String,
     /// Indexed by chain id.
     heights: Vec<Option<u32>>,
-    /// Request keys that occur in more than one genesis block, with every location (F4: the
+    /// Request keys that occur in more than one genesis block, with every location (the
     /// request-key index keeps one location per key, but genesis txs repeat their request
     /// key across chains). Built on first use once every genesis block is stored.
     shared_rks: OnceLock<HashMap<Hash32, Vec<TxKey>>>,
@@ -455,7 +455,7 @@ impl View {
     }
 
     /// `(user, coinbase)` rows stored for `(kind, entity)` on `chain` or all chains, or `None`
-    /// when the stored counts are not ready (PR #48; `kdx_hot::rowcount`).
+    /// when the stored counts are not ready (`kdx_hot::rowcount`).
     pub fn row_count(
         &self,
         kind: kdx_decode::rowcount::CountKind,
@@ -528,7 +528,7 @@ impl View {
     }
 
     /// Every stored location of a request key, in key order. The request-key index holds one
-    /// location per key; only genesis txs share a request key across chains (F4: chainweb-data
+    /// location per key; only genesis txs share a request key across chains (chainweb-data
     /// lists each copy on `/txs/txs`), so their other copies come from the genesis blocks.
     pub fn txs_by_rk(&self, rk: &Hash32) -> ApiResult<Vec<(TxKey, TxRecord)>> {
         let mut out: Vec<(TxKey, TxRecord)> = self.tx_by_rk(rk)?.into_iter().collect();
@@ -780,7 +780,7 @@ impl View {
             .min(self.hot_floor())
     }
 
-    /// TxKeys of the exec txs whose code may be one of `hits` (code search, plan Task 10),
+    /// TxKeys of the exec txs whose code may be one of `hits` (code search),
     /// newest first, deduplicated, with the query's filters. Per hit, only the `code`
     /// postings in `first_h..=last_h` plus every height from [`View::code_upper_from`].
     ///
@@ -1241,7 +1241,7 @@ mod genesis_rk_tests {
         }
     }
 
-    /// F4: a genesis request key stored on several chains yields every location; the
+    /// A genesis request key stored on several chains yields every location; the
     /// request-key index alone holds one.
     #[test]
     fn genesis_request_key_on_several_chains() {

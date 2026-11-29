@@ -17,8 +17,8 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "workspace"
 ignore = [
-    # Add only with a dated reason and an owner ruling, for example:
-    # { id = "RUSTSEC-YYYY-NNNN", reason = "not reachable: <why>; ruling R-…" },
+    # Add only with a dated reason and an owner decision, for example:
+    # { id = "RUSTSEC-YYYY-NNNN", reason = "not reachable: <why>; decided <date>" },
 ]
 
 [licenses]

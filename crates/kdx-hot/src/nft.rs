@@ -1,12 +1,12 @@
-//! NFT balance state in additive hot tables (rule A-1, plan Task 11, spec §3.9). All integers
+//! NFT balance state in additive hot tables (spec §3.9). All integers
 //! are big-endian.
 //!
 //! | Table | Key | Value |
 //! |---|---|---|
 //! | `NftBalances` | AccountId u32, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 | source u8 (1 = ledger event, 2 = `/local`), ledger ModuleId u32, as_of u32, token-id length u16, token id, balance text |
 //! | `NftDirty` | same | marked_height u32, seq u64, ledger ModuleId u32, token id |
-//! | `NftDetails` (GQ-15) | 1, then the `NftBalances` key | status u8, as_of u32, guard JSON |
-//! | `NftDetails` (GQ-15) | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 | status u8, as_of u32, precision i32, supply length u16, supply text, uri |
+//! | `NftDetails` | 1, then the `NftBalances` key | status u8, as_of u32, guard JSON |
+//! | `NftDetails` | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 | status u8, as_of u32, precision i32, supply length u16, supply text, uri |
 //!
 //! - A *ledger* is a module on the allowlist ([`DEFAULT_LEDGERS`], or `[nft] ledgers`): anyone can
 //!   deploy a module named `ledger` and emit marmalade-shaped events for a real token id, so a
@@ -46,7 +46,7 @@ use crate::tables::Table;
 pub mod meta {
     /// u32: the highest tail height when the fill finished.
     pub const NFT_FILLED: &str = "nft_filled";
-    /// The trusted ledgers the fill has walked, sorted, one per line (M-9).
+    /// The trusted ledgers the fill has walked, sorted, one per line.
     pub const NFT_FILLED_LEDGERS: &str = "nft_filled_ledgers";
     /// u32: end height of the last segment range the fill finished.
     pub const NFT_FILL_CURSOR: &str = "nft_fill_cursor";
@@ -161,7 +161,7 @@ impl NftRow {
 pub struct NftMark {
     pub height: u32,
     /// Id of the write txn that last wrote the mark (see `balances::Mark`): a reconcile
-    /// deletes only the exact mark it read (SR-1, I-5, M-3).
+    /// deletes only the exact mark it read.
     pub seq: u64,
     pub ledger: u32,
     pub token_id: String,
@@ -286,7 +286,7 @@ pub const DETAIL_TOKEN: u8 = 2;
 pub const DETAIL_FOUND: u8 = 1;
 /// The node has no such ledger or token row.
 pub const DETAIL_ABSENT: u8 = 2;
-/// The call failed in Pact, its answer was unusable, or B-1 refused it: a property of the key,
+/// The call failed in Pact, its answer was unusable, or the module name check refused it: a property of the key,
 /// retried only once the balance row moves past `as_of`.
 pub const DETAIL_FAILED: u8 = 3;
 /// The ledger has no `get-token-info` (marmalade v1): `info` is `null`, not an error.
@@ -963,7 +963,7 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    /// Tail apply writes the `RECONCILE` balance; an undo marks the row dirty (plan Task 11).
+    /// Tail apply writes the `RECONCILE` balance; an undo marks the row dirty.
     #[test]
     fn tail_apply_and_undo() {
         use kdx_decode::{IndexedBlock, TxIndex};
@@ -1121,7 +1121,7 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    /// GQ-15: `NftDetails` codecs and keys, an answer never replaced by an older one, and a
+    /// `NftDetails` codecs and keys, an answer never replaced by an older one, and a
     /// A store from before `NftDetails` (every other table) opens read-only and reads it as empty.
     #[test]
     fn nft_details_rows() {

@@ -636,7 +636,7 @@ fn bench_pool(nodes: &[Arc<BenchNode>; 3], rps: u32) -> (Arc<LocalClient>, ReadP
 /// More tip candidates than one batch holds (20 chains × 20 newest marks, a batch of 64):
 /// every batch of a window takes at most its own tip share ([`TIP_SHARE_PCT`] of the batch),
 /// and fills the rest from the old backlog, oldest first. A window that led with its whole
-/// tip share sent batches of tip keys only (KDA-03 after PR #70: 1,024 of 1,024).
+/// tip share sent batches of tip keys only (seen on mainnet: 1,024 of 1,024).
 #[test]
 fn every_batch_of_a_window_keeps_its_tip_share() {
     let dir = tempfile::tempdir().unwrap();

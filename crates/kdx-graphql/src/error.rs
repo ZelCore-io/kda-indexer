@@ -13,10 +13,10 @@ pub enum Code {
     Limit,
     /// The request deadline passed.
     Timeout,
-    /// `totalCount` could not be counted exactly before the request deadline (GQ-10).
+    /// `totalCount` could not be counted exactly before the request deadline.
     CountTimeout,
     /// Stored data a field needs is not there (yet): NFT `guard`/`info` before the reconciler
-    /// read them, or when the node had no usable answer (GQ-15).
+    /// read them, or when the node had no usable answer.
     NotAvailable,
     Internal,
 }
@@ -298,7 +298,7 @@ mod in_place_tests {
         x
     }
 
-    /// PR #62 review I-a: an unserved field (a search left off) keeps the rest of the page
+    /// An unserved field (a search left off) keeps the rest of the page
     /// like the other indexer-raised codes.
     #[test]
     fn unserved_fields_and_filters_null_in_place() {

@@ -1,4 +1,4 @@
-//! Derived block header fields (GQ-12): the header's binary encoding, its proof-of-work hash,
+//! Derived block header fields: the header's binary encoding, its proof-of-work hash,
 //! and the 256-bit numbers (`target`, `weight`, difficulty) as integers.
 //!
 //! The rules are chainweb-node's, written down in `docs/format.md` "Derived header fields":
@@ -280,7 +280,7 @@ mod tests {
         );
     }
 
-    /// GQ-12 cross-era check: `KDX_HEADER_SAMPLE` names a JSON-lines file of
+    /// Cross-era check: `KDX_HEADER_SAMPLE` names a JSON-lines file of
     /// `{"obj": <node header object>, "bin": <node binary header, base64url>}` rows (fetched
     /// from the node by the operator). Every row must encode to the node's bytes and its
     /// proof-of-work hash must be within its target.

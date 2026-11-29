@@ -137,11 +137,11 @@ pub struct ApiState {
     /// slot: [`v1txs_slots`] of the pool, so a long one never holds a slot of the GraphQL
     /// or compat lists.
     v1txs: Arc<Semaphore>,
-    /// Heavy reads per client key (H-1): one runs, `heavy_waiting_per_client` wait.
+    /// Heavy reads per client key: one runs, `heavy_waiting_per_client` wait.
     heavy_clients: Arc<HeavyClients>,
     in_flight: Arc<Semaphore>,
     limiter: RateLimiter,
-    /// `[balances] key_modules` (M-1, SEC-2): the modules `GET /keys/{pubkey}/accounts`
+    /// `[balances] key_modules`: the modules `GET /keys/{pubkey}/accounts`
     /// lists without `token`; unset means `["coin"]`.
     key_modules: std::sync::OnceLock<Vec<String>>,
     /// Extra time a `/graphql` request may run past `deadline` (B1: the `pactQuery` /
@@ -149,7 +149,7 @@ pub struct ApiState {
     /// the request's [`RunDeadline`]: only a Pact field that runs extends it.
     graphql_extra: std::sync::OnceLock<std::time::Duration>,
     /// The `/stats` count cache: the process-wide one (GraphQL `networkInfo` shares it); a
-    /// test injects its own (FV-6).
+    /// test injects its own.
     pub(crate) stats_cache: &'static crate::compat::stats::CountCache,
     /// `[api.request_log]` when on ([`Api::request_log`]).
     request_log: std::sync::OnceLock<crate::reqlog::RequestLog>,
@@ -157,12 +157,12 @@ pub struct ApiState {
 
 tokio::task_local! {
     /// The client key ([`bucket_key`]) of the request being served, set by the data
-    /// listeners' guard (H-1).
+    /// listeners' guard.
     static CLIENT: std::net::IpAddr;
 }
 
 /// Run `f` as a request of client `ip`: heavy reads inside it count against that client's
-/// share (H-1). The data listeners' guard does this for every request.
+/// share. The data listeners' guard does this for every request.
 pub async fn as_client<F: std::future::Future>(ip: std::net::IpAddr, f: F) -> F::Output {
     CLIENT.scope(bucket_key(ip), f).await
 }
@@ -187,7 +187,7 @@ struct HeavyTicket {
 
 impl HeavyClients {
     /// Join client `key`'s heavy reads: one runs and `max_waiting` (`api.heavy_waiting_per_client`)
-    /// may wait behind it (H-1); past that a heavy read is refused at once (503, GraphQL
+    /// may wait behind it; past that a heavy read is refused at once (503, GraphQL
     /// `LIMIT`). Waiters are bounded by the request deadline, and a client never holds more
     /// than one heavy slot, so with two or more slots one client cannot stall another's lists.
     fn enter(
@@ -309,7 +309,7 @@ impl ApiState {
         };
         let t = Instant::now();
         let r = self.read_slots(wait, Some(s.v1txs_deadline), f).await;
-        // To size the pool from real traffic (S-1): the reads that took longer than any
+        // To size the pool from real traffic: the reads that took longer than any
         // other request may.
         if t.elapsed() > s.deadline {
             tracing::info!(
@@ -328,7 +328,7 @@ impl ApiState {
         self.limiter.allow_n(ip, n)
     }
 
-    /// Take `n` rate tokens for a client IP already resolved (websocket messages, GQ-9).
+    /// Take `n` rate tokens for a client IP already resolved (websocket messages).
     pub fn allow_ip(&self, ip: std::net::IpAddr, n: u32) -> bool {
         self.limiter.allow_n(ip, n)
     }
@@ -442,7 +442,7 @@ impl ApiState {
         } = wait;
         let acquire =
             |s: &Arc<Semaphore>| tokio::time::timeout_at(until.into(), s.clone().acquire_owned());
-        // A heavy read of a known client first waits for that client's own slot (H-1), so
+        // A heavy read of a known client first waits for that client's own slot, so
         // the shared heavy slots are held by at most one read per client.
         let own: Option<(HeavyTicket, OwnedSemaphorePermit)> = match first {
             Some(_) => match CLIENT.try_with(|c| *c) {
@@ -500,7 +500,7 @@ pub(crate) const IN_FLIGHT_BUSY: &str = "too many requests in flight";
 /// The 503 of a `/v1/txs` read that found no slot within the normal deadline.
 pub(crate) const V1TXS_BUSY: &str = "too many /v1/txs requests running: retry later";
 
-/// The `/v1/txs` slots for `read_threads` read threads: a quarter, at least one (S-1).
+/// The `/v1/txs` slots for `read_threads` read threads: a quarter, at least one.
 fn v1txs_slots(read_threads: usize) -> usize {
     (read_threads / 4).max(1)
 }
@@ -555,7 +555,7 @@ const STATUS_READS: usize = 2;
 /// Header carrying the compat next-page token.
 pub const CHAINWEB_NEXT: HeaderName = HeaderName::from_static("chainweb-next");
 
-/// A request's deadline, shared by the guard and the handler (B1 fix round 1, I1/I2). It
+/// A request's deadline, shared by the guard and the handler. It
 /// starts at the listener's deadline from arrival; only code that actually starts work
 /// allowed to run longer (the GraphQL Pact passthrough) moves it later, by
 /// [`RunDeadline::extend_to`], and never past the ceiling the guard set (`deadline` plus the
@@ -650,7 +650,7 @@ pub async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) ->
     } else {
         (st.settings.max_body_bytes, st.settings.deadline)
     };
-    // B1 (fix round 1, I2): `/graphql` may run past `deadline` only once the handler extends
+    // B1: `/graphql` may run past `deadline` only once the handler extends
     // the shared deadline for a Pact field that actually runs; the body read and every
     // other request keep `deadline`.
     let extra = if path == "/graphql" && !is_docs {
@@ -970,7 +970,7 @@ impl Api {
         self.state.clone()
     }
 
-    /// The `/stats` count cache `c` instead of the process-wide one (FV-6); before
+    /// The `/stats` count cache `c` instead of the process-wide one; before
     /// [`Api::state`] is taken.
     #[cfg(test)]
     pub(crate) fn with_stats_cache(mut self, c: &'static crate::compat::stats::CountCache) -> Api {
@@ -1000,13 +1000,13 @@ impl Api {
         self
     }
 
-    /// Add native routes (Task 4).
+    /// Add native routes.
     pub fn native_routes(mut self, r: Router<Arc<ApiState>>) -> Api {
         self.native = self.native.merge(r);
         self
     }
 
-    /// Add compat routes (Tasks 5, 6).
+    /// Add compat routes.
     pub fn compat_routes(mut self, r: Router<Arc<ApiState>>) -> Api {
         self.compat = self.compat.merge(r);
         self
@@ -1165,7 +1165,7 @@ pub fn json(v: &serde_json::Value) -> Response {
 pub(crate) mod tests {
     use super::*;
 
-    /// B1 fix round 1: the wait follows an extension made while it runs, never past the
+    /// The wait follows an extension made while it runs, never past the
     /// ceiling, and never earlier than the deadline it started with.
     #[tokio::test]
     async fn run_deadline_follows_extensions_up_to_its_ceiling() {
@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
         .expect("get_status task")
     }
 
-    /// Task 10: one listener on several addresses (two loopback ports, plus `[::1]` where
+    /// One listener on several addresses (two loopback ports, plus `[::1]` where
     /// the host has IPv6) answers `/healthz` and `/readyz` on every one of them.
     #[tokio::test]
     async fn admin_answers_on_every_listed_address() {
@@ -1547,7 +1547,7 @@ pub(crate) mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// Task 10: binding is all or nothing; a taken address fails `serve` and leaves none of
+    /// Binding is all or nothing; a taken address fails `serve` and leaves none of
     /// the other addresses listening. A public admin address is refused before any bind.
     #[tokio::test]
     async fn one_failed_bind_leaves_nothing_listening() {
@@ -1582,7 +1582,7 @@ pub(crate) mod tests {
         assert!(tokio::net::TcpStream::connect(first).await.is_err());
     }
 
-    /// Review M-9: the client address is resolved per listener address. Behind a trusted
+    /// The client address is resolved per listener address. Behind a trusted
     /// proxy on the second (LAN-style) address two `X-Forwarded-For` values get two buckets,
     /// and the same value shares one.
     #[tokio::test]

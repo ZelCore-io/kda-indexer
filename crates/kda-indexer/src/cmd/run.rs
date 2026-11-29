@@ -76,7 +76,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         &kdx_ingest::ctx::hot_dir(&data_dir),
         o.geometry,
     )?);
-    // PR #48 review I-1: clear the stored-counts marker before serving when a build without
+    // Clear the stored-counts marker before serving when a build without
     // stored counts moved the tips (logged with the chain and heights).
     kdx_ingest::row_counts::startup_guard(&hot)?;
     kdx_ingest::holders_fill::startup_guard(&hot)?;
@@ -251,7 +251,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     stop_api(api, token, r).await
 }
 
-/// Stage 8 (balances, B-5) from `[balances]`: its own node client and options, or None when
+/// Stage 8 (balances) from `[balances]`: its own node client and options, or None when
 /// disabled.
 fn balances_opts(
     cfg: &Config,
@@ -267,7 +267,7 @@ fn balances_opts(
         },
         // Room for every read node's calls in flight once keys go `local_batch_keys` a call,
         // capped at 1,024 rows: one write txn per batch, committed after its slowest call,
-        // and the tail, the receivers pass and the tip share wait behind it (PR #67 I5).
+        // and the tail, the receivers pass and the tip share wait behind it.
         batch: (b.local_batch_keys as usize * 80).clamp(256, 1024),
         seed: true,
         caps: kdx_ingest::reconcile::Caps {
@@ -485,7 +485,7 @@ async fn follow(
     if let Some(d) = dia {
         tokio::spawn(kdx_ingest::dia::run(ctx.hot.clone(), d, price_stop.clone()));
     }
-    // Stage 8: balance seed (when absent) and `/local` reconciler (B-5). Its errors are
+    // Stage 8: balance seed (when absent) and `/local` reconciler. Its errors are
     // logged; ingest goes on without it.
     let bal_stop = token.child_token();
     let bal = balances.map(|(node, o)| {

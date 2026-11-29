@@ -37,7 +37,7 @@ pub(crate) fn crash_at(point: &str) {
 }
 
 /// Debug hook `KDX_DEBUG_SLEEP_AT=<point>:<secs>`: sleep at a commit point (readers racing
-/// the freezer, Review Focus 1). Same points as `KDX_CRASH_AT`.
+/// the freezer). Same points as `KDX_CRASH_AT`.
 fn sleep_at(point: &str) {
     let Ok(v) = std::env::var("KDX_DEBUG_SLEEP_AT") else {
         return;
@@ -73,7 +73,7 @@ const CHUNK: usize = 4096;
 
 /// Delete the hot rows of every block below `end` and move the frontier there, in `txn`.
 /// Sets the `Headers` checkpoints at `end − 1`; returns the number of blocks deleted. Walks
-/// the tables in bounded chunks (review M4).
+/// the tables in bounded chunks.
 fn drop_hot_below(txn: &mut kdx_hot::RwTxn<'_>, end: u32) -> Result<u64> {
     let mut n = 0u64;
     // Txs (and the request keys they own) by TxKey order: height-major. Every row of a chunk
@@ -139,7 +139,7 @@ fn drop_hot_below(txn: &mut kdx_hot::RwTxn<'_>, end: u32) -> Result<u64> {
 
 /// Move `next_txnum` to `n` for a freeze: the stored counts do not change (the records only
 /// move), so their TxNum stamps follow it in this txn. A stamp an older build left behind is
-/// not stamped over: the guards run first and clear such a marker (review I-2 of PR #51).
+/// not stamped over: the guards run first and clear such a marker.
 fn move_txnum(txn: &mut kdx_hot::RwTxn<'_>, n: u64) -> Result<()> {
     kdx_hot::rowcount::guard(txn)?;
     kdx_hot::chaincount::guard(txn)?;
@@ -172,7 +172,7 @@ pub fn reconcile(ctx: &Ctx) -> Result<()> {
         let n = drop_hot_below(&mut txn, m.frontier)?;
         move_txnum(&mut txn, m.next_txnum)?;
         // Only when absent: the current sizes may include names interned after the
-        // interrupted freeze (review L3).
+        // interrupted freeze.
         if txn.meta(&dict::lens_key(m.frontier))?.is_none() {
             txn.set_meta(&dict::lens_key(m.frontier), &dict::encode_lens(&_d))?;
         }
@@ -188,7 +188,7 @@ pub fn reconcile(ctx: &Ctx) -> Result<()> {
 }
 
 /// Push the step's blocks from the hot store to `w`, in (height, chain) order, one block at
-/// a time (review M4: only the step's posting keys are held in memory). Returns the number
+/// a time (only the step's posting keys are held in memory). Returns the number
 /// of blocks.
 /// The `sndr` posting of a stored record, derived from the record as `extract` derives it
 /// (`indexed_sender`, then the sender's AccountId). Every frozen step takes its `sndr`

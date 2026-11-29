@@ -54,7 +54,7 @@ pub fn node_client(cfg: &Config) -> anyhow::Result<NodeClient> {
 }
 
 /// The node client of the balance reconciler: `[balances] local_rps` and
-/// `local_concurrency` instead of the `[ingest]` budget (B-1).
+/// `local_concurrency` instead of the `[ingest]` budget.
 pub fn local_node_client(cfg: &Config) -> anyhow::Result<NodeClient> {
     let mut c = cfg.clone();
     c.ingest.max_rps = cfg.balances.local_rps;

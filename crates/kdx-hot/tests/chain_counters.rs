@@ -212,7 +212,7 @@ fn hostile_prices_never_panic_and_overflow_clears_the_marker() {
     assert_eq!(counts(&hot, 3).user_txs, 4);
 }
 
-/// Review I-2: a build without the frontier stamps adds a backfill range (or freezes one):
+/// A build without the frontier stamps adds a backfill range (or freezes one):
 /// `next_txnum` moves but no tail tip does. Neither the chain counters nor the row counts are
 /// trusted, and the next write's guard clears both markers. A healthy store (marker set by a
 /// reconcile, then a tail block) stays ready.
@@ -254,7 +254,7 @@ fn txnum_moved_without_stamp_is_not_trusted() {
     assert!(!kdx_hot::rowcount::marker_set(&ro).unwrap());
 }
 
-/// Review M-2: a damaged row is never served as zero: the counters are not ready, and the
+/// A damaged row is never served as zero: the counters are not ready, and the
 /// guard clears the marker.
 #[test]
 fn damaged_row_is_not_served() {
@@ -273,7 +273,7 @@ fn damaged_row_is_not_served() {
     assert!(!chaincount::marker_set(&hot.ro().unwrap()).unwrap());
 }
 
-/// Secpass A m-9: `kdx_chain_counters_unpriced` counts the unwind of an unpriced tx under
+/// `kdx_chain_counters_unpriced` counts the unwind of an unpriced tx under
 /// `mode="unwind"`, so `backfill + tail - unwind` is the net number of unpriced txs stored
 /// (comparable with `reconcile-counts --check`'s `unpriced`) after any reorg.
 #[test]

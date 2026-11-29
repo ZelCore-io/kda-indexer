@@ -1,7 +1,7 @@
-//! Code search over distinct `exec` code bodies (spec §3.8, B5, plan Task 8).
+//! Code search over distinct `exec` code bodies (spec §3.8).
 //!
 //! One tantivy document per distinct code body (CodeHash): the code as 3-grams for the
-//! prefilter and in the zstd doc store for verification (S-2), the full hash, and the heights
+//! prefilter and in the zstd doc store for verification, the full hash, and the heights
 //! `first_h`/`last_h` that bound where the body's txs are (the caller expands a hash to txs
 //! through the `code` postings). The index lives in the data dir's `search/` next to
 //! `search/manifest.json`; `search rebuild` writes `search.new/` and swaps it in by rename.
@@ -52,7 +52,7 @@ pub fn is_module(code: &str) -> bool {
     code.contains("(module ") || code.contains("(interface ")
 }
 
-/// Which bodies the index holds (S-1).
+/// Which bodies the index holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Every distinct body.
@@ -83,7 +83,7 @@ impl Mode {
     }
 }
 
-/// `[search] mode`: `auto` decides by the S-1 projection at rebuild time.
+/// `[search] mode`: `auto` decides by the size projection at rebuild time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModeSel {
     Auto,

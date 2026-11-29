@@ -226,7 +226,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Balances (B-2…B-5): rerun the seed, mark every row dirty, or print the reconcile
+    /// Balances: rerun the seed, mark every row dirty, or print the reconcile
     /// status. `run` seeds and reconciles by itself; `--seed` and `--all` take the data dir
     /// lock (service stopped), `--status` only reads.
     ReconcileBalances {
@@ -242,7 +242,7 @@ enum Command {
         /// posting seed does not run.
         #[arg(long, requires = "seed")]
         dry_run: bool,
-        /// Run the NFT history fill again (ledger events; plan Task 11). The dirty rows it
+        /// Run the NFT history fill again (ledger events). The dirty rows it
         /// marks are read by the next `run`.
         #[arg(long, conflicts_with_all = ["seed", "all", "status"])]
         nft_fill: bool,
@@ -342,7 +342,7 @@ enum SearchAction {
         /// Data directory (default: `data_dir` from the config).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Census and S-1 projection only (distinct bodies, projected size, mode decision).
+        /// Census and size projection only (distinct bodies, projected size, mode decision).
         /// Nothing durable is written; the trial index in `search.dryrun/` is removed.
         #[arg(long)]
         dry_run: bool,

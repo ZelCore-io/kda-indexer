@@ -1,4 +1,4 @@
-//! Property tests for the kdx-types codecs (plan Task 13, T-1). Every property compares with an
+//! Property tests for the kdx-types codecs. Every property compares with an
 //! independent reference (a formula, a `BTreeMap`, a regex, serde_json's own text).
 
 #[macro_use]
@@ -560,7 +560,7 @@ props! {
         ch in proptest::collection::vec(prop_oneof![Just('a'), Just('b'), Just('é')], 12),
         edit in (any::<proptest::sample::Index>(), 0u8..3, prop_oneof![Just('a'), Just('b'), Just('_'), Just('é')]),
     ) {
-        // m1: a haystack instantiated from the needle (a match), then one char inserted,
+        // A haystack instantiated from the needle (a match), then one char inserted,
         // deleted or replaced, so both sides are often near the match boundary (a `_` that
         // matches zero or two chars, an escape that matches the wrong char).
         let mut hay: Vec<char> = Vec::new();
@@ -622,7 +622,7 @@ props! {
     }
 }
 
-/// m1: fixed near misses of `_` and of an escaped `_`.
+/// Fixed near misses of `_` and of an escaped `_`.
 #[test]
 fn like_underscore_near_misses() {
     for (needle, hay, want) in [

@@ -1,4 +1,4 @@
-//! The balance seed (ruling B-2, plan Task 9): mark every known `(account, module, chain)`
+//! The balance seed: mark every known `(account, module, chain)`
 //! dirty once, so the reconciler reads it from the node.
 //!
 //! - Rows: every `xfer` entity `(account, module)` on each chain its postings touch, and every
@@ -8,7 +8,7 @@
 //! - `Tokens.first_height` from the oldest `xfer` posting per module.
 //! - Order: the hot `TailPostings` first, then the segments (opened after the hot pass, so a
 //!   block the freezer moves meanwhile is seen in one of the two). Blocks the tail applies
-//!   later are marked by the tail itself (B-3).
+//!   later are marked by the tail itself.
 //! - Marks are inserted with height 0 and never overwrite a tail mark.
 //! - Batches of [`BATCH`] rows per write txn, each with the resume cursor in `Meta
 //!   balances_seed_cursor` (range start, range end, family, entity index). A rerun redoes the

@@ -145,7 +145,7 @@ pub struct TxIndex {
     pub holders: Vec<(u32, u32)>,
 }
 
-/// One block ready for storage: records plus their index entries (Tasks 4, 6, 7).
+/// One block ready for storage: records plus their index entries.
 #[derive(Debug, Clone)]
 pub struct IndexedBlock {
     pub block: BlockRecord,
@@ -286,7 +286,7 @@ pub fn extract(b: &DecodedBlock, txs: &[TxRecord], dict: &mut impl DictMut) -> V
                 account_posting(a, dict, &mut p);
             }
             output_postings(&b.coinbase, dict, &mut p);
-            // Review I-3 of PR #54: miners hold coin, so they are holders (stock omits them).
+            // Miners hold coin, so they are holders (stock omits them).
             holder_postings(&b.coinbase, dict, &mut holders);
         } else if let Some(t) = b.txs.get(pos - 1) {
             output_postings(&t.output, dict, &mut p);

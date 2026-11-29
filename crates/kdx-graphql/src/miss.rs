@@ -25,7 +25,7 @@
 //! (read-msg "a"))`, account in `data`), the node URL is the configured one: no client text
 //! reaches a URL or the code.
 //!
-//! Fail fast (PR #56 I-1): the global limits never queue a read for long. A read with no node
+//! Fail fast: the global limits never queue a read for long. A read with no node
 //! token is refused at once, and a read waits at most [`MissSettings::slot_wait`] for an
 //! in-flight slot; a refused read leaves its chain unanswered (`nodeReadIncomplete`), so a
 //! saturated reader costs a lookup at most that wait, never the read timeout. Concurrent
@@ -96,7 +96,7 @@ pub struct MissSettings {
     /// chains, twice).
     pub max_reads_per_request: usize,
     /// Per client (the API limiter's keys): reads per second (0 = no per-client limit), burst.
-    /// Defaults 2/s and 20 (one account's chains), a tenth of the node rate (secpass B I-1):
+    /// Defaults 2/s and 20 (one account's chains), a tenth of the node rate:
     /// one client at its maximum rate leaves most of the node budget to the others. Each
     /// cache insert is one of the client's reads, so the same limit bounds the cache churn
     /// one client causes (50,000 inserts, half the default cache, take it about 7 h, longer
@@ -148,7 +148,7 @@ impl Default for MissSettings {
 }
 
 /// One request's read budget, shared by its fields, aliases and batch operations, and its
-/// memo of the reads it started (PR #65 I-1). A key that one field of the request has already
+/// memo of the reads it started. A key that one field of the request has already
 /// asked, granted or refused, is never charged again: every later field joins that answer, so
 /// a page of blocks by one miner makes one charge and gives every block the same row. The memo
 /// holds at most one entry per key the request asked, bounded by the request's own fields.
@@ -813,7 +813,7 @@ mod tests {
         assert!(!absent(&c, 3, t2 + ttl));
     }
 
-    /// Secpass B M-13: an absent answer that arrives while a live found row is cached for
+    /// An absent answer that arrives while a live found row is cached for
     /// that chain is stale (coin rows are never deleted) and changes nothing.
     #[test]
     fn absent_after_a_live_found_row_is_ignored() {
@@ -840,7 +840,7 @@ mod tests {
         assert!(absent(&c, 3, t1));
     }
 
-    /// Secpass B M-13: clearing a bit empties a mask per generation; a younger mask with
+    /// Clearing a bit empties a mask per generation; a younger mask with
     /// other bits keeps them.
     #[test]
     fn clear_absent_works_per_generation() {
@@ -890,7 +890,7 @@ mod tests {
         }
     }
 
-    /// Secpass B M-13: `remember(Found)` clears the chain's absent bit, also when found rows
+    /// `remember(Found)` clears the chain's absent bit, also when found rows
     /// are not cached (`ttl_found` 0).
     #[test]
     fn remember_found_clears_the_bit_even_uncached() {

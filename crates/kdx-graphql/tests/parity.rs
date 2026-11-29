@@ -1,4 +1,4 @@
-//! Schema parity (GQ-3, Review Focus 1): our SDL against the vendored Kadena schema, both
+//! Schema parity: our SDL against the vendored Kadena schema, both
 //! normalised (sorted, descriptions dropped). Names, arguments, argument defaults, types and
 //! nullability, interfaces, union members and deprecations must be identical, except for the
 //! pinned ZelCore extensions (`tests/extensions.txt`): our schema is Kadena's

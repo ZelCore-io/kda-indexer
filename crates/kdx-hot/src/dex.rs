@@ -38,7 +38,7 @@
 //! `coin leg / token leg` of a swap, taken by the reader (which must treat a zero leg as no
 //! price).
 //!
-//! **Tables** (additive, rule A-1; integers big-endian; `pair` = `token0:token1` utf-8;
+//! **Tables** (additive; integers big-endian; `pair` = `token0:token1` utf-8;
 //! `ev` = `TxKey u64 ‖ event index u16`, the event's place in its tx):
 //!
 //! | Table | Key | Value |

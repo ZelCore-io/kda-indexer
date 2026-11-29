@@ -1,8 +1,8 @@
-//! The `Subscription` root (GQ-6, Task 6) over the committed-block feed ([`crate::feed`]).
+//! The `Subscription` root over the committed-block feed ([`crate::feed`]).
 //!
 //! - Every subscription holds a per-connection and a per-process slot ([`crate::ws`]) and
 //!   counts in `kdx_graphql_subscriptions`; all are released when its stream drops.
-//! - A message never carries more items than the limits walker priced (I-1): `newBlocks`
+//! - A message never carries more items than the limits walker priced: `newBlocks`
 //!   and `newBlocksFromDepth` at most one block per subscribed chain (a catch-up is split
 //!   over several messages), `quantity` at most `quantity` (at most [`crate::MAX_PAGE_ROWS`]), and
 //!   `events` at most the default page of events (the rest follow in the next messages).
@@ -90,7 +90,7 @@ async fn next_batch(
                         Ok(FeedItem::Block(b)) if chains.contains(&b.chain) => out.push(b),
                         Ok(FeedItem::Gap(c)) if chains.contains(&c) => {
                             // Deliver what we have; the gap is reported on the next call,
-                            // and the items queued behind it follow (I-4).
+                            // and the items queued behind it follow.
                             sub.pending = Some(gap_error(c));
                             return Some(Ok(out));
                         }
@@ -157,7 +157,7 @@ impl DepthGate {
         }
         want.sort_unstable();
         want.truncate(cap.max(1));
-        // L-1: `next` moves only past heights actually released (below), so a failed read
+        // `next` moves only past heights actually released (below), so a failed read
         // or a height the store does not hold yet is picked again on the next call.
         let picked: Vec<_> = want
             .into_iter()
@@ -167,7 +167,7 @@ impl DepthGate {
             return Ok((Vec::new(), gap));
         }
         // A cached block is released only while the store still holds it at its height: a
-        // reorg replaces it with the stored block (I-5).
+        // reorg replaces it with the stored block.
         let txs = self.txs;
         let mut out = state
             .read(move |view| {
@@ -334,7 +334,7 @@ impl Subscription {
         // on subscription events).
         let params = parameters_filter.as_deref().and_then(ParamFilter::parse);
         let depth = depth_arg("minimumDepth", minimum_depth)?;
-        // At most the walker's price per message: the default page (I-1).
+        // At most the walker's price per message: the default page.
         let per_msg = {
             let s = &gql(ctx).settings;
             s.default_page.min(s.max_page).max(1)
@@ -429,7 +429,7 @@ impl Subscription {
     ) -> Result<BoxStream<'static, Result<Option<Vec<Block>>>>> {
         let chains = chain_set(chain_ids.as_deref())?;
         let depth = depth_arg("minimumDepth", Some(minimum_depth))?.unwrap_or(0);
-        // At most one block per subscribed chain per message, as priced (I-1).
+        // At most one block per subscribed chain per message, as priced.
         let cap = chains.len();
         let s = feed_stream(ctx, chains, Some(depth).filter(|d| *d > 0), cap, false)?;
         Ok(s.map(|item| {
@@ -520,7 +520,7 @@ mod tests {
     use super::*;
     use crate::testutil::{self, feed_block, hash};
 
-    /// I-5: the depth gate releases the stored block when the cached one was reorged away.
+    /// The depth gate releases the stored block when the cached one was reorged away.
     #[tokio::test]
     async fn depth_gate_rechecks_the_store() {
         let f = testutil::store();
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!((got, gap), (vec![(1, hash(5, 1, 1))], None));
     }
 
-    /// L-1: a height the store does not hold yet is not skipped: `next` stops before it,
+    /// A height the store does not hold yet is not skipped: `next` stops before it,
     /// and the next call releases it.
     #[tokio::test]
     async fn depth_gate_does_not_skip_an_unreleased_height() {
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(gate.next[&5], 3);
     }
 
-    /// I-1: a depth release carries at most `cap` blocks; the rest follow on the next calls.
+    /// A depth release carries at most `cap` blocks; the rest follow on the next calls.
     #[tokio::test]
     async fn depth_gate_releases_at_most_cap_per_call() {
         let f = testutil::store();

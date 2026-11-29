@@ -18,7 +18,7 @@ const NO_KEY: &str = "You must specify a search string";
 const NOT_FOUND: &str = "Tx not found";
 
 /// TxDetails of a request key, one per stored location (canonical only). Only genesis txs
-/// have several: their request key repeats across chains (F4).
+/// have several: their request key repeats across chains.
 fn lookup(view: &View, rk: &str) -> ApiResult<Vec<Value>> {
     let Ok(h) = Hash32::from_b64url(rk) else {
         return Ok(Vec::new());
@@ -117,7 +117,7 @@ mod tests {
 
     use super::answer;
 
-    /// F4: a request key with rows on several chains is listed by `/txs/txs` and is a 404 on
+    /// A request key with rows on several chains is listed by `/txs/txs` and is a 404 on
     /// `/txs/tx`, as in chainweb-data.
     #[test]
     fn several_rows() {

@@ -1,8 +1,8 @@
-//! NFT history fill and `NftDirty` reconcile (ruling N-1, plan Task 11).
+//! NFT history fill and `NftDirty` reconcile.
 //!
 //! - **Fill** ([`run`], once per store and per trusted ledger, in `run` before the balance seed;
 //!   `Meta nft_filled` and `nft_filled_ledgers`; a ledger added to `[nft] ledgers` later is
-//!   walked on the next start, M-9; a failed fill never holds up the balances, M-8):
+//!   walked on the next start; a failed fill never holds up the balances):
 //!   an ascending walk of the `evt` postings of every ledger event name (a module on the trusted
 //!   ledger allowlist, `kdx_hot::nft::is_ledger`: `marmalade-v2.ledger`, `marmalade.ledger`). The hot `TailPostings` come first, then the
 //!   segments (a block frozen meanwhile is seen in one of the two, or in both: replaying an
@@ -58,7 +58,7 @@ pub struct FillReport {
     pub secs: f64,
 }
 
-/// Trusted ledgers whose history the fill has not walked on this store (M-9): all of
+/// Trusted ledgers whose history the fill has not walked on this store: all of
 /// `configured` before the first fill, afterwards the ones added since. A store filled before
 /// the walked set was stored counts as filled for [`nft::DEFAULT_LEDGERS`].
 pub fn pending_for(txn: &impl Txn, configured: &[String]) -> Result<Vec<String>> {
@@ -143,7 +143,7 @@ fn apply_batch(
 }
 
 /// Run the fill for every trusted ledger, or only the ledgers in `only` (a ledger added to
-/// `[nft] ledgers` after an earlier fill, M-9: its own events only). `stop` is polled between
+/// `[nft] ledgers` after an earlier fill: its own events only). `stop` is polled between
 /// batches.
 pub fn run(
     hot: &HotStore,
@@ -244,7 +244,7 @@ pub fn run(
 pub struct StepStats {
     pub ok: u64,
     pub absent: u64,
-    /// A delivered but unusable answer, or a B-1 refusal: the mark is dropped.
+    /// A delivered but unusable answer, or a module-name refusal: the mark is dropped.
     pub dropped: u64,
     pub node_errors: u64,
     /// Of `ok`: answers not read on the block we hold at their height (D2); the mark is kept.
@@ -326,7 +326,7 @@ fn write_local(txn: &mut RwTxn<'_>, it: &Item, balance: String, as_of: u32) -> R
 }
 
 /// Delete the dirty mark only when it is still the exact mark read for the call and, with an
-/// answer, not above its `as_of` (SR-1, I-5, M-3): a mark raised or rewritten meanwhile (a new
+/// answer, not above its `as_of`: a mark raised or rewritten meanwhile (a new
 /// event, a reorg) survives.
 fn clear_if_covered(txn: &mut RwTxn<'_>, it: &Item, as_of: Option<u32>) -> Result<()> {
     let same = txn
@@ -385,7 +385,7 @@ pub async fn step(
     for (it, out) in items.iter().zip(outcomes) {
         match out {
             Outcome::Found(balance, as_of, prev) => {
-                // D2 (review M2): only an answer read on the block we hold at its height
+                // D2: only an answer read on the block we hold at its height
                 // clears the mark. Off our branch the mark stays (the row is served stale and
                 // re-read when the cursor comes round); an answer known to come from another
                 // branch does not replace a row we hold.
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(rep.effects, 0);
     }
 
-    /// M-9: a ledger added to the configured set after the fill is pending (its history gets
+    /// A ledger added to the configured set after the fill is pending (its history gets
     /// walked); a store filled before the set was stored counts the default ledgers as done.
     #[test]
     fn a_ledger_added_after_the_fill_is_pending() {
@@ -472,7 +472,7 @@ mod tests {
         assert!(pending_for(&hot.ro().unwrap(), &more).unwrap().is_empty());
     }
 
-    /// SR-1, I-5, M-3: a dropped (or answered) NFT row keeps a mark rewritten after the read,
+    /// A dropped (or answered) NFT row keeps a mark rewritten after the read,
     /// even at the same height (a reorg); the exact mark read is deleted.
     #[test]
     fn a_rewritten_nft_mark_survives_drop_and_clear() {

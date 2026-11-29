@@ -385,7 +385,7 @@ async fn a_node_error_answers_the_stored_rows_flagged_and_is_cached_briefly() {
     assert_eq!(v["data"]["fungibleAccount"], Value::Null, "{v}");
     assert_eq!(v["extensions"]["nodeReadIncomplete"], true);
     assert_eq!(fx.mock.calls.load(Ordering::SeqCst), 39);
-    // PR #56 m-4: a failing module does not cost its 20 reads on every request; the cached
+    // A failing module does not cost its 20 reads on every request; the cached
     // error still answers flagged.
     *fx.mock.mode.lock().unwrap() = Mode::Chain;
     let v = exec(&fx, &acct(CARD), [10, 0, 0, 3]).await;
@@ -501,7 +501,7 @@ async fn reads_in_flight_stay_under_the_global_cap_and_the_cache_is_bounded() {
 const CARD12: &str =
     "{ fungibleChainAccount(accountName: \"CCAR-0f3a9c1e-55b2-4b7e-9d0a-2c6e8f1b7a44\", chainId: \"12\") { chainId balance } }";
 
-/// PR #56 I-1: with the node rate spent, a lookup is refused at once (no wait for a token),
+/// With the node rate spent, a lookup is refused at once (no wait for a token),
 /// answers store-only and flagged.
 #[tokio::test]
 async fn a_spent_node_rate_answers_at_once_store_only() {
@@ -529,7 +529,7 @@ async fn a_spent_node_rate_answers_at_once_store_only() {
     assert!(fx.mock.calls.load(Ordering::SeqCst) <= 21);
 }
 
-/// PR #56 I-1: with every in-flight slot held by hanging reads, another lookup waits at most
+/// With every in-flight slot held by hanging reads, another lookup waits at most
 /// the slot wait, not the 3 s read timeout.
 #[tokio::test]
 async fn saturated_slots_answer_within_the_slot_wait() {
@@ -558,7 +558,7 @@ async fn saturated_slots_answer_within_the_slot_wait() {
     hung.abort();
 }
 
-/// PR #56 I-1: ten concurrent identical lookups share one node call.
+/// Ten concurrent identical lookups share one node call.
 #[tokio::test]
 async fn concurrent_identical_lookups_make_one_node_call() {
     let fx = fixture(Mode::Slow, settings());
@@ -598,7 +598,7 @@ async fn a_cancelled_leader_does_not_strand_its_followers() {
     assert_eq!(fx.reader.in_flight(), 0);
 }
 
-/// PR #56 m-7: with the per-client limit on, a request with no peer address gets no node
+/// With the per-client limit on, a request with no peer address gets no node
 /// read (no shared fallback bucket); it answers store-only and flagged.
 #[tokio::test]
 async fn a_request_with_no_peer_address_gets_no_node_read() {
@@ -620,7 +620,7 @@ async fn a_request_with_no_peer_address_gets_no_node_read() {
     assert_eq!(fx.mock.calls.load(Ordering::SeqCst), 0);
 }
 
-/// PR #56 m-3: a client over its rate spends none of the request budget.
+/// A client over its rate spends none of the request budget.
 #[tokio::test]
 async fn a_refused_client_spends_no_request_budget() {
     let s = MissSettings {
@@ -727,7 +727,7 @@ async fn absent_answers_expire_after_their_ttl() {
     assert_eq!(fx.mock.calls.load(Ordering::SeqCst), 40);
 }
 
-/// Secpass B I-1: at the default limits one client, at its maximum rate, cannot spend the
+/// At the default limits one client, at its maximum rate, cannot spend the
 /// node budget other clients need: another client's fresh lookup is still read in full.
 #[tokio::test]
 async fn one_client_at_its_maximum_rate_leaves_another_lookup_fully_read() {
@@ -748,7 +748,7 @@ async fn one_client_at_its_maximum_rate_leaves_another_lookup_fully_read() {
     );
 }
 
-/// Secpass B I-1: cache churn from one client is bounded by its own read limit (each cache
+/// Cache churn from one client is bounded by its own read limit (each cache
 /// insert is one of its node reads), so one client cannot rotate the cache's generations.
 #[tokio::test]
 async fn cache_churn_from_one_client_is_bounded() {
@@ -826,7 +826,7 @@ async fn miner_account_reads_the_node_on_a_miss_and_answers_zero_as_stock() {
     assert_eq!(v["extensions"]["nodeReadIncomplete"], json!(true), "{v}");
 }
 
-/// PR #65 I-1: a page of blocks by one miner on one chain asks the same key once per block.
+/// A page of blocks by one miner on one chain asks the same key once per block.
 /// The request charges it once and every block joins the one read: one node call, the same
 /// row on every block, no flag, even past the per-IP burst and the request budget.
 #[tokio::test]
@@ -867,7 +867,7 @@ async fn a_page_of_one_miners_blocks_makes_one_read_and_one_charge() {
     assert_eq!(fx.fed.lock().unwrap().len(), 1, "fed back once");
 }
 
-/// PR #65 m-4: with no miss reader a missing miner row still answers stock's zero, flagged.
+/// With no miss reader a missing miner row still answers stock's zero, flagged.
 #[tokio::test]
 async fn a_missing_miner_row_with_reads_off_is_zero_and_flagged() {
     let fx = fixture(Mode::Chain, settings());

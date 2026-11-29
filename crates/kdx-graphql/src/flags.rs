@@ -5,7 +5,7 @@
 //!   budget; `pageInfo.endCursor` resumes it.
 //! - `truncated: true`: a `fungibleAccountsByPublicKey` or `fungibleChainAccountsByPublicKey`
 //!   stopped at its 100 matching accounts or its scan window with `KeyAccounts` rows of the
-//!   key left unread (L-2).
+//!   key left unread.
 //! - `nodeReadIncomplete: true`: an account lookup's node read of a chain the store has no
 //!   row for failed or was refused by a limit (gap Q, `crate::miss`); that chain is left
 //!   out, as stock leaves out a chain whose node read failed.
@@ -189,7 +189,7 @@ mod tests {
         }
     }
 
-    /// GQ-10: `totalCount` is exact or an error. A cut count answers `COUNT_TIMEOUT` at its
+    /// `totalCount` is exact or an error. A cut count answers `COUNT_TIMEOUT` at its
     /// field (the rest of the response stays) and never sets a response flag.
     #[tokio::test]
     async fn a_cut_count_is_an_error_never_a_flagged_lower_bound() {
@@ -208,7 +208,7 @@ mod tests {
         assert!(r.extensions.is_empty(), "{:?}", r.extensions);
         let d = r.data.into_json().unwrap();
         assert_eq!(d["exact"], 7);
-        // Review M-5: async-graphql leaves a failed field out of its object (no null
+        // Async-graphql leaves a failed field out of its object (no null
         // propagation): `cut` is absent, not `null`.
         assert!(d.get("cut").is_none(), "{d}");
     }

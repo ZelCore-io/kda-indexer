@@ -1,6 +1,6 @@
-//! `Block` and the block lists (Task 3): `block`, `blocksFromHeight`, `blocksFromDepth`,
+//! `Block` and the block lists: `block`, `blocksFromHeight`, `blocksFromDepth`,
 //! `completedBlockHeights`, `lastBlockHeight`. Header-derived fields come from the stored
-//! `BlockRecord` (GQ-12): `powHash` is recomputed from the binary header.
+//! `BlockRecord`: `powHash` is recomputed from the binary header.
 
 use std::sync::Arc;
 
@@ -675,7 +675,7 @@ mod walk_tests {
     /// One HTTP request of one client over 4 heights × 5 chains gets all 20
     /// blocks' nested `transactions` and `events` (40 connections), none refused with
     /// `LIMIT`: a connection nested in one block takes no per-client heavy ticket. The same
-    /// client's account-scoped lists keep H-1: 1 runs, 3 wait, the others get `LIMIT`.
+    /// client's account-scoped lists keep the heavy-read share: 1 runs, 3 wait, the others get `LIMIT`.
     #[tokio::test]
     async fn nested_block_connections_take_no_heavy_ticket() {
         use axum::body::Body;
@@ -734,7 +734,7 @@ mod walk_tests {
             assert_eq!(e["node"]["transactions"]["totalCount"], 0, "{e}");
             assert_eq!(e["node"]["events"]["totalCount"], 0, "{e}");
         }
-        // H-1 still holds for the client's account-scoped lists.
+        // The heavy-read share still holds for the client's account-scoped lists.
         let q: String = (0..20)
             .map(|i| {
                 format!(
@@ -753,7 +753,7 @@ mod walk_tests {
     /// (`transactions`, `events`, `transfers` with `blockHash`) take no per-client heavy ticket
     /// either: 5 concurrent requests of one client all answer, and so do 20 aliases in one.
     /// What can read past the block keeps the ticket for that call: `minimumDepth`, and a
-    /// selected `crossChainTransfer`. An account-scoped root list is H-1 as before.
+    /// selected `crossChainTransfer`. An account-scoped root list keeps the heavy-read share as before.
     #[tokio::test]
     async fn root_block_lists_take_no_heavy_ticket() {
         use axum::body::Body;
@@ -848,7 +848,7 @@ mod walk_tests {
             .collect();
         let v = post(format!("{{ {xc} }}")).await;
         assert!(limits(&v) > 0, "{v}");
-        // The account-scoped root list is H-1 as before.
+        // The account-scoped root list keeps the heavy-read share as before.
         let acct: String = (0..20)
             .map(|i| {
                 format!(

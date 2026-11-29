@@ -1,5 +1,5 @@
-//! Postgres `LIKE` matching for the compat routes and the code search verifier (spec §3.8,
-//! S-4). Pure: no I/O.
+//! Postgres `LIKE` matching for the compat routes and the code search verifier (spec §3.8).
+//! Pure: no I/O.
 
 /// Postgres `LIKE '%' || needle || '%'`: `%` any run, `_` one character, `\` escapes.
 pub struct Like {
@@ -90,7 +90,7 @@ impl Like {
 
     /// Maximal runs of literal characters, in pattern order (wildcards split runs; an escaped
     /// wildcard is a literal). Every string the pattern matches contains each run, so the
-    /// n-grams of the runs are a superset prefilter for an n-gram index (S-4).
+    /// n-grams of the runs are a superset prefilter for an n-gram index.
     pub fn literal_runs(&self) -> Vec<String> {
         if let Some(p) = &self.plain {
             return if p.is_empty() {

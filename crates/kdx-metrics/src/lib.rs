@@ -74,7 +74,7 @@ pub struct Metrics {
     pub http_request_seconds: Hist,
     pub search_rejected: Count,
     /// Payload Merkle check per ingested block: `result` = verified | mismatch_legacy |
-    /// mismatch (B8, ruling R-5).
+    /// mismatch.
     pub merkle_blocks: Count,
     /// Freezer work: `op` = freeze | merge.
     pub freezer_runs: Count,
@@ -82,12 +82,12 @@ pub struct Metrics {
     /// Read views: `phase` = open (taking the txn and segment snapshot) | held (open to drop).
     pub read_view_seconds: Hist,
     pub dict_snapshot_names: Gauge,
-    /// Rows in `BalanceDirty` (spec §3.9, plan Task 9).
+    /// Rows in `BalanceDirty` (spec §3.9).
     pub balance_dirty_rows: Gauge,
     /// 1 while a balance receivers pass walks (`rules` = d1 | d3), else 0.
     pub balance_receivers_pass: Gau,
     /// 1 while the last attempt of a receivers pass (`rules` = d1 | d3) failed, 0 after one
-    /// succeeds (PR #66 review I2).
+    /// succeeds.
     pub balance_receivers_pass_failed: Gau,
     /// `/local` reconcile outcomes: `result` = ok | absent | error | invalid | skipped | parked.
     pub balance_reconcile: Count,
@@ -120,7 +120,7 @@ pub struct Metrics {
     pub graphql_subscriptions: Gauge,
     /// Age of the newest block the subscription feed has seen.
     pub graphql_feed_lag_seconds: FGauge,
-    /// Approximate bytes of decoded blocks the subscription feed's broadcast ring holds (M-3).
+    /// Approximate bytes of decoded blocks the subscription feed's broadcast ring holds.
     pub graphql_feed_ring_bytes: Gauge,
     /// Allocator stats (jemalloc `stats.*`), refreshed every 10 s by the process.
     pub alloc_allocated_bytes: Gauge,
@@ -134,7 +134,7 @@ pub struct Metrics {
     /// User txs counted in the per-chain counters with 0 gas because their `gasPrice` did not
     /// parse (`mode` = backfill | tail): stock has a price for them, so any is an under-count.
     pub chain_counters_unpriced: Count,
-    /// Failed attempts of the swap history fill (each is retried; secpass A I-3).
+    /// Failed attempts of the swap history fill (each is retried).
     pub price_fill_failures: Counter,
     /// DEX price searches that read `MAX_RANKED_NEIGHBORS` pairs of one token and left its
     /// newer pairs out of the ranking.

@@ -28,7 +28,7 @@ pub fn parse_spool_key(k: &[u8]) -> Result<(u32, u8)> {
 /// chain and height. `verify_block`, not the strict one: legacy re-encoded `cmd`s are
 /// recorded in the report, not refused. The payload Merkle check (B8) runs here, in the
 /// decode workers; its outcome is `report.merkle` (a mismatch is not an error: the callers
-/// apply ruling R-5, soft in backfill, strict in the tail).
+/// apply the Merkle mismatch rule, soft in backfill, strict in the tail).
 pub fn prepare(chain: u8, height: u32, raw: &[u8]) -> Result<(DecodedBlock, VerifyReport)> {
     let (hdr, payload): (Value, Value) = serde_json::from_slice(raw)
         .with_context(|| format!("chain {chain} height {height}: spooled JSON"))?;
@@ -65,7 +65,7 @@ pub fn merkle_of(p: &(DecodedBlock, VerifyReport)) -> MerkleResult {
     })
 }
 
-/// One line of `<data_dir>/merkle-unverified.jsonl` (backfill, ruling R-5).
+/// One line of `<data_dir>/merkle-unverified.jsonl` (backfill).
 pub fn merkle_line(b: &DecodedBlock, r: &MerkleResult) -> Option<String> {
     let MerkleResult::Mismatch { which, legacy } = r else {
         return None;
@@ -91,7 +91,7 @@ pub fn merkle_roots_text(b: &DecodedBlock) -> String {
     )
 }
 
-/// Dev check of the Merkle policy (R-5): `KDX_DEBUG_CORRUPT=merkle:<chain>` flips one byte
+/// Dev check of the Merkle policy: `KDX_DEBUG_CORRUPT=merkle:<chain>` flips one byte
 /// of the minerData leaf of every block of that chain after decoding and re-runs the check
 /// (tail: halt after one refetch; backfill: bit false and a `merkle-unverified.jsonl` line).
 pub fn debug_corrupt_merkle(p: &mut (DecodedBlock, VerifyReport)) {

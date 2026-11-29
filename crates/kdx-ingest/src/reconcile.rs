@@ -1,13 +1,13 @@
-//! Balance reconciler (spec §3.9, plan Task 9, rulings B-1…B-5). Runs only inside `run` (the
+//! Balance reconciler (spec §3.9). Runs only inside `run` (the
 //! writer process).
 //!
-//! - First, when `Meta balances_seeded` is absent, the seed ([`crate::seed`]) runs (B-5).
+//! - First, when `Meta balances_seeded` is absent, the seed ([`crate::seed`]) runs.
 //! - Then, forever: take a batch of dirty keys ([`refill`], [`ReconcileOpts::batch`] keys):
-//!   tail marks first (`coin` first, then a fair share per module, I-7), the seed backlog
+//!   tail marks first (`coin` first, then a fair share per module), the seed backlog
 //!   (`BalanceSeed`) only behind them; call `{module}.details` for each through
 //!   [`LocalClient`] (its own token bucket and concurrency cap); write `Balances`, `Guards`,
 //!   `KeyAccounts` and `Tokens` in one write txn per batch.
-//! - Trust (I-6): a guard feeds `KeyAccounts` only for `coin` and for a module whose
+//! - Trust: a guard feeds `KeyAccounts` only for `coin` and for a module whose
 //!   `describe-module` lists `fungible-v2` on the row's chain (checked once per module and
 //!   chain, re-checked after [`Caps::recheck_secs`]); keyset references are resolved with
 //!   `describe-keyset` only for those. Other modules' balances are stored and served, their
@@ -16,15 +16,15 @@
 //!   in [`NOT_FUNGIBLE_AFTER`] batches in a row is marked; the tail stops marking it, its keys
 //!   are dropped without a call (`result="not_fungible"`), `/tokens` hides it; after
 //!   [`Caps::recheck_secs`] it is active again.
-//! - Caps (I-7): a non-coin module stops getting new rows at [`Caps::module_rows`], a confirmed
+//! - Caps: a non-coin module stops getting new rows at [`Caps::module_rows`], a confirmed
 //!   `fungible-v2` one at [`Caps::fungible_module_rows`] (the tail then marks no new key
 //!   of it), and an account at [`Caps::account_rows`]
 //!   (`result="capped"`).
 //! - A dirty key is deleted only when its mark, read again in the write txn, is still the exact
 //!   [`Mark`] (height and write sequence) read at refill, and its height is not above the
-//!   answer's `as_of` (SR-1, M-3): a mark raised or rewritten meanwhile (a new block, a reorg's
+//!   answer's `as_of`: a mark raised or rewritten meanwhile (a new block, a reorg's
 //!   undo or re-apply) survives. Every arm that drops a mark (skipped, error, parked) follows
-//!   the same rule (I-5). A success's `as_of` is the tip it read (`metaData.blockHeight − 1`); an
+//!   the same rule. A success's `as_of` is the tip it read (`metaData.blockHeight − 1`); an
 //!   absent answer carries
 //!   no height, so its `as_of` is the chain's tail height read before the call (the node is at
 //!   or past it).
@@ -48,23 +48,23 @@
 //! - Outcomes (`kdx_balance_reconcile_total{result}`):
 //!   - `ok`, `absent`: row written (`ok` from another branch: written unverified, still dirty).
 //!   - `other_branch`, counted in addition to `ok`: the answer was not read on our branch.
-//!   - `skipped`: B-1 refused the call (module name, name length); the key is dropped.
+//!   - `skipped`: the module name check refused the call (module name, name length); the key is dropped.
 //!   - `error`, Pact failure (the node evaluated the code and it failed, e.g. a module with no
 //!     `details`): the key is dropped, and an existing row keeps its balance flagged
-//!     `unverified` (served `stale: true`, I-5). The next tail mark retries it. No back-off.
+//!     `unverified` (served `stale: true`). The next tail mark retries it. No back-off.
 //!   - `invalid`, unusable answer ([`LocalError::Invalid`]: not JSON, over the body cap, no
 //!     decimal balance or `metaData`): the key stays dirty, its mark moved up to the tail
 //!     height (back of the queue), no back-off; a batch of only invalid answers pauses
 //!     [`INVALID_PAUSE`]. After [`MAX_KEY_RETRIES`] in a row it is parked like a node error
 //!     and listed in `balances_parked_invalid/` (bounded) for `reconcile-balances --status`
 //!     and the retry pass `--all`. Invalid answers count as module failures for the
-//!     not-fungible rule (H-1), so a module that never answers usably stops taking batches.
+//!     not-fungible rule, so a module that never answers usably stops taking batches.
 //!   - `error`, node error (transport or HTTP): the key stays dirty and its mark moves up to
 //!     the chain's tail height (back of the queue). The loop backs off exponentially up to
 //!     [`BACKOFF_MAX`] only when node errors are at least half of a batch's calls
 //!     ([`backs_off`]). A key with [`MAX_KEY_RETRIES`] node errors (or invalid answers) in a
 //!     row in batches that did not back off is parked (`parked`: mark dropped until the next
-//!     tail mark, row flagged `unverified`). A backed-off batch counts nothing and resets the counts (SR-2):
+//!     tail mark, row flagged `unverified`). A backed-off batch counts nothing and resets the counts:
 //!     a node outage parks no key. Never read as a zero balance.
 //! - Heartbeat: `Meta balances_reconcile_stats` (JSON: unix time, rows done, in-batch `rate`,
 //!   wall-clock `wall_rate`, dirty) per batch; not part of the systemd watchdog.
@@ -105,8 +105,8 @@ const MAX_TRACKED: usize = 100_000;
 pub const NOT_FUNGIBLE_AFTER: u32 = 3;
 /// Seed rows read per refill, per batch slot.
 const SEED_WINDOW: usize = 16;
-/// Percent of each batch [`refill`] reserves for the newest tail marks per chain (PR #66
-/// review I1). A refill window keeps it per batch ([`RefillWindow::next_batch`]).
+/// Percent of each batch [`refill`] reserves for the newest tail marks per chain.
+/// A refill window keeps it per batch ([`RefillWindow::next_batch`]).
 const TIP_SHARE_PCT: usize = 25;
 
 /// The tip share of a batch of `n` keys: [`TIP_SHARE_PCT`] of `n`.
@@ -134,7 +134,7 @@ pub struct Caps {
     pub account_rows: u32,
     /// Seconds after which a module's fungible checks and a not-fungible verdict are re-done.
     pub recheck_secs: u32,
-    /// Txs per slice of the D3 history walk, one write txn each (re-review N2).
+    /// Txs per slice of the D3 history walk, one write txn each.
     pub history_slice_txs: u64,
     /// Worker threads that read and decode the history walk's frozen slices
     /// (`balances.history_walk_threads`; 0: [`crate::seed_receivers::default_history_threads`]).
@@ -149,7 +149,7 @@ pub struct Caps {
 }
 
 /// Default of [`Caps::fungible_module_rows`]: 10x the largest non-coin module on
-/// mainnet, `free.finux` with 126,246 rows (KDA-03 hot store scan, 2026-11-22).
+/// mainnet, `free.finux` with 126,246 rows (mainnet hot store scan, 2026-11-22).
 pub const DEFAULT_FUNGIBLE_MODULE_ROWS: u32 = 1_262_460;
 
 impl Default for Caps {
@@ -172,7 +172,7 @@ pub struct ReconcileOpts {
     pub local: LocalOpts,
     /// Dirty keys per batch (one write txn).
     pub batch: usize,
-    /// Run the seed first when `Meta balances_seeded` is absent (B-5).
+    /// Run the seed first when `Meta balances_seeded` is absent.
     pub seed: bool,
     pub caps: Caps,
     /// `balances.keylist_skip`: modules the key listing never reads (the node blocks its cut
@@ -234,7 +234,7 @@ pub struct Dirty {
     pub seed: bool,
     /// Taken for the tip share ([`refill_with`] step 0): its batched read goes through
     /// [`ReadPool::pick`], which can choose the primary, not [`ReadPool::pick_batch`], so a
-    /// secondary a few blocks behind does not hold a fresh tip mark back (PR #70 review I1).
+    /// secondary a few blocks behind does not hold a fresh tip mark back.
     pub tip: bool,
 }
 
@@ -367,7 +367,7 @@ fn tip_deal(
 ///    round-robin over chains, `coin` marks only while they fill it; other modules take the
 ///    room `coin` leaves (at most `share` each, counted with their rows in 2). So a miner's
 ///    or a recent receiver's mark is not starved behind an old backlog the receivers passes
-///    (D1, D3) marked at historic heights (PR #66 review I1);
+///    marked at historic heights;
 /// 1. tail marks of `coin`, oldest first;
 /// 2. tail marks of the other modules, round-robin over modules, at most `share` each;
 /// 3. only when 0 to 2 leave room, the seed backlog (the first `SEED_WINDOW × n` rows of
@@ -384,8 +384,8 @@ pub fn refill(hot: &HotStore, n: usize, share: usize) -> Result<Vec<Dirty>> {
 
 /// [`refill`], with `back`: the keys recent batches marked again at the tail to send them to
 /// the back of the queue ([`note_remarked`]), with the mark written. A row whose mark is
-/// still exactly that one takes the old-backlog path (1, 2) only, never the tip share (PR #66
-/// review I3): its new tail mark is the newest of its chain, and in the tip share a chain
+/// still exactly that one takes the old-backlog path (1, 2) only, never the tip share:
+/// its new tail mark is the newest of its chain, and in the tip share a chain
 /// whose node fails for some keys would re-read them every batch and park them within
 /// seconds. A newer mark (the key moved again) is a fresh tip mark and gets the share.
 pub fn refill_with(
@@ -549,7 +549,7 @@ pub fn refill_window(
 
 /// The keys of one refill window ([`refill_window`]), handed out a batch at a time: the tip
 /// share keys and the rest in two queues, so every batch takes at most its own tip share
-/// ([`TIP_SHARE_PCT`] of the batch) and fills up from the rest, oldest first (PR #70 handed
+/// ([`TIP_SHARE_PCT`] of the batch) and fills up from the rest, oldest first (an older build handed
 /// out the window's whole tip share first: batches of tip keys only). Every key keeps the
 /// exact mark read at refill, so compare-and-clear still deletes only that mark: a key the
 /// tail marks again while the window is in use keeps its new mark and is read again later.
@@ -645,7 +645,7 @@ pub fn walk_ahead(
 }
 
 /// One walk of [`spawn_refill`]: the keys, the seconds the walk took and when it ended (the
-/// window's age counts from there, PR #70 review M1).
+/// window's age counts from there).
 pub type Refilled = (Vec<Dirty>, f64, Instant);
 
 /// [`refill_window`] on a blocking thread: the keys, the seconds the walk took (also
@@ -677,7 +677,7 @@ struct Item {
     module_name: Option<String>,
     /// Tail height of the chain before the call (`as_of` of an absent answer).
     tail: u32,
-    /// The guard feeds `KeyAccounts` (I-6): `coin`, or `fungible-v2` on this chain.
+    /// The guard feeds `KeyAccounts`: `coin`, or `fungible-v2` on this chain.
     trusted: bool,
     /// The module's fungible check on this chain is missing or due.
     check: bool,
@@ -744,7 +744,7 @@ fn dict_name(txn: &impl Txn, k: DictKind, id: u32) -> Result<Option<String>> {
 }
 
 /// Call the node for one item; resolve a keyset reference on the same chain, only for a
-/// trusted module (I-6: an unconfirmed module's guard is never indexed).
+/// trusted module (an unconfirmed module's guard is never indexed).
 async fn call(local: &LocalClient, it: &Item) -> Outcome {
     if let Some(l) = it.skip {
         let out = Outcome::Dropped(l);
@@ -760,7 +760,7 @@ async fn call(local: &LocalClient, it: &Item) -> Outcome {
     out
 }
 
-/// The keyset a trusted row's guard refers to, read on the same chain (I-6); `None` when the
+/// The keyset a trusted row's guard refers to, read on the same chain; `None` when the
 /// guard names none or the read failed (keys left as cached).
 async fn resolve_ref(
     local: &LocalClient,
@@ -864,7 +864,7 @@ fn node_label<T>(r: &LocalResult<T>) -> &'static str {
 /// Whether an answer from node `primary` (true: `node.url`) decides the key here. `Absent`
 /// carries no block identity, and a Pact failure or an unusable answer from another node may
 /// be that node's own lag (a module it does not know yet): those are asked of the primary,
-/// and never drop a mark or count toward the not-fungible verdict (PR #67 review I2).
+/// and never drop a mark or count toward the not-fungible verdict.
 fn decided_by<T>(r: &LocalResult<T>, primary: bool) -> bool {
     primary
         || !matches!(
@@ -1024,10 +1024,10 @@ fn below<T>(r: &LocalResult<T>, want: u32) -> bool {
 /// only when it did not know the module and the primary does (it lags behind a deploy). An
 /// answer from another node read below `want` (it lags, within [`LAG_BLOCKS`]) is read again
 /// on the primary, so a fresh mark is not held back by that node's lag, whether or not
-/// `node.url` is one of the read nodes (PR #70 review I1); a node error there keeps the first
+/// `node.url` is one of the read nodes; a node error there keeps the first
 /// answer.
 ///
-/// Also returns when the first read answered (the rest went to re-reads, PR #70 review M2).
+/// Also returns when the first read answered (the rest went to re-reads).
 async fn read_single_at(
     local: &LocalClient,
     pool: &ReadPool,
@@ -1092,7 +1092,7 @@ fn fan(idx: &[usize], o: Outcome) -> Vec<(usize, Outcome)> {
 /// `batch` sends the call through [`ReadPool::pick_batch`] (the nodes other than the
 /// primary), else through [`ReadPool::pick`] (the tip share, [`Dirty::tip`]). The keys whose
 /// mark the answer cannot clear (the answering node, not the primary, read below it) are read
-/// again on the primary in one batched call (PR #70 review I1); a node error there keeps the
+/// again on the primary in one batched call; a node error there keeps the
 /// batched answer.
 ///
 /// Also returns when the chunk's first read answered: the rest of its time went to the reads
@@ -1279,7 +1279,7 @@ async fn call_pooled(
         }
     }
     // The tip share's keys (a key with a tip item) go in their own chunks, through
-    // `ReadPool::pick` (PR #70 review I1); the rest through `ReadPool::pick_batch`.
+    // `ReadPool::pick`; the rest through `ReadPool::pick_batch`.
     let chunks = groups.into_values().flat_map(|(_, g)| {
         let (tip, rest): (Vec<_>, Vec<_>) = g
             .into_iter()
@@ -1311,7 +1311,7 @@ async fn call_pooled(
 }
 
 /// Whether another trusted row of `account` (not `except`) has `pk` in its guard. Bounded by
-/// the account's row cap (I-7).
+/// the account's row cap.
 fn account_has_key(
     txn: &impl Txn,
     account: u32,
@@ -1333,7 +1333,7 @@ fn account_has_key(
     Ok(false)
 }
 
-/// Whether a new row may be written (I-7). Always for `coin` and for a key that has a row. A
+/// Whether a new row may be written. Always for `coin` and for a key that has a row. A
 /// module confirmed `fungible-v2` on this chain stops at [`Caps::fungible_module_rows`],
 /// an untrusted module at [`Caps::module_rows`] (and is flagged, so the tail stops marking new keys of it),
 /// and an account takes at most [`Caps::account_rows`] untrusted rows: absent rows, rows of
@@ -1407,7 +1407,7 @@ fn admit(txn: &mut RwTxn<'_>, it: &Item, coin: Option<u32>, caps: &Caps) -> Resu
     }
 }
 
-/// I3 (PR #67 review): whether the row held was read at a later block than `as_of`, on our
+/// Whether the row held was read at a later block than `as_of`, on our
 /// branch. A lagging read node (up to [`LAG_BLOCKS`] behind, more as a last resort) can answer
 /// from an older block than an earlier answer; that row is kept and the key is marked again,
 /// so a later read decides. The mark is not cleared by the older answer: after a reorg the
@@ -1421,7 +1421,7 @@ fn holds_newer(txn: &impl Txn, it: &Item, as_of: u32) -> Result<bool> {
         .is_some_and(|o| o.as_of > as_of && !o.unverified))
 }
 
-/// Write one answer: row, guard keys (trusted modules only, I-6), holders, row count. Never
+/// Write one answer: row, guard keys (trusted modules only), holders, row count. Never
 /// over a verified row read at a later block ([`holds_newer`]): that row is kept.
 fn write_row(txn: &mut RwTxn<'_>, it: &Item, new: BalanceRow, coin: Option<u32>) -> Result<()> {
     let old = txn
@@ -1474,7 +1474,7 @@ fn write_row(txn: &mut RwTxn<'_>, it: &Item, new: BalanceRow, coin: Option<u32>)
 }
 
 /// Delete the dirty key when it still holds the mark read at refill and that mark is not above
-/// `as_of` (SR-1, M-3). Only for an answer read on our branch ([`branch_of`]); an `Absent`
+/// `as_of`. Only for an answer read on our branch ([`branch_of`]); an `Absent`
 /// answer has no block identity to check (see the module docs).
 fn clear_if_covered(txn: &mut RwTxn<'_>, it: &Item, as_of: u32) -> Result<()> {
     if it.d.mark.height <= as_of {
@@ -1517,7 +1517,7 @@ pub(crate) fn branch_of(
 }
 
 /// Drop the mark of a call that gave no usable answer, only when it is still the mark read at
-/// refill (I-5); an existing row is flagged unverified so the route serves it stale.
+/// refill; an existing row is flagged unverified so the route serves it stale.
 fn drop_mark(txn: &mut RwTxn<'_>, it: &Item) -> Result<()> {
     if clear_mark(txn, it.d.table(), &it.d.key, it.d.mark)? {
         set_unverified(txn, &it.d.key)?;
@@ -1541,7 +1541,7 @@ pub struct BatchStats {
     pub failures: u64,
     /// Answers this build could not use (`LocalError::Invalid`): the key goes to the back of
     /// the queue like a node error, is parked after [`MAX_KEY_RETRIES`] in a row, and its
-    /// module counts as failing in this batch unless another key of it answered (H-1).
+    /// module counts as failing in this batch unless another key of it answered.
     pub invalid: u64,
     pub node_errors: u64,
     /// Keys dropped without a call or a row (`not_fungible`, `capped`).
@@ -1569,7 +1569,7 @@ pub struct BatchStats {
 pub struct Phases {
     /// The read txn before the calls: tail heights, token rows, account and module names.
     pub prep: f64,
-    /// The fungible checks (I-6) on the primary.
+    /// The fungible checks on the primary.
     pub fungible: f64,
     /// From the first `details` call to the last chunk's first (batched) answer.
     pub reads_batched: f64,
@@ -1608,7 +1608,7 @@ impl Phases {
 }
 
 impl BatchStats {
-    /// Calls the node answered or failed (B-1 refusals and drops make none).
+    /// Calls the node answered or failed (module-name refusals and drops make none).
     pub fn calls(&self) -> u64 {
         self.ok + self.absent + self.failures + self.invalid + self.node_errors
     }
@@ -1786,7 +1786,7 @@ pub async fn reconcile_batch_with(
     };
     ph.prep = secs_since(t);
 
-    // I-6: the fungible check of each (module, chain) that needs one, before the calls.
+    // The fungible check of each (module, chain) that needs one, before the calls.
     let mut pairs: Vec<(u32, u8, String)> = items
         .iter()
         .filter(|it| it.check)
@@ -1878,7 +1878,7 @@ pub async fn reconcile_batch_with(
                         p.mark_down(i, "no block hash");
                     }
                 }
-                // I3 (PR #67 review): a lagging read node's answer never moves a row back.
+                // A lagging read node's answer never moves a row back.
                 let newer = holds_newer(&txn, it, as_of)?;
                 let held = txn.get(Table::Balances, &it.d.key)?.is_some();
                 // L1 (D2 review): an answer known to come from another branch does not replace
@@ -2028,7 +2028,7 @@ pub async fn reconcile_batch_with(
             }
             Outcome::Invalid => {
                 // The answer came, only this build cannot use it. The mark is not dropped
-                // here; [`MAX_KEY_RETRIES`] invalid answers in a row park the key (H-1), and a
+                // here; [`MAX_KEY_RETRIES`] invalid answers in a row park the key, and a
                 // module whose every answer is unusable counts as failing.
                 // A tail mark keeps its place (it is not moved to the back), so the next
                 // batches read the same keys and park them; moved to the back, a module with
@@ -2144,9 +2144,9 @@ pub fn recheck_not_fungible(hot: &HotStore, now: u32, recheck_secs: u32) -> Resu
     Ok(due.len())
 }
 
-/// Run (or resume) the balance seed (B-2). Returns false when stopped.
+/// Run (or resume) the balance seed. Returns false when stopped.
 async fn seed_pass(ctx: &Arc<Ctx>, stop: &CancellationToken) -> Result<bool> {
-    tracing::info!("balances: no seed yet, seeding (B-2)");
+    tracing::info!("balances: no seed yet, seeding");
     let (c, s) = (ctx.clone(), stop.clone());
     let rep = tokio::task::spawn_blocking(move || {
         crate::seed::run(&c.hot, &c.segdir, &|| s.is_cancelled())
@@ -2191,8 +2191,8 @@ impl Drop for PassGauge {
 
 /// D1: the receivers pass of the seed (`seed_receivers`), when the store has not had it, or
 /// its stored history below coin v3 grew since. Postponed (to the next recheck) while the
-/// store is not ready for it (review L3). It runs in [`receivers_task`], beside the reconcile
-/// loop: tail, seed and miss-feed dirty rows are reconciled while it walks (review L4 kept it
+/// store is not ready for it. It runs in [`receivers_task`], beside the reconcile
+/// loop: tail, seed and miss-feed dirty rows are reconciled while it walks (an earlier review kept it
 /// inline when it was D1 alone; D3's first walk over every stored height held all of them
 /// for hours on a fresh store). Returns false when stopped.
 ///
@@ -2207,7 +2207,7 @@ async fn receivers_pass(
         forks: crate::seed_receivers::forks_for(&ctx.opts.network),
         rules,
         rewalk_every_secs: crate::seed_receivers::REWALK_EVERY_SECS,
-        // Walked in slices by the loop (`history_slice`), never inline (re-review N2).
+        // Walked in slices by the loop (`history_slice`), never inline.
         history_inline: false,
         ..Default::default()
     };
@@ -2249,8 +2249,8 @@ fn set_pass_failed(rules: Rules, failed: bool) {
         .set(i64::from(failed));
 }
 
-/// One round of the receivers passes: D1, then D3 even when D1 failed (separate cursors,
-/// PR #66 review I2). `failed` gets each attempt's outcome (the service sets
+/// One round of the receivers passes: D1, then D3 even when D1 failed (separate cursors).
+/// `failed` gets each attempt's outcome (the service sets
 /// `kdx_balance_receivers_pass_failed{rules}`, [`set_pass_failed`]). Returns the pause before
 /// the next round ([`RECEIVERS_RETRY`] after a failure, else [`RECHECK_SCAN`]), or `None`
 /// when a pass was stopped.
@@ -2315,7 +2315,7 @@ const HISTORY_RETRY: Duration = Duration::from_secs(60);
 /// Pause between looks for a history walk to begin when none is pending.
 const HISTORY_IDLE: Duration = Duration::from_secs(30);
 
-/// Re-review N2: the D3 history walk for newly tracked tokens, in its own task so it never
+/// The D3 history walk for newly tracked tokens, in its own task so it never
 /// waits on `/local` batches or the loop's idle sleep (and they never wait on it). It begins
 /// or resumes the walk from its persisted cursor ([`crate::seed_receivers::history_begin`])
 /// and walks it to the end in a blocking thread: frozen slices decoded by `threads` workers
@@ -2406,7 +2406,7 @@ pub fn history_walk(
     Ok(true)
 }
 
-/// `describe-module` reads per reconcile round for the D3 discovery queue (review M1).
+/// `describe-module` reads per reconcile round for the D3 discovery queue.
 pub const DISCOVER_READS_PER_ROUND: usize = 4;
 
 /// Check a few queued discovered modules with the node; a module whose
@@ -2431,7 +2431,7 @@ async fn discovery_step(ctx: &Arc<Ctx>, local: &LocalClient) -> Result<()> {
         })
         .collect();
     // The dictionary mutex may be held by a receivers pass for a whole chunk write: wait for
-    // it on a blocking thread, not a runtime worker (PR #66 review M4).
+    // it on a blocking thread, not a runtime worker.
     let c = ctx.clone();
     let (tracked, rejected) = tokio::task::spawn_blocking(move || {
         crate::seed_receivers::check_discovered(&c.hot, &c.dict, &queued, &verdicts)
@@ -2443,7 +2443,7 @@ async fn discovery_step(ctx: &Arc<Ctx>, local: &LocalClient) -> Result<()> {
     Ok(())
 }
 
-/// M-11: the tail applied blocks without dirty marks (`[balances] enabled = false`, or an
+/// The tail applied blocks without dirty marks (`[balances] enabled = false`, or an
 /// older binary on this store). Clears the gap flag and the seed's done flag and cursor, so the
 /// seed marks every known row again (behind the tail marks). Returns whether there was a gap.
 pub fn take_mark_gap(hot: &HotStore) -> Result<bool> {
@@ -2466,21 +2466,21 @@ pub fn take_mark_gap(hot: &HotStore) -> Result<bool> {
 fn gap_warn() {
     tracing::warn!(
         "balances: blocks were applied without dirty marks (balances off, or an older \
-         binary); re-running the seed (M-11)"
+         binary); re-running the seed"
     );
 }
 
-/// Pause before a failed NFT history fill is tried again (M-8).
+/// Pause before a failed NFT history fill is tried again.
 const NFT_FILL_RETRY: Duration = Duration::from_secs(3600);
 
 /// The NFT history fill for the trusted ledgers not walked yet on this store (all of them on a
-/// new store; a ledger added to `[nft] ledgers` since, M-9). Returns false when stopped.
+/// new store; a ledger added to `[nft] ledgers` since). Returns false when stopped.
 async fn nft_fill_pass(ctx: &Arc<Ctx>, stop: &CancellationToken) -> Result<bool> {
     let pending = crate::nft_fill::pending_ledgers(&ctx.hot.ro()?)?;
     if pending.is_empty() {
         return Ok(true);
     }
-    tracing::info!(ledgers = ?pending, "nft: history fill (N-1, M-9)");
+    tracing::info!(ledgers = ?pending, "nft: history fill");
     let (c, s) = (ctx.clone(), stop.clone());
     let rep = tokio::task::spawn_blocking(move || {
         crate::nft_fill::run(&c.hot, &c.segdir, Some(&pending), &|| s.is_cancelled())
@@ -2490,7 +2490,7 @@ async fn nft_fill_pass(ctx: &Arc<Ctx>, stop: &CancellationToken) -> Result<bool>
     Ok(!rep.stopped)
 }
 
-/// M-8: NFT rows are a "should"; a failed fill is logged and retried after `retry`
+/// NFT rows are a "should"; a failed fill is logged and retried after `retry`
 /// ([`NFT_FILL_RETRY`]), while the balance seed and reconcile ("must") go on.
 fn nft_failed(e: &anyhow::Error, retry: Duration) {
     tracing::error!(
@@ -2527,7 +2527,7 @@ fn heartbeat(ctx: &Ctx, done: u64, rate: f64, wall_rate: f64) -> Result<usize> {
     Ok(dirty)
 }
 
-/// The reconciler task (B-5: `run` only). `node` is a client of its own (its rate and
+/// The reconciler task (`run` only). `node` is a client of its own (its rate and
 /// concurrency are the `/local` budget, apart from the tail's). Failures of single calls are
 /// counted, never fatal; a store error ends the task with an error.
 pub async fn run(
@@ -2569,7 +2569,7 @@ async fn run_with(
     }
     let local = Arc::new(LocalClient::new(node, o.local));
     // D3 gap groups 3 and 4: rows no tx names, from the node's key listing, in its own task
-    // (PR #27 H-1: a slow listing read never holds up this loop). It shares the `/local`
+    // (a slow listing read never holds up this loop). It shares the `/local`
     // limits and ends with this loop (the guard cancels it on every return).
     let keylist_stop = stop.child_token();
     let _keylist_guard = keylist_stop.clone().drop_guard();
@@ -2593,7 +2593,7 @@ async fn run_with(
     if n > 0 {
         tracing::info!(modules = n, "balances: not-fungible modules re-checked");
     }
-    // Re-review N2: the D3 history walk in its own task; awaited on every return so no walk
+    // The D3 history walk in its own task; awaited on every return so no walk
     // write outlives the run.
     let history_stop = stop.child_token();
     let history = o.seed.then(|| {
@@ -2685,13 +2685,13 @@ async fn reconcile_loop(
                 }
             }
         }
-        // NFT rows (plan Task 11) share the `/local` budget; the table is small, so one step
+        // NFT rows share the `/local` budget; the table is small, so one step
         // per loop keeps them current even behind a long balance backlog.
         let nft = crate::nft_fill::step(&ctx.hot, &local, &mut nft_cursor).await?;
         if nft.rows() > 0 {
             tracing::debug!(?nft, "nft: dirty rows reconciled");
         }
-        // NFT guards and token info for GraphQL (GQ-15), in the same budget: at most
+        // NFT guards and token info for GraphQL, in the same budget: at most
         // `nft_details::MAX_CALLS` calls per loop.
         let det = crate::nft_details::step(&ctx.hot, &local, &mut details_cursor).await?;
         if det.calls() > 0 {
@@ -2708,7 +2708,7 @@ async fn reconcile_loop(
                 back.clone(),
             )
         };
-        // PR #70 review M5: no walk and no slice once stopping (a failed dictionary reload
+        // No walk and no slice once stopping (a failed dictionary reload
         // in `discovery_step` cancels `stop` and carries on to here).
         if stop.is_cancelled() {
             return Ok(());
@@ -2750,7 +2750,7 @@ async fn reconcile_loop(
             ))
         .then(|| refill(&back));
         // The batch and its bookkeeping; the walk spawned above is awaited whatever they
-        // return, so it never outlives the loop (PR #70 review M5: a `?` here used to drop its
+        // return, so it never outlives the loop (a `?` here used to drop its
         // handle and leave the walk running).
         let res: Result<BatchStats> = async {
             let t0 = Instant::now();
@@ -2888,7 +2888,7 @@ pub fn note_remarked(back: &mut HashMap<[u8; 9], Mark>, batch: &[Dirty], st: &Ba
     back.extend(st.remarked.iter().copied());
 }
 
-/// The keys to park after a batch (SR-2): none when the batch backs off (the node itself is
+/// The keys to park after a batch: none when the batch backs off (the node itself is
 /// failing; the counts start again), else [`count_retries`].
 pub fn parked_after(
     retries: &mut HashMap<[u8; 9], u32>,
@@ -2938,13 +2938,13 @@ pub fn count_retries(
 }
 
 /// Drop the dirty marks of keys that kept failing at the node (`result="parked"`), each only
-/// when it is still the mark the failing batch wrote (SR-1): a tail mark written since
-/// survives. A parked key's row is flagged unverified (I-5).
+/// when it is still the mark the failing batch wrote: a tail mark written since
+/// survives. A parked key's row is flagged unverified.
 pub fn park(hot: &HotStore, keys: &[([u8; 9], Mark)]) -> Result<()> {
     park_keys(hot, keys, &HashSet::new())
 }
 
-/// [`park`], and the keys in `invalid` (parked for unusable answers, H-1) also go to the
+/// [`park`], and the keys in `invalid` (parked for unusable answers) also go to the
 /// parked-invalid list (`balances::parked_invalid`) for inspection and the explicit retry
 /// pass (`reconcile-balances --all`), so they are not lost when no new tail mark comes.
 pub fn park_keys(
@@ -3096,7 +3096,7 @@ pub(crate) mod tests {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if code.starts_with("(at 'code (describe-module") {
-                        // PR #27 H-1: the key listing's read hangs (a table too big to answer).
+                        // The key listing's read hangs (a table too big to answer).
                         DESCRIBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(Duration::from_secs(30));
                         return;
@@ -3314,7 +3314,7 @@ pub(crate) mod tests {
         assert_eq!(rows[0].2.as_of, 10);
     }
 
-    /// SR-1, I-5: a tail mark written between the batch's read and the drop (error, skipped)
+    /// A tail mark written between the batch's read and the drop (error, skipped)
     /// or the park survives; the exact mark read is dropped and flags an existing row.
     #[tokio::test]
     async fn a_mark_raised_after_the_read_survives_drop_skip_and_park() {
@@ -3398,7 +3398,7 @@ pub(crate) mod tests {
         assert!(row(&hot).unverified);
     }
 
-    /// H-1 (PR #26 review): modules whose `details` answer is never usable (here every key
+    /// Modules whose `details` answer is never usable (here every key
     /// answers without a balance) are marked not fungible after [`NOT_FUNGIBLE_AFTER`] batches,
     /// like failing ones. Their keys then stop taking batch slots, so the seed backlog (where
     /// `--rewalk` puts its marks) is read again and coin keeps progressing.
@@ -3482,7 +3482,7 @@ pub(crate) mod tests {
         assert_ne!(t.kind, KIND_NOT_FUNGIBLE);
         drop(txn);
 
-        // PR #49 m-3: a park is not final. A new tx of a parked key marks it again (the
+        // A park is not final. A new tx of a parked key marks it again (the
         // tail's one mark path), so the next batch reads it.
         let parked = balances::parked_invalid(&hot.ro().unwrap()).unwrap();
         let k = parked[0];
@@ -3499,7 +3499,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// H-1: a key whose answer stays unusable while its module answers for others is parked
+    /// A key whose answer stays unusable while its module answers for others is parked
     /// after [`MAX_KEY_RETRIES`] batches (no more batch slots), counted as invalid each time,
     /// and kept in the parked-invalid list; the explicit pass (`reconcile-balances --all`)
     /// puts it back in the seed backlog.
@@ -3536,7 +3536,7 @@ pub(crate) mod tests {
         assert!(keys[0].key == bad && keys[0].seed);
     }
 
-    /// M-3 and D2: a reorg between the read and the clear re-marks the key at the same height;
+    /// A reorg between the read and the clear re-marks the key at the same height;
     /// the newer mark is kept for the next read. That next read can still come from the orphan's
     /// state at the same height (a quick flip-and-back): its `prevBlockHash` names the orphan,
     /// so the mark survives and the row is stored unverified. Only an answer read on the block
@@ -3810,7 +3810,7 @@ pub(crate) mod tests {
         assert!(row_of(&hot, &k).unverified);
     }
 
-    /// SR-2: a node outage (every call a node error) parks nothing, however long it lasts; a
+    /// A node outage (every call a node error) parks nothing, however long it lasts; a
     /// key failing alone among answering keys is parked after MAX_KEY_RETRIES batches.
     #[test]
     fn a_node_outage_parks_nothing() {
@@ -3843,7 +3843,7 @@ pub(crate) mod tests {
         assert_eq!(parked_after(&mut m, &batch, &one), vec![batch[0]]);
     }
 
-    /// PR #66 review I3: keys of a chain whose node fails for them are marked again at the tail
+    /// Keys of a chain whose node fails for them are marked again at the tail
     /// (the newest marks of their chain) and must still go to the back of the queue: kept out
     /// of the tip share, they are not re-read every batch and parked while a backlog waits.
     /// A fresh tip mark of the same chain still gets the share.
@@ -3927,7 +3927,7 @@ pub(crate) mod tests {
         txn.commit().unwrap();
     }
 
-    /// PR #66 review I2: a D1 failure does not keep D3 from running in the same round, and
+    /// A D1 failure does not keep D3 from running in the same round, and
     /// `kdx_balance_receivers_pass_failed{rules}` is 1 while the last attempt failed, 0 after
     /// one succeeds.
     #[tokio::test]
@@ -3963,7 +3963,7 @@ pub(crate) mod tests {
         assert_eq!(stopped, None);
     }
 
-    /// PR #66 review I1: a large backlog of old coin marks (D1/D3 at historic heights) does
+    /// A large backlog of old coin marks (D1/D3 at historic heights) does
     /// not starve the tip. A miner's mark at the newest height of its chain is in the first
     /// batch (the tip share is coin first, so the token's tip mark waits for the fair pass).
     #[test]
@@ -4131,7 +4131,7 @@ pub(crate) mod tests {
         assert_eq!(first.len(), 3);
     }
 
-    /// I-6: rows of a module that did not pass the fungible check keep their balance, but their
+    /// Rows of a module that did not pass the fungible check keep their balance, but their
     /// guard never reaches `KeyAccounts`; coin and a confirmed `fungible-v2` module do.
     #[tokio::test]
     async fn a_guard_from_an_unconfirmed_module_never_reaches_key_accounts() {
@@ -4271,7 +4271,7 @@ pub(crate) mod tests {
         assert_eq!(kind(&hot), KIND_FUNGIBLE);
     }
 
-    /// I-7: past an untrusted module's row cap new keys are dropped and the module is flagged.
+    /// Past an untrusted module's row cap new keys are dropped and the module is flagged.
     /// The account cap counts only untrusted rows (security review ruling): an account with
     /// cap-many spam rows still gets its coin and confirmed fungible-v2 rows.
     #[tokio::test]
@@ -4428,7 +4428,7 @@ pub(crate) mod tests {
     }
 
     /// A receivers pass's write for one row, as `seed_receivers` makes it in its own write
-    /// txn: skip a verified row read at or above `height` (review H1), else mark it through
+    /// txn: skip a verified row read at or above `height`, else mark it through
     /// the postings' mark path. Returns whether it marked.
     fn pass_marks(hot: &HotStore, a: u32, coin: u32, height: u32) -> bool {
         let mut txn = hot.rw().unwrap();
@@ -4484,7 +4484,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_background_receivers_pass_and_the_loop_interleave_exactly() {
         // 1. The pass marks between the loop's refill and its write: the loop's
-        //    compare-and-clear (SR-1) keeps the newer mark, and a second batch re-reads.
+        //    compare-and-clear keeps the newer mark, and a second batch re-reads.
         let dir = tempfile::tempdir().unwrap();
         let (hot, coin, ids) = setup(dir.path(), &["k:a"]);
         let (ctx, local) = client(dir.path(), &hot);
@@ -4534,7 +4534,7 @@ pub(crate) mod tests {
         assert_exact(&hot, ids[0], coin);
     }
 
-    /// Re-review N2: a pending D3 history walk runs in slices between the loop's other steps;
+    /// A pending D3 history walk runs in slices between the loop's other steps;
     /// dirty rows are reconciled while it is still pending, and the walk then completes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dirty_rows_are_reconciled_while_a_history_walk_is_pending() {
@@ -4706,7 +4706,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// PR #27 H-1: the key listing runs in its own task. While its `describe-module` read of
+    /// The key listing runs in its own task. While its `describe-module` read of
     /// a tracked token hangs, the loop still reconciles a dirty row, and a stop ends the run
     /// at once (the hung read is not awaited).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4774,7 +4774,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// M-11: a block applied above a chain's mark watermark + 1 (blocks applied without marks)
+    /// A block applied above a chain's mark watermark + 1 (blocks applied without marks)
     /// makes the reconciler re-run the seed; contiguous blocks and a chain's first block do not.
     #[test]
     fn a_mark_gap_reruns_the_seed() {
@@ -5461,7 +5461,7 @@ pub(crate) mod tests {
             let (ma, mb) = (Mock::new(tip_hash(), "1.5"), Mock::new(tip_hash(), "1.5"));
             let (a, b) = (local_at(&serve(ma.clone())), local_at(&serve(mb.clone())));
             let pool = pool_of(&[(&a, true), (&b, false)], 4);
-            // Keys outside the tip share (the tip share goes through `pick`, PR #70 I1).
+            // Keys outside the tip share (the tip share goes through `pick`).
             let keys: Vec<Dirty> = refill(&hot, 4096, 64)
                 .unwrap()
                 .into_iter()
@@ -5625,7 +5625,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// PR #70 review I1: a secondary 3 blocks behind (within `LAG_BLOCKS`, so still up)
+        /// A secondary 3 blocks behind (within `LAG_BLOCKS`, so still up)
         /// does not hold fresh marks back. Every key of one window is cleared within that
         /// window: the tip share is read through `pick`, and keys a batched answer from the
         /// secondary could not clear are read again off that node.
@@ -5668,7 +5668,7 @@ pub(crate) mod tests {
             );
         }
 
-        /// PR #70 review M6: the real `reconcile_loop`, with windows of 4 batches and a
+        /// The real `reconcile_loop`, with windows of 4 batches and a
         /// secondary, drains a table to exactly the rows single reads on one node write.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn the_loop_drains_a_table_with_a_refill_window() {
@@ -5711,7 +5711,7 @@ pub(crate) mod tests {
             assert_eq!(dump(&hot), want);
         }
 
-        /// PR #70 review M5: a stop while a batch reads and the next window's walk is spawned
+        /// A stop while a batch reads and the next window's walk is spawned
         /// ends the loop with no walk left behind (nothing else holds the store).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_stop_during_a_prefetch_leaves_no_walk_behind() {

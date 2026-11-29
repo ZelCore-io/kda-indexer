@@ -700,7 +700,7 @@ impl NodeClient {
     }
 
     /// [`Self::local`] sent once (no retry), with `timeout` for this request in place of the
-    /// client's (PR #27 H-1: a heavy read the node cannot answer in time must cost one request,
+    /// client's (a heavy read the node cannot answer in time must cost one request,
     /// not three, and the caller decides when to try again).
     pub async fn local_once(&self, chain: u8, cmd: &Value, timeout: Duration) -> Result<Value> {
         let url = self.chain_url(chain, "pact/api/v1/local")?;
@@ -1034,7 +1034,7 @@ mod tests {
         ));
     }
 
-    /// PR #27 H-1: the key listing's `/local` read is sent once, with its own timeout: a node
+    /// The key listing's `/local` read is sent once, with its own timeout: a node
     /// that never answers costs one request and that timeout (the generic `local` retries a
     /// timeout three times), and a slow answer inside it is taken even past the client's
     /// default timeout (300 ms here).

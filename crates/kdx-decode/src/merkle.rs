@@ -12,7 +12,7 @@
 //!
 //! `transactionsHash` = tree(minerData, tx₁ … txₙ), `outputsHash` = tree(coinbase,
 //! out₁ … outₙ), `payloadHash` = tree(transactionsHash, outputsHash). The block header hash
-//! is not recomputed (ruling R-6).
+//! is not recomputed.
 
 use kdx_types::record::{BlockRecord, TxRecord};
 use kdx_types::{Dict, Hash32};

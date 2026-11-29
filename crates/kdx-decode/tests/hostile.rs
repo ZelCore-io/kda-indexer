@@ -1,5 +1,5 @@
-//! Hostile user content must never fail a whole block (review C1/H1), and every record must
-//! render the node's Merkle leaf bytes exactly (H2).
+//! Hostile user content must never fail a whole block, and every record must
+//! render the node's Merkle leaf bytes exactly.
 
 use kdx_decode::{
     build_records, decode_block, render_miner_bytes, render_output_bytes, render_tx_bytes,

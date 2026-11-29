@@ -335,7 +335,7 @@ fn prefix48(ip: IpAddr) -> Option<IpAddr> {
     }
 }
 
-/// Open slots per client (GraphQL websocket connections and subscriptions, GQ-9, M-2),
+/// Open slots per client (GraphQL websocket connections and subscriptions),
 /// keyed like the rate limiter ([`bucket_key`]: an IPv4 address, or the /64 of an IPv6
 /// address), and per IPv6 /48 as well, so one site cannot rotate /64s past the per-client
 /// cap. A slot is held by a [`ConnGuard`] and released when the guard drops (close, error
@@ -455,7 +455,7 @@ mod tests {
         }
 
         proptest! {
-            // Fixed seed (T-1): the same cases on every run.
+            // Fixed seed: the same cases on every run.
             #![proptest_config(ProptestConfig {
                 cases: 256,
                 failure_persistence: None,
@@ -843,7 +843,7 @@ mod tests {
         assert!(l.open.lock().unwrap().is_empty());
     }
 
-    /// M-2: /64s of one /48 share the /48's cap; another /48 and IPv4 clients do not.
+    /// /64s of one /48 share the /48's cap; another /48 and IPv4 clients do not.
     #[test]
     fn conn_limiter_caps_each_ipv6_48() {
         let l = ConnLimiter::new(2, 3);

@@ -1,6 +1,6 @@
 //! `dump` command: fetch a bounded height range, decode, run the consistency checks, build
 //! records with one shared `MemDict`, encode, decode back and check the round trip: values
-//! (Task 5 definition) and the exact Merkle leaf bytes the node served (tx objects, outputs,
+//! and the exact Merkle leaf bytes the node served (tx objects, outputs,
 //! coinbase, minerData). `--merkle` also recomputes the payload Merkle roots (B8) from the
 //! served leaves and from the built records, and prints the outcome per block.
 //!
@@ -39,7 +39,7 @@ use crate::config::Config;
 
 const SLAB: u64 = 100;
 const BAND: u64 = 100_000;
-/// `--merkle` era width (Task 1 Step 2 sweeps 250k-height eras).
+/// `--merkle` era width (a full sweep uses 250k-height eras).
 const MERKLE_ERA: u64 = 250_000;
 
 pub struct DumpArgs {
@@ -163,7 +163,7 @@ struct Summary {
     /// Leaves whose typed fields did not reproduce the node's bytes, so the record keeps
     /// the raw bytes (`raw_tx`, `raw_output`, `raw_miner`): the pre-fallback byte mismatches.
     raw_slots: RawSlots,
-    /// Best-effort parse fallbacks (C1/H1): content serde_json cannot represent.
+    /// Best-effort parse fallbacks: content serde_json cannot represent.
     unrepresentable: Unrepr,
     /// Payload consistency check failures (claimed payloadHash, hash == reqKey) and linkage.
     verify_failures: u64,
@@ -391,7 +391,7 @@ pub async fn run(cfg: &Config, args: DumpArgs) -> anyhow::Result<()> {
         sum.dict_sizes.insert(format!("{k:?}"), dict.len(k));
     }
     sum.requests = nc.stats().iter().map(|r| r.count).sum();
-    // `--merkle` always leaves a summary file (Task 1 probe evidence).
+    // `--merkle` always leaves a summary file.
     let summary_out = args.summary_out.clone().or_else(|| {
         args.merkle.then(|| {
             PathBuf::from(format!(

@@ -174,7 +174,7 @@ fn shape(v: &Value) -> Value {
 }
 
 /// `ours` has stock's shape wherever both hold a value (an empty list matches any list),
-/// with stock's member order (the server writes selection order, PR #57).
+/// with stock's member order (the server writes selection order).
 fn same_shape(ours: &Value, stock: &Value, at: &str) {
     match (ours, stock) {
         (Value::Object(a), Value::Object(b)) => {
@@ -1027,7 +1027,7 @@ async fn a_spent_price_search_is_no_path() {
 }
 
 /// A price search that reaches the token cap (`MAX_PRICE_TOKENS`) answers no path (price 0)
-/// and flags it (`extensions.dexPricesPartial`), as a spent budget does (final review m-1).
+/// and flags it (`extensions.dexPricesPartial`), as a spent budget does.
 #[tokio::test]
 async fn the_token_cap_flags_the_price() {
     assert_eq!(dexserve::MAX_PRICE_TOKENS, 2_048);

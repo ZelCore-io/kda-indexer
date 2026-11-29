@@ -129,7 +129,7 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
 
     let rep = add_index::run(&b.join("segments"), &hot(&b), opts(2, false)).unwrap();
     assert!(rep.ok(), "{rep:?}");
-    // PR #48: segment files written outside the freezer clear the stored-counts marker.
+    // Segment files written outside the freezer clear the stored-counts marker.
     assert!(!kdx_hot::rowcount::marker_set(&hot(&b).ro().unwrap()).unwrap());
     let m = kdx_segment::Manifest::load(&b.join("segments"))
         .unwrap()

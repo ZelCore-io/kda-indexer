@@ -1,4 +1,4 @@
-//! `rebuild-range --range S | --step S [--dry-run]` (T-4): refetch one frozen range or step
+//! `rebuild-range --range S | --step S [--dry-run]`: refetch one frozen range or step
 //! from the node, compare it with the stored one (record counts, content digest, blake3 of
 //! every file) and swap it in crash-safely. See `kdx_ingest::rebuild`.
 

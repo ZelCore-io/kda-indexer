@@ -1,7 +1,7 @@
-//! NFT holding guards and token info for GraphQL (GQ-15): the `NftDetails` fill.
+//! NFT holding guards and token info for GraphQL: the `NftDetails` fill.
 //!
 //! GraphQL's `NonFungibleTokenBalance.guard` (non-null) and `.info` are not in the ledger
-//! events. The reconciler reads them with two fixed `/local` forms (B-1: the token id and the
+//! events. The reconciler reads them with two fixed `/local` forms (the token id and the
 //! account are `read-msg` data, never code), through the same [`LocalClient`] as balances and
 //! NFT rows, so they share its `local_rps` budget and concurrency:
 //! - `({ledger}.details (read-msg "t") (read-msg "a"))`: the holding's guard;
@@ -17,7 +17,7 @@
 //! deleted, so the table never outgrows `NftBalances`.
 //!
 //! Outcomes: an answer is stored (`as_of` = the node's tip); a missing row is stored absent; a
-//! Pact failure, an unusable answer or a B-1 refusal is a per-key failure, stored as failed
+//! Pact failure, an unusable answer or a module-name refusal is a per-key failure, stored as failed
 //! until the balance row moves (no back-off, no retry loop); a ledger without
 //! `get-token-info` is stored undefined (`info` is `null`). A node error stores nothing: the
 //! key stays due, and when node errors are at least half of a step's calls the cursor does not
@@ -42,7 +42,7 @@ pub struct DetailsStats {
     pub scanned: u64,
     pub ok: u64,
     pub absent: u64,
-    /// Pact failures, unusable answers and B-1 refusals (stored as failed).
+    /// Pact failures, unusable answers and module-name refusals (stored as failed).
     pub failures: u64,
     /// Ledgers without `get-token-info`.
     pub undefined: u64,
@@ -214,7 +214,7 @@ async fn call(local: &LocalClient, p: &Planned) -> Outcome {
             Outcome::Failed
         }
         Err(LocalError::Skipped(m)) => {
-            tracing::debug!(ledger = %p.ledger, message = %m, "nft details: refused (B-1)");
+            tracing::debug!(ledger = %p.ledger, message = %m, "nft details: refused (module name check)");
             Outcome::Failed
         }
         Err(LocalError::Node(e)) => {
@@ -332,7 +332,7 @@ mod tests {
     const V1: &str = "marmalade.ledger";
     const HOSTILE: &str = "t:x\") (coin.transfer";
 
-    /// A fake node that answers the two GQ-15 forms as mainnet does (measured): `t:bad` gets
+    /// A fake node that answers the two NFT details forms as mainnet does (measured): `t:bad` gets
     /// a guard-less answer, `HOSTILE` and `t:gone` no row, `marmalade.ledger` has no
     /// `get-token-info`. Every command is recorded.
     fn fake_node(seen: Arc<Mutex<Vec<Value>>>) -> String {

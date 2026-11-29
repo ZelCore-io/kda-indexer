@@ -1,4 +1,4 @@
-//! The file set of a consistent copy of `search/` (`snapshot`, plan Task 8): our
+//! The file set of a consistent copy of `search/` (`snapshot`): our
 //! `manifest.json`, then tantivy's `meta.json`, each read once; the files are those of the
 //! segments that `meta.json` lists. Segment files are immutable, so hard links are safe; a
 //! tantivy merge or commit can delete one before it is linked (the caller re-reads).
@@ -130,7 +130,7 @@ mod tests {
         .unwrap();
     }
 
-    /// M-10: an old manifest never pairs with another index's `meta.json`.
+    /// An old manifest never pairs with another index's `meta.json`.
     #[test]
     fn a_meta_from_another_index_reads_as_changed() {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

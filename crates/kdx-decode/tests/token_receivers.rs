@@ -1,5 +1,5 @@
 //! D3: balance receivers no TRANSFER names, for every fungible module (coin included). Shapes
-//! follow the KDA-03 post-D2 evidence (account names replaced):
+//! follow the mainnet evidence (account names replaced):
 //! - (a) chain 0, height 49,220: an injected miner account
 //!   `<key>" (read-keyset "miner-keyset") 23045.23)(coin.coinbase "<key>`; the coinbase credits
 //!   `<key>`, a name the block never states on its own;
@@ -832,7 +832,7 @@ fn untracked_references_do_not_spend_the_reference_cap() {
 }
 
 /// Review I1 (c): tracked references over the per-tx reference cap are dropped and counted one
-/// each, and a sender also named in the call's strings is counted once (review M1).
+/// each, and a sender also named in the call's strings is counted once.
 #[test]
 fn dropped_references_and_rows_are_each_counted_once() {
     let toks: Vec<String> = (0..10).map(|i| format!("{KBNS}.kb-T{i}")).collect();
@@ -981,7 +981,7 @@ fn many_names_in_one_call_do_not_copy_its_strings_per_name() {
     assert_eq!(r.modref_capped, 64 - 15);
 }
 
-/// Zero rows (owner ruling 2026-11-26, gap Q): `coin.create-account` after the events fork
+/// Zero rows (decided 2026-11-26): `coin.create-account` after the events fork
 /// writes a row at 0 and emits no event naming the account (only the gas TRANSFER of the
 /// payer), so no posting reaches it. The exec's strings count for coin (mainnet chain 0,
 /// height 2,273,485 shape; account name replaced), so the created row is read and stored.
@@ -1018,7 +1018,7 @@ fn a_coin_create_account_after_the_events_fork_names_its_account() {
     );
 }
 
-/// PR #47 review minor 1: rule 2c never marks `result.data` strings (`Write succeeded`) or a
+/// Rule 2c never marks `result.data` strings (`Write succeeded`) or a
 /// keyset's predicate (`keys-all`, in data or code): they are never accounts.
 #[test]
 fn a_coin_create_account_marks_no_result_text_or_keyset_predicate() {
@@ -1039,7 +1039,7 @@ fn a_coin_create_account_marks_no_result_text_or_keyset_predicate() {
     }
 }
 
-/// PR #47 review minor 2: rule 2c reads the code literals before the data strings, so a batch
+/// Rule 2c reads the code literals before the data strings, so a batch
 /// create-account whose data holds more keys than the cap still marks every account named in
 /// the code.
 #[test]
@@ -1172,7 +1172,7 @@ fn a_symbol_key_stops_at_a_comment() {
     );
 }
 
-/// Secpass A I-2: literal-only calls (the account and the guard both stated in the code, the
+/// Literal-only calls (the account and the guard both stated in the code, the
 /// form a call that never runs can take for parse gas alone) give at most
 /// [`MAX_COIN_CREATE_LITERALS_PER_TX`] (64, as before #56).
 #[test]
@@ -1199,7 +1199,7 @@ fn literal_only_creates_are_capped_at_64() {
     );
 }
 
-/// Secpass A I-2: the data form (the account, or its `(read-keyset k)` guard, read from a
+/// The data form (the account, or its `(read-keyset k)` guard, read from a
 /// distinct key of `exec.data`, which the sender pays bytes for) keeps the 1,000 cap. A data
 /// key backs one call only: reusing one keyset for every call is the literal form.
 #[test]
@@ -1258,7 +1258,7 @@ fn data_backed_creates_keep_the_1000_cap() {
     );
 }
 
-/// PR #59 fix round 2: a keyset entry backs a call only when the matched key is a 64-char
+/// A keyset entry backs a call only when the matched key is a 64-char
 /// lowercase hex ed25519 key. A 3-char key costs the sender 3 bytes, not a name's worth, so
 /// 1,000 short names (`k:<key>` or the bare key), each with its own keyset, stay at the
 /// 64 literal cap.
@@ -1284,7 +1284,7 @@ fn a_short_keyset_key_backs_nothing() {
     }
 }
 
-/// PR #59 review P-1: an `exec.data` entry backs a literal call only when it is a keyset
+/// An `exec.data` entry backs a literal call only when it is a keyset
 /// whose `keys` name the account (the bare key, or `k:` + a key). An empty object, or one
 /// keyset value copied under every key, costs a few bytes per name and backs nothing: such
 /// calls, even in code that never runs, stay under the 64 literal cap.

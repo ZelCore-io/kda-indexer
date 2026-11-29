@@ -6,7 +6,7 @@
 //! - [`build_schema`] builds the executable schema; [`router`] serves it at `/graphql`.
 //! - Every resource limit (depth, complexity, batch, sizes, deadline) is in [`limits`] and
 //!   [`http`]; a refusal answers a GraphQL error with `extensions.code = "LIMIT"`.
-//! - Resolvers never hold a `View` across an `.await` (GQ-5): each store access is one
+//! - Resolvers never hold a `View` across an `.await`: each store access is one
 //!   `ApiState::read`.
 
 use std::sync::Arc;
@@ -45,7 +45,7 @@ pub use http::router;
 pub type KdxSchema =
     Schema<types::dex::QueryRoot, EmptyMutation, types::subscription::Subscription>;
 
-/// `[graphql]` settings (plan GQ-9; the config file maps onto this).
+/// `[graphql]` settings (the config file maps onto this).
 #[derive(Debug, Clone)]
 pub struct GraphqlSettings {
     /// Page size when a connection gets neither `first` nor `last`.
@@ -71,15 +71,15 @@ pub struct GraphqlSettings {
     pub max_body_bytes: usize,
     pub ws_subs_per_conn: usize,
     /// Subscriptions per client (an IPv4 address or an IPv6 /64, as the rate limiter keys
-    /// it), over all its connections (M-2).
+    /// it), over all its connections.
     pub ws_subs_per_ip: usize,
-    /// Subscriptions per IPv6 /48 (M-2).
+    /// Subscriptions per IPv6 /48.
     pub ws_subs_per_48: usize,
     pub ws_subs_max: usize,
     pub ws_conns_per_ip: usize,
-    /// Connections per IPv6 /48 (M-2).
+    /// Connections per IPv6 /48.
     pub ws_conns_per_48: usize,
-    /// Connections per process (M-2: sized apart from `ws_subs_max`).
+    /// Connections per process (sized apart from `ws_subs_max`).
     pub ws_conns_max: usize,
     pub ws_init: Duration,
     pub ws_idle: Duration,
@@ -90,7 +90,7 @@ pub struct GraphqlSettings {
     pub ws_silence: Duration,
     pub ws_tx_wait: Duration,
     pub feed_poll: Duration,
-    /// Byte budget of the decoded blocks the feed's broadcast ring holds (M-3).
+    /// Byte budget of the decoded blocks the feed's broadcast ring holds.
     pub feed_ring_bytes: usize,
     /// `networkInfo.networkId`.
     pub network_id: String,
@@ -126,7 +126,7 @@ pub const MAX_PAGE_ROWS: usize = 1000;
 /// (`extensions.limit = "nft_holdings"`), never cut silently.
 pub const MAX_NFT_HOLDINGS: usize = 10_000;
 
-/// Request body cap (plan GQ-9: body ≤ 128 KB).
+/// Request body cap (body ≤ 128 KB).
 pub const MAX_BODY_BYTES: usize = 128 * 1024;
 
 impl Default for GraphqlSettings {
@@ -207,13 +207,13 @@ pub struct ReqCtx {
     pub deadline: Instant,
 }
 
-/// An HTTP request's shared deadline (B1 fix round 1, I1): the outer timers of the guard
+/// An HTTP request's shared deadline: the outer timers of the guard
 /// and the handler follow it; a Pact field that runs extends it ([`crate::pact`]).
 #[derive(Debug, Clone)]
 pub struct RequestRun(pub kdx_api::RunDeadline);
 
 /// The client address of an HTTP request or a websocket connection (`trusted_proxies`
-/// applied). Per-client gates (the search gate, S-5) refuse an operation without one.
+/// applied). Per-client gates (the search gate) refuse an operation without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientIp(pub std::net::IpAddr);
 
@@ -322,7 +322,7 @@ fn build(
     .extension(limits::Limits)
     .extension(flags::Flags)
     .extension(ws::WsOps)
-    // Parser recursion cap. No `limit_directives` (C-1): its walk expands fragments with no
+    // Parser recursion cap. No `limit_directives`: its walk expands fragments with no
     // visit cap; `limits` counts directives inside its own bounded walk, which runs first.
     .limit_recursive_depth(limits::PARSER_RECURSION);
     if !introspection {

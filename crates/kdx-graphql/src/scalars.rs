@@ -1,6 +1,6 @@
 //! Custom scalars of the Kadena schema. Output formats follow Kadena graph's scalar
 //! resolvers (graphql-scalars `BigInt`, `DateTime`, `NonNegativeFloat` for `Decimal`) until
-//! captured responses say otherwise (GQ-8):
+//! captured responses say otherwise:
 //! - `BigInt`: a JSON number while it is a safe integer (|n| < 2^53), else a string. The
 //!   deployed oracle serializes some `BigInt` fields as strings (`gasLimit`, `ttl`, `gas`,
 //!   `transactionId`) and `Block.difficulty` always as a number; a value carries
@@ -236,8 +236,8 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<DateTime> {
     Some(DateTime(secs * 1_000_000 + micros))
 }
 
-/// Largest exponent magnitude a decimal text may carry, and the longest plain expansion
-/// (SR7-4): beyond it the text is refused on input (`Decimal::new`, so `BAD_USER_INPUT`) and
+/// Largest exponent magnitude a decimal text may carry, and the longest plain expansion:
+/// beyond it the text is refused on input (`Decimal::new`, so `BAD_USER_INPUT`) and
 /// left as written on output (`plain`), never expanded.
 const MAX_EXP: i64 = 1000;
 const MAX_PLAIN: usize = 1100;
@@ -397,7 +397,7 @@ pub struct Decimal {
 
 impl Decimal {
     /// A decimal from its text; `None` unless it is a plain JSON number whose exponent (if
-    /// any) is at most 1000 in magnitude (SR7-4). Serialized as a JSON number.
+    /// any) is at most 1000 in magnitude. Serialized as a JSON number.
     pub fn new(text: &str) -> Option<Decimal> {
         exponent(text)?;
         Number::from_str(text).ok().map(|_| Decimal {

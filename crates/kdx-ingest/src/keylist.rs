@@ -13,13 +13,13 @@
 //!   row cap, not `coin`). A token never listed comes first, so a newly tracked one (D3
 //!   discovery, first posting) is listed within a refresh; then each again after
 //!   [`SWEEP_SECS`].
-//! - Its own task ([`run`], PR #27 H-1): the listing never runs inside the reconcile loop, so
+//! - Its own task ([`run`]): the listing never runs inside the reconcile loop, so
 //!   a slow node read cannot hold up dirty rows, NFTs or history slices. One step, one
 //!   `(token, chain)`: one `describe-module` read, then one `keys` read per ledger table, each
 //!   sent once with [`READ_TIMEOUT`] (no retry inside the client). At most one step per
 //!   [`STEP_EVERY`], inside the shared `/local` rate limit. A panic in the task is logged at
-//!   ERROR and the task restarted after [`PANIC_PAUSE`] (R-4). With `balances.local_concurrency`
-//!   = 1 the listing is off ([`enabled`], R-3): a read would hold the only slot. Progress (`Meta
+//!   ERROR and the task restarted after [`PANIC_PAUSE`]. With `balances.local_concurrency`
+//!   = 1 the listing is off ([`enabled`]): a read would hold the only slot. Progress (`Meta
 //!   balances_keylist/<module>`) is kept per step, so a restart resumes.
 //! - `balances.keylist_skip`: modules never read on any chain (the first `keys` of a huge table
 //!   already blocks the node's cut, so parking after a timeout is too late); `due` leaves them out.
@@ -36,7 +36,7 @@
 //!   doubling to [`NODE_PAUSE_MAX`]) and counts against the chain after [`NODE_TRIES`] in a
 //!   row. A failed token goes to the back of the queue, so one token cannot hold it.
 //! - Budget: a token that runs up [`FAIL_BUDGET`] chain failures (a chain already at
-//!   [`RETRY_CAP_SECS`] adds none, R-2) with no clean round between
+//!   [`RETRY_CAP_SECS`] adds none) with no clean round between
 //!   is marked unlistable (logged, counted, `reconcile-balances --status`) and left alone for
 //!   [`UNLISTABLE_SECS`], then tried once more with a fresh budget.
 //! - Marks: only keys we hold nothing for (no `Balances` row, no dirty or seed mark) are marked,
@@ -45,7 +45,7 @@
 //! - Limits: a listing over [`MAX_KEYS_PER_LISTING`] keys is refused whole. The read timeout
 //!   binds first on a slow node: at the measured ~2,000 keys/s, 150,000 keys take ~75 s of the
 //!   90 s; a table the node cannot list within [`READ_TIMEOUT`] fails like any other read.
-//! - Refused (like the receivers pass, review L3) while the store has no tail yet or its
+//! - Refused (like the receivers pass) while the store has no tail yet or its
 //!   backfill is incomplete: the listing interns account names.
 
 use std::collections::VecDeque;
@@ -392,7 +392,7 @@ impl ListState {
             }
         };
         let c = &mut self.chains[i];
-        // A chain already at the longest pause costs the token's budget no more (PR #27 R-2): one
+        // A chain already at the longest pause costs the token's budget no more: one
         // table that never lists (over the key cap) must not, a few times a month, make the
         // healthy chains of its token unlistable after months.
         let at_cap = c.fails > 0 && retry_after(c.fails) >= RETRY_CAP_SECS;
@@ -437,7 +437,7 @@ pub fn state(txn: &impl Txn, module: u32) -> Result<ListState> {
 
 /// The tokens due for a listing at `now`, by name, oldest listing first (never listed
 /// first): tracked tokens other than `coin`, not-fungible verdicts and capped tokens, whose
-/// names pass the B-1 check, and that are not in `skip` (`balances.keylist_skip`: never read).
+/// names pass the module name check, and that are not in `skip` (`balances.keylist_skip`: never read).
 pub fn due(
     txn: &impl Txn,
     dict: &impl Dict,
@@ -521,7 +521,7 @@ pub struct Marked {
 /// block the node read), through the postings' mark path. Names are interned (lock order:
 /// dictionary, then the MDBX writer), but only for keys that will be marked: a module with a
 /// not-fungible verdict or at its row cap interns and marks nothing, and new keys stop at the
-/// room left under `row_cap` (I-7: its `Balances` rows, the `already` marks of this round's
+/// room left under `row_cap` (its `Balances` rows, the `already` marks of this round's
 /// earlier listings not read yet, and this listing's marks), so a hostile token's long
 /// listings cannot grow the dictionary past what the cap allows.
 #[allow(clippy::too_many_arguments)]
@@ -584,7 +584,7 @@ pub fn mark_keys(
         Ok(m)
     })();
     if r.is_err() {
-        // Names interned here never reached MDBX: forget them (review M3).
+        // Names interned here never reached MDBX: forget them.
         crate::ctx::reload_dict(hot, &mut d)?;
     }
     r
@@ -666,9 +666,9 @@ fn now_unix() -> u32 {
 }
 
 /// A node error of a listing read. `token_slow`: a timeout of a `keys` read is the token's (its
-/// table may be too big to list in time, H-1). A `describe-module` timeout (the module code is
+/// table may be too big to list in time). A `describe-module` timeout (the module code is
 /// small and bounded) and any other error are the node's, so a node that hangs pauses the
-/// listing instead of burning the budgets of the tokens (PR #27 R-1).
+/// listing instead of burning the budgets of the tokens.
 fn node_result(what: &str, e: NodeError, token_slow: bool) -> ChainResult {
     match e {
         NodeError::Timeout if token_slow => ChainResult::TooSlow(format!("{what}: timeout")),
@@ -687,7 +687,7 @@ async fn list_chain(
     chain: u8,
     already: u64,
 ) -> Result<ChainResult> {
-    // The I-7 cap the reconcile applies to this module: confirmed `fungible-v2` modules get
+    // The row cap the reconcile applies to this module: confirmed `fungible-v2` modules get
     // the larger one.
     let t = balances::token_row(&ctx.hot.ro()?, module)?.unwrap_or_default();
     let row_cap = if t.fungible_chains != 0 {
@@ -867,7 +867,7 @@ pub async fn step(
     kl.node_errors = 0;
     st.next_chain = u8::try_from(idx + 1).unwrap_or(u8::MAX);
     if st.fail_total >= FAIL_BUDGET {
-        // Given up (H-1: a token of junk tables must not take the listing's time forever).
+        // Given up (a token of junk tables must not take the listing's time forever).
         tracing::warn!(module = %name, failures = st.fail_total,
             "balances: key listing: token over its failure budget, unlistable for {} days",
             UNLISTABLE_SECS / 86_400);
@@ -951,14 +951,14 @@ fn fail(
 }
 
 /// Whether the listing may run with `local_concurrency` `/local` slots. With one slot a listing
-/// read (up to [`READ_TIMEOUT`]) would hold the reconcile's only slot (PR #27 R-3), so the
+/// read (up to [`READ_TIMEOUT`]) would hold the reconcile's only slot, so the
 /// listing is off then; the shipped configs use 8.
 pub fn enabled(local_concurrency: usize) -> bool {
     local_concurrency > 1
 }
 
-/// The key listing as its own task (PR #27 H-1), kept alive: a panic in it is logged at ERROR
-/// and the task restarted after [`PANIC_PAUSE`] (R-4; its progress is in the store, so it
+/// The key listing as its own task, kept alive: a panic in it is logged at ERROR
+/// and the task restarted after [`PANIC_PAUSE`] (its progress is in the store, so it
 /// resumes), until `stop`.
 pub async fn run(
     ctx: Arc<Ctx>,
@@ -1316,8 +1316,8 @@ mod tests {
         assert!(!gone.due(now + SWEEP_SECS) && gone.due(now + UNLISTABLE_SECS));
     }
 
-    /// H-1: the pause of a failing `(token, chain)` doubles per failure in a row, capped.
-    /// R-2: a chain that keeps failing at the longest pause stops costing the token's budget.
+    /// The pause of a failing `(token, chain)` doubles per failure in a row, capped.
+    /// A chain that keeps failing at the longest pause stops costing the token's budget.
     #[test]
     fn a_chain_at_the_longest_pause_costs_no_more_budget() {
         let mut st = ListState::default();
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(st.fail_total, 10, "another chain is charged as before");
     }
 
-    /// R-3: the listing needs a second `/local` slot, so the reconcile is never blocked.
+    /// The listing needs a second `/local` slot, so the reconcile is never blocked.
     #[test]
     fn the_listing_needs_a_second_local_slot() {
         assert!(!enabled(1));
@@ -1395,7 +1395,7 @@ mod tests {
         assert_eq!(names, ["free.shatter", "free.KAYC"]);
     }
 
-    /// `free.shatter` on chain 0 (KDA-03 node, 2026-11-23): four keys. The holder we already
+    /// `free.shatter` on chain 0 (mainnet node, 2026-11-23): four keys. The holder we already
     /// have (a row) and one already queued (a mark) are left alone; `ROOT`, written by the
     /// token's own `init`, and the others are marked at the height the node read.
     #[test]
@@ -1456,7 +1456,7 @@ mod tests {
         assert_eq!(again.marked, 0);
     }
 
-    /// Security review: a long listing of a module near its I-7 row cap interns and marks only
+    /// A long listing of a module near its row cap interns and marks only
     /// the room left; a module at its cap or with a not-fungible verdict interns nothing.
     #[test]
     fn a_long_listing_stops_at_the_row_cap() {
@@ -1483,7 +1483,7 @@ mod tests {
         assert_eq!(hot.count(Table::BalanceDirty).unwrap(), 2);
     }
 
-    /// PR #27 review note 13: a listing answer over the node client's body cap (1 MB here) is
+    /// A listing answer over the node client's body cap (1 MB here) is
     /// refused through the real client after one request, fails only that chain and marks
     /// nothing.
     #[tokio::test]
@@ -1524,7 +1524,7 @@ mod tests {
         );
     }
 
-    /// PR #27 review note 1: the room under the row cap counts the marks this round already
+    /// The room under the row cap counts the marks this round already
     /// made (the module's `rows` grow only when the reconcile reads them), so listings on
     /// several chains together stay under the cap.
     #[tokio::test]
@@ -1802,7 +1802,7 @@ mod tests {
         );
     }
 
-    /// H-1: a junk token (every `keys` read times out) goes to the back of the queue after each
+    /// A junk token (every `keys` read times out) goes to the back of the queue after each
     /// failure, so a good token behind it is listed first; once over its budget it is
     /// unlistable, shown by `--status`, and not due again for `UNLISTABLE_SECS`.
     #[tokio::test]
@@ -1862,7 +1862,7 @@ mod tests {
         assert!(!step(&ctx, &local, &Caps::default(), &mut kl).await.unwrap());
     }
 
-    /// R-1: a node that hangs instead of refusing connections must not burn the failure
+    /// A node that hangs instead of refusing connections must not burn the failure
     /// budget of a token on 20 chains. A `describe-module` timeout is a node error (the pause
     /// and the slow charge after `NODE_TRIES`), not the token's; two hours of such a stall
     /// (90 s per read plus the pauses, simulated) leave the token far from `FAIL_BUDGET`.
@@ -2005,7 +2005,7 @@ mod tests {
         assert_eq!(ledger_tables(&code), ["ok"]);
     }
 
-    /// R-4: a panic in the listing task is not lost: the supervisor restarts the task after
+    /// A panic in the listing task is not lost: the supervisor restarts the task after
     /// the pause (and logs it at ERROR), and a clean end by `stop` ends the supervisor.
     #[tokio::test]
     async fn a_panic_in_the_listing_task_restarts_it() {

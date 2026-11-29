@@ -81,7 +81,7 @@ pub fn encode_list(vals: &[u32], range_txs: u64, out: &mut Vec<u8>) -> Result<()
 }
 
 /// An Elias-Fano list body (after the length): decoded by `ef::values`, which checks every
-/// stored length, so damaged bytes are an `Err` (M-6). The values fit `u32` (relative TxNums).
+/// stored length, so damaged bytes are an `Err`. The values fit `u32` (relative TxNums).
 fn ef_list(b: &[u8], n: usize) -> Result<Vec<u32>> {
     let d = ef::values(b)?;
     ensure!(
@@ -215,7 +215,7 @@ pub struct Postings {
 
 /// TxNums of one list, newest (largest) first. Delta and Elias-Fano lists are decoded whole
 /// and cut at the bound: both are short by construction (an Elias-Fano list holds at most
-/// `range_txs / 32` entries), and the Elias-Fano decode checks every stored length (M-6).
+/// `range_txs / 32` entries), and the Elias-Fano decode checks every stored length.
 /// Roaring lists, the long ones, are walked lazily from the back, so a page of 10 from a list
 /// of a million entries touches about 10 of them (R4).
 pub struct PostingIter {
@@ -325,7 +325,7 @@ impl Postings {
         if ef_at.saturating_add(ef_len).saturating_add(24) != len {
             bail!("{}: inconsistent trailer", path.display());
         }
-        // Checked read: a damaged file is an `Err`, not a panic or an abort inside sucds (M-6).
+        // Checked read: a damaged file is an `Err`, not a panic or an abort inside sucds.
         let (offsets, used) =
             ef::load(&map[ef_at..ef_at + ef_len]).with_context(|| format!("{}", path.display()))?;
         if used != ef_len {
@@ -1085,7 +1085,7 @@ mod list_tests {
         (b, vals)
     }
 
-    /// Task 4: the lazy Roaring walk equals the full decode filtered to `<= bound`, for
+    /// The lazy Roaring walk equals the full decode filtered to `<= bound`, for
     /// array, bitmap, run and full containers, at container edges and random bounds, with
     /// and without a memo.
     #[test]

@@ -583,7 +583,7 @@ impl ApiConfig {
     }
 }
 
-/// `[graphql]`: limits of the GraphQL listener (plan GQ-9, GQ-13). The address is
+/// `[graphql]`: limits of the GraphQL listener. The address is
 /// `api.graphql`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -982,7 +982,7 @@ pub struct SearchConfig {
     pub max_candidates: u32,
     pub max_scan_heights: u32,
     pub timeout_ms: u64,
-    /// Code index mode (S-1): `auto` (decided by the projection at rebuild), `full`, `fallback`.
+    /// Code index mode: `auto` (decided by the projection at rebuild), `full`, `fallback`.
     pub mode: String,
     /// Fallback mode: bodies shorter than this many bytes (and not a module or interface) are
     /// not indexed. 0 = derive it from the projection.
@@ -1039,9 +1039,9 @@ impl Default for SearchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BalancesConfig {
-    /// Run the balance seed and the `/local` reconciler inside `run` (B-5).
+    /// Run the balance seed and the `/local` reconciler inside `run`.
     pub enabled: bool,
-    /// `/local` calls started per second (B-1; also the reconciler node client's rate).
+    /// `/local` calls started per second (also the reconciler node client's rate).
     pub local_rps: u32,
     /// `/local` calls in flight.
     pub local_concurrency: u32,
@@ -1056,20 +1056,20 @@ pub struct BalancesConfig {
     /// use `node.url`. Every node listed is trusted for state like `node.url` (`/local` has
     /// no state proof): list only nodes you run.
     pub local_urls: Vec<url::Url>,
-    /// Dirty keys of one non-coin module that take a batch slot before the others get theirs
-    /// (I-7): the fair share. Room left in a seed batch is topped up beyond it.
+    /// Dirty keys of one non-coin module that take a batch slot before the others get theirs:
+    /// the fair share. Room left in a seed batch is topped up beyond it.
     pub module_share: u32,
-    /// Most `Balances` rows of one non-coin module (I-7).
+    /// Most `Balances` rows of one non-coin module.
     pub module_rows: u32,
     /// Most `Balances` rows of one confirmed `fungible-v2` module other than `coin`
     /// (anyone can deploy one). `reconcile-balances --status` shows it, the largest module's
     /// row count and the capped modules.
     pub fungible_module_rows: u32,
-    /// Most `Balances` rows of one account (I-7; `coin` rows are always kept).
+    /// Most `Balances` rows of one account (`coin` rows are always kept).
     pub account_rows: u32,
     /// Hours after which a module's fungible check and a not-fungible verdict are re-done.
     pub recheck_hours: u32,
-    /// Modules `GET /keys/{pubkey}/accounts` lists without `token` (M-1, SEC-2). Any module
+    /// Modules `GET /keys/{pubkey}/accounts` lists without `token`. Any module
     /// can implement fungible-v2 and report a balance under any key, so only the ones listed
     /// here are governance-trusted; others appear only when asked for by `token`.
     pub key_modules: Vec<String>,
@@ -1109,7 +1109,7 @@ impl Default for BalancesConfig {
     }
 }
 
-/// Most `/local` calls per second (B-1, H-1), per node.
+/// Most `/local` calls per second, per node.
 pub const MAX_LOCAL_RPS: u32 = 50;
 
 /// Default `balances.local_batch_keys`. 25 `coin.details` reads stay far under the call's
@@ -1121,7 +1121,7 @@ pub const DEFAULT_LOCAL_BATCH_KEYS: u32 = 25;
 pub const MAX_LOCAL_URLS: usize = 8;
 
 impl BalancesConfig {
-    /// Value ranges (M-6): `local_rps` 0 would turn both `/local` rate limiters off.
+    /// Value ranges: `local_rps` 0 would turn both `/local` rate limiters off.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (1..=MAX_LOCAL_RPS).contains(&self.local_rps),
@@ -1371,7 +1371,7 @@ pub const MAX_BATCH_SIZE: u32 = 1000;
 mod balances_tests {
     use super::*;
 
-    /// B1 fix round 1 (M2, I3, M4): the passthrough is off unless an operator turns it on,
+    /// The passthrough is off unless an operator turns it on,
     /// has a global node rate by default, and takes its chains from the network.
     #[test]
     fn pact_defaults_off_with_a_node_rate() {
@@ -1382,9 +1382,9 @@ mod balances_tests {
         assert_eq!(p.settings(7).chains, 7);
     }
 
-    /// Secpass B I-1: the per-client default is a tenth of the node rate with a one-account
+    /// The per-client default is a tenth of the node rate with a one-account
     /// burst, and a per-client rate that could turn a cache generation over within the absent
-    /// TTL is refused. Secpass B M-11: the Pact node rate is bounded like the miss read's.
+    /// TTL is refused. The Pact node rate is bounded like the miss read's.
     #[test]
     fn per_client_limits_leave_the_node_budget_to_others() {
         let m = AccountMissConfig::default();
@@ -1457,7 +1457,7 @@ mod balances_tests {
         assert_eq!(s.slot_wait, std::time::Duration::from_millis(150));
     }
 
-    /// `[graphql]` defaults are the plan's GQ-9 values; bad values are refused.
+    /// `[graphql]` defaults are the planned values; bad values are refused.
     #[test]
     fn graphql_values_are_validated() {
         let ok = GraphqlConfig::default();
@@ -1495,7 +1495,7 @@ mod balances_tests {
         }
     }
 
-    /// M-6: `local_rps` 0 (no limit) or above the B-1 budget, and zero concurrency, are refused.
+    /// `local_rps` 0 (no limit) or above the `/local` rate budget, and zero concurrency, are refused.
     #[test]
     fn balances_values_are_validated() {
         let ok = BalancesConfig::default();
@@ -1650,7 +1650,7 @@ mod api_tests {
         }
     }
 
-    /// Task 10: a listener takes one address or an array; every address is in `Binds`.
+    /// A listener takes one address or an array; every address is in `Binds`.
     #[test]
     fn listeners_take_a_string_or_an_array() {
         let a = api(r#"
@@ -1692,7 +1692,7 @@ mod api_tests {
         assert!(text.contains(r#"graphql = ["127.0.0.1:31363"]"#), "{text}");
     }
 
-    /// Task 10: a public address on native or admin, in any position, is refused, as are empty
+    /// A public address on native or admin, in any position, is refused, as are empty
     /// lists, placeholders, repeats and a wildcard next to another address on its port.
     #[test]
     fn bad_listener_lists_are_refused() {
@@ -1787,7 +1787,7 @@ mod ws_bound_tests {
         assert!(format!("{e:#}").contains("v1txs_deadline_ms"), "{e:#}");
     }
 
-    /// `graphql.count_budget_ms` is retired (GQ-10: `totalCount` is exact): a file that still
+    /// `graphql.count_budget_ms` is retired (`totalCount` is exact): a file that still
     /// sets it loads and validates, and nothing reads it.
     #[test]
     fn count_budget_ms_is_accepted_and_ignored() {

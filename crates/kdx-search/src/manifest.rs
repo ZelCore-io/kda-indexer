@@ -1,4 +1,4 @@
-//! `search/manifest.json` (plan Task 8): what the index holds and how far it is built.
+//! `search/manifest.json`: what the index holds and how far it is built.
 
 use std::path::Path;
 
@@ -29,8 +29,8 @@ pub struct SearchManifest {
     /// above this one (absent in a manifest from before this field: expand from `first_h`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebuilt_through_height: Option<u32>,
-    /// Lowest height whose content a `rebuild-range` swap changed after this index was built
-    /// (M-7): docs from there on may name bodies that are gone and miss new ones. Readers
+    /// Lowest height whose content a `rebuild-range` swap changed after this index was built:
+    /// docs from there on may name bodies that are gone and miss new ones. Readers
     /// treat the index as lagging (native `partial: true`, compat `/txs/search` scans) and a
     /// periodic rebuild is due. A rebuild writes a manifest without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,7 +80,7 @@ impl SearchManifest {
 }
 
 /// Record in `<data_dir>/search/manifest.json` that content from `height` on changed under
-/// the index (M-7); keeps the lowest such height. `Ok(false)` when no index is built. Holds
+/// the index; keeps the lowest such height. `Ok(false)` when no index is built. Holds
 /// the swap lock, so a `search rebuild` swap cannot rename another manifest over the
 /// mark half-way.
 pub fn mark_stale(data_dir: &Path, height: u32) -> Result<bool> {

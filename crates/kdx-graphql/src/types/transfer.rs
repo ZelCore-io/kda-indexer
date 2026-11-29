@@ -1,4 +1,4 @@
-//! `Transfer` (Task 4): a transfer of a loaded tx (chainweb-data's `mkTransfer` rule, as
+//! `Transfer`: a transfer of a loaded tx (chainweb-data's `mkTransfer` rule, as
 //! compat). `crossChainTransfer` is preloaded with the page when the operation selects it,
 //! else read on demand.
 
@@ -129,7 +129,7 @@ impl Transfer {
                     .map_err(from_api)?
             }
         };
-        // The other half's other half is this transfer (M-5): a nested
+        // The other half's other half is this transfer: a nested
         // `crossChainTransfer` answers from it, with no store read.
         let me = Some((self.d.clone(), self.i));
         Ok(half.map(|(d, i)| Transfer::new(d, i, Some(me))))

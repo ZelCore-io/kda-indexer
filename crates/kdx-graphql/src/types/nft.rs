@@ -1,8 +1,8 @@
-//! Non-fungible accounts and token balances (GQ-15, Task 5), served from `NftBalances`
+//! Non-fungible accounts and token balances, served from `NftBalances`
 //! (balances above zero only, as native). `NonFungibleTokenBalance.guard` and `.info` come from
 //! `NftDetails`, which the reconciler fills with two fixed `/local` forms; resolvers never call
-//! the node. Details read before the balance row last moved are served (stale, as GQ-14 serves
-//! stale balances). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
+//! the node. Details read before the balance row last moved are served (stale, as stale
+//! balances are served). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
 //! only: `info` is `null`, and the non-null `guard` answers an empty `RawGuard` beside the
 //! error, so the account and its other holdings still answer (see `docs/graphql.md`).
 
@@ -33,7 +33,7 @@ pub struct NftItem {
     pub ledger: String,
     pub chain: u8,
     pub balance: String,
-    /// The holding's `NftDetails` guard row and its token's info row (GQ-15).
+    /// The holding's `NftDetails` guard row and its token's info row.
     pub holder: Option<HolderDetails>,
     pub info: Option<TokenDetails>,
 }

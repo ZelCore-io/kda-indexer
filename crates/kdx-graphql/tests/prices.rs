@@ -106,7 +106,7 @@ async fn corpus_requests_match_the_recorded_stock_prices() {
     let schema = build_schema(st.clone(), GraphqlSettings::default(), None);
     let app = router(schema.clone()).with_state(st);
 
-    // Secpass A I-3: until the swap history fill has finished, the table holds only what the
+    // Until the swap history fill has finished, the table holds only what the
     // tail stored since: NOT_AVAILABLE, not a price from partial history.
     let v = ask(&app, "kaddex.kdx").await;
     assert_eq!(v["data"]["lastTokenPriceInKda"], Value::Null, "{v}");

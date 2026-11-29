@@ -205,7 +205,7 @@ pub fn acct_transfer_accounts<'a>(ev: &EventParts<'a>) -> Option<(&'a str, &'a s
 }
 
 /// Longest account a module holders row keeps (`balance(module:)` without `accountName`):
-/// stock keeps any non-empty string; we bound it at 1024 bytes (review M-4 of PR #54), above
+/// stock keeps any non-empty string; we bound it at 1024 bytes, above
 /// `MAX_ACCOUNT_LEN`. Such names are interned too (decode time, so backfill and tail agree).
 pub const MAX_HOLDER_ACCOUNT_LEN: usize = 1024;
 
@@ -227,7 +227,7 @@ pub fn holder_account_ok(s: &str) -> bool {
 /// - on `marmalade-v2.ledger` / `marmalade.ledger`: `MINT` names `params[1]`, `TRANSFER`
 ///   names its receiver `params[2]`, when the token id `params[0]` is truthy in JS terms
 ///   (stock's `account && tokenId`: a non-empty string, a non-zero number, `true`, an object
-///   or an array; secpass A m-7).
+///   or an array).
 ///
 /// Empty sides are left out (stock: `!== ''` and `account && tokenId`). One documented
 /// divergence: stock would stringify a non-string account (SQL insert); only string
@@ -401,7 +401,7 @@ fn intern_output(o: &Value, dict: &mut impl DictMut, unindexed: &mut u32) {
             holder_sides(&ev, &mut sides);
         }
         for a in &acc {
-            // Secpass A m-6: a name over `MAX_ACCOUNT_LEN` that is a holder side is interned
+            // A name over `MAX_ACCOUNT_LEN` that is a holder side is interned
             // for the holders table (`index.rs`), so it is not counted as left unindexed.
             let mut n = 0;
             intern_account(dict, a, &mut n);
@@ -765,7 +765,7 @@ mod transfer_rule_tests {
         assert_eq!(acc[..2], ["alice", "bob"]);
     }
 
-    /// PR #54 review I-2, M-3, M-4: the holders rule is stock's `payload.ts`: exact
+    /// The holders rule is stock's `payload.ts`: exact
     /// `TRANSFER` only (an `XTRANSFER` gives no side), the marmalade ledgers' `MINT` account
     /// and `TRANSFER` receiver, both `RECONCILE` accounts in the marmalade namespaces, no empty
     /// side, and accounts bounded at 1024 bytes.
@@ -822,7 +822,7 @@ mod transfer_rule_tests {
         let bad = json!(["t:1", 1, {"acct": "a"}, {"account": "b"}]);
         assert!(sides(&ev(v2, "ledger", "RECONCILE", bad)).is_empty());
         // A 3-param TRANSFER on a ledger with a string third: stock's coin rule rejects a
-        // string amount (secpass A I-4), so only the marmalade receiver `params[2]` is kept.
+        // string amount, so only the marmalade receiver `params[2]` is kept.
         let t3 = sides(&ev(v2, "ledger", "TRANSFER", json!(["t:1", "a", "5"])));
         assert_eq!(t3, ["5"]);
         let t3 = sides(&ev(v2, "ledger", "TRANSFER", json!(["t:1", "a", 5])));

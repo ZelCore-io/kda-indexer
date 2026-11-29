@@ -1,4 +1,4 @@
-//! Finding fixtures A (plan Task 13, T-3) at the decode level: R-4 (the transfer rule of
+//! Finding fixtures A at the decode level: the transfer rule (that of
 //! chainweb-data's `mkTransferRows` and its six amount forms, `WIZ_TRANSFER` included) and
 //! The `acct` posting rule (`acct` postings only from an event named exactly `TRANSFER`). Input: an event as
 //! the node serves it; expected: the record's `transfers` list and the postings.
@@ -71,7 +71,7 @@ fn transfers_of(b: &DecodedBlock) -> Vec<u16> {
     trs[1].transfers.clone()
 }
 
-/// R-4: every amount form `getAmount` reads makes a transfer row; anything else does not.
+/// Every amount form `getAmount` reads makes a transfer row; anything else does not.
 #[test]
 fn r4_six_amount_forms_make_a_transfer_row() {
     let (a, b) = ("alice", "bob");
@@ -105,7 +105,7 @@ fn r4_six_amount_forms_make_a_transfer_row() {
     }
 }
 
-/// R-4: the suffix rule. `wiz-arena.WIZ_TRANSFER` (from, to, amount) has three params, so it
+/// The suffix rule. `wiz-arena.WIZ_TRANSFER` (from, to, amount) has three params, so it
 /// is a transfer row and an `xfer` posting (keyed by its module); a name that does not end in
 /// `TRANSFER`, or an `(id, from, to)` shape whose third param is no amount, is not.
 #[test]

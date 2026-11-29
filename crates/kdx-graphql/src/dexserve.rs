@@ -1748,7 +1748,7 @@ mod paging_tests {
     }
 
     /// Stock's `getPaginationParams`: `first: 0` / `last: 0` is the default page, with a
-    /// cursor or without (M-1: stock-exact; the served budget prices it at the default page).
+    /// cursor or without (stock-exact; the served budget prices it at the default page).
     #[test]
     fn a_zero_page_is_the_default_page() {
         let it = items();

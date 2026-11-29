@@ -1,4 +1,4 @@
-//! Property tests for the request-facing pieces of kdx-api (plan Task 13, T-1): cursor tokens,
+//! Property tests for the request-facing pieces of kdx-api: cursor tokens,
 //! `X-Forwarded-For` parsing, CIDR matching, the per-IP token bucket and the compat number
 //! rendering. Each compares with an independent model written here.
 

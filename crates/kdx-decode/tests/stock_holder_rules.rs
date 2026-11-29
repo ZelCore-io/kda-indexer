@@ -1,4 +1,4 @@
-//! Secpass A I-4 / m-7: the holders sides follow stock's `getCoinTransfers`,
+//! The holders sides follow stock's `getCoinTransfers`,
 //! `getNftTransfers` and `payload.ts` marmalade rules exactly (indexer-kadena
 //! `utils/transfers.ts`, `services/payload.ts`).
 
@@ -84,7 +84,7 @@ fn a_reconcile_gives_holder_sides_only_with_a_stock_amount() {
     assert!(r(json!({"int": 1})).is_empty());
 }
 
-/// m-7: stock's marmalade rule takes any truthy token id (`account && tokenId`): a non-empty
+/// Stock's marmalade rule takes any truthy token id (`account && tokenId`): a non-empty
 /// string, a non-zero number, `true`, an object or an array. A falsy one (`""`, `0`, `false`,
 /// `null`) gives no row.
 #[test]

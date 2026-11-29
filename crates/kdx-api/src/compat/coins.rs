@@ -1,4 +1,4 @@
-//! `/coins` (chainweb-data `coinsHandler`, ruling C-1): the circulating supply at the highest
+//! `/coins` (chainweb-data `coinsHandler`): the circulating supply at the highest
 //! stored height and the current time, as `show` of the Haskell `Decimal` in plain text.
 //! The supply tables are mainnet's: other networks, like an empty store, answer
 //! `404 Server database is empty`.

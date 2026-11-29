@@ -1,4 +1,4 @@
-//! Relay connections (GQ-9, GQ-10): page arguments with the clamp rule, cursors, `PageInfo`
+//! Relay connections: page arguments with the clamp rule, cursors, `PageInfo`
 //! from one extra probe item, and a lazily computed `totalCount`.
 
 use std::sync::Arc;
@@ -215,7 +215,7 @@ pub fn finish<T, C: Fn(&T) -> String>(
     (edges, info)
 }
 
-/// `totalCount` of a connection (GQ-10): known up front, computed only when selected, or
+/// `totalCount` of a connection: known up front, computed only when selected, or
 /// not served. It is always exact, as stock's: a count that could not finish answers an
 /// error at the field (`COUNT_TIMEOUT`), never a partial number.
 pub type CountFn = dyn Fn() -> BoxFuture<'static, async_graphql::Result<u64>> + Send + Sync;

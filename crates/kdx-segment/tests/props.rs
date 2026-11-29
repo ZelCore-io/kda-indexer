@@ -1,4 +1,4 @@
-//! Property tests for the segment formats (plan Task 13, T-1): keys.ef, posting lists, adjacent
+//! Property tests for the segment formats: keys.ef, posting lists, adjacent
 //! refs, the rk/bh index (PtrHash and sorted), block files, the manifest and file checksums.
 //! Each property checks against a plain reference (`BTreeSet`, `BTreeMap`, a prefix-sum, the
 //! `blake3` crate), never against the code under test.
@@ -145,7 +145,7 @@ fn wide_lists() -> impl Strategy<Value = (u32, BTreeMap<u64, BTreeSet<u32>>)> {
     })
 }
 
-/// m3: the wide generator does reach what it is for (fixed seed, 64 samples): Roaring lists
+/// The wide generator does reach what it is for (fixed seed, 64 samples): Roaring lists
 /// with a container key above 2, and Elias-Fano lists in a universe over 4M.
 #[test]
 fn wide_lists_reach_high_roaring_containers_and_large_ef_universes() {

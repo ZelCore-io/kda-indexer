@@ -233,7 +233,7 @@ pub fn resume(ctx: &Ctx) -> Result<(Manifest, Prev, ResumeInfo)> {
         let hot_front = txn.frozen_frontier()?;
         // A range whose MDBX commit (with its chain counter totals and row counts) landed but
         // whose manifest commit did not is built again: its totals would count twice. The
-        // range's commit stored them (secpass A m-1), so they are subtracted; anything else
+        // range's commit stored them, so they are subtracted; anything else
         // (no stored range, a different one) clears the marker as before.
         kdx_hot::chaincount::guard(&mut txn)?;
         kdx_hot::rowcount::guard(&mut txn)?;
@@ -243,7 +243,7 @@ pub fn resume(ctx: &Ctx) -> Result<(Manifest, Prev, ResumeInfo)> {
         if !(hot_ahead && kdx_hot::rowcount::undo_range(&mut txn, m.frontier, hot_front)?) {
             kdx_hot::rowcount::clear_ready(&mut txn)?;
         }
-        // Secpass A m-2: with no tail data, the rows that range added (first transfer at or
+        // With no tail data, the rows that range added (first transfer at or
         // above the manifest frontier) go with the names truncated below; the rebuilt range
         // adds them again. With tail data, `touch` keeps the smallest first and the rows stay.
         if hot_ahead && no_tail {
@@ -252,7 +252,7 @@ pub fn resume(ctx: &Ctx) -> Result<(Manifest, Prev, ResumeInfo)> {
         txn.set_frozen_frontier(m.frontier)?;
         // The holders keep the rows that range added: the range is built again with the same
         // first transfers (`touch` keeps the smallest), so the table follows the frontier
-        // it is reset to (PR #54 review I-1). A stamp an older build left is not stamped over.
+        // it is reset to. A stamp an older build left is not stamped over.
         kdx_hot::holders::guard(&mut txn)?;
         txn.set_next_txnum(m.next_txnum)?;
         kdx_hot::holders::stamp_txnum(&mut txn)?;
@@ -607,7 +607,7 @@ pub async fn run(ctx: Arc<Ctx>, from: u32, to: u32, mode: HeaderMode) -> Result<
         let (entry, p, timing) = tokio::task::spawn_blocking(move || {
             let r = build_and_commit(&c, u, fetched.coll, p, first_txnum, wopts, link_free, m);
             if let Err(e) = &r {
-                // Names interned for the failed range never reached MDBX (review M3).
+                // Names interned for the failed range never reached MDBX.
                 let mut d = c.dict.lock().unwrap_or_else(|e| e.into_inner());
                 c.reload_dict(&mut d)
                     .with_context(|| format!("after a failed range build: {e:#}"))?;
@@ -741,7 +741,7 @@ fn build_and_commit(
     let mut unindexed = 0u64;
     // The range's per-chain user-tx and gas totals, added in its MDBX commit.
     let mut chains = kdx_hot::chaincount::Tally::default();
-    // Row counts of the range (secpass A I-1): one entry per distinct (kind, entity, chain).
+    // Row counts of the range: one entry per distinct (kind, entity, chain).
     let mut rows = kdx_hot::rowcount::Tally::default();
     let mut rows_ok = true;
     // The range's first transfer per holder row, added in its MDBX commit (`kdx_hot::holders`).
@@ -804,7 +804,7 @@ fn build_and_commit(
             unindexed += u64::from(ib.unindexed_accounts);
             for r in &ib.txs {
                 chains.add(r);
-                // Secpass A I-1: the row counts from block 0, as `tail::apply` adds them.
+                // The row counts from block 0, as `tail::apply` adds them.
                 rows_ok &= rows.add(r, &*dict);
             }
             for x in &ib.idx {
@@ -845,19 +845,19 @@ fn build_and_commit(
             set_checkpoint(&mut txn, Stage::Headers, c, h, hash)?;
         }
     }
-    // Review I-2: counters that do not follow this store (a range an older build added
+    // Counters that do not follow this store (a range an older build added
     // since the last stamp) are cleared before this range moves `next_txnum`, not stamped over.
     kdx_hot::chaincount::guard(&mut txn)?;
-    // PR #54 review I-1: the same for the holders table, and for the row counts.
+    // The same for the holders table, and for the row counts.
     kdx_hot::holders::guard(&mut txn)?;
     kdx_hot::rowcount::guard(&mut txn)?;
     txn.set_next_txnum(entry.end_txnum())?;
     txn.set_frozen_frontier(entry.end)?;
     // The chain counters follow backfill from block 0 (`kdx_hot::chaincount`), and the
-    // range's totals are kept for a resume (secpass A m-1).
+    // range's totals are kept for a resume.
     kdx_hot::chaincount::add_tally(&mut txn, &chains)?;
     kdx_hot::chaincount::set_range(&mut txn, entry.start, entry.end, &chains)?;
-    // The row counts too (secpass A I-1): the range's terms, as `tail::apply` adds them. A tx
+    // The row counts too: the range's terms, as `tail::apply` adds them. A tx
     // whose output does not render clears the marker, as at apply.
     kdx_hot::rowcount::add_tally(&mut txn, &rows, 1)?;
     if !rows_ok {
@@ -865,7 +865,7 @@ fn build_and_commit(
     }
     kdx_hot::rowcount::set_range(&mut txn, entry.start, entry.end, &rows)?;
     kdx_hot::rowcount::stamp_txnum(&mut txn)?;
-    // Review I-1: a store whose first range starts above height 0 (`backfill --from H` into
+    // A store whose first range starts above height 0 (`backfill --from H` into
     // a new data dir) has no all-time counters.
     let first = manifest.entries.first().map_or(entry.start, |e| e.start);
     if first > 0 {
@@ -873,12 +873,12 @@ fn build_and_commit(
         // Nor holders from block 0.
         kdx_hot::holders::clear_ready(&mut txn)?;
     }
-    // The totals and the frontier they reach, in one commit (review I-2).
+    // The totals and the frontier they reach, in one commit.
     kdx_hot::chaincount::stamp_txnum(&mut txn)?;
     // The holders follow backfill from block 0. A range built again (its MDBX commit landed,
     // its manifest commit did not) adds the same first transfers: `touch` keeps the smallest.
     kdx_hot::holders::add_tally(&mut txn, &holders)?;
-    // ... and the frontier they reach, in the same commit (PR #54 review I-1).
+    // ... and the frontier they reach, in the same commit.
     kdx_hot::holders::stamp_txnum(&mut txn)?;
     txn.set_meta(&dict::lens_key(entry.end), &dict::encode_lens(&dict))?;
     let tc = Instant::now();
@@ -887,7 +887,7 @@ fn build_and_commit(
         .mdbx_commit_seconds
         .observe(tc.elapsed().as_secs_f64());
     if chains.unpriced > 0 {
-        // Review M-1: counted with 0 gas where stock has a price.
+        // Counted with 0 gas where stock has a price.
         kdx_metrics::get().chain_counters_unpriced("backfill", chains.unpriced);
     }
     debug_abort("hot", u.start);
@@ -895,11 +895,11 @@ fn build_and_commit(
     manifest.commit(&ctx.segdir)?;
     // After the commit, so a range that is built again does not list its blocks twice.
     merkle.commit(&ctx.opts.data_dir, u.start);
-    // PR #59 review m-a: the range is in the manifest, so its resume blobs (the row-count one
+    // The range is in the manifest, so its resume blobs (the row-count one
     // can be MBs) are dead weight. A kill before this commit leaves them: the next range's
     // commit replaces them, and a resume only uses a blob whose range matches exactly. After
     // the merkle commit, and a failure only logs: it must not skip the merkle writes or fail
-    // a range that is already committed (fix round 2).
+    // a range that is already committed.
     let dropped = ctx.hot.rw().and_then(|mut txn| {
         kdx_hot::chaincount::drop_range(&mut txn)?;
         kdx_hot::rowcount::drop_range(&mut txn)?;
@@ -913,7 +913,7 @@ fn build_and_commit(
     Ok((entry, prev, (decode_secs, finish_secs, commit_secs)))
 }
 
-/// Ruling R-5, backfill side (soft): a payload Merkle mismatch leaves the record's
+/// Merkle mismatch rule, backfill side (soft): a payload Merkle mismatch leaves the record's
 /// `merkle_verified` false and the range goes on. Per committed range the blocks are counted
 /// in `kdx_merkle_blocks_total{result}` and each mismatch is appended to
 /// `<data_dir>/merkle-unverified.jsonl` as `{chain, height, hash, which, legacy}`. While the

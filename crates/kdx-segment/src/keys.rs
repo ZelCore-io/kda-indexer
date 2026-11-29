@@ -1,6 +1,6 @@
 //! `keys.ef`: Elias-Fano list of the first TxNum (relative to the range's first TxNum) of every
 //! BlockOrd slot, plus one end sentinel (= the range's tx count). A slot without a block
-//! (chain not in the graph yet, spec Review Focus 1) repeats the next slot's start, so its tx
+//! (chain not in the graph yet) repeats the next slot's start, so its tx
 //! count is 0.
 //!
 //! File: `b"KDXK"`, `u8 version = 1`, `u32 LE slot_width`, `u64 LE slots`, then the sucds
@@ -53,7 +53,7 @@ impl Keys {
         }
         let slot_width = u32::from_le_bytes(b[5..9].try_into()?);
         let slots = u64::from_le_bytes(b[9..17].try_into()?) as usize;
-        // Checked read: a damaged file is an `Err`, not a panic or an abort inside sucds (M-6).
+        // Checked read: a damaged file is an `Err`, not a panic or an abort inside sucds.
         let (ef, used) = ef::load(&b[17..]).with_context(|| format!("{}", path.display()))?;
         if 17 + used != b.len() {
             bail!(
@@ -63,7 +63,7 @@ impl Keys {
             );
         }
         let ef = ef.enable_rank();
-        // A damaged slot count must not overflow (fuzz `ef_keys`, found after M-6).
+        // A damaged slot count must not overflow (found by fuzz `ef_keys`).
         if slots.checked_add(1) != Some(ef.len()) {
             bail!("{}: {} values for {slots} slots", path.display(), ef.len());
         }

@@ -1,6 +1,6 @@
-//! A chain-data name past the MDBX key limit must not stop ingest (review H2): a 5 KB
+//! A chain-data name past the MDBX key limit must not stop ingest: a 5 KB
 //! TRANSFER side and a 5 KB module name go through `index_block` and `tail::apply`. Also:
-//! `apply` then `unwind_to` leaves every table as before (review L1).
+//! `apply` then `unwind_to` leaves every table as before.
 
 use kdx_decode::{decode_block, index_block, VerifyReport};
 use kdx_hot::dict::HotDict;
@@ -86,13 +86,13 @@ fn rows(store: &HotStore) -> Vec<(String, Vec<u8>, Vec<u8>)> {
     let ro = store.ro().unwrap();
     let mut out = Vec::new();
     for t in kdx_hot::Table::all() {
-        // Balance dirty marks and token rows survive an undo by design (B-3: no balance undo
+        // Balance dirty marks and token rows survive an undo by design (no balance undo
         // ops; the reconciler re-reads the rows).
         if t.name().starts_with("Dict") || t.is_additive() {
             continue;
         }
         for (k, v) in ro.scan(t, &[], |_| true).unwrap() {
-            // The balance mark watermark (M-11) records blocks applied with marks; an unwind
+            // The balance mark watermark records blocks applied with marks; an unwind
             // leaves it, like the additive tables' marks.
             // So do the D3 history-walk and discovery queues (a token row's companions).
             if t == kdx_hot::Table::Meta
@@ -144,7 +144,7 @@ fn apply_then_unwind_restores_every_table() {
     assert_eq!(rows(&store), before);
 }
 
-/// Re-review N1: an event of `n_x.tok` naming a 3,000-char module of its own governed
+/// An event of `n_x.tok` naming a 3,000-char module of its own governed
 /// namespace in a modref-shaped object is discoverable; its name must never become an MDBX
 /// key. The tail applies the block, drops the name and counts it.
 #[test]
@@ -179,7 +179,7 @@ fn a_long_discovered_module_name_does_not_halt_the_tail() {
     );
 }
 
-/// Re-review N1 backstop: the queue and the pending list drop and count an over-long name
+/// Backstop: the queue and the pending list drop and count an over-long name
 /// whatever path hands it to them (the seed pass's `flush` uses these two).
 #[test]
 fn the_discovery_queue_and_pending_list_drop_over_long_names() {

@@ -50,7 +50,7 @@ pub const READY: &str = "chain_counters_ready";
 pub const AT_PREFIX: &str = "chain_counters_at@";
 
 /// Meta key of the TxNum frontier the counters follow (u64: `next_txnum` after the last
-/// backfill range, freeze or reconcile; review I-2).
+/// backfill range, freeze or reconcile).
 pub const TXNUM_AT: &str = "chain_counters_txnum";
 
 /// Record that the counters follow the store's current `next_txnum`, in the write txn that
@@ -537,7 +537,7 @@ pub fn add_tx(txn: &mut RwTxn<'_>, r: &TxRecord, sign: i64) -> Result<()> {
     };
     let chain = r.key.chain();
     if !term.priced {
-        // Review M-1: counted with 0 gas where stock has a price. Secpass A m-9: an unwind
+        // Counted with 0 gas where stock has a price. An unwind
         // counts under `mode="unwind"`, so `backfill + tail - unwind` is the net stored
         // (comparable with `reconcile-counts --check`'s `unpriced`) after any reorg.
         let mode = if sign >= 0 { "tail" } else { "unwind" };
@@ -611,7 +611,7 @@ pub fn add_tally(txn: &mut RwTxn<'_>, t: &Tally) -> Result<()> {
     Ok(())
 }
 
-/// Meta key of the last backfill range's totals (secpass A m-1): start u32, end u32,
+/// Meta key of the last backfill range's totals: start u32, end u32,
 /// unpriced u64, then per chain `chain u8 ‖ encode_val` (at most 20 chains: under 1 KB).
 /// Written in the range's commit with the totals it added, so a resume that finds the range
 /// committed to MDBX but not to the manifest subtracts exactly them ([`undo_range`]).
@@ -689,7 +689,7 @@ pub fn undo_range(txn: &mut RwTxn<'_>, start: u32, end: u32) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete [`RANGE`]: once the range is in the manifest it is never undone (PR #59 review m-a).
+/// Delete [`RANGE`]: once the range is in the manifest it is never undone.
 pub fn drop_range(txn: &mut RwTxn<'_>) -> Result<()> {
     txn.del(Table::Meta, RANGE.as_bytes())?;
     Ok(())

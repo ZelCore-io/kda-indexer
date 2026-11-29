@@ -1,4 +1,4 @@
-//! Hidden `inspect view-check`: Review Focus 1 and 2 check. Loops `Store::view` beside a
+//! Hidden `inspect view-check`: a store view consistency check. Loops `Store::view` beside a
 //! running indexer (read-only open) and, per iteration, walks the whole posting list of a
 //! busy entity (the `coin` module's events), requiring strictly descending keys (a tx seen
 //! twice = a duplicate), resolves sampled keys by TxKey and by request key, and re-walks the

@@ -1,4 +1,4 @@
-//! Transactions, their command, payloads, results and signers (Task 4).
+//! Transactions, their command, payloads, results and signers.
 //!
 //! Every field answers from the [`TxData`] loaded with the page (no store access), except
 //! the cross-chain half of a transfer that was not preloaded.
@@ -259,7 +259,7 @@ pub enum TransactionPayload {
     ExecutionPayload(ExecutionPayload),
 }
 
-/// Never returned (GQ-3): the indexer has no mempool. Present for schema parity.
+/// Never returned: the indexer has no mempool. Present for schema parity.
 #[derive(Debug, Clone, SimpleObject)]
 pub struct TransactionMempoolInfo {
     pub status: Option<String>,
@@ -460,7 +460,7 @@ impl Signer {
 }
 
 // ---------------------------------------------------------------------------------------
-// Query roots (Task 4)
+// Query roots
 
 fn txs(
     p: ListPage,
@@ -616,7 +616,7 @@ pub async fn query_transaction(
     }
 }
 
-/// The source of a `transactions`/`transfers` list (GQ-19, GQ-20).
+/// The source of a `transactions`/`transfers` list.
 fn list_source(
     account: Option<&str>,
     fungible: Option<&str>,
@@ -664,7 +664,7 @@ fn key_filter(
     })
 }
 
-/// The list behind `transactions(...)`. GQ-19: `accountName` lists the txs
+/// The list behind `transactions(...)`: `accountName` lists the txs
 /// the account sent (`meta.sender`), as the oracle does: the account's `sndr` postings when
 /// the view is sender-ready, else its `acct` postings filtered on the record's
 /// sender. With `requestKey` or `blockHash` the source is that key or block, filtered on
@@ -905,7 +905,7 @@ pub async fn query_events(
         }
     } else {
         // `moduleName` alone (ZelCore extension): no module posting family, so heights are
-        // walked down from the tip, as a list without a selective argument (GQ-20).
+        // walked down from the tip, as a list without a selective argument.
         SourceSpec::Heights
     };
     let spec = ListSpec {
@@ -1514,7 +1514,7 @@ mod cgfix_tests {
         String::from_utf8(b).unwrap()
     }
 
-    /// F1, F3, F5, F6, F8, F9 and `Transfer.amount` on a user tx.
+    /// The oracle wire formats and `Transfer.amount` on a user tx.
     #[tokio::test]
     async fn user_tx_formats() {
         let cmd = json!({
@@ -1540,7 +1540,7 @@ mod cgfix_tests {
                block { weight target } }",
         )
         .await;
-        // F1: the node's base64url, the same numbers as the old decimals.
+        // The node's base64url, the same numbers as the old decimals.
         assert_eq!(v["block"]["weight"], json!(WEIGHT_B64));
         assert_eq!(v["block"]["target"], json!(TARGET_B64));
         assert_eq!(
@@ -1551,24 +1551,24 @@ mod cgfix_tests {
             kdx_decode::header::le256_decimal(&le32(TARGET_B64)),
             TARGET_DEC
         );
-        // F3: the tx's meta creationTime (whole seconds), not the block time.
+        // The tx's meta creationTime (whole seconds), not the block time.
         assert_eq!(
             v["transfer"]["creationTime"],
             json!("2024-06-11T12:50:52.000Z")
         );
-        // F5 (rule a): the nonce is the command's string as the node holds it.
+        // The nonce is the command's string as the node holds it.
         assert_eq!(v["cmd"]["nonce"], json!("\"2024-06-11T12:52:52.004Z\""));
-        // F6: the code JSON-quoted, as the oracle sends it.
+        // The code JSON-quoted, as the oracle sends it.
         assert_eq!(
             v["cmd"]["payload"]["code"],
             json!(r#""(coin.transfer \"a\" \"b\" 1.0)\n""#)
         );
-        // F8: "" when the signer names no scheme; a named scheme is kept (rule a).
+        // "" when the signer names no scheme; a named scheme is kept (rule a).
         assert_eq!(
             v["cmd"]["signers"],
             json!([{"scheme": ""}, {"scheme": "ED25519"}])
         );
-        // F9: parameterText in the oracle's number layout; parameters keeps the node's.
+        // ParameterText in the oracle's number layout; parameters keeps the node's.
         assert_eq!(
             v["event"]["parameterText"],
             json!(r#"["a","b",26.57382,0.00000236,1e-7]"#)
@@ -1581,7 +1581,7 @@ mod cgfix_tests {
         assert_eq!(v["transfer"]["amount"], json!("26.57382"));
     }
 
-    /// F4: coinbase rows carry the node's coinbase reqKey, and their ids follow it.
+    /// Coinbase rows carry the node's coinbase reqKey, and their ids follow it.
     #[tokio::test]
     async fn coinbase_rows_carry_the_node_req_key() {
         let out = json!({"reqKey": CB_RK, "result": {"status": "success", "data": "ok"}});
@@ -1658,7 +1658,7 @@ mod cgfix_tests {
         );
     }
 
-    /// F9 precision (review, cross-branch): an 18-digit decimal reaches the node, the oracle
+    /// Precision: an 18-digit decimal reaches the node, the oracle
     /// and us as Pact's `{"decimal": "..."}` object, and `parameterText` keeps it verbatim,
     /// equal to the oracle's text (live sample: kaddex.exchange.UPDATE, c2 h6951209,
     /// requestKey hEffZb8kQ_Dm99fiTK95AenYeJqWyHIkyBDc8Ry_GqI).
@@ -1679,7 +1679,7 @@ mod cgfix_tests {
         );
     }
 
-    /// F10 `cmd.payload` null vs `{}` (rule b): a union or interface whose fragments select
+    /// `cmd.payload` null vs `{}`: a union or interface whose fragments select
     /// none of its fields answers `{}`, as the oracle does; a matching fragment is unchanged
     /// and a missing value stays `null`.
     #[tokio::test]
@@ -1718,7 +1718,7 @@ mod cgfix_tests {
         assert_eq!(v["guard"], json!({"__typename": "UserGuard", "fun": "f"}));
     }
 
-    /// M1 (GQ-19): `transactions(accountName)` keeps only the account's own txs.
+    /// `transactions(accountName)` keeps only the account's own txs.
     #[test]
     fn account_transactions_are_sender_rows() {
         let spec = transactions_spec(

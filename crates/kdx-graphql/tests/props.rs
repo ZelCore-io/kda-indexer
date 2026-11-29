@@ -1,4 +1,4 @@
-//! Property tests of the GraphQL adapter (plan Task 13, T-1): Relay ids and cursors survive
+//! Property tests of the GraphQL adapter: Relay ids and cursors survive
 //! a round trip and never panic on a flipped or cut token, and aliases and fragments count
 //! toward complexity. The complexity test compares the walker with a counter written here.
 

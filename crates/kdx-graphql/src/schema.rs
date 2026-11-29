@@ -481,7 +481,7 @@ impl Query {
             }
             view.check_deadline()
         };
-        // `None`: the swap history fill has not finished (secpass A I-3).
+        // `None`: the swap history fill has not finished.
         let row = crate::gql(ctx)
             .state()?
             .read_heavy(move |view| {

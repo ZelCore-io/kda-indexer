@@ -1,4 +1,4 @@
-//! GQ-15: `NonFungibleTokenBalance.guard` and `.info` answer from `NftDetails`; a holding with
+//! `NonFungibleTokenBalance.guard` and `.info` answer from `NftDetails`; a holding with
 //! no usable details gets an error on that field only, never a `null` account.
 
 use std::sync::Arc;

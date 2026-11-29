@@ -260,7 +260,7 @@ async fn follower(
             }
             Ok(Some((outcome, mut hs, prepared, merkle_bad, merkle_seen))) => {
                 backoff = 1;
-                // R-5 strict: commit the blocks before the bad one, then halt the chain.
+                // Strict Merkle rule: commit the blocks before the bad one, then halt the chain.
                 hs.truncate(prepared.len());
                 if merkle_bad.is_some() && prepared.is_empty() {
                     if out.send(merkle_halt(chain)).await.is_ok() {
@@ -333,7 +333,7 @@ fn merkle_halt(chain: u8) -> Batch {
     }
 }
 
-/// Ruling R-5, tail side (strict). Every block's Merkle outcome is returned for counting
+/// Merkle mismatch rule, tail side (strict). Every block's Merkle outcome is returned for counting
 /// (the caller counts after its batch reaches the writer). The first block
 /// whose payload does not verify is fetched again once (single payload); if it still does not
 /// verify, the blocks before it are returned with its height, and the caller commits them and
@@ -520,7 +520,7 @@ fn log_progress(ctx: &Ctx, blocks: u64, reorgs: u32) {
 /// Run the tail until `shutdown` (or until every follower has stopped: `--until`, halts).
 pub async fn run(ctx: Arc<Ctx>, shutdown: CancellationToken) -> Result<()> {
     let keep = u32::try_from(ctx.opts.finality_depth)? + 1;
-    // PR #48 review I-1: stored counts a build without them left behind are not trusted.
+    // Stored counts a build without them left behind are not trusted.
     crate::row_counts::startup_guard(&ctx.hot)?;
     let cut = ctx.node.cut().await.context("tail: /cut")?;
     let tip_h = cut.hashes.values().map(|e| e.height).min().unwrap_or(0);

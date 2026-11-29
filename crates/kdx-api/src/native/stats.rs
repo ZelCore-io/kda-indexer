@@ -1,5 +1,5 @@
-//! `GET /api/v1/stats`: exact counts. Circulating supply joins with the compat `/stats` work
-//! (Task 6); until then the field is absent.
+//! `GET /api/v1/stats`: exact counts. Circulating supply joins with the compat `/stats` work;
+//! until then the field is absent.
 //!
 //! Counts come from the frozen manifest plus the hot rows. Per-chain counts of the frozen
 //! ranges are summed in the background (ranges are immutable, so each is counted once) and appear
@@ -103,7 +103,7 @@ fn frozen_per_chain(seg: &Arc<Segments>) -> Option<PerChain> {
 }
 
 /// Sum of the per-chain counts of `keys`. A key missing from `done` (pruned between the
-/// readiness check and this sum, R-01) gives `None`; the caller reports the counts as not ready.
+/// readiness check and this sum) gives `None`; the caller reports the counts as not ready.
 fn sum_counted(
     done: &HashMap<(u32, u32, u64), PerChain>,
     keys: impl Iterator<Item = (u32, u32, u64)>,
@@ -216,7 +216,7 @@ mod sum_tests {
         assert_eq!(sum[0], (7, 3));
     }
 
-    /// R-01: a range pruned between the readiness check and the sum is not counted, and
+    /// A range pruned between the readiness check and the sum is not counted, and
     /// does not panic.
     #[test]
     fn missing_key_gives_none_without_panic() {

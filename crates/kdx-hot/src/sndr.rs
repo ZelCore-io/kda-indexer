@@ -157,7 +157,7 @@ pub fn drop_family(txn: &mut RwTxn<'_>, family: Family) -> Result<DropStats> {
         );
     }
     let f = family as u8;
-    // Postings removed outside the tail: readers walk until `reconcile-counts` (PR #48).
+    // Postings removed outside the tail: readers walk until `reconcile-counts`.
     crate::rowcount::clear_ready(txn)?;
     let mut st = DropStats::default();
     loop {

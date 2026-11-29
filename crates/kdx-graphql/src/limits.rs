@@ -13,7 +13,7 @@
 //!   safety ceiling [`BUDGET_CEILING`] (`budget`; a batch counts the sum of its operations,
 //!   see [`request_budget`]).
 //!
-//! The walk runs on the freshly parsed document before any other walk of it (C-1). Fragments
+//! The walk runs on the freshly parsed document before any other walk of it. Fragments
 //! are expanded where they are spread, so neither fragments, aliases nor inline fragments get
 //! around it. Every operation of the document is walked; the largest one is the budget.
 //!
@@ -127,7 +127,7 @@ pub const MAX_COUNTS: u64 = 2;
 /// Connections whose `totalCount` is known with their page and needs no decoding (a block's
 /// tx keys, a tx's own rows, a block range): bounded and cheap. Every other `totalCount`,
 /// including one under a type the walker cannot resolve, is a deferred count walk (fail
-/// closed, SR7-3). A block's `events` count is neither: see [`BLOCK_EVENTS`]. Only
+/// closed). A block's `events` count is neither: see [`BLOCK_EVENTS`]. Only
 /// connections that have a `totalCount` field are listed (M8).
 const CHEAP_COUNTS: &[&str] = &[
     "BlockTransactionsConnection",
@@ -191,9 +191,9 @@ struct Walk<'a> {
     stack: Vec<&'a str>,
     visits: usize,
     cost: Cost,
-    /// Defaults of the current operation's variables (SR7-1).
+    /// Defaults of the current operation's variables.
     defaults: std::collections::HashMap<Name, Option<Value>>,
-    /// Introspection list fields on the current path (SR7-2: none may repeat).
+    /// Introspection list fields on the current path (none may repeat).
     intro_lists: Vec<&'a str>,
     /// Output types, to tell connections from lists (R7I-8).
     reg: &'a Registry,
@@ -205,7 +205,7 @@ struct Walk<'a> {
     counts: u64,
     /// Introspection cost of the current operation.
     intro_cost: u64,
-    /// `crossChainTransfer` fields on the current path (M-5).
+    /// `crossChainTransfer` fields on the current path.
     xchain: usize,
     /// The `Query.pool` field being walked: its page arguments are the ones its
     /// `Pool.transactions` serves when that field gives none of its own.
@@ -215,7 +215,7 @@ struct Walk<'a> {
     enforce: bool,
 }
 
-/// A `crossChainTransfer` inside another one (M-5): priced as the per-item store read it
+/// A `crossChainTransfer` inside another one: priced as the per-item store read it
 /// would be if not answered from the pair already loaded.
 pub const NESTED_XCHAIN_COST: u64 = 10;
 /// DEX (B3) costs in the read budget: `dexMetrics` reads every listable pair over its range,
@@ -226,7 +226,7 @@ pub const DEX_METRICS_COST: u64 = 100_000;
 pub const DEX_LIST_COST: u64 = 20_000;
 pub const DEX_READ_COST: u64 = 200;
 
-/// The directive cap of one field, fragment or spread (C-1: counted here, inside the
+/// The directive cap of one field, fragment or spread (counted here, inside the
 /// bounded walk, instead of async-graphql's `limit_directives`, whose walk expands every
 /// fragment spread with no visit cap).
 fn directives(n: usize, what: &str) -> Result<(), ServerError> {
@@ -242,7 +242,7 @@ fn directives(n: usize, what: &str) -> Result<(), ServerError> {
 /// An argument as the analysis sees it.
 enum Arg {
     Absent,
-    /// Bound to a variable with no value and no default (SR7-1: costed at the maximum).
+    /// Bound to a variable with no value and no default (costed at the maximum).
     Unbound,
     Val(Value),
 }
@@ -256,7 +256,7 @@ impl Arg {
     }
 }
 
-/// Introspection list fields and the multiplier each one's subtree is counted with (SR7-2):
+/// Introspection list fields and the multiplier each one's subtree is counted with:
 /// the schema's averages rounded up (about 86 types, 4 fields per type, under one argument
 /// per field), so the cost of a query tracks the size of its answer.
 const INTRO_LISTS: &[(&str, u64)] = &[
@@ -270,7 +270,7 @@ const INTRO_LISTS: &[(&str, u64)] = &[
     ("directives", 4),
 ];
 
-/// Introspection cost cap per operation (SR7-2). The graphql-js introspection query costs
+/// Introspection cost cap per operation. The graphql-js introspection query costs
 /// about 32,000 under [`INTRO_LISTS`]; three of them in one document are refused.
 pub const MAX_INTROSPECTION_COST: u64 = 100_000;
 
@@ -401,7 +401,7 @@ impl<'a> Walk<'a> {
                         // else (unknown or unresolved parent, interface, fragment) it is a
                         // count walk.
                         "totalCount" if !(wrap == Wrap::Conn && ty.is_some_and(cheap_count)) => {
-                            // A count walk (GQ-10): a fixed cost, and few per operation.
+                            // A count walk: a fixed cost, and few per operation.
                             self.counts = self.counts.saturating_add(self.outer);
                             // Enforced in the served budget too: a
                             // resource bound, not one of stock's limits.
@@ -726,7 +726,7 @@ impl<'a> Walk<'a> {
                 }
             }
             "chainAccounts" | "countersOfEachChain" => CHAINS,
-            // Every account a key guards, up to the resolver's cap (I-3).
+            // Every account a key guards, up to the resolver's cap.
             "fungibleAccountsByPublicKey" | "fungibleChainAccountsByPublicKey" => {
                 crate::types::account::MAX_KEY_ACCOUNTS as u64
             }
@@ -905,7 +905,7 @@ struct StockVerdict {
 
 #[async_graphql::async_trait::async_trait]
 impl Extension for LimitsExt {
-    /// C-1: the sizes are checked, then the document is parsed here and analyzed (a walk
+    /// The sizes are checked, then the document is parsed here and analyzed (a walk
     /// capped at [`MAX_VISITS`]) before anything else sees it. async-graphql's own parse step
     /// (`check_recursive_depth`, and `limit_directives` when set) expands every fragment spread
     /// with no memo and no visit cap, synchronously on a runtime worker; a fragment bomb of
@@ -1171,7 +1171,7 @@ mod tests {
         );
     }
 
-    /// M-5: a `crossChainTransfer` inside another one is priced at the per-item read cost;
+    /// A `crossChainTransfer` inside another one is priced at the per-item read cost;
     /// the first level keeps its price.
     #[test]
     fn nested_cross_chain_transfer_is_priced_per_read() {
@@ -1233,7 +1233,7 @@ mod tests {
         assert!(c("{ blocksFromHeight(startHeight: 0, first: 200) { edges { node { transactions { totalCount } } } } }").unwrap() < 1000);
     }
 
-    /// I-3: the by-public-key lists are priced at the accounts they can return (100).
+    /// The by-public-key lists are priced at the accounts they can return (100).
     #[test]
     fn by_public_key_lists_are_priced_at_their_cap() {
         let c = |q: &str| cost(q, serde_json::json!({})).map(|c| c.complexity);
@@ -1542,7 +1542,7 @@ mod tests {
         let absent = charts("").unwrap_or(u64::MAX);
         assert!(absent >= 20 * 10 * DEX_LIST_COST, "{absent}");
         // A zero page with a cursor serves the default page (stock), and is priced so: the
-        // aliased charts of every served pool count (M-1).
+        // aliased charts of every served pool count.
         let zero = charts("(first: 0, after: \"OTk5OTk5\")").unwrap_or(u64::MAX);
         assert!(zero >= 20 * 10 * DEX_LIST_COST, "{zero}");
         let zero = charts("(last: 0, before: \"MA==\")").unwrap_or(u64::MAX);

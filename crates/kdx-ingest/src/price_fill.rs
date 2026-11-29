@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(prices::lookup(&hot.ro().unwrap(), "free.t").unwrap(), None);
     }
 
-    /// I-1 / m-5 (hot pass over blocks with their own logs): a resumed fill re-reads two
+    /// Hot pass over blocks with their own logs: a resumed fill re-reads two
     /// tail blocks the live tail applied (10, then a newer swap at 20). A reorg that unwinds
     /// both must leave no price (stock drops both swaps), not block 10's orphaned row.
     #[test]

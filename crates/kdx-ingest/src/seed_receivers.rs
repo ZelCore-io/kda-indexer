@@ -18,11 +18,11 @@
 //!   D3 rows: through `balances::mark_row` (the postings' mark path) at the height of the
 //!   latest tx naming them, every [`TX_CHUNK`] txs with the resume cursor
 //!   `Meta balances_seed_receivers_cursor` (start height, next TxNum, errors so far). A key
-//!   whose verified `Balances` row was read at or above that height is not marked (review H1:
-//!   an older row predates the credit). The end sets `balances_seed_receivers` to `to`, stores
+//!   whose verified `Balances` row was read at or above that height is not marked
+//!   (an older row predates the credit). The end sets `balances_seed_receivers` to `to`, stores
 //!   the error count (`balances_seed_receivers_errors`, shown by `--status`) and removes the
 //!   cursor. Idempotent: a rerun marks the same rows.
-//! - Refused (review L3) while the store has no tail yet or its backfill is incomplete (MDBX
+//! - Refused while the store has no tail yet or its backfill is incomplete (MDBX
 //!   frontier ≠ segment manifest frontier): a backfill resume truncates names interned after
 //!   its frontier, and the pass's `BalanceSeed` keys would then point at reused ids.
 //! - `dry_run` ([`Opts`]): reads only, and reports `candidates`, `new_accounts`,
@@ -35,11 +35,11 @@
 //! (incl. receivers only in `result.data`), token execs that emitted nothing of the token,
 //! non-TRANSFER events of tracked tokens and `fungible-v2` module references, capped per tx and
 //! per pass (a budget of distinct rows per token; a hit drops and counts that token's excess,
-//! the pass completes, review H2). A coinbase below the injection fix whose block's miner
+//! the pass completes). A coinbase below the injection fix whose block's miner
 //! account holds a `"` gives the accounts it really credited, on its chain. Discovered modules
-//! are queued for the reconciler's `describe-module` check ([`check_discovered`], review M1),
-//! and tokens tracked below the done height get their history walked (review M2; in the
-//! service in resumable slices, [`history_begin`], re-review N2). As the tail
+//! are queued for the reconciler's `describe-module` check ([`check_discovered`]),
+//! and tokens tracked below the done height get their history walked (in the
+//! service in resumable slices, [`history_begin`]). As the tail
 //! grows the pass is pending again and walks only the new heights (hourly in the service).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -116,25 +116,25 @@ pub struct ReceiversReport {
     pub skipped_existing: u64,
     /// D3: candidates of a not-fungible module, or new keys of a module at its row cap.
     pub skipped_module: u64,
-    /// D3: discovered modules the pass queued for their `describe-module` check (review M1;
-    /// e.g. found by a `fungible-v2` modref); tracked once the node confirms them.
+    /// D3: discovered modules the pass queued for their `describe-module` check
+    /// (e.g. found by a `fungible-v2` modref); tracked once the node confirms them.
     pub tokens_noted: u64,
     /// D3: coinbases below the injection fix whose miner account holds a `"`.
     pub injected_miners: u64,
     /// D3: distinct capped candidates taken (events, token rows of execs).
     pub event_candidates: u64,
     /// D3: capped candidates dropped per tracked token at its per-pass budget of distinct rows
-    /// (`Opts::max_event_candidates`, review H2); counted per take (a repeat of a dropped row
+    /// (`Opts::max_event_candidates`); counted per take (a repeat of a dropped row
     /// counts again: a distinct count would need memory the chain data controls). The pass completes regardless; Meta
     /// `balances_seed_token_receivers_dropped` keeps them for `--status`.
     pub dropped_tokens: BTreeMap<String, u64>,
     /// D3: discovered modules not queued because the pass reached
-    /// [`MAX_DISCOVERED_PER_PASS`] (review M1).
+    /// [`MAX_DISCOVERED_PER_PASS`].
     pub discovered_dropped: u64,
     /// D3: discovered modules not queued because their namespace reached
     /// [`MAX_DISCOVERED_PER_NAMESPACE`] in this pass (security review).
     pub discovered_namespace_dropped: u64,
-    /// D3: discoverable module names over `MAX_MODULE_LEN` bytes, dropped (re-review N1).
+    /// Discoverable module names over `MAX_MODULE_LEN` bytes, dropped.
     pub discovered_too_long: u64,
     /// D3: rule 2b references and rows (a tracked token named in code) dropped at the per-tx
     /// caps (`kdx_decode::receivers::MAX_MODREF_PAIRS_PER_TX` rows,
@@ -146,7 +146,7 @@ pub struct ReceiversReport {
     /// D3: exec-derived rows dropped at a sender's budget, and at the exec ceiling.
     pub dropped_exec_sender: u64,
     pub dropped_exec_ceiling: u64,
-    /// D3: newly tracked tokens whose history this run walked (review M2); a dry run: would
+    /// D3: newly tracked tokens whose history this run walked; a dry run: would
     /// walk.
     pub rewalk_tokens: u64,
     /// D3: the bound on tracked-token candidates of this pass: tracked tokens × the
@@ -210,8 +210,8 @@ fn be_u32(v: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(v.try_into().ok()?))
 }
 
-/// The fork heights of `network`; mainnet01's with a warning when this build has none
-/// (review L2). The fallback scans more txs on a network whose forks came earlier, nothing
+/// The fork heights of `network`; mainnet01's with a warning when this build has none.
+/// The fallback scans more txs on a network whose forks came earlier, nothing
 /// is missed.
 pub fn forks_for(network: &str) -> Forks {
     network_forks(network).unwrap_or_else(|| {
@@ -224,7 +224,7 @@ pub fn forks_for(network: &str) -> Forks {
     })
 }
 
-/// Refuse the pass (review L3) while the store has no tail yet, or its backfill stopped
+/// Refuse the pass while the store has no tail yet, or its backfill stopped
 /// between a range's MDBX commit and its manifest: the next backfill resume truncates the
 /// names interned after the manifest frontier, the pass's included.
 pub fn check_ready(txn: &impl Txn, segdir: &Path) -> Result<()> {
@@ -252,7 +252,7 @@ pub fn check_ready(txn: &impl Txn, segdir: &Path) -> Result<()> {
 /// Pending marks of one write txn, plus a dry run's pass-wide sets.
 #[derive(Default)]
 struct Pending {
-    /// `(account, module, chain)` with the highest height of a tx that names it (review H1).
+    /// `(account, module, chain)` with the highest height of a tx that names it.
     rows: BTreeMap<(String, String, u8), u32>,
     /// D3: discovered modules to queue for their `describe-module` check, per chain, with the
     /// lowest height seen.
@@ -262,7 +262,7 @@ struct Pending {
     dry_new: HashSet<String>,
     dry_tokens: HashSet<String>,
     /// D3: distinct capped rows taken per tracked token over the pass, and by all untracked
-    /// emitters (review H2: distinct rows, not raw takes).
+    /// emitters (distinct rows, not raw takes).
     emitters: HashMap<String, u64>,
     untracked: u64,
     /// D3: hashes of the capped rows taken so far in this pass (a repeat is free).
@@ -283,13 +283,13 @@ struct Pending {
     state: Option<Vec<u8>>,
 }
 
-/// Modules the pass may queue for their `describe-module` check per pass (review M1).
+/// Modules the pass may queue for their `describe-module` check per pass.
 pub const MAX_DISCOVERED_PER_PASS: usize = 8192;
 /// Of those, per namespace (`ns` of `ns.module`; root modules share one), so a flood of junk
 /// namespaces cannot crowd out a real token (security review).
 pub const MAX_DISCOVERED_PER_NAMESPACE: usize = 4;
 
-/// Why a module's candidate is not marked (D3): a not-fungible verdict, or the row cap (I-7)
+/// Why a module's candidate is not marked: a not-fungible verdict, or the row cap
 /// for a key without a row. `None`: mark it.
 fn module_skip(txn: &impl Txn, module: u32, coin: u32, key: &[u8; 9]) -> Result<bool> {
     if module == coin {
@@ -303,7 +303,7 @@ fn module_skip(txn: &impl Txn, module: u32, coin: u32, key: &[u8; 9]) -> Result<
 }
 
 /// A verified `Balances` row read at or above `height`: it already reflects the credit, so it
-/// needs no re-read (review H1). Older or unverified rows are marked like absent keys.
+/// needs no re-read. Older or unverified rows are marked like absent keys.
 pub(crate) fn fresh_row(v: Option<&[u8]>, height: u32) -> bool {
     v.and_then(balances::BalanceRow::decode)
         .is_some_and(|r| !r.unverified && r.as_of >= height)
@@ -324,7 +324,7 @@ impl Pending {
         }
         let r = self.write(hot, &mut d, (coin, keys), cursor, rep);
         if r.is_err() {
-            // Names drained from `pending` never reached MDBX: forget them (review M3).
+            // Names drained from `pending` never reached MDBX: forget them.
             crate::ctx::reload_dict(hot, &mut d)?;
         }
         r
@@ -361,7 +361,7 @@ impl Pending {
         d.persist(&mut txn)?;
         let mut inserted = 0u64;
         for (k, h) in &rows {
-            // The postings' mark path, at the credit's height (review H1).
+            // The postings' mark path, at the credit's height.
             let (a, m, c) = balances::parse_bal_key(k).context("bal key")?;
             let new = txn.get(Table::BalanceDirty, k)?.is_none();
             if balances::mark_row(&mut txn, a, m, c, *h, Some(coin))? && new {
@@ -456,7 +456,7 @@ struct Walk {
     rules: Rules,
     forks: Forks,
     tokens: HashSet<String>,
-    /// A history walk for newly tracked tokens (review M2): only rows of these modules, no
+    /// A history walk for newly tracked tokens: only rows of these modules, no
     /// injected miners, no discovery.
     only: Option<HashSet<String>>,
     max_event_candidates: u64,
@@ -466,7 +466,7 @@ struct Walk {
     max_exec_candidates: u64,
 }
 
-/// A module whose rows the pass may mark: coin, or a name `/local` can call (B-1).
+/// A module whose rows the pass may mark: coin, or a name `/local` can call.
 fn readable(m: &str) -> bool {
     kdx_decode::receivers::readable_module(m)
 }
@@ -522,7 +522,7 @@ fn extract(
             record_token_receivers(r, dict, w.forks, &is_token).map(|t| {
                 if t.modref_capped > 0 {
                     rep.modref_capped += u64::from(t.modref_capped);
-                    // Debug only (review M7): a rewalk over spammy history would flood the
+                    // Debug only: a rewalk over spammy history would flood the
                     // log; the pass logs one summary at its end.
                     tracing::debug!(
                         height = k.height(),
@@ -602,7 +602,7 @@ fn apply(p: &mut Pending, k: TxKey, x: Extracted, w: &Walk, rep: &mut ReceiversR
     }
 }
 
-/// Budget one capped candidate (row hash `row`) charged to emitter `em` (review H2):
+/// Budget one capped candidate (row hash `row`) charged to emitter `em`:
 /// - a row this pass already took is free (repeating strings costs nothing);
 /// - an exec-derived row (`exec:<sender>`) is charged to its tx's sender
 ///   (`max_exec_per_sender`) under one exec ceiling (`max_exec_candidates`), never to the
@@ -718,7 +718,7 @@ struct Carry {
     /// Capped candidates of untracked emitters taken (shared bucket and ceiling).
     untracked: u64,
     event_candidates: u64,
-    /// Distinct rows taken per tracked token, and dropped per token (review L1, H2).
+    /// Distinct rows taken per tracked token, and dropped per token.
     taken: BTreeMap<String, u64>,
     dropped: BTreeMap<String, u64>,
     /// Exec-derived rows taken, and dropped at a sender's budget / the exec ceiling (the
@@ -861,17 +861,17 @@ pub struct Opts {
     /// D1 (default) or D3.
     pub rules: Rules,
     /// D3: distinct capped rows (events, token rows of execs) per tracked token per pass
-    /// (security review; review H2: over it that token's rows are dropped and counted).
+    /// (over it that token's rows are dropped and counted).
     pub max_event_candidates: u64,
     /// D3: capped candidates shared by all untracked emitters per pass.
     pub max_untracked_candidates: u64,
     /// D3: global ceiling on capped candidates per pass.
     pub max_total_candidates: u64,
-    /// D3: the history walk of newly tracked tokens (review M2) runs at most this often
+    /// D3: the history walk of newly tracked tokens runs at most this often
     /// (seconds; 0 = whenever some are pending). The service passes [`REWALK_EVERY_SECS`].
     pub rewalk_every_secs: u32,
     /// D3: `run` walks the history of newly tracked tokens to the end itself (the CLI). The
-    /// service sets false and runs it in slices between its other steps (re-review N2).
+    /// service sets false and runs it in slices between its other steps.
     pub history_inline: bool,
     /// D3: distinct exec-derived token rows per tx sender per pass (security review).
     pub max_exec_per_sender: u64,
@@ -890,7 +890,7 @@ pub const MAX_UNTRACKED_CANDIDATES: u64 = 2_000_000;
 /// Default global ceiling on D3 capped candidates.
 pub const MAX_TOTAL_CANDIDATES: u64 = 20_000_000;
 /// The least interval between the starts of two history walks for newly tracked tokens (a
-/// walk reads all stored history; the service runs it in slices, re-review N2).
+/// walk reads all stored history; the service runs it in slices).
 pub const REWALK_EVERY_SECS: u32 = 24 * 3600;
 
 impl Default for Opts {
@@ -1136,7 +1136,7 @@ fn visit_frozen(
 /// stopped pass commits its chunk and cursor and returns with `stopped`.
 ///
 /// D3, after the walk of `[from, to)`, with [`Opts::history_inline`] (the CLI): the queued
-/// tokens ([`meta::D3_REWALK`], review M2) get their history walked to the end, in the same
+/// tokens ([`meta::D3_REWALK`]) get their history walked to the end, in the same
 /// slices the service runs between its other steps ([`history_begin`]); a pass from 0 covers
 /// them already.
 pub fn run(
@@ -1220,9 +1220,8 @@ pub fn run(
         o,
         ck: (coin, cursor_key),
     };
-    // A resume continues the cursor of a pass with the same start, with its budget counters
-    // (review L1). No cap-hit list is reloaded: a budget hit no longer withholds the pass
-    // (review H2, M3).
+    // A resume continues the cursor of a pass with the same start, with its budget counters.
+    // No cap-hit list is reloaded: a budget hit no longer withholds the pass.
     let resume = match resume {
         Some((f, next, mut c)) if f == from && !o.dry_run => {
             (c.taken, c.dropped, c.exec) = parse_budget(budget.as_deref(), from, next);
@@ -1232,7 +1231,7 @@ pub fn run(
     };
     // The rewalk keys a first pass clears at its end: the tokens queued when it started,
     // which it walked from 0. A resumed attempt reads them back; tokens tracked since walk
-    // only from the cursor and keep theirs for the history walk (PR #66 review C1).
+    // only from the cursor and keep theirs for the history walk.
     let rewalk = match (&resume, o.rules, from) {
         (None, Rules::D3, 0) => {
             if !o.dry_run {
@@ -1315,7 +1314,7 @@ pub fn run(
             meta::BALANCES_SEED_TOKEN_RECEIVERS_DROPPED,
             dropped.to_string().as_bytes(),
         )?;
-        // Written by earlier builds, which withheld the pass on a budget hit (review M3).
+        // Written by earlier builds, which withheld the pass on a budget hit.
         txn.del(
             Table::Meta,
             meta::BALANCES_SEED_TOKEN_RECEIVERS_CAP_HIT.as_bytes(),
@@ -1342,7 +1341,7 @@ pub fn run(
 
     if o.rules == Rules::D3 && from > 0 && o.history_inline {
         // The CLI walks the history of newly tracked tokens to the end here; the service
-        // runs it in slices between its other steps (re-review N2, [`history_begin`]).
+        // runs it in slices between its other steps ([`history_begin`]).
         if let Some(mut hw) = history_begin(hot, dict, segdir, o)? {
             loop {
                 let s = hw.step(hot, dict, segdir, o, HISTORY_SLICE_TXS)?;
@@ -1361,7 +1360,7 @@ pub fn run(
     Ok(rep)
 }
 
-/// Txs per slice of the history walk in the service (re-review N2): a slice is one write
+/// Txs per slice of the history walk in the service: a slice is one write
 /// txn, a few seconds at most, between the reconcile loop's other steps.
 pub const HISTORY_SLICE_TXS: u64 = TX_CHUNK as u64;
 
@@ -1380,7 +1379,7 @@ struct HistState {
     exec_total: u64,
 }
 
-/// A history walk for newly tracked tokens (review M2, re-review N2), begun or resumed by
+/// A history walk for newly tracked tokens, begun or resumed by
 /// [`history_begin`] and advanced one bounded slice at a time by [`HistoryWalk::step`].
 pub struct HistoryWalk {
     snap: Arc<MemDict>,
@@ -1933,7 +1932,7 @@ impl ReceiversReport {
 /// node's `describe-module` lists `fungible-v2`: `Some(true)`; not a fungible module or no
 /// such module: `Some(false)`; node unreachable: `None`, kept for later). A confirmed module
 /// becomes a tracked token (`note_token` at the lowest height that named it, which also queues
-/// its history walk, review M2); a rejected one is dropped. Returns `(tracked, rejected)`.
+/// its history walk); a rejected one is dropped. Returns `(tracked, rejected)`.
 pub fn check_discovered(
     hot: &HotStore,
     dict: &Mutex<HotDict>,

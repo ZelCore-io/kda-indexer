@@ -43,7 +43,7 @@ fn drop_family_sndr_removes_rows_undo_ops_and_the_ready_key() {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("add-index") && msg.contains("drop-family"),
-            "N4: the lock message names the offline commands: {msg}"
+            "the lock message names the offline commands: {msg}"
         );
     }
     assert!(kda_indexer::cmd::hot::drop_family(&cfg(), dir.path(), "acct").is_err());
@@ -55,7 +55,7 @@ fn drop_family_sndr_removes_rows_undo_ops_and_the_ready_key() {
         assert!(!kdx_hot::sndr::hot_ready(&ro).unwrap());
         assert!(
             !kdx_hot::rowcount::marker_set(&ro).unwrap(),
-            "PR #48: counts marker cleared"
+            "counts marker cleared"
         );
         for (k, _) in ro.scan(Table::TailPostings, &[], |_| true).unwrap() {
             assert!(k[0] <= 5, "{k:?}");

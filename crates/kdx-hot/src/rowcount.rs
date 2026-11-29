@@ -14,18 +14,18 @@
 //!   set ([`ready`]); every path that writes frozen ranges outside the freezer clears it
 //!   ([`clear_ready`]), and so does a tx whose output does not render. Without the marker the
 //!   table still follows the tail, it is just not trusted.
-//! - Rollback guard (PR #48 review I-1): `tail::apply` and `tail::unwind_to_with` write
+//! - Rollback guard: `tail::apply` and `tail::unwind_to_with` write
 //!   `Meta row_counts_at@<chain>` = that chain's new `Tail` checkpoint (height and hash) in the
 //!   txn that changes the counts, and `reconcile-counts` writes it for every chain when it sets
 //!   the marker. A build before #48 moves the tips without it, so [`ready`] (and
 //!   [`guard`], run at `run` and tail startup) sees the mismatch and the counts are not used.
 //!   `tail::apply` and `tail::unwind_to_with` also run [`guard`] first, in their own txn, so
 //!   a caller without the startup check (`kda-indexer unwind`) cannot stamp over a mismatch.
-//! - TxNum guard (PR #51 review I-2): each freeze and `reconcile-counts` write
+//! - TxNum guard: each freeze and `reconcile-counts` write
 //!   `Meta row_counts_txnum` ([`TXNUM_AT`]) = `next_txnum` in their txn, and [`ready`] needs it
 //!   equal: a range a build without the stamp backfilled (or froze) is caught although no
 //!   tip moved.
-//! - Backfill keeps the counts from block 0 like the chain counters (secpass A I-1): each
+//! - Backfill keeps the counts from block 0 like the chain counters: each
 //!   range adds its [`Tally`] in its MDBX commit ([`add_tally`]) with the TxNum stamp, and a
 //!   new store sets the marker, so a from-scratch reindex needs no `reconcile-counts`. The
 //!   range's tally is also kept under [`RANGE`], so a resume after a kill between the MDBX and
@@ -47,7 +47,7 @@ pub const READY: &str = "row_counts_ready";
 /// Meta key prefix of the per-chain tip the counts follow (`row_counts_at@<chain>`).
 pub const AT_PREFIX: &str = "row_counts_at@";
 
-/// Meta key of the TxNum frontier the counts follow (review I-2 of PR #51).
+/// Meta key of the TxNum frontier the counts follow.
 pub const TXNUM_AT: &str = "row_counts_txnum";
 
 pub fn at_key(chain: u8) -> String {
@@ -467,13 +467,13 @@ pub fn add_tally(txn: &mut RwTxn<'_>, t: &Tally, sign: i64) -> Result<()> {
     Ok(())
 }
 
-/// Meta key of the last backfill range's counts (secpass A I-1, m-1): start u32, end u32, then
+/// Meta key of the last backfill range's counts: start u32, end u32, then
 /// `key ‖ encode_val` per row (26 B a row; one row per distinct (kind, entity, chain) of the
 /// range, the size of the range's [`Tally`]). Written in the range's commit, so a resume that
 /// finds the range committed to MDBX but not to the manifest subtracts exactly it.
 pub const RANGE: &str = "row_counts_range";
 
-/// The most rows [`set_range`] stores (PR #59 review m-b): 2,000,000 rows, a 52 MB Meta
+/// The most rows [`set_range`] stores: 2,000,000 rows, a 52 MB Meta
 /// value. A range with more distinct (kind, entity, chain) keys stores no blob, so a resume
 /// that finds it committed to MDBX but not to the manifest clears the marker (the walk serves
 /// until `reconcile-counts`), as before the blob existed. Mainnet ranges stay far below it.
@@ -517,7 +517,7 @@ pub fn undo_range(txn: &mut RwTxn<'_>, start: u32, end: u32) -> Result<bool> {
     if (head(0..4), head(4..8)) != (Some(start), Some(end)) || (v.len() - 8) % 26 != 0 {
         return Ok(false);
     }
-    // Compute every row first, then write (PR #59 review m-c, as chaincount): a malformed
+    // Compute every row first, then write (as chaincount): a malformed
     // row or a subtraction below zero changes nothing and the caller clears the marker.
     let mut next = Vec::with_capacity((v.len() - 8) / 26);
     for row in v[8..].chunks(26) {
@@ -545,7 +545,7 @@ pub fn undo_range(txn: &mut RwTxn<'_>, start: u32, end: u32) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete [`RANGE`]: once the range is in the manifest it is never undone (PR #59 review m-a).
+/// Delete [`RANGE`]: once the range is in the manifest it is never undone.
 pub fn drop_range(txn: &mut RwTxn<'_>) -> Result<()> {
     txn.del(Table::Meta, RANGE.as_bytes())?;
     Ok(())

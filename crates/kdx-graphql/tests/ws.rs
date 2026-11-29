@@ -1,4 +1,4 @@
-//! Websocket subscriptions (Task 6, GQ-9): delivery from the block feed, and every
+//! Websocket subscriptions: delivery from the block feed, and every
 //! websocket limit: subscriptions per connection, connections per client, the
 //! `connection_init` timeout, the idle close, the message size cap and the per-message rate
 //! tokens. Slots return to zero when a client goes away.
@@ -284,7 +284,7 @@ async fn message_cap_and_rate_tokens() {
     init(&mut a).await;
     let big = "x".repeat(70 * 1024);
     let _ = a.send(Message::Text(big.into())).await;
-    // L-3: with a close frame (1009), not a dropped connection (1006).
+    // With a close frame (1009), not a dropped connection (1006).
     assert_eq!(recv(&mut a).await.err(), Some(1009));
     // Each message takes a rate token: out of tokens closes 4429.
     let s = server(GraphqlSettings::default(), 10).await;
@@ -311,7 +311,7 @@ async fn message_cap_and_rate_tokens() {
     assert_eq!(closed, Some(4429));
 }
 
-/// I-4: a gap inside a batch is reported after the blocks before it, and the blocks queued
+/// A gap inside a batch is reported after the blocks before it, and the blocks queued
 /// behind it still arrive.
 #[tokio::test]
 async fn gap_inside_a_batch_loses_nothing() {
@@ -397,7 +397,7 @@ async fn sizes(ws: &mut Ws, n: usize, field: &str) -> BTreeMap<String, Vec<Vec<i
     got
 }
 
-/// I-1, M3: a message carries at most its priced blocks: one per subscribed chain without
+/// A message carries at most its priced blocks: one per subscribed chain without
 /// `quantity`, and the newest `quantity` with it (`max_page` no longer clamps
 /// it; the safety cap is 1,000).
 #[tokio::test]
@@ -434,7 +434,7 @@ async fn messages_carry_at_most_their_priced_blocks() {
     assert_eq!(got["2"], [vec![2, 3]]);
 }
 
-/// I-1: an `events` message carries at most the default page of events; the rest follow.
+/// An `events` message carries at most the default page of events; the rest follow.
 #[tokio::test]
 async fn events_messages_carry_at_most_the_priced_events() {
     let s = server(GraphqlSettings::default(), 1000).await;
@@ -454,7 +454,7 @@ async fn events_messages_carry_at_most_the_priced_events() {
     assert_eq!(lens, [20, 20, 5]);
 }
 
-/// I-1: a subscriber that falls more than the feed's buffer behind gets one gap error and
+/// A subscriber that falls more than the feed's buffer behind gets one gap error and
 /// stays open from the feed's tail.
 #[tokio::test]
 async fn lagging_subscriber_gets_a_gap_and_stays_open() {
@@ -484,7 +484,7 @@ async fn lagging_subscriber_gets_a_gap_and_stays_open() {
     assert_eq!(got["1"], [vec![1]]);
 }
 
-/// I-2: a query over the websocket is refused before it runs (only subscriptions there).
+/// A query over the websocket is refused before it runs (only subscriptions there).
 #[tokio::test]
 async fn queries_over_the_socket_are_refused() {
     let s = server(GraphqlSettings::default(), 1000).await;
@@ -573,7 +573,7 @@ async fn refused(ws: &mut Ws, id: &str, reason: &str) {
     );
 }
 
-/// M-2 with the default caps: one client holds at most `ws_subs_per_ip` (40) subscriptions
+/// With the default caps, one client holds at most `ws_subs_per_ip` (40) subscriptions
 /// over all its connections; the /64s of one IPv6 /48 share `ws_conns_per_48` (30)
 /// connections and `ws_subs_per_48` (120) subscriptions; other clients are still served.
 #[tokio::test]

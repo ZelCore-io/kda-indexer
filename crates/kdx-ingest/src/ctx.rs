@@ -136,7 +136,7 @@ impl Ctx {
 
     /// Replace the in-memory dictionary with the persisted one. Called after a write txn that
     /// may have run `HotDict::persist` failed: the names it drained from `pending` never
-    /// reached MDBX, so ids must not be handed out from memory (review M3). A failed reload is
+    /// reached MDBX, so ids must not be handed out from memory. A failed reload is
     /// an error the caller returns: going on with the drained in-memory dictionary
     /// would hand out ids that are not in `DictRev`.
     pub fn reload_dict(&self, dict: &mut HotDict) -> Result<()> {

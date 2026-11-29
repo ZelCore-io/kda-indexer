@@ -1,6 +1,6 @@
 //! Object types of the Kadena schema. Names, arguments, defaults and nullability match the
 //! vendored SDL exactly (`tests/parity.rs`). Field resolvers that are not served yet answer
-//! `NOT_SUPPORTED`; Tasks 3–6 fill them in.
+//! `NOT_SUPPORTED` until resolved.
 
 use async_graphql::{Interface, Object, SimpleObject, ID};
 

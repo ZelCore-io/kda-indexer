@@ -1,4 +1,4 @@
-//! Tx-keyed lists (Task 4): transactions, events and transfers.
+//! Tx-keyed lists: transactions, events and transfers.
 //!
 //! - A list is a [`ListSpec`]: a key source (one posting list, a request key, a block, or the
 //!   heights walked down from the tip), key-level filters (chain, heights, `minimumDepth`)
@@ -17,10 +17,10 @@
 //!   it decodes as before and now resumes at its row (before, a frozen tx's remaining rows were
 //!   skipped); a damaged cursor or a block-list cursor is refused with `invalid cursor`, one
 //!   whose block was reorged away with `cursor invalidated by reorg`.
-//! - One page is one store read (GQ-5): the records, their blocks, outputs and, when the
+//! - One page is one store read: the records, their blocks, outputs and, when the
 //!   operation selects it, the other half of each cross-chain transfer are loaded in that
 //!   read; nested fields then answer from owned data. No `View` crosses an `.await`. A list
-//!   is a heavy read (`ApiState::read_heavy`, H-1), except a list of one block
+//!   is a heavy read (`ApiState::read_heavy`), except a list of one block
 //!   ([`block_list`]): nested in the block or a root list with `blockHash`,
 //!   which reads that block by key on a plain read slot.
 //! - `first`/`after` walks newest first. `last`/`before` on a plain posting list (an account,
@@ -30,7 +30,7 @@
 //!   intersection, `isCoinbase: true`, the height walk) first collect the keys between the
 //!   cursor and the newest end (keys only, at most [`BACK_KEYS`], else `LIMIT`), then load
 //!   from the cursor outward. Both check the request deadline every 64 keys.
-//! - `totalCount` (GQ-10) is exact, as stock's: a count walk of every item, run only when the
+//! - `totalCount` is exact, as stock's: a count walk of every item, run only when the
 //!   field is selected, bounded only by the request deadline. A walk the deadline cuts answers
 //!   a `COUNT_TIMEOUT` error at `totalCount`, never a partial number ([`count`]).
 
@@ -63,7 +63,7 @@ pub const MAX_HEIGHTS: u32 = 20_000;
 pub const MAX_NAME: usize = 512;
 
 const CHECK_EVERY: usize = 64;
-/// How long one page read may scan (H-1): a sparse or empty match stops here and releases
+/// How long one page read may scan: a sparse or empty match stops here and releases
 /// its heavy slot instead of holding it to the request deadline.
 pub const SCAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -227,7 +227,7 @@ pub fn load(
     })))
 }
 
-/// The `Block` node of a stored block. `types/block.rs` (Task 3) gives `Block` its fields;
+/// The `Block` node of a stored block. `types/block.rs` gives `Block` its fields;
 /// this is the one place tx, event and transfer nodes build it.
 pub fn block_node(b: &Arc<BlockRecord>) -> Block {
     Block::new(b.clone())
@@ -265,7 +265,7 @@ pub enum SourceSpec {
     },
     /// The txs of one block.
     Block(Hash32),
-    /// Every user tx, heights walked down from the tip (GQ-20 exception).
+    /// Every user tx, heights walked down from the tip (an exception to the selective-argument rule).
     Heights,
 }
 
@@ -281,7 +281,7 @@ pub struct KeyFilter {
     pub user_only: bool,
 }
 
-/// `events.parametersFilter` (GQ-11). Stock documents a Prisma JSON filter here and then
+/// `events.parametersFilter`. Stock documents a Prisma JSON filter here and then
 /// never reads the argument: every value, malformed included, answers the unfiltered events.
 /// We serve the Prisma JSON filter forms on the params array (each a row predicate, so the
 /// list costs what the unfiltered list costs), ANDed when several keys are given:
@@ -761,7 +761,7 @@ struct Bounds {
 
 /// Whether `spec`'s newest-first walk puts each block's coinbase before its user txs:
 /// `transactions(isCoinbase: true)`, as stock orders by creation time and the coinbase has the
-/// block's (controller ruling on PR #30). A list of one block is already in node order, the
+/// block's (accepted after review). A list of one block is already in node order, the
 /// coinbase first ([`run_page`]), and lists without the flag have no coinbase rows, so both keep
 /// the TxKey order and their cursors.
 fn coinbase_first(spec: &ListSpec) -> bool {
@@ -1669,7 +1669,7 @@ pub fn count_error(e: ApiError) -> async_graphql::Error {
 /// Steps of a pact one outgoing `crossChainTransfer` lookup lists at most, oldest first
 /// (the native defpact cap). The walk stops at the step that succeeded, which a pact holds at
 /// most once per step and which comes before its failed retries ("Already used"), so this
-/// binds only on a pact with that many failed steps before the success (O2: the newest-first
+/// binds only on a pact with that many failed steps before the success (the newest-first
 /// walk it replaces missed the success behind more than 1,000 later retries).
 const XCHAIN_STEPS_MAX: usize = 1_000;
 /// Heights below the start tx an outgoing lookup still reads. A continuation's SPV proof is
@@ -1678,7 +1678,7 @@ const XCHAIN_STEPS_MAX: usize = 1_000;
 /// lists, never a record read (the pact's postings hold only its own txs).
 const XCHAIN_HEIGHT_SLACK: u32 = 1_000;
 /// Pact-step reads one request may spend on `crossChainTransfer` lookups, shared by every
-/// edge and field of the request (H-1: a page of transfers whose pacts carry many retries
+/// edge and field of the request (a page of transfers whose pacts carry many retries
 /// cannot multiply the per-item bound). Past it a lookup answers "no other half", as one
 /// that found none.
 pub const XCHAIN_BUDGET: usize = 2_000;
@@ -1854,7 +1854,7 @@ pub struct ListPage {
     pub total: Total,
 }
 
-/// Run one list page for the field being resolved, as a heavy read (H-1: per-client share).
+/// Run one list page for the field being resolved, as a heavy read (per-client share).
 pub async fn list(
     ctx: &Context<'_>,
     spec: ListSpec,
@@ -2642,7 +2642,7 @@ mod xchain_store_tests {
         )
     }
 
-    /// O2: one successful continuation, then 1,200 failed retries (more than the old
+    /// One successful continuation, then 1,200 failed retries (more than the old
     /// 1,000-step newest-first cap): the link is found, and cheaply.
     #[test]
     fn success_then_1200_failed_retries_is_found() {

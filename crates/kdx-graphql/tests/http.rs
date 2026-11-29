@@ -1,5 +1,5 @@
-//! `/graphql` over HTTP: the GQ-9 limits answer `LIMIT` quickly, introspection answers in
-//! full, unserved fields answer `NOT_SUPPORTED`, page sizes are clamped (Task 2 Step 2).
+//! `/graphql` over HTTP: the query limits answer `LIMIT` quickly, introspection answers in
+//! full, unserved fields answer `NOT_SUPPORTED`, page sizes are clamped.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,7 +153,7 @@ async fn introspection_and_unserved_fields() {
     assert!(types.iter().any(|t| t["name"] == "TransactionResult"));
     // pactQuery is not served here. It is non-null (`[PactQueryResponse!]!`, as stock), but
     // `NOT_SUPPORTED` is this indexer's own error, so it nulls the field in place and the
-    // other root field still answers (PR #62 review I-a).
+    // other root field still answers.
     let (_, v, _) = query(
         &f,
         "{ graphConfiguration { version minimumBlockHeight } pactQuery(pactQuery: [{chainId: \"0\", code: \"(+ 1 2)\"}]) { result } }",
@@ -234,7 +234,7 @@ async fn get_and_upgrade() {
 /// graphql-js `getIntrospectionQuery()` (v16, default options).
 const INTROSPECTION: &str = include_str!("introspection.graphql");
 
-/// A fragment bomb (C-1): `F{i}` spreads `F{i-1}` twice, so `F{n}` expands to 2^n fields in
+/// A fragment bomb: `F{i}` spreads `F{i-1}` twice, so `F{n}` expands to 2^n fields in
 /// about 50 bytes per level.
 fn bomb(n: usize) -> String {
     let mut s = String::from("fragment F0 on Transaction { hash } ");

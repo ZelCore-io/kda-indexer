@@ -172,7 +172,7 @@ impl CountCache {
 
     /// True once per [`WARN_EVERY`] while a count of `age` is older than
     /// [`STALE_AFTER_INTERVALS`] refresh intervals: a refresh that never ends logs nothing
-    /// itself (M-5).
+    /// itself.
     fn stale_warn_due(&self, age: Duration, now: Instant) -> bool {
         age > REFRESH_EVERY * STALE_AFTER_INTERVALS
             && Self::once_per_window(&self.stale_warned, now)
@@ -474,7 +474,7 @@ mod tests {
         );
     }
 
-    /// I-1: a cancelled token ends the walk with an error, not a count.
+    /// A cancelled token ends the walk with an error, not a count.
     #[test]
     fn a_cancelled_token_stops_the_walk() {
         let (_d, store) = crate::testutil::store();
@@ -505,7 +505,7 @@ mod tests {
         Ok(1)
     }
 
-    /// I-1: shutdown while a count runs: the runtime drop (which waits for blocking work, as
+    /// Shutdown while a count runs: the runtime drop (which waits for blocking work, as
     /// `#[tokio::main]` does at exit) returns within one check interval, not after the walk.
     #[test]
     fn a_count_in_progress_is_abandoned_on_shutdown() {
@@ -732,7 +732,7 @@ mod tests {
     }
     // ---- Stopping the count refresh ----
 
-    /// M-1: the age counts from the start of the count (the snapshot's age).
+    /// The age counts from the start of the count (the snapshot's age).
     #[tokio::test]
     async fn the_age_counts_from_the_start_of_the_count() {
         let cache: &'static CountCache = Box::leak(Box::new(CountCache::with_counter(long_count)));
@@ -755,7 +755,7 @@ mod tests {
         }
     }
 
-    /// M-2: while no count exists, a failed refresh is retried after `retry`, not `every`.
+    /// While no count exists, a failed refresh is retried after `retry`, not `every`.
     #[tokio::test]
     async fn a_failed_first_count_is_retried_soon() {
         let cache: &'static CountCache = Box::leak(Box::new(CountCache::with_counter(flaky)));
@@ -779,7 +779,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    /// M-3a: while a refresh is running (holding no lock), a request answers 200 at once
+    /// While a refresh is running (holding no lock), a request answers 200 at once
     /// with the old count and its age.
     #[tokio::test]
     async fn a_request_during_a_running_refresh_answers_the_old_count() {
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(cache.peek(Instant::now()).unwrap().n, 99);
     }
 
-    /// M-5: the stale-count WARN is due only for an old count, and once per window.
+    /// The stale-count WARN is due only for an old count, and once per window.
     #[test]
     fn a_stale_count_warns_once_per_window() {
         let c = CountCache::new();
@@ -834,7 +834,7 @@ mod tests {
         .unwrap()
     }
 
-    /// M-3b, M-6: `Api::serve` starts the refresh task (so `/stats` reaches 200) and the
+    /// `Api::serve` starts the refresh task (so `/stats` reaches 200) and the
     /// compat CORS layer exposes `x-count-age` (and the next and truncation headers).
     #[tokio::test]
     async fn serve_starts_the_refresh_and_exposes_the_age() {

@@ -125,7 +125,7 @@ impl HotStore {
                 put(crate::holders::READY, &0u64.to_be_bytes())?;
                 put(crate::holders::TXNUM_AT, &0u64.to_be_bytes())?;
                 // An empty store: the (empty) row counts are exact, and every writer keeps
-                // them from block 0, backfill included (secpass A I-1; `rowcount.rs`).
+                // them from block 0, backfill included (`rowcount.rs`).
                 put(crate::rowcount::READY, &0u64.to_be_bytes())?;
                 put(crate::rowcount::TXNUM_AT, &0u64.to_be_bytes())?;
                 // And the (empty) token chain list is the one `Holders` gives (`token_chains.rs`).
@@ -156,7 +156,7 @@ impl HotStore {
 
     /// Open an existing hot store read-only (`serve`, `inspect`, `hot stats`): MDBX read-only
     /// mode, no geometry set, no write txn, no table created. Refuses a missing store, a
-    /// missing base table or another `format_version`; a missing additive table (A-1) reads
+    /// missing base table or another `format_version`; a missing additive table reads
     /// as empty. `rw()` on it errors. The geometry reported
     /// is the default (the real one is in `Meta geometry`).
     pub fn open_ro(dir: &Path) -> Result<HotStore> {
@@ -177,7 +177,7 @@ impl HotStore {
             for t in Table::all() {
                 match txn.open_db(Some(&t.name())) {
                     Ok(db) => dbis.push((t, db.dbi())),
-                    // A-1: a store written before an additive table existed reads it as empty.
+                    // A store written before an additive table existed reads it as empty.
                     Err(reth_libmdbx::Error::NotFound) if t.is_additive() => {}
                     Err(e) => {
                         return Err(anyhow::Error::from(e)

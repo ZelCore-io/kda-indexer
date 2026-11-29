@@ -682,7 +682,7 @@ async fn malformed_and_huge_input() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 0);
 }
 
-// ---- Fix round 1 (PR #52 review): HTTP-level deadline, guard, budget, limiter, M1/M4/M7.
+// ---- Fix round 1: HTTP-level deadline, guard, budget, limiter, M1/M4/M7.
 
 fn schema_with(
     base: url::Url,
@@ -1083,7 +1083,7 @@ async fn a_key_flood_never_refills_and_the_48_tier_holds() {
     assert!(run_ip(&s, in48(7, 0), 2).await);
 }
 
-/// Secpass B M-6: a request whose items all fail the local checks (an unknown chain, an
+/// A request whose items all fail the local checks (an unknown chain, an
 /// oversize item) runs nothing on the node and keeps its normal deadline.
 #[tokio::test]
 async fn items_failing_local_checks_do_not_extend_the_deadline() {
@@ -1107,7 +1107,7 @@ async fn items_failing_local_checks_do_not_extend_the_deadline() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 0);
 }
 
-/// Secpass B M-8: one time cap per request for its Pact items: work that shares a request's
+/// One time cap per request for its Pact items: work that shares a request's
 /// budget (aliases, batch operations, anything nested later) ends within one `timeout` of
 /// the first Pact field, not one `timeout` per field.
 #[tokio::test]
@@ -1148,7 +1148,7 @@ async fn pact_items_share_one_time_cap_per_request() {
     );
 }
 
-/// Secpass B M-10: a field refused by the per-client rate spends none of the request's item
+/// A field refused by the per-client rate spends none of the request's item
 /// budget, so a later field is refused for the rate too, not for the item cap.
 #[tokio::test]
 async fn a_rate_refusal_spends_no_item_budget() {
@@ -1179,7 +1179,7 @@ async fn a_rate_refusal_spends_no_item_budget() {
     }
 }
 
-/// Secpass B M-9: with the per-client limit on, a request with no peer address (embedding,
+/// With the per-client limit on, a request with no peer address (embedding,
 /// tests; never one the HTTP server takes) is refused rather than sharing one bucket.
 #[tokio::test]
 async fn no_peer_address_shares_no_bucket() {

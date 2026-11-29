@@ -49,7 +49,7 @@ pub const GAS_NODE: &str =
 /// Stock's `gasLimitEstimate` error for an input that is not JSON or fails its schema.
 pub const GAS_PARSE: &str =
     "[ERROR][GAS][PARSER] Unable to parse input as JSON. Please see the README for the accepted input format.";
-/// Our refusal of a command holding a duplicate JSON key (fix round 1, M1).
+/// Our refusal of a command holding a duplicate JSON key.
 pub const GAS_DUP_KEYS: &str = "[ERROR][GAS][INPUT] The command holds a duplicate JSON key";
 /// Stock's `gasLimitEstimate` error for an input of no known shape.
 pub const GAS_UNKNOWN: &str =
@@ -115,7 +115,7 @@ fn query_size(q: &PactQuery) -> usize {
 /// One request's share of the passthrough, for all its fields and aliases (and the
 /// operations of a batch): the items asked for so far, and its one place among the
 /// requests inside ([`PactPass::enter`]), released when the request ends; and its one time
-/// cap, set when its first Pact field starts (secpass B M-8).
+/// cap, set when its first Pact field starts.
 #[derive(Debug, Clone, Default)]
 pub struct PactBudget {
     used: Arc<AtomicUsize>,
@@ -254,9 +254,9 @@ impl PactPass {
     }
 
     /// The per-request item budget (checked, not yet charged), then the per-IP bucket, then
-    /// the budget charged: a field the bucket refuses spends none of the request's items
-    /// (secpass B M-10). With the per-IP limit on, a request with no peer address (never one
-    /// the HTTP server takes) is refused rather than sharing one bucket (M-9).
+    /// the budget charged: a field the bucket refuses spends none of the request's items.
+    /// With the per-IP limit on, a request with no peer address (never one
+    /// the HTTP server takes) is refused rather than sharing one bucket.
     fn admit(&self, ctx: &Context<'_>, n: usize, field: Field) -> async_graphql::Result<()> {
         let max = self.settings.max_items;
         let budget = ctx.data_opt::<PactBudget>();
@@ -399,7 +399,7 @@ impl PactPass {
         }
         self.admit(ctx, items.len(), Field::Query)?;
         let _in = self.enter(ctx, Field::Query)?;
-        // Only when an item will call the node (secpass B M-6), as for gas estimates.
+        // Only when an item will call the node, as for gas estimates.
         if items.iter().any(|q| self.query_runs(q)) {
             self.extend_deadline(ctx);
         }

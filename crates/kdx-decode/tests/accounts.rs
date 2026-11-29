@@ -1,5 +1,5 @@
-//! Acct postings are a pure function of the block (review H1) and over-long account strings
-//! are never interned (review H2).
+//! Acct postings are a pure function of the block and over-long account strings
+//! are never interned.
 
 use kdx_decode::{decode_block, index_block, verify_block, DecodedBlock, Family, VerifyReport};
 use kdx_types::hash::b64url_encode;
@@ -223,7 +223,7 @@ fn record_bytes_do_not_depend_on_prior_interning() {
     assert_eq!(again, backfill);
 }
 
-/// Secpass A m-6: a name over 256 bytes that is a holder side (at most 1024 bytes) is interned
+/// A name over 256 bytes that is a holder side (at most 1024 bytes) is interned
 /// for the holders table, so it is not "left unindexed"; one that is not a holder side, or is
 /// over 1024 bytes, still is.
 #[test]

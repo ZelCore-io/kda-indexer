@@ -1,4 +1,4 @@
-//! Relay node ids (GQ-7): Kadena graph's global id format, standard base64 (with padding)
+//! Relay node ids: Kadena graph's global id format, standard base64 (with padding)
 //! of `<TypeName>:<key>`. The key is the natural key of the type: the block hash for
 //! `Block`, the account name for `NonFungibleAccount`, else a compact JSON array of the key
 //! fields in Kadena graph's order. The deployed oracle writes the numeric elements (order

@@ -1,14 +1,14 @@
-//! Read-only Pact `/local` calls for balances, guards and keysets (spec §2.1, §3.9; plan
-//! Task 9, rulings B-1 and H-1).
+//! Read-only Pact `/local` calls for balances, guards and keysets (spec §2.1,
+//! §3.9).
 //!
-//! Safety (B-1):
+//! Safety:
 //! - Only seven code forms are ever sent, each a fixed text with names passed in `data`:
 //!   `({m}.details (read-msg "a"))`, its batched form
 //!   `(map (lambda (a) (try {"account": a, "absent": true} ({m}.details a))) (read-msg "as"))`,
 //!   `(describe-keyset (read-msg "k"))`,
 //!   `({m}.get-balance (read-msg "t") (read-msg "a"))`, the fungible check
 //!   `(contains "fungible-v2" (at 'interfaces (describe-module (read-msg "m"))))`, and the two
-//!   GQ-15 forms for a trusted NFT ledger, `({m}.details (read-msg "t") (read-msg "a"))` and
+//!   NFT details forms for a trusted NFT ledger, `({m}.details (read-msg "t") (read-msg "a"))` and
 //!   `({m}.get-token-info (read-msg "t"))`. Account, keyset and token names come from chain
 //!   data and may be hostile; they never enter code.
 //! - `m` must match `^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_\-]*)?$`, otherwise the
@@ -39,7 +39,7 @@ use crate::limit::RateLimiter;
 use crate::types::NodeError;
 use crate::NodeClient;
 
-/// `meta.gasLimit` of every `/local` call (B-1).
+/// `meta.gasLimit` of every `/local` call.
 pub const GAS_LIMIT: u64 = 150_000;
 /// Longest account, keyset or token name sent (bytes).
 pub const MAX_NAME_LEN: usize = 1024;
@@ -81,7 +81,7 @@ pub struct Details {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalError {
-    /// B-1 refused the call (bad module name, over-long name): nothing was sent.
+    /// The module name check refused the call (bad module name, over-long name): nothing was sent.
     #[error("skipped: {0}")]
     Skipped(String),
     /// The node evaluated the code and it failed for another reason than a missing row. A
@@ -101,8 +101,8 @@ pub enum LocalError {
 
 pub type LocalResult<T> = std::result::Result<Local<T>, LocalError>;
 
-/// The B-1 module name check: `name` or `namespace.name`, identifier characters only, at
-/// most [`MAX_NAME_LEN`] bytes, the cap of every other name sent (PR #49 m-4: with the table
+/// The module name check: `name` or `namespace.name`, identifier characters only, at
+/// most [`MAX_NAME_LEN`] bytes, the cap of every other name sent (with the table
 /// name's cap, a no-table message always fits `MAX_NO_TABLE_MESSAGE`; real module names are
 /// far shorter).
 pub fn valid_module(m: &str) -> bool {
@@ -157,7 +157,7 @@ pub fn is_absent_message(msg: &str) -> bool {
         || msg.starts_with("Keyset not found")
 }
 
-/// The unsigned `/local` command for `code` with `data` (B-1), as the request body
+/// The unsigned `/local` command for `code` with `data`, as the request body
 /// `{hash, sigs, cmd}`: `hash` is blake2b-256 of the `cmd` text, base64url without padding.
 pub fn command(network: &str, chain: u8, code: &str, data: &Value, now_secs: u64) -> Value {
     let s = |x: &str| Value::String(x.to_owned()).to_string();
@@ -185,13 +185,13 @@ pub fn is_no_member_message(msg: &str, module: &str, member: &str) -> bool {
         || msg == format!("Cannot resolve {module}.{member}")
 }
 
-/// Longest guard JSON and token uri accepted from an NFT ledger answer (bytes, GQ-15).
+/// Longest guard JSON and token uri accepted from an NFT ledger answer (bytes).
 pub const MAX_NFT_TEXT: usize = 4096;
 /// Largest serialized guard or keyset stored from a `details` / `describe-keyset` answer
 /// (the limit NFT guards use); a larger one is stored as null.
 pub const MAX_GUARD_JSON: usize = MAX_NFT_TEXT;
 
-/// `{ledger}.get-token-info` of one token (GQ-15): `precision`, `supply` (decimal text) and `uri`.
+/// `{ledger}.get-token-info` of one token: `precision`, `supply` (decimal text) and `uri`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
     pub precision: i32,
@@ -202,10 +202,10 @@ pub struct TokenInfo {
 /// Longest decimal text accepted from a node answer (bytes). Pact decimals have at most 255
 /// decimal places (`Data.Decimal`, `Word8` places) and an unbounded integer mantissa; real
 /// balances print at most about 260 bytes (`free.wiza`). 1,024 bytes covers every place plus
-/// a 760-digit integer part, and still bounds garbage from a hostile node (M-7).
+/// a 760-digit integer part, and still bounds garbage from a hostile node.
 pub const MAX_DECIMAL_LEN: usize = 1024;
 
-/// A decimal text (M-7): optional `-`, digits, optional `.` and digits, optional exponent; at
+/// A decimal text: optional `-`, digits, optional `.` and digits, optional exponent; at
 /// most [`MAX_DECIMAL_LEN`] bytes.
 pub fn is_decimal(s: &str) -> bool {
     if s.is_empty() || s.len() > MAX_DECIMAL_LEN {
@@ -273,7 +273,7 @@ fn check_name(what: &str, s: &str) -> Result<(), LocalError> {
 fn check_module(m: &str) -> Result<(), LocalError> {
     if !valid_module(m) {
         return Err(LocalError::Skipped(
-            "module name fails the B-1 check".into(),
+            "module name fails the name check".into(),
         ));
     }
     Ok(())
@@ -293,7 +293,7 @@ impl LocalClient {
         self.call_timed(chain, code, data).await.0
     }
 
-    /// [`Self::call`] sent once, with its own `timeout` (the key listing, PR #27 H-1: no
+    /// [`Self::call`] sent once, with its own `timeout` (the key listing: no
     /// retry inside the client; a timeout is [`NodeError::Timeout`]).
     async fn call_once(
         &self,
@@ -405,7 +405,7 @@ impl LocalClient {
         self.details_timed(chain, module, account).await.0
     }
 
-    /// [`Self::details`] plus the call's seconds (0 when B-1 refused it).
+    /// [`Self::details`] plus the call's seconds (0 when the module name check refused it).
     pub async fn details_timed(
         &self,
         chain: u8,
@@ -448,7 +448,7 @@ impl LocalClient {
     /// (read-msg "as"))` with `data {"as": [accounts…]}`: the `details` of up to
     /// [`MAX_BATCH_KEYS`] accounts of one module on one chain, read in one call, so all at the
     /// same block (one `metaData` for the whole answer). Account names still travel only in
-    /// `data` (B-1).
+    /// `data`.
     ///
     /// `try` keeps one missing row from failing the whole call (measured on mainnet: plain
     /// `map` fails the call, with no `metaData`, on the first absent account). It also catches
@@ -580,7 +580,7 @@ fn details_of(r: Local<Value>) -> LocalResult<Details> {
 }
 
 impl LocalClient {
-    /// Whether `module` lists `fungible-v2` among its interfaces on `chain` (I-6):
+    /// Whether `module` lists `fungible-v2` among its interfaces on `chain`:
     /// `(contains "fungible-v2" (at 'interfaces (describe-module (read-msg "m"))))` with
     /// `data {"m": module}`. A non-boolean answer is a failure.
     pub async fn implements_fungible(&self, chain: u8, module: &str) -> LocalResult<bool> {
@@ -646,7 +646,9 @@ impl LocalClient {
     ) -> LocalResult<Vec<String>> {
         check_module(module)?;
         if table.len() > MAX_NAME_LEN || !valid_ident(table) {
-            return Err(LocalError::Skipped("table name fails the B-1 check".into()));
+            return Err(LocalError::Skipped(
+                "table name fails the name check".into(),
+            ));
         }
         match self
             .call_once(
@@ -678,7 +680,7 @@ impl LocalClient {
     }
 
     /// `({module}.get-balance (read-msg "t") (read-msg "a"))` with `data {"t": token, "a":
-    /// account}` (marmalade, plan Task 11): the balance as the node printed it.
+    /// account}` (marmalade): the balance as the node printed it.
     pub async fn get_balance(
         &self,
         chain: u8,
@@ -709,8 +711,8 @@ impl LocalClient {
 }
 
 impl LocalClient {
-    /// `({ledger}.details (read-msg "t") (read-msg "a"))` with `data {"t": token, "a": account}`
-    /// (GQ-15): the holding's guard, compact JSON. The answer must name the same token and
+    /// `({ledger}.details (read-msg "t") (read-msg "a"))` with `data {"t": token, "a": account}`:
+    /// the holding's guard, compact JSON. The answer must name the same token and
     /// account when it names them, and the guard must be an object of at most [`MAX_NFT_TEXT`]
     /// bytes; anything else is unusable.
     pub async fn nft_guard(
@@ -730,7 +732,7 @@ impl LocalClient {
         nft_guard_of(r, token_id, account)
     }
 
-    /// `({ledger}.get-token-info (read-msg "t"))` with `data {"t": token}` (GQ-15). A ledger
+    /// `({ledger}.get-token-info (read-msg "t"))` with `data {"t": token}`. A ledger
     /// without the function answers a [`LocalError::Failure`] that [`is_no_member_message`]
     /// recognizes.
     pub async fn nft_token_info(
@@ -896,7 +898,7 @@ fn token_info_of(r: Local<Value>, token_id: &str) -> LocalResult<TokenInfo> {
 mod tests {
     use super::*;
 
-    /// GQ-15: the two NFT forms keep the token and account in `data`; answers are checked.
+    /// The two NFT forms keep the token and account in `data`; answers are checked.
     #[test]
     fn nft_forms_and_answers() {
         let (t, a) = ("t:x\") (coin.transfer", "k:y\") (z");
@@ -1007,7 +1009,7 @@ mod tests {
         }
     }
 
-    /// PR #49 m-4: a module name is at most [`MAX_NAME_LEN`] bytes, so a no-table message
+    /// A module name is at most [`MAX_NAME_LEN`] bytes, so a no-table message
     /// (`{module}_{table}`, both capped) always fits [`MAX_NO_TABLE_MESSAGE`] and is never
     /// cut before the table check reads its end.
     #[test]
@@ -1031,7 +1033,7 @@ mod tests {
         assert!(is_no_table_message(&msg));
     }
 
-    /// B-1: a hostile account is data; the code is the fixed form.
+    /// A hostile account is data; the code is the fixed form.
     #[test]
     fn hostile_account_stays_in_data() {
         let acct = "x\") (coin.transfer";
@@ -1061,7 +1063,7 @@ mod tests {
         );
     }
 
-    /// M-7: a hostile `details` answer cannot store arbitrary text as a balance.
+    /// A hostile `details` answer cannot store arbitrary text as a balance.
     #[test]
     fn balance_text_must_be_a_decimal() {
         for ok in ["0", "12.5", "-3.0", "1e-8", "1.5E+3", "000.000"] {
@@ -1199,7 +1201,7 @@ mod tests {
         assert_eq!(classify(&absent).unwrap(), Local::Absent);
     }
 
-    /// D3 gap groups 3 and 4 (KDA-03 node, 2026-11-23): `describe-module` answers the code;
+    /// Mainnet node, 2026-11-23: `describe-module` answers the code;
     /// a module not deployed on the chain is absent, not a failure.
     #[test]
     fn module_code_answers() {
@@ -1317,7 +1319,7 @@ mod tests {
         assert_eq!(decimal_text(&json!({"int": 5})), Some("5".into()));
     }
 
-    /// Live dev check (B-1): `KDX_LOCAL_NODE=<service url> cargo test -p kdx-node -- --ignored
+    /// Live dev check: `KDX_LOCAL_NODE=<service url> cargo test -p kdx-node -- --ignored
     /// local_live`. Six `/local` reads on mainnet01 chains 0 and 8 (two more per optional
     /// `KDX_LOCAL_NFT` / `KDX_LOCAL_ACCOUNT` holding), nothing else.
     #[tokio::test]
@@ -1358,7 +1360,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(miss, Local::Absent);
-        // GQ-15: hostile token and account ids are data and answer `Absent` on both forms.
+        // Hostile token and account ids are data and answer `Absent` on both forms.
         let (t, a) = ("t:x\") (coin.transfer", "k:y\") (z");
         let v2 = "marmalade-v2.ledger";
         assert_eq!(l.nft_guard(8, v2, t, a).await.unwrap(), Local::Absent);

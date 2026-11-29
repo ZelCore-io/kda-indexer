@@ -1,4 +1,4 @@
-//! Payload Merkle vectors (Task 14): 20 mainnet blocks across eras, captured from a node as
+//! Payload Merkle vectors: 20 mainnet blocks across eras, captured from a node as
 //! served (`header` in object encoding, `payload` with outputs). The expected roots are the
 //! node's own claims (the header's `payloadHash`, the payload's `transactionsHash` and
 //! `outputsHash`), so the oracle is the chain, not this crate.

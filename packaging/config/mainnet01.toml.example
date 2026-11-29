@@ -103,7 +103,7 @@ max_results = 100
 max_candidates = 10000
 max_scan_heights = 20000
 timeout_ms = 2000
-mode = "auto"              # code index (S-1): auto (decided by the projection), full, fallback
+mode = "auto"              # code index: auto (decided by the projection), full, fallback
 fallback_min_len = 0       # fallback: index bodies of at least this many bytes plus modules; 0 = from the projection
 commit_secs = 60           # tail stage commit period
 concurrency = 4            # concurrent searches (all search routes); more answer 503
@@ -115,7 +115,7 @@ rebuild_days = 7           # rebuild when the index is this old (0 = never by ag
 rebuild_window_heights = 30000   # or when tip - rebuilt_through_height reaches this (0 = never)
 
 [balances]
-enabled = true             # seed and /local reconciler inside run (B-5)
+enabled = true             # seed and /local reconciler inside run
 local_rps = 50             # /local calls per second
 local_concurrency = 8      # /local calls in flight
 # Modules the key listing never reads, on any chain: the node blocks its cut while it answers a

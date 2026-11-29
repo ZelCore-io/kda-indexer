@@ -1,4 +1,4 @@
-//! `rebuild-range` (T-4): refetch one range or step from the node, build it again with the
+//! `rebuild-range`: refetch one range or step from the node, build it again with the
 //! backfill writer into `segments/rebuild.<start>/`, compare it with the stored one (record
 //! counts, content digest, blake3 of every file) and swap it in crash-safely
 //! (`kdx_segment::swap`). Used for repair (a damaged file) and deep-reorg recovery.
@@ -42,11 +42,11 @@ pub struct RebuildReport {
     pub new_blake3: BTreeMap<String, String>,
     pub bytes_equal: bool,
     pub swapped: bool,
-    /// Balance rows marked dirty for the swap (M-7): every xfer/acct posting of the old and
+    /// Balance rows marked dirty for the swap: every xfer/acct posting of the old and
     /// the new content, as the tail marks them. 0 when the content is equal or on a dry run.
     #[serde(default)]
     pub dirty_marks: u64,
-    /// The search index was marked stale from `start` (M-7).
+    /// The search index was marked stale from `start`.
     #[serde(default)]
     pub search_marked_stale: bool,
 }
@@ -166,7 +166,7 @@ fn swap_lock_logged(segdir: &std::path::Path, at: &str) -> Result<std::fs::File>
 ///
 /// When the content differs (or the stored range is unreadable), the balance rows of every
 /// xfer/acct posting of the old and the new content are marked dirty and the search index is
-/// marked stale from `start`, both before the swap commits (M-7).
+/// marked stale from `start`, both before the swap commits.
 pub async fn run(
     ctx: Arc<Ctx>,
     kind: RangeKind,
@@ -298,10 +298,10 @@ pub async fn run(
 
     // Held from here to the end: snapshots hold it shared while they place segment files
     // (m14), and `search rebuild` holds it shared from its census to its manifest commit, so
-    // the stale mark below lands after any rebuild that read the old content (M-7).
+    // the stale mark below lands after any rebuild that read the old content.
     let _swap = swap_lock_logged(&ctx.segdir, "before the marks and the swap")?;
 
-    // M-7: before the commit point, so a crash after it never loses them (marks for a swap
+    // Before the commit point, so a crash after it never loses them (marks for a swap
     // that then does not happen only cost a re-read).
     if content_equal != Some(true) {
         let mut txn = ctx.hot.rw()?;
@@ -425,7 +425,7 @@ fn write(
         for p in &prepared {
             let hd = &p.0.header;
             let (c, h) = (hd.chain_id, hd.height as u32);
-            // Legacy-era mismatches are stored unverified by backfill too (R-5); any
+            // Legacy-era mismatches are stored unverified by backfill too; any
             // other mismatch aborts the rebuild.
             let m = pipeline::merkle_of(p);
             if !matches!(m.label(), "verified" | "mismatch_legacy") {
@@ -438,7 +438,7 @@ fn write(
                     }
                 }
                 None => {
-                    // m7: the first block of a chain must link to the entry before, as in
+                    // The first block of a chain must link to the entry before, as in
                     // backfill (an unreadable neighbour gave no anchor and was logged).
                     if h == entry.start
                         && h > 0
@@ -456,7 +456,7 @@ fn write(
     }
     drop(it);
     let _ = std::fs::remove_dir_all(ctx.etl.join(format!("raw-{:09}", entry.start)));
-    // m7: the last block of each chain must be the parent the next stored block names.
+    // The last block of each chain must be the parent the next stored block names.
     for (c, parent) in &next {
         match prev.get(c) {
             Some((_, hash)) if hash == parent => {}

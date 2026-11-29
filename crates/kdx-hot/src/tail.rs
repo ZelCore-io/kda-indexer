@@ -44,10 +44,10 @@ fn defpact_bytes(keys: &[TxKey]) -> Vec<u8> {
     keys.iter().flat_map(|k| k.to_be_bytes()).collect()
 }
 
-/// Write one block (header, txs, request keys, postings, counters; no `Defpacts` rows since
-/// T-5, the `pact` postings carry the defpact history), its undo
-/// record, the queued dictionary names, the balance dirty marks of its `xfer`/`acct` postings
-/// (B-3), the NFT ledger-event effects (`nft.rs`) and the `Tail` checkpoint, all in `txn`.
+/// Write one block (header, txs, request keys, postings, counters; no `Defpacts` rows any
+/// more, the `pact` postings carry the defpact history), its undo
+/// record, the queued dictionary names, the balance dirty marks of its `xfer`/`acct` postings,
+/// the NFT ledger-event effects (`nft.rs`) and the `Tail` checkpoint, all in `txn`.
 /// The block must not already be stored at (chain, height).
 pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Result<()> {
     let br = &b.block;
@@ -57,14 +57,14 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
     if txn.get(Table::Headers, &bk)?.is_some() {
         bail!("block chain {chain} height {height} is already in the hot store");
     }
-    // PR #48 review round 2 N-1: a tip an older build moved must not be stamped over below.
+    // A tip an older build moved must not be stamped over below.
     rowcount::guard(txn)?;
     chaincount::guard(txn)?;
     holders::guard(txn)?;
     let mut ops = Vec::new();
     dict.persist(txn)?;
     let coin = balances::coin_module(txn)?;
-    // M-11: marks only while balances are on; the watermark shows blocks applied without.
+    // Marks only while balances are on; the watermark shows blocks applied without.
     let marking = balances::marking();
     if marking {
         balances::note_marked(txn, chain, height)?;
@@ -89,7 +89,7 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
         encode_tx(r, &mut buf);
         txn.put(Table::TailTxs, &k, &buf)?;
         ops.push(UndoOp::Tx(r.key));
-        // PR #48: the stored list counts (undone from the record, no undo op).
+        // The stored list counts (undone from the record, no undo op).
         rowcount::add_tx(txn, r, &*dict, 1)?;
         // The per-chain user-tx count and gas (`chaincount.rs`), undone the same way.
         chaincount::add_tx(txn, r, 1)?;
@@ -108,7 +108,7 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
                     key: r.key,
                 });
             }
-            // B-3: balances this block may change are re-read from the node.
+            // Balances this block may change are re-read from the node.
             if marking {
                 balances::mark_posting(txn, f as u8, e, r.key, coin, true)?;
             }
@@ -123,7 +123,7 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
             mark_d3(txn, dict, x, r.key, coin, &mut d3)?;
         }
         if !r.events.is_empty() {
-            // Plan Task 11: NFT ledger events update `NftBalances` / mark `NftDirty`.
+            // NFT ledger events update `NftBalances` / mark `NftDirty`.
             let evs = nft::classify(&*dict, &r.events);
             if !evs.is_empty() {
                 nft::apply_events(txn, &*dict, &evs, chain, height)?;
@@ -175,12 +175,12 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
         txn.set_meta(&prices::undo_key(chain, height), &price_undo)?;
     } else {
         // A log left at this height for a replaced block (an older binary unwound it without
-        // reading the log) must not apply to this one (PR #31 review note 3).
+        // reading the log) must not apply to this one.
         txn.del(Table::Meta, prices::undo_key(chain, height).as_bytes())?;
     }
     txn.put(Table::Undo, &bk, &undo::encode(&ops))?;
     set_checkpoint(txn, Stage::Tail, chain, height, br.hash)?;
-    // PR #48 review I-1: the counts now follow this tip.
+    // The counts now follow this tip.
     rowcount::stamp(txn, chain)?;
     chaincount::stamp(txn, chain)?;
     holders::stamp(txn, chain)?;
@@ -199,7 +199,7 @@ struct D3Block {
     per_emitter: std::collections::HashMap<String, u32>,
     discovered: usize,
     dropped: u64,
-    /// Discoverable names over `MAX_MODULE_LEN` (re-review N1; a pure function of the txs, so
+    /// Discoverable names over `MAX_MODULE_LEN` (a pure function of the txs, so
     /// the counter's undo op stays replay-identical).
     too_long: u64,
     /// Rule 2b references and rows dropped at the per-tx caps. It depends on the tracked set
@@ -298,7 +298,7 @@ fn undo_d3(txn: &mut RwTxn<'_>, chain: u8, height: u32, coin: Option<u32>) -> Re
     Ok(())
 }
 
-/// `coin`: the `coin` ModuleId for the balance dirty marks of undone `acct` postings (B-3).
+/// `coin`: the `coin` ModuleId for the balance dirty marks of undone `acct` postings.
 /// `dict`: names for re-rendering an undone record's row counts (`rowcount.rs`).
 fn undo_op(
     txn: &mut RwTxn<'_>,
@@ -316,11 +316,11 @@ fn undo_op(
             txn.del(Table::HeaderByHash, &hash.0)?;
         }
         UndoOp::Tx(k) => {
-            // Plan Task 11: rows this tx's NFT events touched are re-read from the node.
+            // Rows this tx's NFT events touched are re-read from the node.
             nft::mark_tx_dirty(txn, *k)?;
             // The holder rows this tx was the first of (`holders.rs`).
             holders::untouch_tx(txn, *k)?;
-            // PR #48: subtract the row counts `apply` added, recomputed from the record (its
+            // Subtract the row counts `apply` added, recomputed from the record (its
             // postings were undone just before; the record is still here).
             match txn.get(Table::TailTxs, &k.to_be_bytes())? {
                 Some(v) => {
@@ -328,7 +328,7 @@ fn undo_op(
                     rowcount::add_tx(txn, &r, dict, -1)?;
                     chaincount::add_tx(txn, &r, -1)?;
                 }
-                // Review M-1: its counts cannot be subtracted, so none is trusted.
+                // Its counts cannot be subtracted, so none is trusted.
                 None => {
                     tracing::warn!(
                         chain = k.chain(),
@@ -351,12 +351,12 @@ fn undo_op(
             key,
         } => {
             txn.del(Table::TailPostings, &posting_key(*family, *entity, *key))?;
-            // B-3: no balance undo ops; the row is marked dirty and re-read.
+            // No balance undo ops; the row is marked dirty and re-read.
             if balances::marking() {
                 balances::mark_posting(txn, *family, *entity, *key, coin, false)?;
             }
         }
-        // Undo records written before T-5 still name `Defpacts` rows; drop them on undo.
+        // Older undo records still name `Defpacts` rows; drop them on undo.
         UndoOp::DefpactStep { pact, key } => {
             if let Some(v) = txn.get(Table::Defpacts, &pact.0)? {
                 let mut keys = defpact_list(&v);
@@ -391,7 +391,7 @@ pub fn unwind_to_with(
     height: u32,
     dict: &dyn kdx_types::Dict,
 ) -> Result<u32> {
-    // PR #48 review round 2 N-1: callers such as `kda-indexer unwind` run no startup guard,
+    // Callers such as `kda-indexer unwind` run no startup guard,
     // so check it here, in this txn, before the counts move and the new tip is stamped.
     rowcount::guard(txn)?;
     chaincount::guard(txn)?;
@@ -424,7 +424,7 @@ pub fn unwind_to_with(
             clear_checkpoint(txn, Stage::Tail, chain)?;
         }
     }
-    // PR #48 review I-1: the counts follow the new tip (or no tip).
+    // The counts follow the new tip (or no tip).
     rowcount::stamp(txn, chain)?;
     chaincount::stamp(txn, chain)?;
     holders::stamp(txn, chain)?;
@@ -480,7 +480,7 @@ mod pact_family_tests {
         let mut dict = HotDict::load(&txn).unwrap();
         super::apply(&mut txn, &ib, &mut dict).unwrap();
         assert!(txn.get(Table::TailPostings, &pk).unwrap().is_some());
-        // T-5: the defpact history is the `pact` posting; no `Defpacts` row is written.
+        // The defpact history is the `pact` posting; no `Defpacts` row is written.
         assert!(txn.get(Table::Defpacts, &pact.0).unwrap().is_none());
         assert_eq!(super::unwind_to(&mut txn, 3, 99).unwrap(), 1);
         assert!(txn.get(Table::TailPostings, &pk).unwrap().is_none());
@@ -499,7 +499,7 @@ mod balance_mark_tests {
     use crate::balances::{bal_key, dirty_height, TokenRow};
     use crate::{Geometry, HotDict, HotStore, Table, Txn};
 
-    /// B-3: apply marks `xfer` and `acct` postings dirty; undo marks them again.
+    /// Apply marks `xfer` and `acct` postings dirty; undo marks them again.
     #[test]
     fn apply_and_undo_mark_dirty() {
         let dir = tempfile::tempdir().unwrap();
@@ -713,7 +713,7 @@ mod legacy_defpact_undo_tests {
     use crate::undo::{self, UndoOp};
     use crate::{Geometry, HotStore, Table, Txn};
 
-    /// m12 (T-5): an undo record written before T-5 names `Defpacts` rows; unwinding its
+    /// An older undo record names `Defpacts` rows; unwinding its
     /// block drops that key from each row, and a row left without keys is deleted.
     #[test]
     fn unwinding_a_pre_t5_defpact_step_drops_the_rows_it_names() {

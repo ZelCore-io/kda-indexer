@@ -42,7 +42,7 @@ pub struct WriteOpts {
     pub dict_bytes: usize,
     /// Records sampled per file kind for dictionary training (≤ 20,000).
     pub dict_samples: u32,
-    /// Force the sorted-array rk/bh index (Review Focus 4 check; also env
+    /// Force the sorted-array rk/bh index (for testing; also env
     /// `KDX_DEBUG_RK_FALLBACK=1`).
     pub force_sorted_index: bool,
     /// Posting entries (16 B each) kept in memory per family before a sorted run is spilled

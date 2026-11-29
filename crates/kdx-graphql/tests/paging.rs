@@ -1032,7 +1032,7 @@ async fn crafted_well_formed_cursors_answer_at_most_a_page() {
     );
 }
 
-/// `totalCount` is exact, as stock's (GQ-10, owner ruling 2026-11-26): no 10,000 cap and no
+/// `totalCount` is exact, as stock's (decided 2026-11-26): no 10,000 cap and no
 /// count budget. It runs to the request deadline; a count the deadline cuts answers a
 /// `COUNT_TIMEOUT` error at the field, never a number.
 mod exact_count {
@@ -1136,7 +1136,7 @@ mod exact_count {
 
     /// The counts of many blocks in one request, each scoped to one block, all answer
     /// exactly, also with the gate of unbounded decoding counts at one slot: a count of one
-    /// block never takes it (I-1).
+    /// block never takes it.
     #[tokio::test]
     async fn block_counts_in_one_request_all_answer() {
         let fx = fixture_with(GraphqlSettings {
@@ -1158,7 +1158,7 @@ mod exact_count {
 
     /// A decoding count that the count window (4 s in service) cuts is a `COUNT_TIMEOUT`
     /// error while the request deadline is still far off, never a number; with the window
-    /// the same count is exact (I-1, M-2).
+    /// the same count is exact.
     #[tokio::test]
     async fn a_count_past_the_count_window_is_count_timeout() {
         let q = "{ events(qualifiedEventName: \"coin.TRANSFER\", minHeight: 1, first: 1) { totalCount } }";
@@ -1374,7 +1374,7 @@ async fn fungible_chain_accounts_list_every_chain_and_never_null() {
     assert_eq!(v["fungibleChainAccount"]["chainId"], "1", "{v}");
 }
 
-/// Zero rows (owner ruling 2026-11-26, stock compatibility): a row that exists on chain is
+/// Zero rows (decided 2026-11-26, stock compatibility): a row that exists on chain is
 /// listed at any balance, 0 included, as stock does: in `chainAccounts`,
 /// `fungibleChainAccounts`, `fungibleChainAccount` and `balance(...)`. Only a row the node
 /// reported absent (no row on chain) is left out.
@@ -1524,7 +1524,7 @@ async fn balance_rows(schema: &KdxSchema, account: &str, args: &str) -> (Vec<Str
     (rows, v)
 }
 
-/// PR #47 I-1: stock's `balance(...)` lists every row above 0 and a row at 0 only when a
+/// Stock's `balance(...)` lists every row above 0 and a row at 0 only when a
 /// TRANSFER event touched it, i.e. the account's transfer list in that module has an entry on
 /// that chain. A zero row written by create-account or rotate (no transfer there) is left out;
 /// `fungibleAccount` still lists it. Pages walk the same filtered rows.
@@ -1614,7 +1614,7 @@ async fn a_capped_transfer_probe_keeps_the_zero_rows_it_could_not_resolve() {
         balance_touch_keys: 1,
         ..GraphqlSettings::default()
     });
-    // The probe runs only while the holders table is not ready (secpass A I-4).
+    // The probe runs only while the holders table is not ready.
     clear_holders_marker(&fx);
     let before = kdx_metrics::get().graphql_balance_touch_capped.get();
     let (rows, v) = balance_rows(&fx.schema, CAROL, "").await;
@@ -1651,7 +1651,7 @@ fn clear_holders_marker(fx: &Fx) {
     t.commit().unwrap();
 }
 
-/// Secpass A I-4 / B M-14: a row at 0 is listed when stock's `Balances` set has it, i.e. the
+/// A row at 0 is listed when stock's `Balances` set has it, i.e. the
 /// holders table (`HolderFirst`) has `(account, module, chain)`: an event named exactly
 /// `TRANSFER` with stock's amount forms. The `xfer` postings follow chainweb-data's wider rule
 /// (a name ending in `TRANSFER`, amounts such as `{"int": 5}` or `"1.0"`), so a posting alone
@@ -1711,7 +1711,7 @@ async fn balance_honours_the_request_deadline() {
     );
 }
 
-/// I-1 (PR #44 review): an account drained to 0 everywhere still resolves through
+/// An account drained to 0 everywhere still resolves through
 /// `fungibleAccount` and `node(id:)` (`FungibleAccount` and `FungibleChainAccount` ids), with
 /// its rows at 0, so its `transfers` and `transactions` stay reachable. An account with no
 /// stored row at all is still `null`.
@@ -2734,7 +2734,7 @@ async fn a_request_key_that_is_no_hash_finds_nothing_without_an_error() {
     );
 }
 
-/// Controller ruling on PR #30 (review N1): in a `transactions(isCoinbase: true)` list the
+/// In a `transactions(isCoinbase: true)` list the
 /// coinbase is the first row of its block, as stock orders it, so kadscan's `first: 25` page of
 /// a block with 25 or more user txs still shows it. The user rows keep the order and the cursors
 /// of the list without the flag. Every cursor resumes at the next row both ways (`after` with
@@ -3154,7 +3154,7 @@ mod stored_count {
         }
         let ingest = rowcount::read_all(&t).unwrap();
         // A new store's marker is set and ingest keeps the table from block 0, as backfill
-        // does (secpass A I-1): ready with no `reconcile-counts`.
+        // does: ready with no `reconcile-counts`.
         assert!(rowcount::ready(&t).unwrap());
         // The per-chain counters: ingest keeps them ready from block 0, equal to the walk.
         let (both, _) =
@@ -3574,7 +3574,7 @@ mod stored_count {
             "no marker: the walk is cut"
         );
         // The cut `totalCount` is `Int!`, but `COUNT_TIMEOUT` is this indexer's own error: it
-        // nulls the field in place and keeps the page (final review I-1), not `data`.
+        // nulls the field in place and keeps the page, not `data`.
         let q = format!("{{ {} {{ totalCount }} }}", l.replace("ARGS", "first: 1"));
         let r = fx
             .schema
@@ -3669,7 +3669,7 @@ mod stored_count {
         (n, codes)
     }
 
-    /// I-1: on a store taller than the height walk's window ([`MAX_HEIGHTS`] heights), an
+    /// On a store taller than the height walk's window ([`MAX_HEIGHTS`] heights), an
     /// all-history count the counters cannot answer is `COUNT_TIMEOUT`, never the window's
     /// partial number; once they are ready it counts the heights below the window too, while
     /// `minHeight: 0` keeps the windowed walk.
@@ -3841,7 +3841,7 @@ mod stored_count {
         r.differing.unwrap()
     }
 
-    /// Review I-1, the rollback guard: a build without stored counts moves a chain's tip
+    /// The rollback guard: a build without stored counts moves a chain's tip
     /// (here: the `Tail` checkpoint written directly, as its `apply` does) or unwinds blocks
     /// without the counts' `row_counts_at` following. The marker stays set but `ready` is
     /// false, so lists walk; the startup check clears the marker and says why.
@@ -3910,7 +3910,7 @@ mod stored_count {
         assert_eq!(check(&fx), 0);
     }
 
-    /// Review M-1: an undo whose tx record is missing cannot subtract its counts: the marker
+    /// An undo whose tx record is missing cannot subtract its counts: the marker
     /// is cleared.
     #[test]
     fn an_undo_without_its_record_clears_the_marker() {
@@ -3929,7 +3929,7 @@ mod stored_count {
         assert!(!marker_set(&fx));
     }
 
-    /// Review round 2 N-1: `kda-indexer unwind` (and any other caller) runs no startup
+    /// `kda-indexer unwind` (and any other caller) runs no startup
     /// guard. An old build moved chain 0's tip without the counts; `unwind_to` must not
     /// stamp over that and come back ready: it checks the guard in its own txn and clears
     /// the marker.
@@ -3956,7 +3956,7 @@ mod stored_count {
         check_lists(&fx).await;
     }
 
-    /// N-1 for `apply`: an old build unwound chain 0 (tip moved, stamp left behind), then the
+    /// The same for `apply`: an old build unwound chain 0 (tip moved, stamp left behind), then the
     /// new build applies a block on it. The apply must not stamp the mismatch away.
     #[test]
     fn apply_after_an_old_build_moved_the_tip_clears_the_marker() {
@@ -3981,7 +3981,7 @@ mod stored_count {
         assert!(!ready(&fx));
     }
 
-    /// Review I-2: `--check` reads both sides in one snapshot and merges against the table:
+    /// `--check` reads both sides in one snapshot and merges against the table:
     /// 0 on a healthy store (also after reorgs), and each missing, extra or wrong row counts.
     #[test]
     fn check_is_zero_on_a_healthy_store_and_counts_each_bad_row() {
@@ -4022,7 +4022,7 @@ mod stored_count {
         assert_eq!(check(&fx), 4);
     }
 
-    /// Review M-4: `reconcile-counts` clears the marker before it counts, so a run stopped
+    /// `reconcile-counts` clears the marker before it counts, so a run stopped
     /// while counting leaves it cleared.
     #[test]
     fn a_run_stopped_while_counting_leaves_the_marker_cleared() {
@@ -4034,7 +4034,7 @@ mod stored_count {
         assert!(!marker_set(&fx));
     }
 
-    /// Review M-10: a transfer from an account to itself counts once, like the walk.
+    /// A transfer from an account to itself counts once, like the walk.
     #[tokio::test]
     async fn a_self_transfer_counts_once() {
         let fx = fixture();
@@ -4052,7 +4052,7 @@ mod stored_count {
         }
     }
 
-    /// Review M-10: `transactionsByPublicKey` has no `chainId` argument (as stock); the stored
+    /// `transactionsByPublicKey` has no `chainId` argument (as stock); the stored
     /// sum for one chain is that chain's rows, and the chains add up to the all-chain sum.
     #[test]
     fn public_key_counts_per_chain_add_up() {
@@ -4173,7 +4173,7 @@ mod stored_count {
     /// Backfill rate, run by hand (`--release -- --ignored --nocapture`): a store of
     /// `KDX_COUNT_BENCH_BLOCKS` frozen mainnet-like blocks (default 100,000) on 20 chains,
     /// alternating 1 and 2 user txs (about 40% coinbase records, as mainnet), counted on 1, 2
-    /// and 6 threads (KDA-03's default `history_walk_threads`).
+    /// and 6 threads (the production default `history_walk_threads`).
     #[test]
     #[ignore = "timing run"]
     fn timing_of_the_backfill() {
@@ -4317,7 +4317,7 @@ async fn holders_list_every_transfer_side_newest_first() {
         ],
         "{v}"
     );
-    // Review M-3 of PR #54: a marmalade ledger lists each NFT `TRANSFER` receiver (stock's
+    // A marmalade ledger lists each NFT `TRANSFER` receiver (stock's
     // `Balances` rows; the 4-param event is no fungible transfer, so not its sender), at "0"
     // (stock's `details` read fails for a ledger); chain 1's first at height 9, chain 0's at 6.
     let (rows, v) = holder_rows(&fx.schema, "module: \"marmalade-v2.ledger\"").await;
@@ -4484,7 +4484,7 @@ async fn the_holders_rebuild_walk_equals_ingest() {
     assert_eq!(rows.len(), 6);
 }
 
-/// Review M-1 of PR #54: holder rows whose AccountId has no dictionary name (a damaged
+/// Holder rows whose AccountId has no dictionary name (a damaged
 /// dictionary) are skipped, and the page keeps filling past them: never cut short, and
 /// `hasNextPage` stays right.
 #[tokio::test]

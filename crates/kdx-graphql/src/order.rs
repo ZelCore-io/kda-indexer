@@ -742,7 +742,7 @@ mod tests {
         async fn bang(&self) -> async_graphql::Result<i32> {
             Err(coded("bang"))
         }
-        /// Non-null fields failing with this indexer's own errors (I-1).
+        /// Non-null fields failing with this indexer's own errors.
         async fn conn(&self) -> Conn {
             Conn
         }
@@ -939,7 +939,7 @@ mod tests {
         }
     }
 
-    /// I-1: errors this indexer raises itself (count timeout, caps, deadlines, readiness) on a
+    /// Errors this indexer raises itself (count timeout, caps, deadlines, readiness) on a
     /// non-null field null that field in place and keep the rest of the page; every other
     /// error still bubbles to the nearest nullable parent.
     #[tokio::test]

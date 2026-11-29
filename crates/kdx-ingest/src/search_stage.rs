@@ -1,5 +1,5 @@
-//! Tail stage 7 (spec §4.1, plan Task 8): code search docs for new exec txs. Runs only in the
-//! writer process (`run`, `tail`; B-5), on its own blocking thread.
+//! Tail stage 7 (spec §4.1): code search docs for new exec txs. Runs only in the
+//! writer process (`run`, `tail`), on its own blocking thread.
 //!
 //! - No `search/manifest.json`: build the index first (`search rebuild`, mode from config) in
 //!   the background; ingest goes on meanwhile.
@@ -193,7 +193,7 @@ fn run_blocking(ctx: &Arc<Ctx>, o: &SearchStageOpts, stop: &CancellationToken) -
             trial_docs: 1_000_000,
             stop: flag.clone(),
         };
-        tracing::info!("search: no index yet, rebuilding in the background (B-5)");
+        tracing::info!("search: no index yet, rebuilding in the background");
         let watcher = {
             let (stop, flag) = (stop.clone(), flag.clone());
             std::thread::spawn(move || {

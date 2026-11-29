@@ -1,23 +1,23 @@
-//! Current balances from the additive hot tables (spec §3.9, plan Task 9):
-//! `/accounts/{a}/balances` and `/keys/{pk}/accounts`. A store without the tables (A-1)
+//! Current balances from the additive hot tables (spec §3.9):
+//! `/accounts/{a}/balances` and `/keys/{pk}/accounts`. A store without the tables
 //! answers empty lists.
 //!
 //! - `as_of_height` is the node tip of the row's last `/local` read (for
 //!   an absent row, the chain's tail height at the call).
-//! - `stale: true` when the row is also in `BalanceDirty` (B-3): a block changed it after that
+//! - `stale: true` when the row is also in `BalanceDirty`: a block changed it after that
 //!   read, or a reorg unwound one; or when the row is `unverified` (its re-read after a change
-//!   failed or was parked, I-5).
+//!   failed or was parked).
 //! - Every row that exists on chain is listed at any balance, 0 included, as stock lists it
-//!   (owner ruling 2026-11-26; one rule on every balance list, native and GraphQL). Rows the
+//!   (decided 2026-11-26; one rule on every balance list, native and GraphQL). Rows the
 //!   node reported absent are left out unless dirty. A dirty key with no row yet
-//!   (the seed backlog, a new account; M-4) is listed with `balance`, `guard` and
+//!   (the seed backlog, a new account) is listed with `balance`, `guard` and
 //!   `as_of_height` null and `stale: true`.
 //! - Rows of a module marked not fungible are left out.
 //! - `/accounts/{a}/balances` is paged by (module id, chain): `limit` 1..=100 (default 100),
 //!   `cursor` = `next_cursor`; rows left out are skipped before `limit`, so a page with a
 //!   `next_cursor` is full (unless the walk hit [`MAX_BALANCE_WALK`] keys).
 //! - `/keys/{pk}/accounts` lists only rows of `coin` and of modules confirmed `fungible-v2`
-//!   on the row's chain (I-6): another module's guard is the module's word, not the chain's.
+//!   on the row's chain: another module's guard is the module's word, not the chain's.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -64,7 +64,7 @@ fn row_json(
     }))
 }
 
-/// A dirty key with no usable row (M-4).
+/// A dirty key with no usable row.
 /// Keys one `/accounts/{a}/balances` page reads at most (listed or not).
 const MAX_BALANCE_WALK: usize = 10_000;
 
@@ -235,13 +235,13 @@ pub async fn account_balances(st: St, path: PathS, q: QueryQ) -> Response {
     .await
 }
 
-/// The cursor after a walk cut at its cap: the last key read (secpass B M-12: an
+/// The cursor after a walk cut at its cap: the last key read (an
 /// unparsable key keeps the last listed row, so paging does not end early).
 fn resume_after(last: Option<(u32, u8)>, key: &[u8]) -> Option<(u32, u8)> {
     balances::parse_bal_key(key).map_or(last, |(_, m, c)| Some((m, c)))
 }
 
-/// Accounts whose guard holds the key (inline keysets and resolved keyset references, B-4),
+/// Accounts whose guard holds the key (inline keysets and resolved keyset references),
 /// with the balances whose guard holds it. Paged by account: `cursor` is the `next_cursor`.
 #[utoipa::path(
     get,
@@ -259,7 +259,7 @@ pub async fn key_accounts(st: St, path: PathS, q: QueryQ) -> Response {
         (Ok(p), Ok(q)) => (p, q),
         (Err(e), _) | (_, Err(e)) => return e.into_response(),
     };
-    // M-1 (SEC-2): a module that merely implements fungible-v2 can list any balance under
+    // A module that merely implements fungible-v2 can list any balance under
     // any key, so by default only the governance-trusted `key_modules` are listed; another
     // module only when asked for by `token`, and marked `trusted: false`.
     let key_modules = st.0.key_modules();
@@ -766,7 +766,7 @@ mod key_accounts_tests {
         assert_eq!(m["stale"], true, "{v}");
     }
 
-    /// Secpass B M-12: at the walk cap, an unparsable last key keeps the last listed row as
+    /// At the walk cap, an unparsable last key keeps the last listed row as
     /// the cursor instead of ending the paging; a good key moves it.
     #[test]
     fn a_malformed_key_at_the_cap_keeps_the_cursor() {

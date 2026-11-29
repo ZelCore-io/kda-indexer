@@ -1,4 +1,4 @@
-//! `node(id)` and `nodes(ids)` (Task 3): decode a Relay id (`ids.rs`) and load the object
+//! `node(id)` and `nodes(ids)`: decode a Relay id (`ids.rs`) and load the object
 //! through the same paths as the root queries. An id that cannot be read (it does not
 //! decode, or its key is not a well-formed key of its type) is `null`, as stock answers;
 //! so is an object that is not stored.
@@ -369,7 +369,7 @@ mod tests {
         r.data.into_json().unwrap()["node"].clone()
     }
 
-    /// Review of the F4 change (Important 2): coinbase event ids resolve by the node's
+    /// Coinbase event ids resolve by the node's
     /// coinbase reqKey (new ids) and by compat's `<coinbase>` (ids issued before it); a
     /// user-tx id resolves its tx, and one that misses falls through to the block's
     /// coinbase, which does not match it, so it answers null.

@@ -1,4 +1,4 @@
-//! `Event` (Task 4): one event of a loaded tx, as chainweb-data stores it (coinbase events
+//! `Event`: one event of a loaded tx, as chainweb-data stores it (coinbase events
 //! carry the node's coinbase request key and order index 0).
 
 use std::sync::Arc;

@@ -1,16 +1,16 @@
-//! `GET /api/v1/search/code` and `GET /api/v1/search/events` (plan Task 10, spec §3.8).
+//! `GET /api/v1/search/code` and `GET /api/v1/search/events` (spec §3.8).
 //!
 //! Both take `q` (a LIKE pattern: `%` and `_` wildcards, `\` escapes; matched anywhere in the
 //! text), `limit` (1..=`min(100, search.max_results)`), `cursor`, `minheight`, `maxheight`,
 //! newest first only. `q` needs `search.min_len` characters other than wildcards. Both run
-//! under the search gate (S-5): `503` when `search.concurrency` searches run, `429` when this
+//! under the search gate: `503` when `search.concurrency` searches run, `429` when this
 //! client already runs `search.per_client`. Answers are `{items, next_cursor, truncated,
 //! as_of}`: `truncated` means the deadline or a cap cut the answer; follow `next_cursor`
 //! until it is null.
 //!
 //! `/search/code` reads the code index only: `q` needs a run of 3 or more characters without
 //! wildcards (`400` otherwise), and a store with no index answers `503`. Items are tx
-//! summaries as `/accounts/{a}/txs` answers them. In fallback mode (spec §3.8, S-1) short
+//! summaries as `/accounts/{a}/txs` answers them. In fallback mode (spec §3.8) short
 //! bodies are not indexed: `partial: true` says the pattern could match some of them. It
 //! also says the index trails the data tip (a lagging tail stage): newer bodies may be
 //! missing.

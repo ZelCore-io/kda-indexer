@@ -378,7 +378,7 @@ pub async fn handler(
     let f = Filter::from_params(&p);
     let cap = st.settings.max_event_lists;
     let heavy = f.heavy();
-    // `search` is a text search: it takes a search gate slot (S-5), held by the read.
+    // `search` is a text search: it takes a search gate slot, held by the read.
     let permit = if f.search.is_some() {
         match ctx.gate.acquire(ip, until).await {
             Ok(p) => Some(p),

@@ -1,4 +1,4 @@
-//! Crash-safe replacement of one range's files (`rebuild-range`, T-4).
+//! Crash-safe replacement of one range's files (`rebuild-range`).
 //!
 //! The rebuilt files have the same names as the files they replace, so they are written to
 //! `segments/rebuild.<start>/` first. The commit point is the journal

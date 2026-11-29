@@ -67,9 +67,9 @@ pub struct SearchSettings {
     pub min_len: usize,
     pub max_scan_heights: u32,
     pub timeout_ms: u64,
-    /// Global concurrent searches (S-5, `503` beyond).
+    /// Global concurrent searches (`503` beyond).
     pub concurrency: usize,
-    /// Concurrent searches per client (S-5); up to `SEARCH_WAITING_PER_CLIENT` more wait,
+    /// Concurrent searches per client; up to `SEARCH_WAITING_PER_CLIENT` more wait,
     /// `429` beyond.
     pub per_client: usize,
     /// Prefilter hits one code search examines.
@@ -93,7 +93,7 @@ impl Default for SearchSettings {
 }
 
 /// The compat router (register with `Api::compat_routes`). `search` is shared with the
-/// native router: one gate covers every search route (S-5).
+/// native router: one gate covers every search route.
 pub fn router(search: Arc<crate::search::SearchCtx>) -> Router<Arc<ApiState>> {
     Router::new()
         .route("/txs/tx", get(tx::tx_handler))

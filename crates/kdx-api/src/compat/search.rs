@@ -1,5 +1,5 @@
 //! `/txs/search` (chainweb-data `searchTxs`): `search` finds txs whose own exec code contains
-//! the pattern (`LIKE '%search%'`, `%` and `_` wildcards, ruling S-4); `pactid` lists the
+//! the pattern (`LIKE '%search%'`, `%` and `_` wildcards); `pactid` lists the
 //! `cont` txs of a defpact.
 //!
 //! `search`: `[TxSummary]`, height desc then requestKey desc, limit 10 (max 250), offset up
@@ -13,7 +13,7 @@
 //! there is more to read.
 //! Genesis-block txs are listed, as chainweb-data does (6E-F); the other compat list routes
 //! hide them. chainweb-data also matches `cont` txs through their initial tx's code; this route does
-//! not (S-3, allowlist class `search-cont-history`).
+//! not (allowlist class `search-cont-history`).
 //!
 //! `pactid`: the `cont` txs whose `payload.cont.pactId` is the given one (the starter is
 //! excluded), successful first, then height desc (ties: request key ascending), limit 50
@@ -240,7 +240,7 @@ pub fn index_path(
         .index
         .built_through()
         .or(Some(s.manifest.built_through_height));
-    // A swapped range under the index (M-7) is treated like lag: compat scans, native says
+    // A swapped range under the index is treated like lag: compat scans, native says
     // `partial: true`, until a rebuild clears the mark.
     let stale = ctx
         .index

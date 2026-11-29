@@ -1,4 +1,4 @@
-//! Freeze = backfill (Task 14, replay determinism): the steps the freezer writes from the
+//! Freeze = backfill (replay determinism): the steps the freezer writes from the
 //! hot store, and the range it merges from ten of them, are byte-equal to what `backfill`
 //! writes for the same heights fetched from a node. The node is a local stand-in serving the
 //! pool blocks (`/cut`, `header/branch`, `payload/outputs/batch`), so the backfill runs its
@@ -41,7 +41,7 @@ async fn freeze_equals_backfill(range: u64) {
         let c = ctx(df.path(), 2, range, 2);
         apply_linear(&c, &pool, &chain, 5);
         // Row counts set by `reconcile-counts`, then frozen: a freeze moves `next_txnum` and
-        // the TxNum stamps with it in its txn (review I-2), so neither marker is cleared.
+        // the TxNum stamps with it in its txn, so neither marker is cleared.
         let rep =
             kdx_ingest::row_counts::reconcile(&c.segdir, &c.hot, 2, false, &|| false).unwrap();
         assert!(rep.ready && rep.chain_counters_ready, "{rep:?}");
@@ -62,7 +62,7 @@ async fn freeze_equals_backfill(range: u64) {
         .await
         .unwrap();
     // Backfill keeps the chain counters, the row counts and the holders (and their markers)
-    // from block 0 (secpass A I-1: the row counts need no `reconcile-counts`).
+    // from block 0 (the row counts need no `reconcile-counts`).
     every_derived_table_is_exact(&c);
     // A resume that resets the hot frontier (a range whose MDBX commit landed but whose
     // manifest commit did not) would count that range twice: the marker is cleared.
@@ -145,7 +145,7 @@ async fn frozen_step_content_does_not_depend_on_the_cross_chain_commit_order() {
     assert_eq!(content(&c), a, "backfill content");
 }
 
-/// T-4 determinism: `rebuild-range --step` of a frozen single-chain step gives blake3-equal
+/// Determinism: `rebuild-range --step` of a frozen single-chain step gives blake3-equal
 /// files; the swap leaves no rebuild dir and a store that passes `segments check --deep`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_of_a_frozen_step_is_byte_equal_on_one_chain() {
@@ -174,7 +174,7 @@ async fn rebuild_of_a_frozen_step_is_byte_equal_on_one_chain() {
     assert!(rep.swapped && rep.bytes_equal, "{rep:?}");
     assert!(
         !count_marker(&c),
-        "PR #48: rebuild-range clears the stored-counts marker"
+        "rebuild-range clears the stored-counts marker"
     );
     assert!(
         !kdx_hot::chaincount::marker_set(&c.hot.ro().unwrap()).unwrap(),
@@ -266,7 +266,7 @@ async fn rebuild_repairs_a_corrupted_step() {
     .await
     .unwrap();
     assert!(rep.swapped && !rep.bytes_equal, "{rep:?}");
-    // The damaged step is unreadable, so no content digest is compared (I-1 covers that).
+    // The damaged step is unreadable, so no content digest is compared (another test covers that).
     assert_eq!(rep.content_equal, None, "{rep:?}");
     deep_check(&c);
     assert_eq!(content(&c), before);
@@ -297,7 +297,7 @@ fn frozen_blocks(c: &kdx_ingest::Ctx) -> Blocks {
     out
 }
 
-/// I-1: the content digest sees a content change. The same blocks digest equal; a header
+/// The content digest sees a content change. The same blocks digest equal; a header
 /// field, a tx's output, a transfer index, the presence bits, a dropped tx and the block
 /// order each change it. Two stores whose node served another payload at one height differ
 /// in that step and in the total, and agree on every other step.
@@ -408,7 +408,7 @@ fn dict_fwd_rows(c: &kdx_ingest::Ctx) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dry_run_rebuild_persists_no_dictionary_names() {
-    // m6: `write` persisted every name interned while indexing the refetched blocks, dry run
+    // `write` persisted every name interned while indexing the refetched blocks, dry run
     // or not. A name only the in-memory dictionary holds stands in for one first seen there.
     use kdx_types::dict::DictMut;
     let (c, e, _d) = store_with_node(|_| {});
@@ -436,7 +436,7 @@ async fn dry_run_rebuild_persists_no_dictionary_names() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_refuses_a_range_that_does_not_link_to_its_neighbours() {
-    // m7: the node's chain forked inside the range and stayed forked: the rebuilt step links
+    // The node's chain forked inside the range and stayed forked: the rebuilt step links
     // to the stored one before it, but not to the stored first block after it.
     let (c, e, _d) = store_with_node(|s| {
         for (ch, ps) in s.iter_mut() {
@@ -502,7 +502,7 @@ fn coin_rows(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_with_changed_content_marks_both_versions_dirty_and_search_stale() {
-    // M-7: the node moved step 2's blocks between the chains (same hashes, so the linkage
+    // The node moved step 2's blocks between the chains (same hashes, so the linkage
     // holds; other txs per chain). Balances of the old and the new content are marked dirty
     // and the search index is marked stale from the step.
     use kdx_hot::Txn;
@@ -721,7 +721,7 @@ fn every_derived_table_is_exact(c: &kdx_ingest::Ctx) {
     assert!(kdx_hot::rowcount::ready(&ro).unwrap(), "row counts ready");
     assert!(kdx_hot::holders::ready(&ro).unwrap(), "holders ready");
     assert!(!kdx_hot::rowcount::read_all(&ro).unwrap().is_empty());
-    // PR #59 review m-a: every range is in the manifest, so no resume blob is left in Meta.
+    // Every range is in the manifest, so no resume blob is left in Meta.
     assert!(kdx_hot::Txn::meta(&ro, kdx_hot::rowcount::RANGE)
         .unwrap()
         .is_none());
@@ -736,7 +736,7 @@ fn every_derived_table_is_exact(c: &kdx_ingest::Ctx) {
     assert!(rep.rows > 0, "{rep:?}");
 }
 
-/// Secpass A I-1, m-1, m-2: a from-scratch backfill killed between a range's MDBX commit and
+/// A from-scratch backfill killed between a range's MDBX commit and
 /// its manifest commit resumes with every derived table still ready: the chain counters and
 /// row counts subtract the range's stored tally, the holders drop the rows the range added
 /// (their names are truncated with it), and the rebuilt range adds them again.
@@ -755,9 +755,9 @@ async fn a_kill_between_the_hot_and_manifest_commits_keeps_every_table_exact() {
         .unwrap()
         .unwrap();
     assert!(m.entries.len() >= 2, "{m:?}");
-    // Find a last range that added holders, so m-2 is exercised.
+    // Find a last range that added holders, so the holders rollback is exercised.
     let last = m.entries.pop().unwrap();
-    // PR #59 review m-a: the manifest commit drops the range's resume blobs; a kill between
+    // The manifest commit drops the range's resume blobs; a kill between
     // the two commits leaves them. Put back what the last range's commit wrote: the full
     // store's counts minus those of a store backfilled to just before that range.
     {
@@ -809,17 +809,14 @@ async fn a_kill_between_the_hot_and_manifest_commits_keeps_every_table_exact() {
     assert!(info.hot_reset);
     {
         let ro = c.hot.ro().unwrap();
-        assert!(
-            kdx_hot::chaincount::ready(&ro).unwrap(),
-            "m-1: counters kept"
-        );
-        assert!(
-            kdx_hot::rowcount::ready(&ro).unwrap(),
-            "m-1: row counts kept"
-        );
+        assert!(kdx_hot::chaincount::ready(&ro).unwrap(), "counters kept");
+        assert!(kdx_hot::rowcount::ready(&ro).unwrap(), "row counts kept");
         assert!(kdx_hot::holders::ready(&ro).unwrap());
         let after = kdx_hot::holders::read_all(&ro).unwrap();
-        assert!(after.iter().all(|h| h.first.height() < last.start), "m-2");
+        assert!(
+            after.iter().all(|h| h.first.height() < last.start),
+            "holders rolled back"
+        );
         assert_eq!(
             after.len(),
             before
@@ -855,7 +852,7 @@ fn count_marker(c: &kdx_ingest::Ctx) -> bool {
     kdx_hot::rowcount::marker_set(&c.hot.ro().unwrap()).unwrap()
 }
 
-/// Review I-1: `backfill --from H` (H > 0) into a new data dir stores counters that miss
+/// `backfill --from H` (H > 0) into a new data dir stores counters that miss
 /// every height below H. They are not served as exact, and `reconcile-counts` does not mark
 /// them ready (a partial store, like `run --start-height`). The row counts describe what is
 /// stored, which is also what the list walk reads, so `reconcile-counts` still sets theirs.
@@ -932,7 +929,7 @@ fn fills_done(c: &kdx_ingest::Ctx) -> (bool, bool) {
     )
 }
 
-/// Final review I-4 (#54 park, "real-path ready-survives test"): a from-scratch backfill,
+/// A from-scratch backfill,
 /// then the tail on top of it (linear blocks, a reorg that unwinds one, the freezer), keeps
 /// every creation-time marker set (row counts, chain counters, holders, token chains) and
 /// every table exact against a fresh tally; the DEX and price fills done on the backfilled

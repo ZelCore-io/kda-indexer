@@ -1,4 +1,4 @@
-//! `search rebuild [--dry-run]` and `search query` (plan Task 8, S-1). Both are read-only on
+//! `search rebuild [--dry-run]` and `search query`. Both are read-only on
 //! the hot store and the segments, so they can run beside a live `run`; `rebuild` writes only
 //! `search.new/` and swaps it in, `--dry-run` writes nothing durable (its trial index lives
 //! in `search.dryrun/` and is removed).
@@ -25,7 +25,7 @@ pub struct RebuildArgs {
 pub fn rebuild(cfg: &Config, a: RebuildArgs) -> anyhow::Result<()> {
     // The segment swap lock, shared, from the census to the manifest commit: `rebuild-range`
     // takes it exclusively before it marks the index stale and swaps a range, so a rebuild
-    // either reads the swapped content or is marked stale after it commits (M-7). Waits
+    // either reads the swapped content or is marked stale after it commits. Waits
     // while a swap is in progress; snapshots share it.
     let _swap = if a.dry_run {
         None
@@ -135,7 +135,7 @@ mod tests {
 
     use super::*;
 
-    /// M-7 follow-up: `search rebuild` waits while `rebuild-range` holds the segment swap
+    /// `search rebuild` waits while `rebuild-range` holds the segment swap
     /// lock (it marks the index stale and swaps under it), and goes on once it is released.
     #[test]
     fn search_rebuild_waits_for_a_segment_swap_in_progress() {

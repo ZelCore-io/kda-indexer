@@ -5,7 +5,7 @@
 //! ignored; run with `cargo test --workspace -- --ignored long`). The body uses
 //! `prop_assert!`-style macros and may `return Err(..)`.
 //!
-//! Seeds are fixed (T-1): each property runs from a seed derived from its module path, so a
+//! Seeds are fixed: each property runs from a seed derived from its module path, so a
 //! verdict is the same on every run and machine. To run other cases on demand, set
 //! `PROPTEST_RNG_SEED=<u64>`; that seed then replaces the derived one for every property
 //! (`PROPTEST_RNG_SEED=7 cargo test -p kdx-types --test props -- --ignored long`).

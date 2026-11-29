@@ -15,7 +15,7 @@
 //!   list where elements 0 and 1 equal one such event's `(token-in, in)` and `(token-out, out)`
 //!   (tokens by the module reference's qualified name, amounts as numbers). The result is
 //!   written by the sender, the event only by the DEX module, so the event authenticates the
-//!   legs (fix round 1 of PR #31). Exactly one leg must be `coin`: a token-to-token swap has
+//!   legs. Exactly one leg must be `coin`: a token-to-token swap has
 //!   no price in KDA and stores nothing;
 //! - one row per (chain, token) for the non-`coin` token and for every further string `token`
 //!   in the list that a trusted SWAP event of the tx names on a hop with a `coin` side (a
@@ -357,8 +357,8 @@ pub fn upsert(
     Ok(n)
 }
 
-/// Whether the swap history fill has finished on this store (`Meta price_filled`; secpass A
-/// I-3). Until then the table holds only what the tail stored since the reindex (and the part
+/// Whether the swap history fill has finished on this store (`Meta price_filled`).
+/// Until then the table holds only what the tail stored since the reindex (and the part
 /// of history a running fill reached): readers answer `NOT_AVAILABLE`, not a partial price.
 pub fn ready(txn: &impl Txn) -> Result<bool> {
     Ok(txn.meta(meta::PRICE_FILLED)?.is_some())
@@ -370,7 +370,7 @@ pub fn set_ready(txn: &mut RwTxn<'_>, height: u32) -> Result<()> {
 }
 
 /// The `TokenSwaps` keys named in any undo log, per chain, read once per write txn of the
-/// fill (secpass A m-5): a fill row whose key no unfrozen tail block logged needs no log walk.
+/// fill: a fill row whose key no unfrozen tail block logged needs no log walk.
 /// Valid for one write txn only: the fill patches entry values, never adds keys, and the tail
 /// cannot write meanwhile.
 #[derive(Debug, Default)]
@@ -426,18 +426,18 @@ const FILL_LOG_CHUNK: usize = 32;
 ///
 /// Why every block above it: unwinding block `B` must leave the newest row of what remains,
 /// the rows of blocks below `B` and the fill's rows below `B` (a row at or above `B` is
-/// orphaned with it, I-1). A block's first entry for a key holds the stored row from before
+/// orphaned with it). A block's first entry for a key holds the stored row from before
 /// the block, so these entries never decrease with the block's height; taking the max with
 /// the fill's row on every block above its height keeps them so, and the walk stops at the
-/// first entry that already holds a row at least as new. A sender can backdate creationTime
-/// (PR #49 m-1), so the fill's row may be newer than a tail block's: the entry is patched
+/// first entry that already holds a row at least as new. A sender can backdate creationTime,
+/// so the fill's row may be newer than a tail block's: the entry is patched
 /// whether or not the fill's row replaced the stored one, and whether that entry holds a tail
-/// row or an earlier fill row (m-1, round 2).
+/// row or an earlier fill row.
 ///
 /// Cost: one read of the chain's unfrozen undo logs per [`FillLogs`] (per fill batch) to learn
 /// which keys they name; a row whose key none names reads no log. A row whose key one names
 /// reads the logs above its height, in chunks of [`FILL_LOG_CHUNK`], up to the first block
-/// that already restores it or newer (secpass A m-5).
+/// that already restores it or newer.
 pub fn upsert_fill(txn: &mut RwTxn<'_>, chain: u8, swap: &Swap) -> Result<u32> {
     upsert_fill_with(txn, chain, swap, &mut FillLogs::default())
 }
@@ -1343,7 +1343,7 @@ mod tests {
         assert_eq!(s.tokens.len() + s.routed.len(), MAX_TOKENS_PER_SWAP);
     }
 
-    /// PR #31 review H1: the result is written by the sender. A genuine trusted `SWAP` event
+    /// The result is written by the sender. A genuine trusted `SWAP` event
     /// with a crafted result stores no row, and a crafted extra token is not stored.
     #[test]
     fn a_crafted_result_beside_a_genuine_event_stores_nothing() {
@@ -1393,7 +1393,7 @@ mod tests {
         assert_eq!(swap_of_tx(&dict, &r), None);
     }
 
-    /// PR #31 review H2: a routed token is priced with the legs of its own coin-side hop, not
+    /// A routed token is priced with the legs of its own coin-side hop, not
     /// with the result's legs 0/1. A dust `free.junk -> coin` swap paired with a dust
     /// `coin -> kaddex.kdx` swap in one tx cannot set kaddex.kdx's price from the junk pair.
     #[test]
@@ -1482,8 +1482,8 @@ mod tests {
         });
         assert!(got.is_err());
         assert_eq!(calls, 2);
-        // Exact reads per chain: rows of names that extend the module's key (review M1:
-        // `module` + a low byte sorted between the module's chain rows) cannot hide chain 19.
+        // Exact reads per chain: rows of names that extend the module's key
+        // (`module` + a low byte sorted between the module's chain rows) cannot hide chain 19.
         for i in 0..300u32 {
             let s = Swap {
                 row: row(1, TxKey::new(1, 0, 1), ("coin", "1"), ("free.t", "2")),
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(lookup(&txn, "free.tok000007\n").unwrap(), None);
     }
 
-    /// PR #31 review: the `LIKE` pattern is user input. A long pattern, many wildcards or a
+    /// The `LIKE` pattern is user input. A long pattern, many wildcards or a
     /// lookup past its work cap cannot burn the scan; the deadline check runs inside it.
     #[test]
     fn like_lookup_is_bounded() {
@@ -1697,7 +1697,7 @@ mod tests {
         }
     }
 
-    /// Secpass A m-5: a fill batch reads the chain's undo logs once (`FillLogs`), not once per
+    /// A fill batch reads the chain's undo logs once (`FillLogs`), not once per
     /// fill row: rows of tokens no tail block touched read no log, and the logs it patches
     /// are the same as with a walk per row.
     #[test]
@@ -1733,7 +1733,7 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// Secpass A I-3: the readiness marker of the history fill.
+    /// The readiness marker of the history fill.
     #[test]
     fn prices_are_ready_once_the_fill_marker_is_set() {
         let d = tempfile::tempdir().unwrap();
@@ -1744,8 +1744,8 @@ mod tests {
         assert!(ready(&txn).unwrap());
     }
 
-    /// I-1 (PR #49 review): a resumed hot pass re-reads a tail block the tail already applied
-    /// (H1), and a newer swap above it (H2) logged H1's row as what its unwind restores. The
+    /// A resumed hot pass re-reads a tail block the tail already applied,
+    /// and a newer swap above it logged H1's row as what its unwind restores. The
     /// fill must not point H1's own entry at H1's row: unwinding H2 and H1 leaves no price,
     /// as stock drops both orphaned swaps.
     #[test]
@@ -1779,7 +1779,7 @@ mod tests {
         assert_eq!(lookup(&txn, "free.t").unwrap(), None);
     }
 
-    /// m-1 (PR #49 review): a sender can backdate creationTime, so a tail block's row can be
+    /// A sender can backdate creationTime, so a tail block's row can be
     /// older than a history row the fill finds later. The fill overwrites it; the block's
     /// undo entry must then restore the fill's row, not the "no row" it logged.
     #[test]
@@ -1815,7 +1815,7 @@ mod tests {
             .map(|r| (r.ctime, r.key.height()))
     }
 
-    /// m-1 round 2, probe 1: a second fill row replaces the first one, which a tail block's
+    /// Probe 1: a second fill row replaces the first one, which a tail block's
     /// entry already holds. Unwinding the block must restore the second, not the first.
     #[test]
     fn a_second_fill_row_reaches_the_entry_that_held_the_first() {
@@ -1829,7 +1829,7 @@ mod tests {
         assert_eq!(ctime_height(&txn, "free.t"), Some((160, 10)));
     }
 
-    /// m-1 round 2, probe 2: two tail blocks log the first fill row (one as the row the fill
+    /// Probe 2: two tail blocks log the first fill row (one as the row the fill
     /// replaced, one as the row before it); a newer fill row must reach both entries.
     #[test]
     fn a_newer_fill_row_reaches_every_tail_entry_above_it() {
@@ -1846,7 +1846,7 @@ mod tests {
         assert_eq!(ctime_height(&txn, "free.t"), Some((160, 10)));
     }
 
-    /// m-1 round 2: after any sequence of fill batches (history rows below the tail, with
+    /// After any sequence of fill batches (history rows below the tail, with
     /// random and backdated creation times, and re-reads of applied tail rows), tail applies
     /// and unwinds of up to 3 blocks, `lookup` equals a fresh replay of the canonical chain:
     /// the newest of the history rows and the rows of the blocks still applied.

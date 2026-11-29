@@ -1,4 +1,4 @@
-//! `/graphql` over HTTP (GQ-17): `POST` (one operation or a batch, JSON) and `GET`
+//! `/graphql` over HTTP: `POST` (one operation or a batch, JSON) and `GET`
 //! (GraphQL-over-HTTP query parameters). The websocket upgrade on the same path is
 //! [`crate::ws`]. The listener's guard middleware (in-flight cap, per-IP rate, deadline,
 //! response cap) wraps all of it; this layer adds the body, batch and size caps, the extra
