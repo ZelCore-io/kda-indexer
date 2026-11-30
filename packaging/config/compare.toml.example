@@ -1,4 +1,4 @@
-# kda-compare configuration (spec section 7). Install as /etc/kda-indexer/compare-mainnet01.toml
+# kda-compare configuration (docs/install.md, "Comparison harness"). Install as /etc/kda-indexer/compare-mainnet01.toml
 # for kda-compare@mainnet01 (create /var/lib/kda-indexer/compare-mainnet01 first, see install.md).
 network = "mainnet01"
 rate_rps = 5.0          # total across all targets

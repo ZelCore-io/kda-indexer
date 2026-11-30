@@ -1,5 +1,5 @@
 #!/bin/sh
-# postinst for kda-indexer (spec 6.3; layout per the owner's Blockbook-style ruling).
+# postinst for kda-indexer (Blockbook-style layout, see docs/install.md).
 # Creates the service user and directories, reloads systemd, enables the unit at boot on a
 # fresh install and (on upgrade) restarts it when it is running. It does not start the
 # service on a fresh install, and never changes ownership of an existing data tree.

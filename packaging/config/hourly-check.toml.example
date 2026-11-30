@@ -1,5 +1,5 @@
 # scripts/hourly_check.py (installed as /usr/share/kda-indexer/compare/hourly_check.py):
-# the hourly answer check after a cutover (docs/operations.md "Hourly validation").
+# the hourly answer check after moving traffic to the indexer (docs/operations.md "Hourly validation").
 # Run it a few minutes past each hour for the previous hour:
 #   python3 /usr/share/kda-indexer/compare/hourly_check.py --config /etc/kda-indexer/hourly-check.toml
 # Exit 0 = pass, 1 = fail, 2 = could not run or busy, 3 = inconclusive. Output: a summary on stdout and

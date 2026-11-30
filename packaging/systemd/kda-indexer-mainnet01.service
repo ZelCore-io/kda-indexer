@@ -4,7 +4,9 @@
 [Unit]
 Description=kda-indexer (mainnet01)
 Documentation=file:///usr/share/doc/kda-indexer/install.md
-After=network-online.target docker.service
+# The indexer needs no Docker. If chainweb-node runs in a container on this host, order the
+# unit after it in a drop-in (After=docker.service or the node's own unit).
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -24,7 +26,7 @@ CPUWeight=50
 IOWeight=50
 MemoryHigh=12G
 MemoryMax=16G
-# Anonymous memory never swaps; reclaim under MemoryHigh takes page cache only (run MEM).
+# Anonymous memory never swaps; reclaim under MemoryHigh takes page cache only.
 MemorySwapMax=0
 # Hardening
 NoNewPrivileges=yes

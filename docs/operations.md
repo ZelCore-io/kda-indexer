@@ -132,7 +132,8 @@ store format v1, this build reads v2: rebuild it (docs/operations.md#format-upgr
 ```
 
 There is no in-place migration: the new store is a full backfill (7 h 37 min to 8 h 44 min on
-mainnet01 on host C; see [Backfill speed](#backfill-speed-november-2026)). Do the "Before any big write" check first.
+mainnet01 on an 8 vCPU, 24 GiB VM that shares its CPU and storage with a node and a stock indexer;
+see [Backfill speed](#backfill-speed-november-2026)). Do the "Before any big write" check first.
 
 1. Stop the unit: `systemctl stop kda-indexer-mainnet01`. Record what you want to keep
    from the old store (`hot stats`, `segments list --json`, sizes).
@@ -438,7 +439,7 @@ kda-indexer --config /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml serv
 ### Merkle halts
 
 The tail also halts a chain when a block's payload does not verify against its Merkle roots
-after one refetch (spec §2.2 check 3; `format.md`, "Payload Merkle verification"). The ERROR
+after one refetch (`format.md`, "Payload Merkle verification"). The ERROR
 line has `reason=merkle` and the computed and claimed roots. The counters are
 `halted.<chain>` and `halted.<chain>.merkle` (the other reasons are `reorg` and `poison`).
 The blocks before the bad one are committed; the bad one is not.
@@ -458,9 +459,9 @@ adds a line to `<data_dir>/merkle-unverified.jsonl`. `kda-indexer verify merkle 
 
 ## Behind a load balancer
 
-To serve the compat routes through HAProxy next to chainweb-data, and move them all in one
-step (or one route group at a time) with a one-line rollback, see
-[load-balancer.md](load-balancer.md). After the move, run the hourly validation below. In short: bind
+To serve the compat and GraphQL APIs through a load balancer (HAProxy in the examples), and,
+if chainweb-data serves those routes today, move them all in one step (or one route group at a
+time) with a one-line rollback, see [load-balancer.md](load-balancer.md). After the move, run the hourly validation below. In short: bind
 the compat, graphql and admin listeners to loopback plus the host's private address, set
 `api.trusted_proxies` to the balancer's address, and let the balancer check `/readyz` on the
 admin port. A host that is not ready leaves the pool, and its routes fall back to
@@ -804,7 +805,7 @@ not a problem; one that is older than the tail can follow quickly is just slower
 
 ## Code search index
 
-`run` keeps `search/` (spec §3.8) itself: when `search/manifest.json` is missing and backfill
+`run` keeps `search/` itself: when `search/manifest.json` is missing and backfill
 is done it builds the index in the background (status line `search rebuild d/n`), then its
 tail stage adds the body of every new exec tx it has not indexed yet, committing every
 `[search] commit_secs`. `serve` only reads it. Search failures are logged and retried after
@@ -848,7 +849,7 @@ kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml search que
 
 ## Balances
 
-`run` keeps the balance tables itself (spec §3.9, stage 8): when `Meta balances_seeded` is
+`run` keeps the balance tables itself: when `Meta balances_seeded` is
 absent and backfill is done it runs the seed, then a reconciler reads every dirty row from the
 node's `/local` and writes the balance, guard and key rows. `serve` only reads them. Turn it off
 with `[balances] enabled = false`.
@@ -1449,7 +1450,7 @@ throughput.
 
 ### NFTs
 
-The same stage keeps `NftBalances` (spec §3.9). Once per store (`Meta nft_filled`), before the
+The same stage keeps `NftBalances`. Once per store (`Meta nft_filled`), before the
 balance seed, it walks the `evt` postings of every event name of a trusted ledger (`[nft] ledgers`, default `marmalade.ledger` and `marmalade-v2.ledger`;
 hot tail first, then the segments) and applies each tx's events: a v2-shaped `RECONCILE` sets
 both parties' balance, other ledger events mark `NftDirty`. The fill makes no node calls and
@@ -1591,12 +1592,14 @@ one store interned names from blocks that were later orphaned.
 
 ## Backfill speed (November 2026)
 
-Measured in November 2026 on 8 vCPU VMs with 23 to 24 GiB RAM and Ceph RBD block storage
-(NVMe OSDs). All three hosts share CPU and storage with a chainweb node and a stock indexer. Every range logs one `backfill: range committed` line with `fetch_s`,
+Measured in November 2026 on three VMs, called hosts A, B and C below. Each has 8 vCPUs, 23 to
+24 GiB RAM and Ceph RBD block storage (NVMe OSDs), and each also runs a chainweb-node and a stock
+chainweb-data that share its CPU and storage, so these are times on a busy host, not a dedicated
+one. Storage IOPS and latency were not measured. Every range logs one `backfill: range committed` line with `fetch_s`,
 `decode_index_s`, `finish_s`, `blocks_per_s` and `peak_rss_mb`; the figures below come from
 those lines. Three hosts:
 
-- **Host C** runs the indexer at the default settings
+- **Host C** runs the indexer at normal priority and the default settings
   (`backfill.ranges_in_flight = 2`, `ingest.node_concurrency = 8`, `ingest.max_rps = 200`) with
   `backfill.mem_cap_mb = 10240`.
 - **Hosts A and B** each run the indexer beside a chainweb-node and a stock chainweb-data, all

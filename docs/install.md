@@ -20,15 +20,117 @@ start it.
 - Debian or Ubuntu with systemd; x86-64 (a package built on one host installs on others of
   the same architecture, the build uses a generic target CPU).
 - A chainweb-node with its service API reachable from the host (default
-  `http://127.0.0.1:31351`).
-- A data volume with room for the store. The mainnet store is about 140 GB (November 2026) and
-  grows with the chain; a backfill also needs room for its spool (`etl/`, about 20 GB at the
-  peak). The indexer refuses to start a backfill with less than `backfill.min_free_gb`
-  (default 60) free.
+  `http://127.0.0.1:31351`); see [The chainweb-node](#the-chainweb-node) below.
+- A data volume with room for the store; see [Storage](#storage) below.
 - For a first sync, 8 vCPUs and 24 GiB RAM worked in November 2026: decode_index is the longest stage in the dense
   eras of mainnet, and resident memory peaks at about 8.3 GiB (see "Backfill speed" in
   [operations.md](operations.md#backfill-speed-november-2026)).
-- Build tools (below). They are not needed at run time.
+- Build tools (below) and Rust 1.96.0, the toolchain pinned in `rust-toolchain.toml`
+  (`rustup` installs it on the first build). They are not needed at run time.
+
+### The chainweb-node
+
+kda-indexer reads everything from one chainweb-node's service API, `node.url`. It never sends a
+transaction and never calls `/send`. The paths below are under `/chainweb/0.0/<network>/`,
+except `/info`:
+
+| Endpoint | Method | What calls it |
+|---|---|---|
+| `/info` | GET | start-up: the network and its chain graph |
+| `cut` | GET | backfill and tail: the node's tips (the tail polls it every `tail.cut_poll_secs`) |
+| `header/updates` | GET, server-sent events | tail: new blocks as they arrive (the `cut` poll covers a lost stream) |
+| `chain/<c>/header` | GET | backfill and tail: headers by height |
+| `chain/<c>/header/branch` | POST | backfill and tail: the canonical branch and reorgs |
+| `chain/<c>/payload/outputs/batch` | POST | backfill and tail: block payloads with their outputs |
+| `chain/<c>/payload/<hash>/outputs` | GET | tail: fetching a payload again when it did not verify against its Merkle root |
+| `chain/<c>/pact/api/v1/local` | POST | the balance reconciler, the GraphQL node read on an account miss (`[graphql.account_miss]`) and the optional Pact passthrough (`[graphql.pact]`) |
+
+The diagnostic `kda-indexer probe` also calls `chain/<c>/block` and `pact/api/v1/poll`.
+
+- **Port.** The service API's port is chainweb-node's to choose; the shipped config expects it
+  at `127.0.0.1:31351`. Set `node.url` to wherever yours listens.
+- **Another host.** `node.url` is any `http://` or `https://` URL, so the node may run on
+  another host. Keep that path private: the indexer trusts what the node answers. Every
+  measurement in these docs had the node on the same host.
+- **`/local` must answer.** The balance reconciler and the account-miss read are on by
+  default and need the node's Pact `/local` endpoint on that service API. Without it the
+  balance tables stay empty or stale.
+- **Read nodes.** `[balances] local_urls` spreads the reconciler's `details` reads over up to 8
+  nodes. `/local` answers carry no state proof, so a node that lies about a balance is not
+  caught: list only nodes you run.
+- **Load.** `[ingest] node_concurrency` and `max_rps` (defaults 8 and 200) cap how hard ingest
+  and backfill pull from the node; `[balances] local_rps` (at most 50 per node) caps the
+  reconciler.
+- **Version.** Tested with chainweb-node 3.2.1, the version on the validation host in
+  November 2026 ([comparison.md](comparison.md)). No minimum version is stated or checked.
+
+### Storage
+
+- **Size.** The full mainnet store was about 140 GB in November 2026 (20 chains, 139.5M
+  blocks; [comparison.md](comparison.md)) and grows with the chain. A backfill also needs room
+  for its spool (`etl/`, about 20 GB at the peak; one measured run used 129.0 GB of the volume
+  at its peak and ended with 125.6 GB of segments and a 0.5 GB hot store). The indexer refuses to start a backfill with less than
+  `backfill.min_free_gb` (default 60) free. A `search rebuild` and a snapshot copied to
+  another filesystem need room of their own; see "Before any big write" in
+  [operations.md](operations.md#before-any-big-write).
+- **Kind of storage.** The November 2026 backfill times ran on Ceph RBD block storage backed
+  by NVMe OSDs, shared with a chainweb-node and a stock indexer
+  ([operations.md](operations.md#backfill-speed-november-2026)); an earlier 8 h 44 min run used
+  a local data volume ([operations.md](operations.md#measured-mainnet-backfill)). Use SSD or
+  NVMe storage. IOPS and latency were not measured, and no run was made on spinning disks, so
+  there is no measured minimum.
+
+## From first sync to live
+
+The steps in order. Each links to its details below or in [operations.md](operations.md).
+
+1. **Install.** Build and install the package ([Build the package](#build-the-package),
+   [Install](#install)). Mount the data volume first and make its root traversable.
+2. **Check the config.** Point `node.url` at your node, then run `config check`
+   ([Configure](#configure)).
+3. **Start.** `sudo systemctl start kda-indexer-mainnet01` ([First start](#first-start)). The
+   unit reports `READY` to systemd as soon as the API is bound; `/readyz` answers 503
+   (`backfill running`) until step 4 ends.
+4. **Backfill.** On an empty data dir the service backfills the whole history, then follows the
+   tip; `systemctl status` shows `backfill r/n`. On mainnet in November 2026 it took 7 h 37 min
+   and 8 h 31 min (two runs at the default fetch settings) on an 8 vCPU, 24 GiB VM that shares
+   CPU and storage with a node and a stock indexer, with resident memory peaking at about
+   8.3 GiB ([operations.md](operations.md#backfill-speed-november-2026)). When it ends the tail
+   reaches lag 0 within seconds, and `/readyz` answers 200 once every chain is within
+   `api.ready_max_lag` blocks. Steps 5 and 6 then start together in the background while the
+   service serves.
+5. **Search index.** `run` builds the code search index (status line `search rebuild d/n`). It
+   can take hours on mainnet; no full rebuild time is recorded in these docs. Until it is
+   built, native `/api/v1/search/code` answers 503 and compat `/txs/search?search=` runs only
+   its bounded scan of the newest heights. Nothing else waits for it
+   ([operations.md](operations.md#code-search-index)).
+6. **Balance seed and drain.** The seed marks every known (account, module, chain) dirty from
+   the store, without node calls; the reconciler then reads every dirty row from the node's
+   `/local` and writes the balance, guard and key rows (the drain)
+   ([operations.md](operations.md#balances)). operations.md gives about 6 to 12 hours for the
+   first pass at `balances.local_rps = 50`; a fresh mainnet reindex leaves about 10.4M dirty
+   rows, which one call per key drained in about 3 days, and batched reads (on by default) and
+   more read nodes (`local_urls`) shorten it
+   ([Faster drain](operations.md#faster-drain-batched-reads-and-read-nodes)).
+   `reconcile-balances --status` prints the dirty count and an ETA. Until the drain ends:
+   - compat (chainweb-data) routes are not affected: they serve no balances;
+   - GraphQL `fungibleAccount`, `fungibleChainAccount(s)`, `fungibleAccountsByPublicKey`,
+     `fungibleChainAccountsByPublicKey`, `balance(...)`, `nonFungibleAccount`,
+     `nonFungibleChainAccount`, `Block.minerAccount` and `node(id:)` for account ids serve
+     stale rows, or none where the first read has not happened (`[graphql.account_miss]`
+     reads an asked fungible chain with no row from the node);
+   - native `/api/v1/accounts/{account}/balances`, `/api/v1/keys/{pubkey}/accounts` and
+     `/api/v1/nft/accounts/{account}` serve rows with `stale: true` (on the balances route, a
+     key waiting for its first read is listed with a null balance).
+
+   `/readyz` does not wait for the drain: it checks only backfill, the node's tips, halted
+   chains and lag. Gate balance-serving traffic on `kdx_balance_dirty_rows` (admin `/metrics`)
+   instead: send it only once the seed backlog has drained and the gauge stays at the small
+   level the tail's own marks keep.
+7. **Behind a balancer.** Add the host's private address to the listeners, set
+   `api.trusted_proxies`, let the balancer check `/readyz`, and close the ports to everyone
+   else ([load-balancer.md](load-balancer.md), and its
+   [Firewall and TLS](load-balancer.md#firewall-and-tls) section).
 
 ## Build the package
 
@@ -111,8 +213,10 @@ trusted_proxies = ["<balancer-private-ip>/32"]
 or `admin`, and `0.0.0.0` (or `[::]`) next to another address on the same port. See
 [load-balancer.md](load-balancer.md) for the balancer side.
 
-All keys, with their defaults, are in `/usr/share/doc/kda-indexer/examples/mainnet01.toml.example`.
-The ones most often changed:
+Every key, with its default and a one-line comment, is in
+`/usr/share/doc/kda-indexer/examples/mainnet01.toml.example` (`testnet.toml.example` for
+another network); keys left at their default are commented out in parts of it. The ones most
+often changed:
 
 | Key | Default | Notes |
 |---|---|---|
@@ -150,7 +254,7 @@ curl -s http://127.0.0.1:31369/status
 ```
 
 On an empty data dir the service backfills the whole history and then follows the tip. On
-mainnet a full backfill measured 7 h 37 min and 8 h 31 min (two runs) on host C, an 8 vCPU VM that
+mainnet a full backfill measured 7 h 37 min and 8 h 31 min (two runs) on an 8 vCPU, 24 GiB VM that
 shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 200 (November 2026;
 [operations.md](operations.md#backfill-speed-november-2026)). The unit reports `READY` as soon as the API is bound, so the start does not
 time out during a long backfill; `/readyz` answers 503 until the indexer has caught up.
@@ -191,8 +295,9 @@ Remove the drop-in when the backfill has finished.
 On a host that shares CPU and storage with a node and a stock indexer, `CPUWeight=20` and a
 `MemoryHigh` (for example `10G`) in the same drop-in keep the backfill behind them. Keep the
 default fetch settings (`[ingest] node_concurrency = 8`, `max_rps = 200`) unless the node is
-already overloaded: in November 2026 host B at 8 / 200 backfilled at host C's rate for the
-same heights while its node kept up and stock answered within 30 ms, and at 2 / 50 the early
+already overloaded: in November 2026 an indexer at low priority (this drop-in, `CPUWeight=20`,
+`MemoryHigh=10G`) on such a host backfilled at 8 / 200 as fast as one at normal priority did for
+the same heights, while its node kept up and stock answered within 30 ms; at 2 / 50 the early
 ranges ran about 3.5 times slower, almost all of it waiting on the node.
 
 ### Memory limits
@@ -305,12 +410,41 @@ that must not ingest. Delete `snapshot-copy` on the source host when the copy is
 node, config and ports of the new host are its own. See "Snapshots and replicas" in
 [operations.md](operations.md).
 
-## Upgrade
+## Upgrade and rollback
 
-Build the new package and `dpkg -i` it. The config and your drop-ins stay. Instances that were
-running are restarted (`try-restart`) and resume where they stopped; a stopped service stays
-stopped. A new data-format version is never migrated in place; see [format.md](format.md) and
-[operations.md](operations.md).
+### Upgrade
+
+1. Keep a copy of the package you run now (`kda-indexer_<old-version>_amd64.deb`) outside the
+   build tree: it is the rollback.
+2. Build the new package and compare the store format version at the top of
+   [format.md](format.md) with the one you run. A build refuses a store in another format
+   version, and there is no migration: a format change means a full backfill
+   ([operations.md](operations.md#format-upgrade)).
+3. Behind a balancer, drain the host first ([load-balancer.md](load-balancer.md)).
+4. `sudo dpkg -i kda-indexer_<new-version>_amd64.deb`. The config is a conffile and your
+   drop-ins stay. Instances that were running are restarted (`try-restart`) and resume where
+   they stopped; a stopped service stays stopped. Copy the binary again for other networks.
+5. Watch `systemctl status kda-indexer-mainnet01` and `/readyz` before sending traffic back.
+
+### Rollback
+
+Install the kept package: `sudo dpkg -i kda-indexer_<old-version>_amd64.deb` (dpkg warns that
+it is downgrading). The config stays as you left it, so first remove any key you added for the
+newer build: every config section refuses keys it does not know, so the older build would not
+start.
+
+A downgrade is not safe, and needs more than `dpkg -i`, when:
+
+- **the store format changed.** The older build refuses the newer store, and nothing converts
+  it back. Keep the old data dir (renamed) when you upgrade across a format change, or
+  backfill again ([operations.md](operations.md#format-upgrade));
+- **the newer build added the sender index** and the older one lacks it. Run
+  `hot drop-family sndr` with the newer binary before installing the older package
+  ([operations.md](operations.md#rolling-back-to-a-build-without-the-sender-index)).
+
+The docs list no other downgrade rule. A snapshot taken before the upgrade
+([A second host from a snapshot](#a-second-host-from-a-snapshot)) is the way back to the exact
+store you had.
 
 ## Uninstall
 
