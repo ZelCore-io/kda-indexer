@@ -1551,7 +1551,7 @@ mod resolver_regression_tests {
             kdx_decode::header::le256_decimal(&le32(TARGET_B64)),
             TARGET_DEC
         );
-        // The tx's meta creationTime (whole seconds), not the block time.
+        // The tx's meta creationTime, not the block time.
         assert_eq!(
             v["transfer"]["creationTime"],
             json!("2024-06-11T12:50:52.000Z")
@@ -1608,29 +1608,61 @@ mod resolver_regression_tests {
         assert_eq!(v["transfer"]["requestKey"], json!("<coinbase>"));
     }
 
+    /// One stored command, two APIs: REST (`/txs/tx`, `/txs/txs`) keeps chainweb-data's
+    /// whole seconds (Pact rounds `.882` up), GraphQL stock's milliseconds (cut, not
+    /// rounded). Node values of two mainnet txs (chain 2 h5873637, chain 1 h6286442).
+    #[tokio::test]
+    async fn creation_time_rest_seconds_graphql_millis() {
+        for (ct, rest, graphql) in [
+            (
+                json!(1748690836.191),
+                "2025-05-31T11:27:16Z",
+                "2025-05-31T11:27:16.191Z",
+            ),
+            (
+                json!(1761087150.882),
+                "2025-10-21T22:52:31Z",
+                "2025-10-21T22:52:30.882Z",
+            ),
+        ] {
+            let cmd = json!({"meta": {"chainId": "2", "creationTime": ct, "sender": "a"},
+                "payload": {"exec": {"code": "1", "data": {}}}, "signers": []});
+            let rest_text = shapes::creation_time_text(&cmd["meta"]["creationTime"]);
+            assert_eq!(rest_text.as_deref(), Some(rest), "{ct}");
+            let out = json!({"result": {"status": "success", "data": ""}});
+            let d = tx(1, out, Some(cmd), json!([]));
+            let v = run(
+                d,
+                "{ cmd { meta { creationTime } } transfer { creationTime } }",
+            )
+            .await;
+            assert_eq!(v["cmd"]["meta"]["creationTime"], json!(graphql), "{ct}");
+            assert_eq!(v["transfer"]["creationTime"], json!(graphql), "{ct}");
+        }
+    }
+
     /// `Transfer.creationTime`, `TransactionMeta.creationTime` and the
-    /// summary's `creationTime` share one parser (Pact's `ParsedInteger`): a number, a
-    /// numeric string or `{"int": n}`, in whole seconds (a fraction rounds as Pact does).
+    /// summary's `creationTime` share one parser: a number, a numeric string or
+    /// `{"int": n}`, in milliseconds as stock GraphQL sends it (a fraction cut past the
+    /// third digit, never rounded; REST keeps Pact's whole seconds).
     #[tokio::test]
     async fn creation_time_forms_agree() {
-        for (ct, secs) in [
-            (json!(1718110252), 1718110252),
-            (json!("1718110252"), 1718110252),
-            (json!({"int": 1718110252}), 1718110252),
-            (json!({"int": "1718110252"}), 1718110252),
-            (json!(1718110252.532), 1718110253),
-            (json!(1718110252.4), 1718110252),
+        for (ct, want) in [
+            (json!(1718110252), "2024-06-11T12:50:52.000Z"),
+            (json!("1718110252"), "2024-06-11T12:50:52.000Z"),
+            (json!({"int": 1718110252}), "2024-06-11T12:50:52.000Z"),
+            (json!({"int": "1718110252"}), "2024-06-11T12:50:52.000Z"),
+            (json!(1718110252.532), "2024-06-11T12:50:52.532Z"),
+            (json!(1718110252.4), "2024-06-11T12:50:52.400Z"),
+            (json!("1718110252.9999"), "2024-06-11T12:50:52.999Z"),
+            // Node values (chain 2 h5873637, chain 1 h6286442); stock answers these.
+            (json!(1748690836.191), "2025-05-31T11:27:16.191Z"),
+            (json!(1761087150.882), "2025-10-21T22:52:30.882Z"),
         ] {
             let cmd = json!({"meta": {"chainId": "4", "creationTime": ct, "sender": "a"},
                 "payload": {"exec": {"code": "1", "data": {}}}, "signers": []});
             let out = json!({"result": {"status": "success", "data": ""}});
             let d = tx(1, out, Some(cmd), json!([]));
-            assert_eq!(d.meta_creation_time().map(|t| t.0), Some(secs * 1_000_000));
-            let want = if secs == 1718110252 {
-                "2024-06-11T12:50:52.000Z"
-            } else {
-                "2024-06-11T12:50:53.000Z"
-            };
             let v = run(
                 d,
                 "{ cmd { meta { creationTime } } transfer { creationTime } }",

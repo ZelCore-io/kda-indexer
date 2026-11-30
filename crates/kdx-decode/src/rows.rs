@@ -39,6 +39,40 @@ pub fn parse_decimal(s: &str) -> Option<(bool, String, i64)> {
 /// Largest decimal exponent magnitude `parse_decimal` accepts.
 const MAX_EXP: u64 = 1_000_000_000_000_000;
 
+/// A command's `meta.creationTime` (Unix seconds, in any form Pact's `ParsedInteger`
+/// accepts: a JSON number, a string holding one, or `{"int": ...}`) as Unix milliseconds,
+/// the fraction kept and cut toward zero past the third digit. This is the time stock
+/// GraphQL shows (`1748690836.191` → `…16.191Z`, `1761087150.882` → `…30.882Z`): JavaScript
+/// `new Date(seconds * 1000)`, which for up to three fraction digits is the exact decimal.
+/// The REST API keeps Pact's whole seconds (`compat::shapes::parsed_integer`).
+pub fn creation_time_millis(v: &Value) -> Option<i64> {
+    let text = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_owned(),
+        Value::Object(o) => {
+            return match o.get("int") {
+                Some(i @ (Value::Number(_) | Value::String(_))) => creation_time_millis(i),
+                _ => None,
+            }
+        }
+        _ => return None,
+    };
+    let (neg, digits, exp) = parse_decimal(&text)?;
+    // value × 1000 = digits × 10^(exp + 3)
+    let e = exp.checked_add(3)?;
+    let int = if e >= 0 {
+        if digits.len() as i64 + e > 18 {
+            return None;
+        }
+        format!("{digits}{}", "0".repeat(e as usize))
+    } else {
+        let cut = digits.len() as i64 + e;
+        digits[..cut.max(0) as usize].to_owned()
+    };
+    let ms: i64 = if int.is_empty() { 0 } else { int.parse().ok()? };
+    Some(if neg { -ms } else { ms })
+}
+
 /// `formatScientific Generic` (the form of Haskell `show` for `Scientific`, and of aeson
 /// for a non-integral number): fixed notation when the decimal exponent is in 0..=7,
 /// else `d.ddde<n>`.
@@ -192,4 +226,38 @@ pub fn transfers(evs: &[Ev]) -> Vec<Transfer> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Stock GraphQL's `creationTime`: milliseconds, the fraction cut (never rounded) past
+    /// the third digit, in every `ParsedInteger` form.
+    #[test]
+    fn creation_time_millis_forms() {
+        for (v, want) in [
+            (json!(1748690836.191), Some(1_748_690_836_191)),
+            (json!(1761087150.882), Some(1_761_087_150_882)),
+            (json!("1761087150.882"), Some(1_761_087_150_882)),
+            (json!({"int": 1761087150.882}), Some(1_761_087_150_882)),
+            (json!(1_700_000_000u64), Some(1_700_000_000_000)),
+            (json!("1700000000"), Some(1_700_000_000_000)),
+            (json!({"int": "1700000000"}), Some(1_700_000_000_000)),
+            (json!(1_700_000_000.0), Some(1_700_000_000_000)),
+            (json!(1.7e9), Some(1_700_000_000_000)),
+            (json!("1700000000.9999"), Some(1_700_000_000_999)),
+            (json!("1700000000.0005"), Some(1_700_000_000_000)),
+            (json!("0.0001"), Some(0)),
+            (json!(0), Some(0)),
+            (json!(-1.5), Some(-1_500)),
+            (json!("1e40"), None),
+            (json!("x"), None),
+            (json!(null), None),
+            (json!({"decimal": "1"}), None),
+        ] {
+            assert_eq!(creation_time_millis(&v), want, "{v}");
+        }
+    }
 }

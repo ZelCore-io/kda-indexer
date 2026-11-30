@@ -136,6 +136,14 @@ pub fn parsed_integer(v: &Value) -> Option<i64> {
     Some(if neg { -n } else { n })
 }
 
+/// A command's `meta.creationTime` as `/txs/tx` and `/txs/txs` show it: Pact's whole
+/// seconds ([`parsed_integer`]), `YYYY-MM-DDTHH:MM:SSZ`, as chainweb-data does
+/// (`1748690836.191` → `2025-05-31T11:27:16Z`). GraphQL keeps the milliseconds instead
+/// (`kdx_decode::rows::creation_time_millis`).
+pub fn creation_time_text(v: &Value) -> Option<String> {
+    parsed_integer(v).map(utc_secs)
+}
+
 /// Haskell `round` (what Pact's `ParsedInteger` applies to a JSON number, and what
 /// chainweb-data shows for a fractional `creationTime`): nearest, ties to even. `frac` is
 /// the fraction digits after the point, `int` the integer part's magnitude.
@@ -587,8 +595,8 @@ pub fn tx_detail_with(
     m.insert(
         "creationTime".into(),
         meta.get("creationTime")
-            .and_then(parsed_integer)
-            .map_or(Value::Null, |s| utc_secs(s).into()),
+            .and_then(creation_time_text)
+            .map_or(Value::Null, Value::from),
     );
     m.insert("requestKey".into(), rk.to_b64url().into());
     m.insert(

@@ -181,13 +181,14 @@ impl Blocks {
     }
 }
 
-/// A command's `meta.creationTime` in whole seconds, as the oracle sends it: a Pact
-/// `ParsedInteger` (a number, a numeric string or `{"int": n}`), a fraction rounded as Pact
-/// rounds it. One parser for `Transfer.creationTime` and `TransactionMeta.creationTime`,
-/// so the two never disagree on a tx.
+/// A command's `meta.creationTime` as the oracle sends it: the sender's value (a number, a
+/// numeric string or `{"int": n}`) in milliseconds, a fraction kept to three digits and cut,
+/// not rounded (`1761087150.882` → `…30.882Z`, a whole second → `.000Z`). REST shows Pact's
+/// whole seconds instead (`shapes::parsed_integer`). One parser for `Transfer.creationTime`,
+/// `TransactionMeta.creationTime` and the summary's, so they never disagree on a tx.
 pub fn creation_time(cmd: &Value) -> Option<crate::scalars::DateTime> {
-    let secs = shapes::parsed_integer(cmd.pointer("/meta/creationTime")?)?;
-    Some(crate::scalars::DateTime(secs.checked_mul(1_000_000)?))
+    let ms = kdx_decode::rows::creation_time_millis(cmd.pointer("/meta/creationTime")?)?;
+    Some(crate::scalars::DateTime(ms.checked_mul(1_000)?))
 }
 
 /// Load the tx at `k` (or the record already read).
