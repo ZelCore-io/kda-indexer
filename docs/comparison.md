@@ -492,8 +492,8 @@ differences were classified), the results and what was not covered. In short:
 ## What is not compared
 
 - **chainweb-data backfill time, CPU and disk IO:** not measured.
-- **GraphQL indexer disk and memory:** the disk figure is from its deployment spec; its memory
-  was not measured.
+- **GraphQL indexer memory:** not measured. Its disk was measured (`du -sb` of its Postgres data
+  directory, one copy, 2026-11-30).
 - **Same hardware for the GraphQL baseline:** the GraphQL indexer runs on different, remote
   hardware; only kda-indexer and chainweb-data share a host.
 - **Cold cache:** the harness reads a warm, running system. The first read of a heavy account
