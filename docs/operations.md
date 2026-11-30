@@ -480,31 +480,87 @@ kda-indexer --config /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml veri
     (every duplicate shows here too);
   - `fwd_mismatch`: a `DictFwd` row whose id has no `DictRev` row or one with another name;
   - `gaps`: ids that are not dense; `bad_keys` / `not_utf8`: malformed rows.
-- Up to 100 rows of each class are listed. Exit 0 when every count is 0, exit 1 otherwise.
+- Up to 100 rows of each class are listed. For each account id in those lists it also prints
+  the rows stored under that id (`id_rows`): `Balances`, `BalanceDirty`, `NftBalances` and
+  `NftDetails` holder rows, one prefix scan each in one short read txn. These are the rows a
+  wrong `DictRev` row can have spoiled (below).
+- Exit 0 when every count is 0, exit 1 otherwise.
 - Names are only appended, so a run beside a writer is consistent. If it reports a problem
   while a backfill resumes (resume deletes names past its frontier), run it again.
 
 ### A store with a repeated name
 
-Before the fix that came with `verify dict`, a `run` that backfilled and then
-followed in one process kept the dictionary it loaded at start for the GraphQL miss feed
-(`[graphql.account_miss]`). Once the tail began, that feed could store an account under an
-id the backfill had already given to another account. The result is a name under two ids,
-and `DictRev` rows naming the wrong account. The rows that use those ids are still right:
-only the dictionary rows are wrong. The feed's dirty marks were read back by the reconciler
-under the other account's name, and the node's answer was stored for it.
+Before the fix that came with `verify dict`, a `run` that backfilled and then followed in one
+process kept the dictionary it loaded at start for the GraphQL miss feed
+(`[graphql.account_miss]`). Once the tail began, that feed could write an account name `R`
+under an id `i` that the backfill (or the tail) had already given to another account `K`:
+it overwrote `DictRev(i)` with `R` and set `DictFwd(R)` to `i`.
 
-1. Stop the service and run `verify dict --json`. Keep the output.
-2. The expected shape: each wrong id `i` shows as a `fwd_mismatch` (`key` = the account
-   that belongs at `i`, `rev` = the account written over it). The overwritten account then
-   shows as a duplicate, or holds `i` alone in `DictFwd`.
-3. Repairing only the dictionary rows (put `key` back at `DictRev(i)`, then point `DictFwd`
-   of the overwritten account at its remaining id, or delete it when no other id holds it)
-   restores the store without touching postings, balances or segments. There is no
-   command for it yet. Get the `verify dict` output reviewed before writing to the store.
-4. Any other shape, for example two ids that both have postings or segment data, cannot be
-   fixed in the dictionary alone: frozen segments embed ids. Restore a snapshot taken
-   before the problem, or backfill again into a new data dir.
+What that spoiled, and what it did not:
+
+- **Postings, segments, holders, row counts: correct.** The tail and the freezer resolve names
+  through the tail's in-memory dictionary, which never saw the feed's write, so every record
+  they stored for `K` uses `i`, as before. `Holders` (`reconcile-holders`) and `RowCounts`
+  (`reconcile-counts`) are built from those records, so they need no rebuild;
+  `reconcile-holders --check` and `reconcile-counts --check` confirm it read-only.
+- **Balance rows under `i`: possibly wrong.** The reconciler reads the account name of a
+  dirty row from the stored `DictRev`, not from memory. A `Balances(i, module, chain)` row
+  reconciled while `DictRev(i)` said `R` holds `R`'s balance and guard. The same write fed
+  `Guards`, `KeyAccounts` (key → account id) and the `Tokens` holder and row counts. A re-read
+  under the right name fixes all four: it replaces the row, drops the stale `KeyAccounts`
+  rows and moves the counts.
+- **NFT rows under `i`: possibly wrong.** The `NftDirty` reconcile (`get-balance`) and the
+  holder-guard jobs of the `NftDetails` fill read the name from `DictRev` the same way, so an
+  `NftBalances` row (source 2) or `NftDetails` holder row of `i` read in that window holds
+  `R`'s answer.
+- **Rows under `R`'s own other id `j`**, when `R` had one: not spoiled, since `DictRev(j)`
+  still said `R`. The steps below re-read them anyway, to be safe; with `--all` that costs
+  nothing extra.
+
+`verify dict` shows each overwritten id `i` as a `fwd_mismatch`: `key` = `K`, the account that
+owns `i` (its `DictFwd` row still points at `i`), `id` = `i`, `rev` = `R`, the name the feed
+wrote over it. If `R` already had an id `j` before (the backfill or the tail gave it one),
+`R` also shows as a `duplicate` with ids `i` and `j` and `DictFwd` `i`, and as a
+`rev_mismatch` at `j`. The `id_rows` lines give the rows stored under `i` and `j`.
+
+Repair, service stopped throughout:
+
+1. Run `verify dict --json` and keep the output. Check that every problem has the shape
+   above: each `fwd_mismatch` (`K`, `i`, `R`) has `DictFwd(R)` = `i`, and `R` is held at
+   `i` and at most one other id `j`. Then decide who owns `i`. The feed's ids start at the
+   dictionary size `run` loaded at start, so they fall among the backfill's ids, and there the
+   feed wrote last: `key` owns `i`. Only a feed that interned more names than the backfill
+   added reaches the tail's ids, where the tail may have written last: then `rev` owns `i`
+   and `key` is the feed's name. The feed's name is the one also held at another id (a
+   `duplicate`, or a `rev_mismatch` at that id); when neither is, and `i` is among the
+   newest ids, treat it as the last case below. Swap `K` and `R` in the steps when `rev`
+   owns `i`. Have the output and the planned writes reviewed before writing to the store.
+2. Write the dictionary rows, per `fwd_mismatch`, in one write txn, in this order:
+   1. `DictRev(i)` = `K` (put): `i` names its owner again, and `DictFwd(K)` = `i` agrees.
+   2. If `R` has another id `j` (`DictRev(j)` = `R`): `DictFwd(R)` = `j` (put). Otherwise
+      delete `DictFwd(R)`: `R` then has no id, and the next lookup that finds it interns it
+      under a new one.
+
+   There is no command for these writes yet. `verify dict` must then report 0 problems.
+3. Delete the `NftDetails` holder rows of `i` and `j` (key `0x01` ‖ the id, 4 bytes
+   big-endian, ‖ …) in the same reviewed write, if `id_rows` counts any. No command re-marks
+   them, and a holder row is read again only once its balance row moves; a row with no details
+   is due on the next lap.
+4. `reconcile-balances --all`. Re-reading the `Balances` rows of `i` and `j` under the
+   repaired names is what this step is for, but there is no per-account or per-id mark:
+   `--seed` marks rows from postings and receivers, `--rewalk` takes modules. `--all` marks
+   every `Balances` row dirty, about 10.4M on mainnet. That is about 3 days at one key a call,
+   or about 7 hours near the batched-read ceiling of about 400 keys a second (see *Faster
+   drain* below).
+5. If `id_rows` counts `NftBalances` rows under `i` or `j`: `reconcile-balances --nft-fill`.
+   It walks the ledger events again and re-reads their holdings with `get-balance` (seconds
+   for the walk, then the drain).
+6. Start the service. A `serve` process loads the dictionary at start: restart it too.
+   `R`'s balance rows the feed wanted come back when a lookup misses on them again.
+
+Any other shape, for example an id whose records belong to two accounts, cannot be fixed in
+the dictionary alone, because frozen segments embed ids. Restore a snapshot taken before the
+problem, or backfill again into a new data dir.
 
 ## Behind a load balancer
 
@@ -1476,6 +1532,11 @@ or 19 of the 20 chains, so the node's absent answers decide the load:
 - An absent answer that arrives while a found row is cached for the chain is ignored (coin
   rows are never deleted, so it is stale); a found answer clears its chain's bit in each
   cache generation separately.
+- In `run`, a found row is also marked dirty for the reconciler, in batches of up to 256 per
+  write txn, interning the account name through the tail's dictionary. A failed write reloads
+  the dictionary and tries the batch once more. A batch that fails twice is dropped with a
+  WARN; its rows come back only when the same lookup misses again.
+  `serve` does not mark.
 
 ### Combined node load (miss read, Pact passthrough, reconciler)
 

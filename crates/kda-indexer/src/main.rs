@@ -396,8 +396,10 @@ enum VerifyWhat {
         json: bool,
     },
     /// Check the name dictionaries: names held under two ids, `DictFwd`/`DictRev` rows that
-    /// disagree, and ids that are not dense. Read-only, no data dir lock (runs beside `run`),
-    /// short read txns, memory bounded by the problems found; exit 1 on any problem.
+    /// disagree, and ids that are not dense; for each account id it lists, the `Balances`,
+    /// `BalanceDirty`, `NftBalances` and `NftDetails` holder rows stored under it. Read-only,
+    /// no data dir lock (runs beside `run`), short read txns, memory bounded by the problems
+    /// found; exit 1 on any problem.
     Dict {
         /// Data directory (default: `data_dir` from the config).
         #[arg(long)]

@@ -11,6 +11,12 @@
 //!   frontier.
 //! - Bounded: a queue of [`QUEUE`] rows (a full queue drops: the next lookup of the row
 //!   reads the node again), written in batches of at most [`BATCH`].
+//! - A failed write txn reloads the dictionary and tries the batch once more: `persist`
+//!   refuses a name or id already in MDBX (a dictionary older than another writer's), and the
+//!   reload brings it up to date. A batch that fails twice is dropped with a warning; its rows
+//!   come back only when the same lookup misses again.
+//! - `run` starts the feed on the `Ctx` the tail writes through, so the two share one
+//!   dictionary (`kda_indexer::cmd::run`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,38 +74,51 @@ pub fn mark(ctx: &Ctx, rows: &[Found]) -> Result<usize> {
         return Ok(0);
     }
     let mut d = ctx.dict.lock().unwrap_or_else(|e| e.into_inner());
-    let r = (|| -> Result<usize> {
-        let mut txn = ctx.hot.rw()?;
-        let coin = balances::coin_module(&txn)?;
-        let mut n = 0;
-        for (a, m, c, h) in rows {
-            let Some(module) = d.mem().find(DictKind::Module, m) else {
-                continue;
-            };
-            if !kdx_decode::receivers::account_like(a) {
-                continue;
-            }
-            let account = d.intern(DictKind::Account, a);
-            if balances::mark_row(&mut txn, account, module, *c, *h, coin)? {
-                n += 1;
-            }
-        }
-        d.persist(&mut txn)?;
-        txn.commit()?;
-        Ok(n)
-    })();
+    let r = mark_once(ctx, &mut d, rows);
+    let Err(e) = r else { return r };
+    // Names interned here never reached MDBX: forget them (the seed pass's recovery). A
+    // refused `persist` (a dictionary older than MDBX) is up to date after the reload, so the
+    // batch is tried once more rather than dropped.
+    ctx.reload_dict(&mut d)?;
+    tracing::info!(
+        error = format!("{e:#}"),
+        rows = rows.len(),
+        "balances: miss feed marks failed, retrying once after a dictionary reload"
+    );
+    let r = mark_once(ctx, &mut d, rows);
     if r.is_err() {
-        // Names interned here never reached MDBX: forget them (the seed pass's recovery).
         ctx.reload_dict(&mut d)?;
     }
     r
+}
+
+/// One write txn of [`mark`] under the held dictionary lock.
+fn mark_once(ctx: &Ctx, d: &mut kdx_hot::HotDict, rows: &[Found]) -> Result<usize> {
+    let mut txn = ctx.hot.rw()?;
+    let coin = balances::coin_module(&txn)?;
+    let mut n = 0;
+    for (a, m, c, h) in rows {
+        let Some(module) = d.mem().find(DictKind::Module, m) else {
+            continue;
+        };
+        if !kdx_decode::receivers::account_like(a) {
+            continue;
+        }
+        let account = d.intern(DictKind::Account, a);
+        if balances::mark_row(&mut txn, account, module, *c, *h, coin)? {
+            n += 1;
+        }
+    }
+    d.persist(&mut txn)?;
+    txn.commit()?;
+    Ok(n)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
-    use kdx_hot::{Geometry, HotDict, HotStore, Table};
+    use kdx_hot::{Geometry, HotDict, HotStore, Table, Txn};
     use kdx_types::Hash32;
 
     use super::*;
@@ -161,7 +180,8 @@ mod tests {
     /// The feed's dictionary was loaded before other writers persisted names (in `run`, the
     /// `Ctx` opened at start while the backfill and the tail wrote through their own). Its
     /// marks must not give a name a second id or reuse a taken id: the write fails, the
-    /// dictionary reloads, and the next batch marks the account under its persisted id.
+    /// dictionary reloads, and the retry marks the account under its persisted id, so the
+    /// batch is not lost.
     #[tokio::test]
     async fn a_stale_feed_dictionary_does_not_repeat_a_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -193,9 +213,25 @@ mod tests {
             (DictKind::Account, found.as_str()),
         ]);
 
-        let row = (found.clone(), "coin".to_string(), 0u8, 1u32);
-        assert!(mark(&ctx, std::slice::from_ref(&row)).is_err());
-        assert_eq!(mark(&ctx, &[row]).unwrap(), 1);
+        // A second row of the batch, an account no writer has seen yet: kept by the retry.
+        let other = format!("k:{}", "ef".repeat(32));
+        let rows = [
+            (found.clone(), "coin".to_string(), 0u8, 1u32),
+            (other.clone(), "coin".to_string(), 0u8, 1u32),
+        ];
+        assert_eq!(mark(&ctx, &rows).unwrap(), 2);
+        let d = HotDict::load(&hot.ro().unwrap()).unwrap();
+        assert_eq!(d.mem().find(DictKind::Account, &other), Some(3));
+        let txn = hot.ro().unwrap();
+        for id in [2u32, 3] {
+            // `BalanceDirty` keys start with the account id.
+            let p = id.to_be_bytes();
+            let dirty = txn
+                .scan(Table::BalanceDirty, &p, |k| k.starts_with(&p))
+                .unwrap();
+            assert_eq!(dirty.len(), 1, "account {id} marked");
+        }
+        drop(txn);
         assert_eq!(
             ctx.dict
                 .lock()

@@ -63,6 +63,19 @@ pub struct Gap {
     pub found: u32,
 }
 
+/// Rows stored under one account id that a problem row names (`Account` kind only). The
+/// reconciler and the NFT jobs read the account name of these rows from `DictRev`, so after a
+/// wrong `DictRev` row they may hold another account's answer (`docs/operations.md`, "A store
+/// with a repeated name").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IdRows {
+    pub id: u32,
+    pub balances: u64,
+    pub balance_dirty: u64,
+    pub nft_balances: u64,
+    pub nft_holder_details: u64,
+}
+
 /// The result for one kind. Counts are exact; the lists hold the first [`LIST_MAX`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct KindReport {
@@ -81,6 +94,8 @@ pub struct KindReport {
     pub duplicates: Vec<Duplicate>,
     pub rev_mismatch_list: Vec<RevMismatch>,
     pub fwd_mismatch_list: Vec<FwdMismatch>,
+    /// `Account` only: per id named in the lists above, the rows stored under it.
+    pub id_rows: Vec<IdRows>,
 }
 
 impl KindReport {
@@ -231,7 +246,45 @@ pub fn check_kind_chunked(hs: &HotStore, k: DictKind, chunk: usize) -> Result<Ki
             }
         }
     }
+    if k == DictKind::Account {
+        r.id_rows = id_rows(hs, &r)?;
+    }
     Ok(r)
+}
+
+/// Rows under `prefix` in `t` (0 for a table the store does not have).
+fn count_prefix(txn: &impl Txn, t: Table, prefix: &[u8]) -> Result<u64> {
+    if !txn.has_table(t) {
+        return Ok(0);
+    }
+    Ok(txn.scan(t, prefix, |key| key.starts_with(prefix))?.len() as u64)
+}
+
+/// [`IdRows`] of every id the report lists (at most 3 × [`LIST_MAX`] ids, one short read txn;
+/// each table is keyed by account id first, so each count is a prefix scan).
+fn id_rows(hs: &HotStore, r: &KindReport) -> Result<Vec<IdRows>> {
+    let mut ids = std::collections::BTreeSet::new();
+    ids.extend(r.duplicates.iter().flat_map(|d| d.ids.iter().copied()));
+    ids.extend(r.rev_mismatch_list.iter().map(|m| m.id));
+    ids.extend(r.fwd_mismatch_list.iter().map(|m| m.id));
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let txn = hs.ro()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let p = id.to_be_bytes();
+        let mut holder = vec![crate::nft::DETAIL_HOLDER];
+        holder.extend_from_slice(&p);
+        out.push(IdRows {
+            id,
+            balances: count_prefix(&txn, Table::Balances, &p)?,
+            balance_dirty: count_prefix(&txn, Table::BalanceDirty, &p)?,
+            nft_balances: count_prefix(&txn, Table::NftBalances, &p)?,
+            nft_holder_details: count_prefix(&txn, Table::NftDetails, &holder)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Check every kind.
@@ -320,7 +373,24 @@ mod tests {
         txn.put(Table::DictFwd(DictKind::Account), b"z", &2u32.to_be_bytes())
             .unwrap();
         txn.commit().unwrap();
+        // A balance row and a dirty mark under the overwritten id, one balance row elsewhere.
+        let mut txn = hs.rw().unwrap();
+        crate::balances::mark_row(&mut txn, 2, 0, 0, 5, None).unwrap();
+        txn.put(Table::Balances, &crate::balances::bal_key(2, 0, 0), b"x")
+            .unwrap();
+        txn.put(Table::Balances, &crate::balances::bal_key(1, 0, 0), b"x")
+            .unwrap();
+        txn.commit().unwrap();
         let r = check_kind(&hs, DictKind::Account).unwrap();
+        assert_eq!(
+            r.id_rows,
+            vec![IdRows {
+                id: 2,
+                balances: 1,
+                balance_dirty: 1,
+                ..Default::default()
+            }]
+        );
         assert_eq!(r.duplicate_names, 0);
         assert_eq!(r.rev_mismatches, 0);
         assert_eq!(r.fwd_mismatches, 1);

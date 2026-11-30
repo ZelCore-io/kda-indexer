@@ -460,6 +460,13 @@ fn dict_text(reports: &[kdx_hot::dict_verify::KindReport]) -> String {
         for g in &r.gap_list {
             let _ = writeln!(o, "  gap: expected id {}, found {}", g.expected, g.found);
         }
+        for x in &r.id_rows {
+            let _ = writeln!(
+                o,
+                "  id {} rows: balances {} balance_dirty {} nft_balances {} nft_holder_details {}",
+                x.id, x.balances, x.balance_dirty, x.nft_balances, x.nft_holder_details
+            );
+        }
     }
     o
 }
@@ -519,5 +526,6 @@ mod dict_tests {
             kdx_hot::dict_verify::check(&HotStore::open_ro(&hot_dir(dir.path())).unwrap()).unwrap();
         let t = dict_text(&r);
         assert!(t.contains("duplicate \"k:a\" ids [0, 2]"), "{t}");
+        assert!(t.contains("id 2 rows: balances 0 balance_dirty 0"), "{t}");
     }
 }
