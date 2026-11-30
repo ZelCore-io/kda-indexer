@@ -237,8 +237,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Stock GraphQL's `creationTime`: milliseconds, the fraction cut (never rounded) past
-    /// the third digit, in every `ParsedInteger` form.
+    /// Stock GraphQL's `creationTime`: milliseconds as JavaScript `new Date(seconds * 1000)`
+    /// gives them (the f64 product, truncated), in every `ParsedInteger` form.
     #[test]
     fn creation_time_millis_forms() {
         for (v, want) in [
