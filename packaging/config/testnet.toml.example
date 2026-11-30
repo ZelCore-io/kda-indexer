@@ -68,14 +68,16 @@ heavy_waiting_per_client = 32  # heavy reads one client may have waiting behind 
 [graphql]
 # GraphQL limits (docs/graphql.md); the listener address is api.graphql. All optional.
 # default_page = 20          # page size when first/last are omitted
-# Depth (9) and complexity (4000) refusals are the stock indexer's, fixed (docs/graphql.md).
-# max_page, max_depth, max_complexity and introspection_depth feed only the legacy cost model
-# (`kda-indexer graphql check-ops`); they never refuse a served request.
-# max_page = 100             # legacy model only; served pages, quantity and NFT holdings cap at 1,000 (fixed)
-# max_depth = 10             # legacy model only
-# max_complexity = 2000      # legacy model only
+# Requests are refused only by the stock indexer's fixed limits: depth 9 and complexity 4000
+# (docs/graphql.md). max_depth, max_complexity and introspection_depth do not refuse a served
+# request, and `kda-indexer graphql check-ops` always runs with the defaults.
+# max_page caps default_page, and prices totalCount and fields the walk cannot resolve in the
+# read budget.
+# max_page = 100             # served pages, quantity and NFT holdings cap at 1,000 (fixed)
+# max_depth = 10             # unused when serving
+# max_complexity = 2000      # unused when serving
 # introspection = true
-# introspection_depth = 14   # legacy model only
+# introspection_depth = 14   # unused when serving
 # max_batch = 10             # operations per batched request (N rate tokens)
 # max_query_bytes = 32768
 # max_variables_bytes = 65536
@@ -157,10 +159,8 @@ local_concurrency = 8      # /local calls in flight, per read node (1 to 64)
 # account_rows = 1000        # most balance rows of one account (coin rows are always kept)
 # recheck_hours = 24         # hours before a module's fungible check is done again
 # Modules GET /keys/{pubkey}/accounts lists without `token` (governance-trusted). Default ["coin"];
-# setting it replaces the default.
-# key_modules = ["coin"]
-# Modules GET /keys/{pk}/accounts lists without ?token=. Any module can implement
-# fungible-v2 and report a balance under any key: list only modules you trust.
+# setting it replaces the default. Any module can implement fungible-v2 and report a balance
+# under any key: list only modules you trust.
 # key_modules = ["coin"]
 # Modules the key listing never reads, on any chain: the node blocks its cut while it answers a
 # `keys` of a huge table. Default ["free.crankk01"]; setting it replaces the default.

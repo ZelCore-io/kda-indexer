@@ -36,13 +36,13 @@ except `/info`:
 
 | Endpoint | Method | What calls it |
 |---|---|---|
-| `/info` | GET | start-up: the network and its chain graph |
+| `/info` | GET | start-up: the network and its chain graph; the API then keeps polling it for the node tips that `/readyz` measures lag against |
 | `cut` | GET | backfill and tail: the node's tips (the tail polls it every `tail.cut_poll_secs`) |
 | `header/updates` | GET, server-sent events | tail: new blocks as they arrive (the `cut` poll covers a lost stream) |
 | `chain/<c>/header` | GET | backfill and tail: headers by height |
 | `chain/<c>/header/branch` | POST | backfill and tail: the canonical branch and reorgs |
 | `chain/<c>/payload/outputs/batch` | POST | backfill and tail: block payloads with their outputs |
-| `chain/<c>/payload/<hash>/outputs` | GET | tail: fetching a payload again when it did not verify against its Merkle root |
+| `chain/<c>/payload/<hash>/outputs` | GET | backfill and tail: fetching one payload again when it did not verify against its Merkle root, or when a batch answer left its hash out |
 | `chain/<c>/pact/api/v1/local` | POST | the balance reconciler, the GraphQL node read on an account miss (`[graphql.account_miss]`) and the optional Pact passthrough (`[graphql.pact]`) |
 
 The diagnostic `kda-indexer probe` also calls `chain/<c>/block` and `pact/api/v1/poll`.
@@ -109,7 +109,7 @@ The steps in order. Each links to its details below or in [operations.md](operat
    `/local` and writes the balance, guard and key rows (the drain)
    ([operations.md](operations.md#balances)). operations.md gives about 6 to 12 hours for the
    first pass at `balances.local_rps = 50`; a fresh mainnet reindex leaves about 10.4M dirty
-   rows, which one call per key drained in about 3 days, and batched reads (on by default) and
+   rows, which one call per key would take about 3 days (an estimate, at about 38 rows/s), and batched reads (on by default) and
    more read nodes (`local_urls`) shorten it
    ([Faster drain](operations.md#faster-drain-batched-reads-and-read-nodes)).
    `reconcile-balances --status` prints the dirty count and an ETA. Until the drain ends:
@@ -260,6 +260,18 @@ shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 20
 time out during a long backfill; `/readyz` answers 503 until the indexer has caught up.
 
 The package has already enabled the unit, so it comes back after a reboot.
+
+If your chainweb-node runs in Docker on the same host, order the unit after Docker with a
+drop-in (`sudo systemctl edit kda-indexer-mainnet01`):
+
+```ini
+[Unit]
+After=docker.service
+Wants=docker.service
+```
+
+Without it the service still comes up: it retries until the node answers (`Restart=on-failure`,
+`RestartSec=10`).
 
 ### Another network
 
@@ -440,9 +452,14 @@ A downgrade is not safe, and needs more than `dpkg -i`, when:
   backfill again ([operations.md](operations.md#format-upgrade));
 - **the newer build added the sender index** and the older one lacks it. Run
   `hot drop-family sndr` with the newer binary before installing the older package
-  ([operations.md](operations.md#rolling-back-to-a-build-without-the-sender-index)).
+  ([operations.md](operations.md#rolling-back-to-a-build-without-the-sender-index));
+- **the newer build added the token chain list** (`TokenChains`). An older build updates
+  `Holders` without it, so after running one on a store the newer build already marked
+  (`Meta token_chains_ready`), delete that marker or run `reconcile-holders` before starting
+  the newer build again
+  ([operations.md](operations.md#module-holders-reconcile-holders)).
 
-The docs list no other downgrade rule. A snapshot taken before the upgrade
+A snapshot taken before the upgrade
 ([A second host from a snapshot](#a-second-host-from-a-snapshot)) is the way back to the exact
 store you had.
 

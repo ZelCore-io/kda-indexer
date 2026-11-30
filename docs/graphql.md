@@ -272,8 +272,9 @@ real page sizes is far below). `crates/kdx-graphql/tests/budget_ceiling.rs` chec
 documents and prices any directory of documents (`KDX_BUDGET_DOCS`). One request's text is
 also bounded (32 KB), so the ceiling binds mostly on batches and on NFT holdings. Apart from
 the ceiling, only the count-walk bound above refuses; the read slots, the 1 s page scan and the
-request deadline bound the work below it. `max_complexity`, `max_depth`,
-`introspection_depth` and `max_page` only feed the legacy model.
+request deadline bound the work below it. `max_complexity`, `max_depth` and
+`introspection_depth` only feed the legacy model; `max_page` also prices `totalCount` and
+unresolved fields in this budget.
 
 A `crossChainTransfer` inside another `crossChainTransfer` costs 10 per item, the price of the
 store read it would need. It is answered from the pair already loaded and reads nothing.
