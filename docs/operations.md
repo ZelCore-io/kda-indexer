@@ -281,7 +281,7 @@ systemctl start kda-indexer-<network>
   peak is the maps plus the largest kind's list: 54-64 bytes a key measured, up to about 90.
   At 30-60 million keys plan on 2-5.5 GB.
 - Hot store: the table holds one row per (kind, key, chain), about 40-60 bytes each in the
-  B-tree, so the hot store grows from about 0.85 GB to about 3-4 GB on mainnet. The default
+  B-tree, so the hot store grows from about 0.85 GB to about 3-4 GB on mainnet (a projection; measured 2.1 GB on 2026-11-30). The default
   `storage.mdbx_max_gb = 64` covers it; check that a config that lowers it leaves room.
 - The counts are tied to the tail: every block the tail applies or unwinds records the
   chain's new tip in `Meta row_counts_at@<chain>`, and the run writes it for every chain. A
@@ -970,9 +970,29 @@ kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml search que
 - `--dry-run` measures the exact number of distinct bodies (census), samples 1% of them per
   range (average length, module share), builds a trial index of the first 1,000,000 bodies
   (`--trial-docs`) in `search.dryrun/` (removed afterwards) and prints the projected size and
-  the mode decision: `full` when the projection is at most 40 GB, else `fallback` with the
-  smallest `fallback_min_len` whose projection is at most 30 GB. Set `[search] mode` and
-  `fallback_min_len` from it.
+  the decision `mode = "auto"` would take: `full` when the projection is at most 40 GB, else
+  `fallback` with the smallest `fallback_min_len` whose projection is at most 30 GB. On
+  mainnet the full index is well above 40 GB, so `auto` (the default) picks `fallback` there;
+  an explicit `mode = "full"` overrides the limit. Set `[search] mode` and `fallback_min_len`
+  from it.
+- Size on mainnet: production runs `mode = "full"` (since 26 November 2026), and its index was
+  <!--m:disk-part-search-->105.3 GB<!--/m--> on 30 November 2026, out of a <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> data
+  directory. The fallback index was <!--m:disk-part-search-fallback-->11.97 GB<!--/m--> on 17 November 2026, for a
+  data directory of 140.2 GB then; choosing `fallback` saves about 93 GB (105.3 − 11.97; the
+  two were measured 13 days apart). Full mode indexes every distinct exec body, so while the
+  index is current every pattern with a 3-character run is answered from it. Fallback leaves
+  out bodies shorter than `fallback_min_len` that are not modules or interfaces, so for a
+  pattern shorter than that threshold the index hits are marked as possibly incomplete
+  (`X-Search-Truncated: true`, `partial: true`; see [api.md](api.md)). Size details are in
+  [comparison.md](comparison.md#disk).
+- Trade-off between the modes: `full` indexes every contract body, which on mainnet is about
+  105 GB and needs about the same again in free space during a `search rebuild`, and it
+  gives complete results for short patterns. `fallback` saves about 93 GB but leaves out what
+  `index_covers` excludes. `auto` would choose `fallback` on mainnet, because its projection
+  exceeds 40 GB. The production hosts run `full` by explicit config.
+- A rebuild writes a complete second index in `search.new/` before the swap, so it needs free
+  space for one more copy of the index: about 105 GB on mainnet in full mode. That applies to
+  the periodic rebuild below too.
 - `search rebuild` is read-only on `hot/` and `segments/`, so it can run beside the service
   (as the service user, `nice -n 19 ionice -c3` on a busy host). It holds
   `segments.swap.lock` shared while it runs, so a `rebuild-range` waits for it (see
@@ -1748,7 +1768,7 @@ one store interned names from blocks that were later orphaned.
 ## Backfill speed (November 2026)
 
 Measured in November 2026 on three VMs, called hosts A, B and C below. Each has 8 vCPUs, 23 to
-24 GiB RAM and Ceph RBD block storage (NVMe OSDs), and each also runs a chainweb-node and a stock
+24 GiB RAM and virtual block storage, and each also runs a chainweb-node and a stock
 chainweb-data that share its CPU and storage, so these are times on a busy host, not a dedicated
 one. Storage IOPS and latency were not measured. Every range logs one `backfill: range committed` line with `fetch_s`,
 `decode_index_s`, `finish_s`, `blocks_per_s` and `peak_rss_mb`; the figures below come from
@@ -1758,7 +1778,7 @@ those lines. Three hosts:
   (`backfill.ranges_in_flight = 2`, `ingest.node_concurrency = 8`, `ingest.max_rps = 200`) with
   `backfill.mem_cap_mb = 10240`.
 - **Hosts A and B** each run the indexer beside a chainweb-node and a stock chainweb-data, all
-  on the same shared Ceph storage, with `backfill.mem_cap_mb = 8192`. The indexer runs at low
+  on the same shared storage, with `backfill.mem_cap_mb = 8192`. The indexer runs at low
   priority there: `Nice=10`, idle IO class, `CPUWeight=20` and `MemoryHigh=10G` (the
   `examples/backfill.conf` drop-in plus a CPU weight and a memory limit).
 
@@ -1779,7 +1799,7 @@ The start times are estimated from the first range commit minus that range's sta
 Hosts A and B were still running when this was written:
 
 - **Host A:** at `node_concurrency` / `max_rps` 4 / 100 from 22:04Z on 28 November, it reached
-  5.4M at 06:59Z (8 h 55 min), then paused while the shared Ceph storage was full. At 8 / 200
+  5.4M at 06:59Z (8 h 55 min), then paused while the shared storage was full. At 8 / 200
   from 16:48Z on 29 November, it went from 5.4M to 6.7M by 18:32Z (1 h 44 min).
 - **Host B:** at 2 / 50 it covered heights 0.1M to 1.8M from 12:29Z to 16:46Z on 29 November
   (4 h 17 min, peak 1,183 MiB). At 8 / 200 it covered 1.8M to 3.6M from 16:48Z to 18:30Z
@@ -1843,7 +1863,7 @@ hosts:
   node), used at most 2.8 cores (median 1.8), and stock's `/txs/recent` answered within 27 ms.
   IO pressure on the shared storage rose to about 55% (`avg10`).
 - Storage matters more than the fetch settings on shared hosts: host A's first run (at
-  4 / 100) stalled at 5.4M while the shared Ceph cluster was near full, and resumed once
+  4 / 100) stalled at 5.4M while the shared storage was near full, and resumed once
   space was freed. Check the storage first ("Before any big write" below).
 
 ### Memory
@@ -1875,7 +1895,7 @@ An earlier full format-v2 backfill of mainnet01, with one range in flight (20 ch
 blocks and 369,200,367 transactions), from an empty store. Setup: one range in flight, the
 `examples/backfill.conf` drop-in (idle IO, nice 10), `etl_mem_mb = 512`, `mem_cap_mb = 8192`,
 `MemoryHigh=10G`, on a 24 GiB host that also ran the chainweb-node it read from (local service
-API, 8 cores) and a local data volume. Use these numbers to size a host, not as a promise.
+API, 8 cores) and virtual block storage. Use these numbers to size a host, not as a promise.
 
 | Measure | Value |
 |---|---|
@@ -1925,7 +1945,7 @@ are above 4 GB. Memory for a backfill peaks in the dense eras: `ranges_in_flight
 Every block of the backfill was Merkle-verified as it was written (139,423,890 verified, none
 unverified), and a later `verify merkle --all` over the whole store, one process per 250k-height
 era and four at a time next to the running service, rechecked 139,427,260 blocks (139,279,460
-frozen, 147,800 hot) in 84 minutes: every one `ok`, none `ok_unflagged`, `bad_flagged`,
+frozen, 147,800 hot) in 84 minutes (run of 12 November 2026; build not recorded): every one `ok`, none `ok_unflagged`, `bad_flagged`,
 `bad_legacy`, `bad_other` or errored, in every era. Peak process memory of one run was about
 2 GB.
 

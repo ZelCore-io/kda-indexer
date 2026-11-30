@@ -38,7 +38,10 @@ traffic. Before that it was validated against chainweb-data, the GraphQL indexer
 
 ## Data behind the numbers
 
-Every number quoted on these pages comes from [data/benchmarks.json](data/benchmarks.json),
-with a source line saying what was measured, how, when and on what hardware class. The charts
+The benchmark numbers on these pages (disk, response time, correctness, sync, memory) come from
+[data/benchmarks.json](data/benchmarks.json), with a source line saying what was measured, how,
+when and on what hardware class. Operational figures, such as the backfill runs in
+[operations.md](operations.md) and the replay counts in
+[replay-comparison.md](replay-comparison.md), carry their dates where they appear. The charts
 in [img/](img/) are generated from that file with `make docs-charts`; `make docs-check` checks
 that the pages quote the same values.
