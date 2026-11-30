@@ -404,6 +404,12 @@ mod tally_tests {
     }
 }
 
+/// Printed (stderr) after every `verify dict`: the checks see only disagreements, and the
+/// stale miss feed could leave two ids swapped with both tables agreeing.
+const DICT_SWAP_NOTE: &str = "verify dict: note: a clean result cannot rule out account ids \
+     swapped by a stale GraphQL miss feed (a run that backfilled and then followed on a build \
+     without this check); see docs/operations.md, \"A store with a repeated name\"";
+
 /// `verify dict`: check every dictionary kind of the hot store at `data_dir`
 /// (`kdx_hot::dict_verify`): names under two ids, `DictFwd`/`DictRev` disagreements, ids
 /// that are not dense. Opens the store read-only without the data dir lock, reads in short
@@ -418,6 +424,7 @@ pub fn dict(data_dir: &std::path::Path, json: bool) -> anyhow::Result<()> {
     } else {
         print!("{}", dict_text(&reports));
     }
+    eprintln!("{DICT_SWAP_NOTE}");
     let problems: u64 = reports.iter().map(|r| r.problems()).sum();
     if problems > 0 {
         let dups: u64 = reports.iter().map(|r| r.duplicate_names).sum();
