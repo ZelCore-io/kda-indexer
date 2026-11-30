@@ -168,11 +168,12 @@ Size on mainnet at the tip on 2026-11-30, with the full code search index that p
 | **`segments/` in all** | <!--m:disk-part-segments-->126.85 GB<!--/m--> |
 | Search index (`search/`, full mode) | <!--m:disk-part-search-->105.3 GB<!--/m--> |
 | Hot store (`hot/`, MDBX) | <!--m:disk-part-hot-->2.1 GB<!--/m--> |
+| Other files in the data directory | <!--m:disk-part-other-files-->0.15 GB<!--/m--> |
 | **Total** | <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> |
 
 The search index is most of the difference between modes: in fallback mode it was
 <!--m:disk-part-search-fallback-->11.97 GB<!--/m--> on 2026-11-17, which puts a fallback store at about
-<!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> (an estimate; see
+<!--m:disk-total-fallback-vs-cwd-->141.1 GB<!--/m--> (an estimate: segments, hot store and other files as measured on 30 November plus that fallback index; see
 [operations.md](operations.md#code-search-index) for choosing the mode).
 
 The byte-level format of every file, the write ordering and the integrity checks

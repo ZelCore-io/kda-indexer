@@ -54,7 +54,7 @@ How each phase was run:
   manifest, and the request parsers (GraphQL requests, API tokens, forwarded-for headers,
   `LIKE` patterns).
 
-At the release build of the final validation (0b5cb03) the Linux test run had
+At the release build of the final validation (0b5cb03, built 16 November 2026) the Linux test run had
 <!--m:proc-tests-passed-->752<!--/m--> passed, <!--m:proc-tests-failed-->0<!--/m--> failed and
 <!--m:proc-tests-ignored-->81<!--/m--> ignored. The ignored tests need root, Linux-only paths or a
 snapshot store. They were run separately on an earlier validation build (83fc470) with

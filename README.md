@@ -16,8 +16,8 @@ traffic. Before that it was validated against chainweb-data, the GraphQL indexer
 - Mainnet history in <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> with the full code search index that
   production runs, <!--m:disk-total-vs-cwd-->6.7× smaller (−85%)<!--/m--> than chainweb-data
   (<!--m:disk-total-vs-cwd-->1,571.9 GB<!--/m-->) on the same host (30 November 2026). With the smaller
-  fallback search index it would take about <!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> (an
-  estimate), <!--m:disk-total-fallback-vs-cwd-->11.2× smaller (−91%)<!--/m-->.
+  fallback search index it would take about <!--m:disk-total-fallback-vs-cwd-->141.1 GB<!--/m--> (an
+  estimate), <!--m:disk-total-fallback-vs-cwd-->11.1× smaller (−91%)<!--/m-->.
 - `/txs/account` typical response <!--m:lat-rest-account-p50-->−89 ms (about 16× faster, −94%)<!--/m-->
   (interim) and slowest 1% <!--m:lat-rest-account-p99-->−46 s (about 95× faster, −99%)<!--/m--> (interim)
   against chainweb-data. chainweb-data failed or timed out on 338 more request pairs, which are excluded

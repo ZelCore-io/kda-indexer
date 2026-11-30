@@ -13,7 +13,7 @@ public GraphQL endpoint since 2026-11-29. An hourly replay compares a sample of 
 answers with the stock services ([replay-comparison.md](replay-comparison.md)). **The
 performance numbers on this page are interim:** they come from the validation runs of
 2026-11-10 to 2026-11-17, before the cutover, and a same-host benchmark will replace them.
-The disk figures are newer: they were measured on 2026-11-30 on the production configuration.
+The disk figures are newer: they were measured on 2026-11-30 on the validation host running the production configuration.
 
 ## Headline
 
@@ -49,7 +49,7 @@ source line (what, how, when, hardware, version). The charts are generated from 
 
 ## Disk
 
-![Disk used on mainnet on 2026-11-30: kda-indexer 234.4 GB with the full search index (about 140.9 GB with the fallback index, an estimate) against chainweb-data 1,571.9 GB, the GraphQL indexer about 1,870 GB per copy and the chainweb-node database 1,000.8 GB](img/disk.svg)
+![Disk used on mainnet on 2026-11-30: kda-indexer 234.4 GB with the full search index (about 141.1 GB with the fallback index, an estimate) against chainweb-data 1,571.9 GB, the GraphQL indexer 2,038.1 GB per copy and the chainweb-node database 1,000.8 GB](img/disk.svg)
 
 kda-indexer's size depends on the code search index mode (`[search] mode`, see
 [operations.md](operations.md#code-search-index)). Production runs `full`, which indexes every
@@ -59,8 +59,8 @@ distinct exec code body; `fallback` leaves short bodies out of the index and sav
 | Compared with | kda-indexer | Baseline | Change |
 |---|---:|---:|---|
 | chainweb-data (Postgres), full search index | <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> | <!--m:disk-total-vs-cwd-->1,571.9 GB<!--/m--> | ▲ <!--m:disk-total-vs-cwd-->6.7× smaller (−85%)<!--/m--> |
-| chainweb-data (Postgres), fallback search index (estimate) | <!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> | <!--m:disk-total-fallback-vs-cwd-->1,571.9 GB<!--/m--> | ▲ <!--m:disk-total-fallback-vs-cwd-->11.2× smaller (−91%)<!--/m--> |
-| GraphQL indexer, per copy, full search index | <!--m:disk-total-vs-graphql-->234.4 GB<!--/m--> | <!--m:disk-total-vs-graphql-->1,870 GB<!--/m--> (not measured, see below) | ▲ <!--m:disk-total-vs-graphql-->8.0× smaller (−87%)<!--/m--> |
+| chainweb-data (Postgres), fallback search index (estimate) | <!--m:disk-total-fallback-vs-cwd-->141.1 GB<!--/m--> | <!--m:disk-total-fallback-vs-cwd-->1,571.9 GB<!--/m--> | ▲ <!--m:disk-total-fallback-vs-cwd-->11.1× smaller (−91%)<!--/m--> |
+| GraphQL indexer, per copy, full search index | <!--m:disk-total-vs-graphql-->234.4 GB<!--/m--> | <!--m:disk-total-vs-graphql-->2,038.1 GB<!--/m--> (measured, one copy, see below) | ▲ <!--m:disk-total-vs-graphql-->8.7× smaller (−88%)<!--/m--> |
 | chainweb-node database (context only), full search index | <!--m:disk-total-vs-node-->234.4 GB<!--/m--> | <!--m:disk-total-vs-node-->1,000.8 GB<!--/m--> | ▲ <!--m:disk-total-vs-node-->4.3× smaller (−77%)<!--/m--> |
 
 With the full search index, kda-indexer's total splits into compressed segments
@@ -68,7 +68,7 @@ With the full search index, kda-indexer's total splits into compressed segments
 <!--m:disk-part-blocks-seg-->21.82 GB<!--/m-->, posting lists <!--m:disk-part-postings-->5.13 GB<!--/m-->, request-key and
 block-hash indexes <!--m:disk-part-indexes-->3.11 GB<!--/m-->, key filters, offsets and the rest
 <!--m:disk-part-seg-other-->0.58 GB<!--/m-->), the search index (<!--m:disk-part-search-->105.3 GB<!--/m-->) and the hot
-store (<!--m:disk-part-hot-->2.1 GB<!--/m-->). [architecture.md](architecture.md#data-directory) explains
+store (<!--m:disk-part-hot-->2.1 GB<!--/m-->) and other files in the data directory (<!--m:disk-part-other-files-->0.15 GB<!--/m-->). [architecture.md](architecture.md#data-directory) explains
 each part.
 
 - **How measured:** `du -sb` (decimal GB) of the data directory on 2026-11-30, with
@@ -77,16 +77,20 @@ each part.
   validation host (8 vCPU AMD EPYC, 24 GiB RAM, virtual block storage) shared with
   chainweb-node and chainweb-data. chainweb-data: `du -sb` of its Postgres data directory on
   the same host, same day (`base/` alone is 1,571.7 GB). chainweb-node: `du -sb` of its
-  database directory, same host, same day.
-- **Fallback estimate:** segments and hot store as measured on 2026-11-30, plus the
-  fallback-mode search index of <!--m:disk-part-search-fallback-->11.97 GB<!--/m--> measured on 2026-11-17. The
-  fallback index has grown with the chain since then, so the estimate is somewhat low.
+  database directory, same host, same day. GraphQL indexer: `du -sb` of its Postgres data
+  directory on its own host, 2026-11-30, one copy (2,038,145,127,628 bytes).
+- **Fallback estimate:** segments (126.85 GB), hot store (2.1 GB) and other files (0.15 GB) as
+  measured on 2026-11-30, plus the fallback-mode search index of
+  <!--m:disk-part-search-fallback-->11.97 GB<!--/m--> measured on 2026-11-17: 126.85 + 2.1 + 0.15 + 11.97 =
+  141.07, about 141.1 GB. The fallback index has grown with the chain since then, so the
+  estimate is somewhat low.
 - **Earlier figure:** on 2026-11-17 (build 0b5cb03) these pages gave 140.2 GB against
   1,568.6 GB for chainweb-data (11.2× smaller). That store ran the fallback search index
   (11.97 GB), and chainweb-data was measured with Postgres `pg_database_size`, not `du`. The
   node database figure then was 999.7 GB (931 GiB), from 2026-11-10.
-- **Caveats:** the GraphQL indexer figure (about 1.87 TB per copy) comes from its deployment
-  spec; we did not measure it. The node database is there for scale only: kda-indexer reads
+- **GraphQL indexer:** the figure is measured, as above. Its deployment spec had listed about
+  1.87 TB per copy.
+- **Caveats:** the node database is there for scale only: kda-indexer reads
   from a chainweb-node and does not replace it.
 
 ## Response time: REST routes

@@ -67,7 +67,7 @@ The diagnostic `kda-indexer probe` also calls `chain/<c>/block` and `pact/api/v1
 ### Storage
 
 - **Size.** The full mainnet store was 234.4 GB on 30 November 2026 with the full code search
-  index that production runs (105.3 GB of it is that index), and about 140.9 GB with the
+  index that production runs (105.3 GB of it is that index), and about 141.1 GB with the
   fallback index, an estimate ([comparison.md](comparison.md#disk)). It grows with the chain.
   The default `[search] mode = "auto"` picks the fallback index on mainnet; see "Code search
   index" in [operations.md](operations.md#code-search-index). A full-mode search rebuild
@@ -78,10 +78,10 @@ The diagnostic `kda-indexer probe` also calls `chain/<c>/block` and `pact/api/v1
   `backfill.min_free_gb` (default 60) free. A `search rebuild` and a snapshot copied to
   another filesystem need room of their own; see "Before any big write" in
   [operations.md](operations.md#before-any-big-write).
-- **Kind of storage.** The November 2026 backfill times ran on Ceph RBD block storage backed
-  by NVMe OSDs, shared with a chainweb-node and a stock indexer
-  ([operations.md](operations.md#backfill-speed-november-2026)); an earlier 8 h 44 min run used
-  a local data volume ([operations.md](operations.md#measured-mainnet-backfill)). Use SSD or
+- **Kind of storage.** The November 2026 backfill times ran on virtual block storage, shared
+  with a chainweb-node and a stock indexer
+  ([operations.md](operations.md#backfill-speed-november-2026)); the earlier 8 h 44 min run
+  also used virtual block storage ([operations.md](operations.md#measured-mainnet-backfill)). Use SSD or
   NVMe storage. IOPS and latency were not measured, and no run was made on spinning disks, so
   there is no measured minimum.
 

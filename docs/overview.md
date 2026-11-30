@@ -53,8 +53,8 @@ systemd unit, next to the node it reads. It does not replace the node: `/send`, 
 On mainnet the whole data directory is <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> with the full code
 search index that production runs, against <!--m:disk-total-vs-cwd-->1,571.9 GB<!--/m--> for chainweb-data on
 the same host (30 November 2026): <!--m:disk-total-vs-cwd-->6.7× smaller (−85%)<!--/m-->. With the smaller
-fallback search index it would be about <!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> (an estimate),
-<!--m:disk-total-fallback-vs-cwd-->11.2× smaller (−91%)<!--/m-->. Response times, correctness and the
+fallback search index it would be about <!--m:disk-total-fallback-vs-cwd-->141.1 GB<!--/m--> (an estimate),
+<!--m:disk-total-fallback-vs-cwd-->11.1× smaller (−91%)<!--/m-->. Response times, correctness and the
 places where it is slower are in [comparison.md](comparison.md).
 
 ## What it does not do
