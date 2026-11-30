@@ -1474,31 +1474,12 @@ pub(crate) fn coinbase_paid(payload: &Value, account: &str) -> Option<i128> {
     })
 }
 
-/// The node's `meta.creationTime` in whole seconds, as ours renders it (the creationTime-fraction
-/// rule: Pact's `ParsedInteger`, a fraction rounded half to even; `{"int": n}` unwrapped).
-fn node_secs(v: &Value) -> Option<u64> {
-    let v = match v {
-        Value::Object(o) => o.get("int")?,
-        v => v,
-    };
-    let t = text(v)?;
-    let t = t.trim();
-    if let Ok(s) = t.parse::<u64>() {
-        return Some(s);
-    }
-    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-    if let Some((i, f)) = t.split_once('.').filter(|(i, f)| digits(i) && digits(f)) {
-        let s: u64 = i.parse().ok()?;
-        let f = f.trim_end_matches('0');
-        let up = match f.as_bytes().first() {
-            Some(b'6'..=b'9') => true,
-            Some(b'5') => f.len() > 1 || s % 2 == 1,
-            _ => false,
-        };
-        return s.checked_add(u64::from(up));
-    }
-    let f = t.parse::<f64>().ok()?;
-    ((0.0..9.0e15).contains(&f) && f.fract() == 0.0).then_some(f as u64)
+/// The node's `meta.creationTime` in microseconds, as ours renders it: the sender's value
+/// in milliseconds, a fraction cut past the third digit (stock's form;
+/// `kdx_decode::rows::creation_time_millis`, `{"int": n}` unwrapped). `None` below zero.
+fn node_micros(v: &Value) -> Option<u64> {
+    let ms = kdx_decode::rows::creation_time_millis(v)?;
+    u64::try_from(ms).ok()?.checked_mul(1_000)
 }
 
 /// The first checked `cmd` field of ours' row `c` (its `cmd` object) that is not the node's
@@ -1519,9 +1500,7 @@ pub fn cmd_mismatch(c: &Value, node: &Value) -> Option<String> {
                 "sender" => *x == y,
                 "chainId" | "gasLimit" | "ttl" => same_amount(x, &y, false),
                 "gasPrice" => same_amount(x, &y, true),
-                "creationTime" => node_secs(&y)
-                    .and_then(|s| s.checked_mul(1_000_000))
-                    .is_some_and(|us| time_is(x, Some(us), false)),
+                "creationTime" => node_micros(&y).is_some_and(|us| time_is(x, Some(us), false)),
                 _ => false,
             };
             if !ok {
@@ -4456,20 +4435,20 @@ impl Ctx {
                 return;
             }
         };
-        let secs = if coinbase_key(&payload).as_deref() == Some(rk) {
+        let micros = if coinbase_key(&payload).as_deref() == Some(rk) {
             hd.get("creationTime")
                 .and_then(Value::as_u64)
-                .map(|us| us / 1_000_000)
+                .map(|us| us / 1_000_000 * 1_000_000)
         } else {
             match node_cmd(&payload, rk) {
-                Some(cmd) => cmd.pointer("/meta/creationTime").and_then(node_secs),
+                Some(cmd) => cmd.pointer("/meta/creationTime").and_then(node_micros),
                 None => {
                     v.ctime = unsettled("the block's payload lacks the key");
                     return;
                 }
             }
         };
-        v.ctime = Some(match secs.and_then(|s| s.checked_mul(1_000_000)) {
+        v.ctime = Some(match micros {
             None => CmdCheck::Unsettled("the node's creationTime does not read".into()),
             Some(us) if time_is(x, Some(us), false) => CmdCheck::Same,
             Some(_) => CmdCheck::Differs("creationTime".into()),
@@ -6979,24 +6958,27 @@ mod tests {
     }
     use super::*;
 
-    /// The creationTime-fraction rule: the node's `meta.creationTime` as ours renders it,
-    /// whole seconds with a fraction rounded half to even.
+    /// The node's `meta.creationTime` as ours renders it: milliseconds, a fraction cut
+    /// (not rounded) past the third digit, in every `ParsedInteger` form.
     #[test]
-    fn node_secs_rounds_as_ours_does() {
+    fn node_micros_keeps_millis_as_ours_does() {
         for (v, want) in [
-            (json!(1_700_000_000u64), Some(1_700_000_000)),
-            (json!("1700000000"), Some(1_700_000_000)),
-            (json!({"int": 1_700_000_000u64}), Some(1_700_000_000)),
-            (json!(1_700_000_000.0), Some(1_700_000_000)),
-            (json!("1700000000.4"), Some(1_700_000_000)),
-            (json!("1700000000.5"), Some(1_700_000_000)),
-            (json!("1700000001.5"), Some(1_700_000_002)),
-            (json!("1700000000.50001"), Some(1_700_000_001)),
-            (json!(1_700_000_000.6), Some(1_700_000_001)),
+            (json!(1_700_000_000u64), Some(1_700_000_000_000_000)),
+            (json!("1700000000"), Some(1_700_000_000_000_000)),
+            (
+                json!({"int": 1_700_000_000u64}),
+                Some(1_700_000_000_000_000),
+            ),
+            (json!(1_700_000_000.0), Some(1_700_000_000_000_000)),
+            (json!("1700000000.4"), Some(1_700_000_000_400_000)),
+            (json!("1700000001.5"), Some(1_700_000_001_500_000)),
+            (json!("1700000000.50091"), Some(1_700_000_000_500_000)),
+            (json!(1748690836.191), Some(1_748_690_836_191_000)),
+            (json!(1761087150.882), Some(1_761_087_150_882_000)),
             (json!(-1), None),
             (json!("x"), None),
         ] {
-            assert_eq!(node_secs(&v), want, "{v}");
+            assert_eq!(node_micros(&v), want, "{v}");
         }
     }
 

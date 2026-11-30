@@ -39,6 +39,44 @@ pub fn parse_decimal(s: &str) -> Option<(bool, String, i64)> {
 /// Largest decimal exponent magnitude `parse_decimal` accepts.
 const MAX_EXP: u64 = 1_000_000_000_000_000;
 
+/// Largest time value (milliseconds either side of the epoch) a JavaScript `Date` holds.
+const JS_DATE_MAX_MS: f64 = 8.64e15;
+
+/// A command's `meta.creationTime` (Unix seconds, in any form Pact's `ParsedInteger`
+/// accepts: a JSON number, a string holding one, or `{"int": ...}`) as Unix milliseconds.
+/// This follows JavaScript `new Date(seconds * 1000)`, which is what stock GraphQL shows
+/// (`1748690836.191` → `…16.191Z`, `1761087150.882` → `…30.882Z`): the seconds are read as
+/// an f64, multiplied by 1000 in f64, and the time value is cut toward zero to whole
+/// milliseconds. Up to three fraction digits that is the exact decimal; past that the f64
+/// product can round up (`1700542685.0279999` → `….028Z`, `1700000000.9999999` → `…21.000Z`),
+/// as in stock. `None` for text that is not a decimal, one too large to hold, or a time
+/// outside the `Date` range (±8.64e15 ms). The REST API keeps Pact's whole seconds
+/// (`compat::shapes::parsed_integer`).
+pub fn creation_time_millis(v: &Value) -> Option<i64> {
+    let text = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_owned(),
+        Value::Object(o) => {
+            return match o.get("int") {
+                Some(i @ (Value::Number(_) | Value::String(_))) => creation_time_millis(i),
+                _ => None,
+            }
+        }
+        _ => return None,
+    };
+    let (_, digits, exp) = parse_decimal(&text)?;
+    // value × 1000 = digits × 10^(exp + 3); refuse what an i64 of milliseconds cannot hold.
+    let e = exp.checked_add(3)?;
+    if e >= 0 && digits.len() as i64 + e > 18 {
+        return None;
+    }
+    let ms = (text.parse::<f64>().ok()? * 1000.0).trunc();
+    if !ms.is_finite() || ms.abs() > JS_DATE_MAX_MS {
+        return None;
+    }
+    Some(ms as i64)
+}
+
 /// `formatScientific Generic` (the form of Haskell `show` for `Scientific`, and of aeson
 /// for a non-integral number): fixed notation when the decimal exponent is in 0..=7,
 /// else `d.ddde<n>`.
@@ -192,4 +230,48 @@ pub fn transfers(evs: &[Ev]) -> Vec<Transfer> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Stock GraphQL's `creationTime`: milliseconds as JavaScript `new Date(seconds * 1000)`
+    /// gives them (the f64 product, truncated), in every `ParsedInteger` form.
+    #[test]
+    fn creation_time_millis_forms() {
+        for (v, want) in [
+            (json!(1748690836.191), Some(1_748_690_836_191)),
+            (json!(1761087150.882), Some(1_761_087_150_882)),
+            (json!("1761087150.882"), Some(1_761_087_150_882)),
+            (json!({"int": 1761087150.882}), Some(1_761_087_150_882)),
+            (json!(1_700_000_000u64), Some(1_700_000_000_000)),
+            (json!("1700000000"), Some(1_700_000_000_000)),
+            (json!({"int": "1700000000"}), Some(1_700_000_000_000)),
+            (json!(1_700_000_000.0), Some(1_700_000_000_000)),
+            (json!(1.7e9), Some(1_700_000_000_000)),
+            (json!("1700000000.9999"), Some(1_700_000_000_999)),
+            (json!("1700000000.0005"), Some(1_700_000_000_000)),
+            // Past three digits the f64 product rounds up, as in stock's `new Date(s * 1000)`.
+            (json!(1700542685.0279999), Some(1_700_542_685_028)),
+            (json!("1700542685.0279999"), Some(1_700_542_685_028)),
+            (json!(1700000000.9999999), Some(1_700_000_001_000)),
+            (json!("1700000000.9999999"), Some(1_700_000_001_000)),
+            (json!("1.9995"), Some(1_999)),
+            (json!("-1.5555"), Some(-1_555)),
+            (json!("8640000000000"), Some(8_640_000_000_000_000)),
+            (json!("8640000000001"), None),
+            (json!("-8640000000001"), None),
+            (json!("0.0001"), Some(0)),
+            (json!(0), Some(0)),
+            (json!(-1.5), Some(-1_500)),
+            (json!("1e40"), None),
+            (json!("x"), None),
+            (json!(null), None),
+            (json!({"decimal": "1"}), None),
+        ] {
+            assert_eq!(creation_time_millis(&v), want, "{v}");
+        }
+    }
 }

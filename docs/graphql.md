@@ -504,7 +504,7 @@ stays Kadena's (the parity test sees the same types, so there is nothing to pin 
 | `TransactionResult.gas`, `.transactionId` | `BigInt` | string (`"236"`) |
 | `Transfer.amount` | `Decimal` | string, plain notation without trailing zeros (`"0.00000236"`, `"26.57382"`) |
 | `Block.totalGasUsedInKda` | `Decimal` | string with exactly 10 decimals, trailing zeros kept (`"0.0000690000"`), as stock's `DECIMAL(20,10)` column |
-| `Transfer.creationTime` | `DateTime` | the tx's `meta.creationTime` (whole seconds); a coinbase transfer has its block's time cut to whole seconds |
+| `Transfer.creationTime`, `TransactionMeta.creationTime`, `TransactionSummary.creationTime` (also on `crossChainTransfer`) | `DateTime` | the tx's `meta.creationTime` as the sender set it, in milliseconds: a fraction keeps three digits and is cut, not rounded (`1761087150.882` → `2025-10-21T22:52:30.882Z`, a whole second → `.000Z`), as stock. REST `/txs/tx` and `/txs/txs` keep chainweb-data's whole seconds (Pact rounds: `2025-10-21T22:52:31Z`). A coinbase transfer has its block's time cut to whole seconds |
 | `ExecutionPayload.code` | `String` | the code JSON-quoted (`"\"(coin.transfer …)\""`) |
 | `Signer.scheme` | `String` | `""` when the signer names no scheme, else the command's scheme |
 | `Event.parameterText` | `String!` | numbers in JavaScript layout (`0.00000236`, `1e-7`); `parameters` keeps the node's numbers |

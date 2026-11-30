@@ -317,8 +317,8 @@ its doc.
     and cursors are ours, as on every list.
 - `Transfer.orderIndex` is the TRANSFER event's index in the transaction
   (`graphql-h8-transfer-order-index`).
-- `creationTime` has whole seconds, as the node's command; stock adds a fraction
-  (`graphql-h9-creation-time-fraction`).
+- GraphQL `creationTime` keeps the command's fraction in milliseconds, as stock; an older
+  build sent whole seconds (`graphql-h9-creation-time-fraction`, no longer hit).
 - JSON texts that hold objects (`payload.data`, results) may order keys differently
   (`graphql-r57-json-object`).
 - An account or `/v1/txs` answer at its row limit ends at a different height
