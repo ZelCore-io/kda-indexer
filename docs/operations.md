@@ -970,9 +970,24 @@ kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml search que
 - `--dry-run` measures the exact number of distinct bodies (census), samples 1% of them per
   range (average length, module share), builds a trial index of the first 1,000,000 bodies
   (`--trial-docs`) in `search.dryrun/` (removed afterwards) and prints the projected size and
-  the mode decision: `full` when the projection is at most 40 GB, else `fallback` with the
-  smallest `fallback_min_len` whose projection is at most 30 GB. Set `[search] mode` and
-  `fallback_min_len` from it.
+  the decision `mode = "auto"` would take: `full` when the projection is at most 40 GB, else
+  `fallback` with the smallest `fallback_min_len` whose projection is at most 30 GB. On
+  mainnet the full index is well above 40 GB, so `auto` (the default) picks `fallback` there;
+  an explicit `mode = "full"` overrides the limit. Set `[search] mode` and `fallback_min_len`
+  from it.
+- Size on mainnet: production runs `mode = "full"` (since 26 November 2026), and its index was
+  <!--m:disk-part-search-->105.3 GB<!--/m--> on 30 November 2026, out of a <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> data
+  directory. The fallback index was <!--m:disk-part-search-fallback-->11.97 GB<!--/m--> on 17 November 2026, for a
+  data directory of 140.2 GB then; choosing `fallback` saves about 93 GB (105.3 − 11.97; the
+  two were measured 13 days apart). Full mode indexes every distinct exec body, so while the
+  index is current every pattern with a 3-character run is answered from it. Fallback leaves
+  out bodies shorter than `fallback_min_len` that are not modules or interfaces, so for a
+  pattern shorter than that threshold the index hits are marked as possibly incomplete
+  (`X-Search-Truncated: true`, `partial: true`; see [api.md](api.md)). Size details are in
+  [comparison.md](comparison.md#disk).
+- A rebuild writes a complete second index in `search.new/` before the swap, so it needs free
+  space for one more copy of the index: about 105 GB on mainnet in full mode. That applies to
+  the periodic rebuild below too.
 - `search rebuild` is read-only on `hot/` and `segments/`, so it can run beside the service
   (as the service user, `nice -n 19 ionice -c3` on a busy host). It holds
   `segments.swap.lock` shared while it runs, so a `rebuild-range` waits for it (see

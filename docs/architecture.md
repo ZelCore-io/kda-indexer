@@ -155,18 +155,25 @@ metrics. Recovery is a manual `unwind` described in [operations.md](operations.m
 Segments refer to names by integer ids stored in `hot/`, so `segments/` and `hot/` are copied
 together; `kda-indexer snapshot` does that consistently while the service runs.
 
-Size on mainnet (heights 0 to about 7.39M, interim):
+Size on mainnet at the tip on 2026-11-30, with the full code search index that production runs
+(`du -sb`, decimal GB; [comparison.md](comparison.md#disk) has the method):
 
 | Part | Size |
 |---|---|
-| Transactions (`txs.seg`) | <!--m:disk-part-txs-seg-->96.09 GB<!--/m--> |
-| Blocks (`blocks.seg`) | <!--m:disk-part-blocks-seg-->21.72 GB<!--/m--> |
-| Posting lists | <!--m:disk-part-postings-->4.73 GB<!--/m--> |
-| Request-key and block-hash indexes | <!--m:disk-part-indexes-->3.1 GB<!--/m--> |
-| Offsets, filters, manifests | <!--m:disk-part-seg-other-->0.16 GB<!--/m--> |
-| Search index | <!--m:disk-part-search-->11.97 GB<!--/m--> |
-| Hot store (MDBX) | <!--m:disk-part-hot-->2.42 GB<!--/m--> |
-| **Total** | <!--m:disk-total-vs-cwd-->140.2 GB<!--/m--> |
+| Transactions (`txs.seg`) | <!--m:disk-part-txs-seg-->96.22 GB<!--/m--> |
+| Blocks (`blocks.seg`) | <!--m:disk-part-blocks-seg-->21.82 GB<!--/m--> |
+| Posting lists (`code` 2.55, `xfer` 0.81, `acct` 0.75, `pk` 0.40, `sndr` 0.40, `evt` 0.18, `pact` 0.04) | <!--m:disk-part-postings-->5.13 GB<!--/m--> |
+| Request-key and block-hash indexes (`rk.idx` 1.94, `bh.idx` 1.17) | <!--m:disk-part-indexes-->3.11 GB<!--/m--> |
+| Key filters, `keys.ef`, offsets, `*.conf`, manifests | <!--m:disk-part-seg-other-->0.58 GB<!--/m--> |
+| **`segments/` in all** | <!--m:disk-part-segments-->126.85 GB<!--/m--> |
+| Search index (`search/`, full mode) | <!--m:disk-part-search-->105.3 GB<!--/m--> |
+| Hot store (`hot/`, MDBX) | <!--m:disk-part-hot-->2.1 GB<!--/m--> |
+| **Total** | <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> |
+
+The search index is most of the difference between modes: in fallback mode it was
+<!--m:disk-part-search-fallback-->11.97 GB<!--/m--> on 2026-11-17, which puts a fallback store at about
+<!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> (an estimate; see
+[operations.md](operations.md#code-search-index) for choosing the mode).
 
 The byte-level format of every file, the write ordering and the integrity checks
 (`segments check --deep`, `verify merkle`) are in [format.md](format.md).

@@ -50,9 +50,11 @@ Postgres) and a GraphQL indexer with one service that installs as a Debian packa
 systemd unit, next to the node it reads. It does not replace the node: `/send`, `/local`,
 `/poll`, `/listen`, `/cut` and P2P traffic stay on chainweb-node.
 
-On mainnet the whole data directory is <!--m:disk-total-vs-cwd-->140.2 GB<!--/m--> (interim),
-against <!--m:disk-total-vs-cwd-->1,568.6 GB<!--/m--> for chainweb-data on the same host:
-<!--m:disk-total-vs-cwd-->11.2× smaller (−91%)<!--/m-->. Response times, correctness and the
+On mainnet the whole data directory is <!--m:disk-total-vs-cwd-->234.4 GB<!--/m--> with the full code
+search index that production runs, against <!--m:disk-total-vs-cwd-->1,571.9 GB<!--/m--> for chainweb-data on
+the same host (30 November 2026): <!--m:disk-total-vs-cwd-->6.7× smaller (−85%)<!--/m-->. With the smaller
+fallback search index it would be about <!--m:disk-total-fallback-vs-cwd-->140.9 GB<!--/m--> (an estimate),
+<!--m:disk-total-fallback-vs-cwd-->11.2× smaller (−91%)<!--/m-->. Response times, correctness and the
 places where it is slower are in [comparison.md](comparison.md).
 
 ## What it does not do
