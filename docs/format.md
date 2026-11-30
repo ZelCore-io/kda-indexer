@@ -93,7 +93,10 @@ string is interned only when it is 1..=256 bytes (`coin` allows at most 256 char
 longer strings are not accounts and get no id or posting. The `unindexed_accounts` counter
 in the hot store's `Counters` counts them. In the hot store, `DictFwd` is keyed by the name,
 or by `0xFF ‖ blake2b-256(name)` when the name is longer than 480 bytes, so no key reaches
-the MDBX key-size limit.
+the MDBX key-size limit. A write txn stores a new name only when neither the name
+(`DictFwd`) nor its id (`DictRev`) is there yet. Otherwise the writer's in-memory dictionary
+is stale: the txn fails and the writer reloads the dictionary. `kda-indexer verify dict`
+checks the two tables against each other ([operations.md](operations.md#checking-the-name-dictionaries-verify-dict)).
 
 Before the chain-graph change (height 852,054 on mainnet01) only 10 chains exist, so slots
 of the missing chains are empty. Empty slots are allowed anywhere.

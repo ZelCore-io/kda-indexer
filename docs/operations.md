@@ -457,6 +457,156 @@ Backfill does not halt. A mismatch there leaves the block's `merkle_verified` bi
 adds a line to `<data_dir>/merkle-unverified.jsonl`. `kda-indexer verify merkle --sample N`
 (or `--all`) re-checks stored blocks at any time, read-only, beside a running indexer.
 
+## Checking the name dictionaries (`verify dict`)
+
+Account, module, event-name, public-key and module-hash names are stored once per kind, as
+`DictRev` (id → name, ids dense from 0) and `DictFwd` (name → id). Every stored row refers to
+names by id, frozen segments included. A store whose dictionary holds one name under two ids
+refuses to start (`Account name N repeats`). `verify dict` finds that, and the other ways
+the two tables can disagree, without stopping the indexer:
+
+```sh
+kda-indexer --config /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml verify dict [--data-dir DIR] [--json]
+```
+
+- Read-only, no data dir lock: it runs beside `run` or `serve`, as `inspect` does. It reads
+  10,000 rows per read txn, so it never holds one long.
+- Memory does not grow with the dictionary: one chunk of rows (a few MB) plus the problem
+  rows it finds, at most 100,000 per kind for matching up duplicates. A healthy mainnet store
+  needs well under 50 MB.
+- Per kind it prints the `DictRev` and `DictFwd` row counts and:
+  - `duplicates`: names held under more than one id, with the ids and the id `DictFwd`
+    holds;
+  - `rev_mismatch`: a `DictRev` row whose `DictFwd` row is missing or names another id
+    (every duplicate shows here too);
+  - `fwd_mismatch`: a `DictFwd` row whose id has no `DictRev` row or one with another name;
+  - `gaps`: ids that are not dense; `bad_keys` / `not_utf8`: malformed rows.
+- Up to 100 rows of each class are listed. For each account id in those lists it also prints
+  the rows stored under that id (`id_rows`): `Balances`, `BalanceDirty`, `NftBalances` and
+  `NftDetails` holder rows, one prefix scan each in one short read txn. These are the rows a
+  wrong `DictRev` row can have spoiled (below).
+- Exit 0 when every count is 0, exit 1 otherwise. A clean result does not prove a store
+  right that a stale miss feed wrote to: it cannot see ids that were swapped (below). It
+  says so on stderr.
+- Names are only appended, so a run beside a writer is consistent. If it reports a problem
+  while a backfill resumes (resume deletes names past its frontier), run it again.
+
+### A store with a repeated name
+
+**Is your store exposed?** Only if all of these held for at least one `run`:
+
+- the build had the GraphQL miss feed (`[graphql.account_miss]`, on by default) but not this
+  fix (`kda-indexer verify --help` lists no `dict` command);
+- the `run` started with a backfill still to do and then followed the node in the same
+  process;
+- while it followed, the GraphQL listener looked up accounts the store did not have, so the
+  feed read them from the node.
+
+A store whose every `run` under such a build started with the backfill already complete, or
+ran with `[graphql.account_miss] enabled = false`, is not exposed. Upgrading does not undo
+damage already done.
+
+**What went wrong.** That `run` gave the miss feed the account dictionary it loaded at start,
+holding S names. The backfill then gave ids S, S+1, … to the accounts it found. Once the tail
+began, the feed interned each account it read under ids S, S+1, … too, from its own stale
+copy: each write replaced `DictRev` at that id with the feed's name and pointed `DictFwd` of
+that name at it. Every stored record (postings, segments, holders, row counts) still uses
+the ids the backfill and the tail gave, so those records now resolve to the wrong names.
+
+`verify dict` sees only what is left inconsistent, and the feed can leave a dictionary that
+agrees with itself and is still wrong. Say the backfill gave A id 5 and B id 6 (S = 5):
+
+- If the feed interned B (→ 5) and then A (→ 6), the tables hold `DictRev` 5 = B, 6 = A and
+  `DictFwd` B = 5, A = 6. `verify dict` reports 0 problems, but A's postings at 5 read as B
+  and B's at 6 read as A.
+- If the feed interned B (→ 5) and then a new name C (→ 6), it reports one `fwd_mismatch`
+  (A, 5, B). B's postings at 6 read as C, and no row points B at 6 any more.
+
+So on an exposed store a clean `verify dict` does not prove the dictionary right, and the
+problems it lists do not count the overwritten ids. What a wrong id spoils besides the names
+the API shows:
+
+- **Balance rows.** The reconciler reads the account name of a dirty row from `DictRev`. A
+  `Balances` row of an overwritten id reconciled in that window holds the other account's
+  balance and guard, and the same write fed `Guards`, `KeyAccounts` and the `Tokens` holder
+  and row counts.
+- **NFT rows.** The `NftDirty` reconcile (`get-balance`) and the holder-guard jobs of the
+  `NftDetails` fill read the name from `DictRev` the same way.
+
+#### Recovery: replace the data dir
+
+Use the first of these you can. Stop the service first and keep the damaged data dir aside
+until the new one is serving.
+
+1. **Your own snapshot from before the damage**: one taken before the first exposed `run`
+   started. Run `verify dict --data-dir SNAPSHOT` on it, put it in place, run
+   `segments check`, and start. The tail catches up from the snapshot's checkpoints.
+2. **A snapshot of another healthy instance on the same network**: one that is not exposed
+   (the test above) and whose `verify dict` is clean. Run `kda-indexer snapshot --out DIR`
+   there; it runs beside that instance's live `run`. Copy it over as in "A second host from a
+   snapshot" in [install.md](install.md), run `verify dict` and `segments check` on the copy,
+   and start. See *A snapshot from another host* below for what must match.
+3. **A fresh backfill** into a new, empty data dir with a fixed build.
+
+#### A snapshot from another host
+
+A snapshot holds nothing tied to the host it came from. `snapshot` copies only `segments/`,
+`hot/` and `search/`, never `LOCK`, `etl/`, `merkle-unverified.jsonl`, `search.new/` or the
+request log (`requests/` under the data dir by default). The store keeps no host name,
+instance id or absolute path, and the `geometry` meta key is rewritten from the config on
+every open. What must match:
+
+- **Network.** The same network id; `run` refuses segments of another one (`segments hold
+  network …, config says …`).
+- **Build.** The same build or a newer one that reads the same hot format version; another
+  version refuses to open the store. `SNAPSHOT.json` in the copy names the source's build.
+- **`[nft] ledgers`.** The target must trust every ledger the source trusted. A ledger only
+  the target lists is walked by the NFT fill at the next `run`; rows of a ledger only the
+  source listed stay in `NftBalances`. The same list is simplest.
+- **`[balances]`.** If the target serves balances, the source must have built them
+  (`enabled`, and `reconcile-balances --status` shows the seed done). The row caps
+  (`module_rows`, `fungible_module_rows`, `account_rows`) decided which rows the source kept:
+  use the same values. `key_modules` applies when answering and need not match.
+- **Ownership.** The copy must end up owned by the service user
+  (`chown -R kda-indexer:kda-indexer` on the data dir), as in install.md.
+
+#### Last resort: repair in place (experts only)
+
+Only when none of the above is possible, with the service stopped throughout. It edits the
+dictionary by hand; there is no command for it. These limits apply:
+
+- **Every id from S to S+f is suspect**, for each exposed `run`: S is the number of account
+  names when it started, f the number of names its miss feed interned. If you cannot bound S
+  and f for every exposed `run`, every account id those backfills gave is suspect, which on a
+  store backfilled from empty is all of them. Restore instead.
+- **A clean `verify dict` proves nothing here** (the swap above passes it).
+- **Prove the owner of each suspect id i from stored records before trusting it.** For the
+  name N that `DictRev(i)` holds, check that `DictFwd(N)` = i, run
+  `kda-indexer inspect postings acct N` (it walks the id `DictFwd(N)` points to and lists the
+  request key `rk` of each tx), then `kda-indexer inspect tx RK` for several of them, and
+  check that the account the tx itself names (the sender, a transfer's from or to, the
+  account `create-account` made) is N. An id no name points to cannot be walked this way.
+  If any suspect id cannot be proven, restore instead.
+
+Then, in one reviewed write txn: set `DictRev(i)` to each suspect id's proven owner and
+`DictFwd` of that owner to i, and delete `DictFwd` of a name the feed wrote that owns no
+proven id (it is interned again under a new id on its next lookup miss). `verify dict` must
+then report 0 problems; that is needed, not sufficient. The balance and NFT rows still need
+re-reading:
+
+1. Delete the `NftDetails` holder rows of every suspect id (key `0x01` ‖ the id, 4 bytes
+   big-endian, ‖ …) in the same reviewed write. No command re-marks them, and a holder row is
+   read again only once its balance row moves; a row with no details is due on the next lap.
+2. `reconcile-balances --all`. There is no per-account or per-id mark: `--seed` marks rows
+   from postings and receivers, `--rewalk` takes modules. `--all` marks every `Balances` row
+   dirty, about 10.4M on mainnet. That is about 3 days at one key a call, or about 7 hours
+   near the batched-read ceiling of about 400 keys a second (see *Faster drain* below).
+3. `reconcile-balances --nft-fill` if `id_rows` counts `NftBalances` rows under any suspect
+   id. It walks the ledger events again and re-reads their holdings with `get-balance`.
+4. `reconcile-holders --check` and `reconcile-counts --check` (read-only): both tables are
+   built from stored records, so they should pass.
+5. Start the service. A `serve` process loads the dictionary at start: restart it too.
+
 ## Behind a load balancer
 
 To serve the compat and GraphQL APIs through a load balancer (HAProxy in the examples), and,
@@ -1427,6 +1577,11 @@ or 19 of the 20 chains, so the node's absent answers decide the load:
 - An absent answer that arrives while a found row is cached for the chain is ignored (coin
   rows are never deleted, so it is stale); a found answer clears its chain's bit in each
   cache generation separately.
+- In `run`, a found row is also marked dirty for the reconciler, in batches of up to 256 per
+  write txn, interning the account name through the tail's dictionary. A failed write reloads
+  the dictionary and tries the batch once more. A batch that fails twice is dropped with a
+  WARN; its rows come back only when the same lookup misses again.
+  `serve` does not mark.
 
 ### Combined node load (miss read, Pact passthrough, reconciler)
 

@@ -84,11 +84,15 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     // The API binds before backfill: admin and status answer while it runs, data routes
     // serve what is committed. It stops with the process (token).
     let tips = kdx_api::TipWatch::default();
+    // Rows the GraphQL miss read finds on the node are marked for the reconciler. The feed
+    // starts on the `Ctx` the tail writes through ([`MissFeed::start_on_tail`]).
+    let (miss_tx, miss_rx) = kdx_ingest::miss_feed::channel();
+    let miss_feed = MissFeed {
+        rx: miss_rx,
+        stop: token.clone(),
+    };
     let api = {
         let store = Arc::new(kdx_api::Store::open(hot.clone(), &data_dir)?);
-        // Gap Q: rows the GraphQL miss read finds on the node are marked for the reconciler.
-        let (miss_tx, miss_rx) = kdx_ingest::miss_feed::channel();
-        kdx_ingest::miss_feed::spawn(ctx.clone(), miss_rx, token.clone());
         let sink: kdx_graphql::miss::FoundSink = Arc::new(move |r: kdx_graphql::miss::FoundRow| {
             let _ = miss_tx.try_send((r.account, r.module, r.chain, r.height));
         });
@@ -229,7 +233,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         node.set_batch_limit(cfg.ingest.batch_size);
         let ctx = Arc::new(Ctx::open_with(opts(cfg, &data_dir, a.until), node, hot).await?);
         let r = follow(
-            ctx,
+            miss_feed.start_on_tail(ctx),
             token.clone(),
             a.freeze,
             search_opts(cfg, &data_dir)?,
@@ -240,7 +244,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         return stop_api(api, token, r).await;
     }
     let r = follow(
-        ctx,
+        miss_feed.start_on_tail(ctx),
         token.clone(),
         a.freeze,
         search_opts(cfg, &data_dir)?,
@@ -249,6 +253,23 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     )
     .await;
     stop_api(api, token, r).await
+}
+
+/// The GraphQL miss feed's queue, held until the `Ctx` the tail writes through exists.
+struct MissFeed {
+    rx: tokio::sync::mpsc::Receiver<kdx_ingest::miss_feed::Found>,
+    stop: CancellationToken,
+}
+
+impl MissFeed {
+    /// Start the feed on `tail` and hand `tail` back, for `follow`. The feed and the tail then
+    /// share one dictionary (`Ctx::dict`). Each `Ctx` loads its own: a feed on the `Ctx`
+    /// opened at start, when a backfill runs first, would intern names from a dictionary older
+    /// than the backfill's and the tail's, and give a name a second id or a taken id.
+    fn start_on_tail(self, tail: Arc<Ctx>) -> Arc<Ctx> {
+        kdx_ingest::miss_feed::spawn(tail.clone(), self.rx, self.stop);
+        tail
+    }
 }
 
 /// Stage 8 (balances) from `[balances]`: its own node client and options, or None when
@@ -787,5 +808,172 @@ mod tests {
             joined.load(std::sync::atomic::Ordering::SeqCst),
             "API not joined"
         );
+    }
+
+    /// A store as `run` with a backfill sees it: the `Ctx` opened at start, names the backfill
+    /// persisted after it, then the tail's `Ctx`. Returns (dir, store, start, tail).
+    fn start_backfill_tail() -> (
+        tempfile::TempDir,
+        std::sync::Arc<kdx_hot::HotStore>,
+        std::sync::Arc<super::Ctx>,
+        std::sync::Arc<super::Ctx>,
+    ) {
+        use std::sync::Arc;
+
+        use kdx_hot::{Geometry, HotDict, HotStore};
+        use kdx_types::{DictKind, DictMut, Hash32};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hot = Arc::new(HotStore::open(dir.path(), Geometry::default()).unwrap());
+        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        let persist = |names: &[(DictKind, &str)]| {
+            let mut txn = hot.rw().unwrap();
+            let mut d = HotDict::load(&txn).unwrap();
+            for &(k, n) in names {
+                d.intern(k, n);
+            }
+            d.persist(&mut txn).unwrap();
+            txn.commit().unwrap();
+        };
+        let mut txn = hot.rw().unwrap();
+        // The feed marks only once a tail exists (`seed_receivers::check_ready`).
+        kdx_hot::set_checkpoint(&mut txn, kdx_hot::Stage::Tail, 0, 1, Hash32([1; 32])).unwrap();
+        txn.commit().unwrap();
+        persist(&[(DictKind::Module, "coin"), (DictKind::Account, "k:old")]);
+        let start = ctx_on(dir.path(), &hot);
+        persist(&[(DictKind::Account, "k:bf1"), (DictKind::Account, "k:bf2")]);
+        let tail = ctx_on(dir.path(), &hot);
+        (dir, hot, start, tail)
+    }
+
+    /// A `Ctx` over `hot` (dictionary loaded now) whose node is never called.
+    fn ctx_on(
+        dir: &std::path::Path,
+        hot: &std::sync::Arc<kdx_hot::HotStore>,
+    ) -> std::sync::Arc<super::Ctx> {
+        use std::sync::{Arc, Mutex};
+
+        let node = kdx_node::NodeClient::new(&kdx_node::NodeClientConfig {
+            base: "http://127.0.0.1:9".parse().unwrap(),
+            network: "mainnet01".into(),
+            timeout: std::time::Duration::from_secs(1),
+            max_rps: 0,
+            concurrency: 1,
+            p2p_url: None,
+            p2p_cert_sha256: None,
+            max_body_bytes: 1 << 20,
+            max_sse_event_bytes: 1 << 20,
+        })
+        .unwrap();
+        let info = kdx_node::NodeInfo {
+            node_version: String::new(),
+            chainweb_version: "mainnet01".into(),
+            graph_history: vec![(0, vec![0])],
+            raw: serde_json::Value::Null,
+        };
+        Arc::new(super::Ctx {
+            opts: kdx_ingest::IngestOpts {
+                network: "mainnet01".into(),
+                data_dir: dir.to_path_buf(),
+                geometry: kdx_hot::Geometry::default(),
+                finality_depth: 100,
+                batch_size: 50,
+                ranges_in_flight: 1,
+                range_heights: 300,
+                step_heights: 100,
+                min_free_gb: 0,
+                range_level: 3,
+                step_level: 3,
+                dict_samples: 0,
+                etl_mem_mb: 16,
+                mem_cap_mb: 256,
+                commit_ms: 1000,
+                commit_blocks: 10,
+                cut_poll_secs: 10,
+                until: None,
+                legacy_segments: false,
+            },
+            node,
+            hot: hot.clone(),
+            dict: Arc::new(Mutex::new(
+                kdx_hot::HotDict::load(&hot.ro().unwrap()).unwrap(),
+            )),
+            segdir: dir.join("segments"),
+            etl: dir.join("etl"),
+            graph: kdx_node::ChainGraph::from_info(&info),
+        })
+    }
+
+    /// The feed marks one account no writer has seen, then the tail persists a new name
+    /// through the `Ctx` `wire` hands to `follow`. `wire` gets the feed, the start `Ctx` and
+    /// the tail `Ctx`.
+    async fn tail_persist_after_a_feed_mark(
+        wire: impl FnOnce(
+            super::MissFeed,
+            std::sync::Arc<super::Ctx>,
+            std::sync::Arc<super::Ctx>,
+        ) -> std::sync::Arc<super::Ctx>,
+    ) -> anyhow::Result<()> {
+        use kdx_hot::HotDict;
+        use kdx_types::{Dict, DictKind, DictMut};
+
+        let (_dir, hot, start, tail) = start_backfill_tail();
+        let token = CancellationToken::new();
+        let (tx, rx) = kdx_ingest::miss_feed::channel();
+        let feed = super::MissFeed {
+            rx,
+            stop: token.clone(),
+        };
+        let follow_ctx = wire(feed, start, tail);
+        let found = format!("k:{}", "ab".repeat(32));
+        tx.send((found.clone(), "coin".into(), 0, 1)).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while HotDict::load(&hot.ro()?)?
+            .mem()
+            .find(DictKind::Account, &found)
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the feed marked nothing"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        token.cancel();
+        let mut d = follow_ctx.dict.lock().unwrap();
+        d.intern(DictKind::Account, "k:tail");
+        let mut txn = hot.rw()?;
+        d.persist(&mut txn)?;
+        txn.commit()?;
+        for k in DictKind::ALL {
+            let r = kdx_hot::dict_verify::check_kind(&hot, k)?;
+            assert_eq!(r.problems(), 0, "{r:?}");
+        }
+        Ok(())
+    }
+
+    /// The root cause of a name under two ids: `run` with a backfill started the GraphQL miss
+    /// feed on the `Ctx` opened at start. `MissFeed::start_on_tail` is the only way `run`
+    /// starts the feed, and it hands the same `Ctx` to `follow`, so the feed and the tail share
+    /// one dictionary and the tail's next name gets the next free id.
+    #[tokio::test]
+    async fn the_miss_feed_writes_through_the_tail_dictionary() {
+        tail_persist_after_a_feed_mark(|feed, _start, tail| feed.start_on_tail(tail))
+            .await
+            .unwrap();
+    }
+
+    /// The old wiring, for contrast: a feed on the start `Ctx` persists the account under
+    /// an id the tail's dictionary still thinks is free, and the tail's next write is refused
+    /// (before `persist` checked, it overwrote that row).
+    #[tokio::test]
+    async fn a_miss_feed_on_the_start_ctx_breaks_the_tail_dictionary() {
+        let e = tail_persist_after_a_feed_mark(|feed, start, tail| {
+            feed.start_on_tail(start);
+            tail
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("already persisted"), "{e:#}");
     }
 }

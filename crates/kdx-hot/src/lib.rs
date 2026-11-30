@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod dex;
 pub mod dex_usd;
 pub mod dict;
+pub mod dict_verify;
 pub mod env;
 pub mod fills;
 pub mod holders;
