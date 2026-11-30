@@ -84,11 +84,13 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
     // The API binds before backfill: admin and status answer while it runs, data routes
     // serve what is committed. It stops with the process (token).
     let tips = kdx_api::TipWatch::default();
+    // Rows the GraphQL miss read finds on the node are marked for the reconciler.
+    // The feed starts with the `Ctx` the tail writes through (`follow`), never this one when
+    // a backfill runs first: each `Ctx` loads its own dictionary, and a writer holding the one
+    // loaded here would persist names under ids the backfill has since used.
+    let (miss_tx, miss_rx) = kdx_ingest::miss_feed::channel();
     let api = {
         let store = Arc::new(kdx_api::Store::open(hot.clone(), &data_dir)?);
-        // Gap Q: rows the GraphQL miss read finds on the node are marked for the reconciler.
-        let (miss_tx, miss_rx) = kdx_ingest::miss_feed::channel();
-        kdx_ingest::miss_feed::spawn(ctx.clone(), miss_rx, token.clone());
         let sink: kdx_graphql::miss::FoundSink = Arc::new(move |r: kdx_graphql::miss::FoundRow| {
             let _ = miss_tx.try_send((r.account, r.module, r.chain, r.height));
         });
@@ -228,6 +230,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         let node = super::node_client(cfg)?;
         node.set_batch_limit(cfg.ingest.batch_size);
         let ctx = Arc::new(Ctx::open_with(opts(cfg, &data_dir, a.until), node, hot).await?);
+        kdx_ingest::miss_feed::spawn(ctx.clone(), miss_rx, token.clone());
         let r = follow(
             ctx,
             token.clone(),
@@ -239,6 +242,7 @@ pub async fn run(cfg: &Config, a: RunArgs) -> anyhow::Result<()> {
         .await;
         return stop_api(api, token, r).await;
     }
+    kdx_ingest::miss_feed::spawn(ctx.clone(), miss_rx, token.clone());
     let r = follow(
         ctx,
         token.clone(),

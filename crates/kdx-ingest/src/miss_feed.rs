@@ -157,4 +157,56 @@ mod tests {
             .await
             .expect("the feed stopped");
     }
+
+    /// The feed's dictionary was loaded before other writers persisted names (in `run`, the
+    /// `Ctx` opened at start while the backfill and the tail wrote through their own). Its
+    /// marks must not give a name a second id or reuse a taken id: the write fails, the
+    /// dictionary reloads, and the next batch marks the account under its persisted id.
+    #[tokio::test]
+    async fn a_stale_feed_dictionary_does_not_repeat_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = Arc::new(HotStore::open(dir.path(), Geometry::default()).unwrap());
+        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        let persist = |names: &[(DictKind, &str)]| {
+            let mut txn = hot.rw().unwrap();
+            let mut d = HotDict::load(&txn).unwrap();
+            for &(k, n) in names {
+                d.intern(k, n);
+            }
+            d.persist(&mut txn).unwrap();
+            txn.commit().unwrap();
+        };
+        let mut txn = hot.rw().unwrap();
+        kdx_hot::set_checkpoint(&mut txn, kdx_hot::Stage::Tail, 0, 1, Hash32([1; 32])).unwrap();
+        txn.commit().unwrap();
+        persist(&[(DictKind::Module, "coin"), (DictKind::Account, "k:old")]);
+        let (ctx, _) = crate::reconcile::tests::client_on(
+            dir.path(),
+            &hot,
+            Arc::new(Mutex::new(String::new())),
+        );
+        *ctx.dict.lock().unwrap() = HotDict::load(&hot.ro().unwrap()).unwrap();
+        // Another writer (the tail) persists names the feed's dictionary never sees.
+        let found = format!("k:{}", "cd".repeat(32));
+        persist(&[
+            (DictKind::Account, "k:new"),
+            (DictKind::Account, found.as_str()),
+        ]);
+
+        let row = (found.clone(), "coin".to_string(), 0u8, 1u32);
+        assert!(mark(&ctx, std::slice::from_ref(&row)).is_err());
+        assert_eq!(mark(&ctx, &[row]).unwrap(), 1);
+        assert_eq!(
+            ctx.dict
+                .lock()
+                .unwrap()
+                .mem()
+                .find(DictKind::Account, &found),
+            Some(2)
+        );
+        for k in DictKind::ALL {
+            let r = kdx_hot::dict_verify::check_kind(&hot, k).unwrap();
+            assert_eq!(r.problems(), 0, "{r:?}");
+        }
+    }
 }

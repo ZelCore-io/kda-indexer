@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use kdx_types::{Dict, DictKind, DictMut, MemDict};
 
 use crate::env::{be_u32, RwTxn, Txn};
@@ -80,7 +80,9 @@ impl HotDict {
     /// (`kdx_ingest::Ctx::reload_dict`) and stop on a failed reload, because the drained
     /// names' ids are no longer queued and never reached `DictRev`.
     ///
-    /// Refuses once [`HotDict::poison`]ed.
+    /// Refuses once [`HotDict::poison`]ed, and fails when a queued name or id is already in
+    /// `DictFwd`/`DictRev`: the in-memory dictionary is then stale (loaded before another
+    /// `HotDict` persisted names), and a reload brings it up to date.
     pub fn persist(&mut self, txn: &mut RwTxn<'_>) -> Result<()> {
         ensure!(
             !self.poisoned,
@@ -89,7 +91,21 @@ impl HotDict {
         for &(k, id) in &self.pending {
             let name = self.mem.name(k, id).expect("pending id was interned");
             let idb = id.to_be_bytes();
-            txn.put(Table::DictFwd(k), &fwd_key(name.as_bytes()), &idb)?;
+            let fk = fwd_key(name.as_bytes());
+            // A name or id already in MDBX means this in-memory dictionary is stale: another
+            // `HotDict` persisted names since it was loaded. Writing would give one name two
+            // ids in `DictRev` or overwrite another name's id, so the txn must fail (the
+            // caller then reloads, see above).
+            if let Some(v) = txn.get(Table::DictFwd(k), &fk)? {
+                bail!(
+                    "{k:?} name {name:?} is already persisted as id {}, not {id}: the in-memory dictionary is stale",
+                    be_u32(&v).map_or_else(|| format!("{v:?}"), |x| x.to_string())
+                );
+            }
+            if txn.get(Table::DictRev(k), &idb)?.is_some() {
+                bail!("{k:?} id {id} is already persisted: the in-memory dictionary is stale");
+            }
+            txn.put(Table::DictFwd(k), &fk, &idb)?;
             txn.put(Table::DictRev(k), &idb, name.as_bytes())?;
         }
         self.pending.clear();
@@ -165,5 +181,55 @@ impl DictMut for HotDict {
             self.pending.push((k, id));
         }
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::{Geometry, HotStore};
+
+    /// Two `HotDict`s over one store, as `run` had (a writer holding the dictionary loaded
+    /// at process start while the backfill and tail wrote theirs): the stale one must not
+    /// persist a name the other already wrote, nor an id the other already used.
+    #[test]
+    fn a_stale_dictionary_cannot_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let hs = HotStore::open(dir.path(), Geometry::default()).unwrap();
+        let k = DictKind::Account;
+        let mut stale = HotDict::load(&hs.ro().unwrap()).unwrap();
+
+        let mut fresh = HotDict::load(&hs.ro().unwrap()).unwrap();
+        let mut txn = hs.rw().unwrap();
+        assert_eq!(fresh.intern(k, "k:a"), 0);
+        assert_eq!(fresh.intern(k, "k:b"), 1);
+        fresh.persist(&mut txn).unwrap();
+        txn.commit().unwrap();
+
+        // Same name, other id: would leave "k:b" under ids 1 and 0 (and overwrite "k:a").
+        let mut txn = hs.rw().unwrap();
+        assert_eq!(stale.intern(k, "k:b"), 0);
+        let e = stale.persist(&mut txn).unwrap_err().to_string();
+        assert!(e.contains("already persisted as id 1"), "{e}");
+        drop(txn);
+
+        // A new name at a taken id: would overwrite "k:a".
+        let mut stale = HotDict::default();
+        let mut txn = hs.rw().unwrap();
+        assert_eq!(stale.intern(k, "k:c"), 0);
+        let e = stale.persist(&mut txn).unwrap_err().to_string();
+        assert!(e.contains("id 0 is already persisted"), "{e}");
+        drop(txn);
+
+        // After a reload the same names persist under fresh ids, and nothing repeats.
+        let mut d = HotDict::load(&hs.ro().unwrap()).unwrap();
+        let mut txn = hs.rw().unwrap();
+        assert_eq!(d.intern(k, "k:b"), 1);
+        assert_eq!(d.intern(k, "k:c"), 2);
+        d.persist(&mut txn).unwrap();
+        txn.commit().unwrap();
+        let r = crate::dict_verify::check_kind(&hs, k).unwrap();
+        assert_eq!(r.problems(), 0, "{r:?}");
+        assert_eq!(r.rev_rows, 3);
     }
 }

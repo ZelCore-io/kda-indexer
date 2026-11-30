@@ -395,6 +395,17 @@ enum VerifyWhat {
         #[arg(long)]
         json: bool,
     },
+    /// Check the name dictionaries: names held under two ids, `DictFwd`/`DictRev` rows that
+    /// disagree, and ids that are not dense. Read-only, no data dir lock (runs beside `run`),
+    /// short read txns, memory bounded by the problems found; exit 1 on any problem.
+    Dict {
+        /// Data directory (default: `data_dir` from the config).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -700,6 +711,11 @@ async fn main() -> anyhow::Result<()> {
             all,
             json,
         }),
+        Command::Verify {
+            what: VerifyWhat::Dict { data_dir, json },
+        } => {
+            kda_indexer::cmd::verify::dict(&data_dir.unwrap_or_else(|| cfg.data_dir.clone()), json)
+        }
         Command::Snapshot {
             out,
             data_dir,

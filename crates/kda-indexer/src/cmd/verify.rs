@@ -1,3 +1,5 @@
+//! `verify dict` (read-only): see [`dict`].
+//!
 //! `verify merkle` (read-only): recompute the payload Merkle roots of stored blocks from
 //! their records (leaves re-rendered through `render.rs`, so the storage round trip is
 //! checked too) and compare them with the stored `transactionsHash`, `outputsHash` and
@@ -399,5 +401,123 @@ mod tally_tests {
         ] {
             assert!(t.failed());
         }
+    }
+}
+
+/// `verify dict`: check every dictionary kind of the hot store at `data_dir`
+/// (`kdx_hot::dict_verify`): names under two ids, `DictFwd`/`DictRev` disagreements, ids
+/// that are not dense. Opens the store read-only without the data dir lock, reads in short
+/// txns; fails (exit 1) on any problem.
+pub fn dict(data_dir: &std::path::Path, json: bool) -> anyhow::Result<()> {
+    let data_dir = std::fs::canonicalize(data_dir)
+        .with_context(|| format!("data dir {}", data_dir.display()))?;
+    let hs = HotStore::open_ro(&hot_dir(&data_dir))?;
+    let reports = kdx_hot::dict_verify::check(&hs)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        print!("{}", dict_text(&reports));
+    }
+    let problems: u64 = reports.iter().map(|r| r.problems()).sum();
+    if problems > 0 {
+        let dups: u64 = reports.iter().map(|r| r.duplicate_names).sum();
+        anyhow::bail!("verify dict: {problems} problems ({dups} names under more than one id)");
+    }
+    Ok(())
+}
+
+fn dict_text(reports: &[kdx_hot::dict_verify::KindReport]) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    for r in reports {
+        let _ = writeln!(
+            o,
+            "{:<11} rev {} fwd {}  duplicates {}  rev_mismatch {}  fwd_mismatch {}  gaps {}  bad_keys {}  not_utf8 {}{}",
+            r.kind,
+            r.rev_rows,
+            r.fwd_rows,
+            r.duplicate_names,
+            r.rev_mismatches,
+            r.fwd_mismatches,
+            r.gaps,
+            r.bad_keys,
+            r.not_utf8,
+            if r.truncated { "  (duplicates beyond the kept rows not listed)" } else { "" }
+        );
+        for d in &r.duplicates {
+            let _ = writeln!(
+                o,
+                "  duplicate {:?} ids {:?} (DictFwd {:?})",
+                d.name, d.ids, d.fwd
+            );
+        }
+        for m in &r.rev_mismatch_list {
+            let _ = writeln!(o, "  rev id {} {:?}: DictFwd {:?}", m.id, m.name, m.fwd);
+        }
+        for m in &r.fwd_mismatch_list {
+            let _ = writeln!(o, "  fwd {:?} -> {}: DictRev {:?}", m.key, m.id, m.rev);
+        }
+        for g in &r.gap_list {
+            let _ = writeln!(o, "  gap: expected id {}, found {}", g.expected, g.found);
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod dict_tests {
+    use kdx_hot::{Geometry, Table};
+    use kdx_types::{DictKind, DictMut};
+
+    use super::*;
+
+    fn store_with(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let hs = HotStore::open(&hot_dir(dir.path()), Geometry::default()).unwrap();
+        let mut txn = hs.rw().unwrap();
+        let mut d = HotDict::load(&txn).unwrap();
+        for n in names {
+            d.intern(DictKind::Account, n);
+        }
+        d.persist(&mut txn).unwrap();
+        txn.commit().unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_healthy_store_passes() {
+        let dir = store_with(&["k:a", "k:b"]);
+        dict(dir.path(), false).unwrap();
+        dict(dir.path(), true).unwrap();
+    }
+
+    /// A name under two ids (the shape a stale writer left) fails with both ids listed.
+    #[test]
+    fn a_duplicate_fails() {
+        let dir = store_with(&["k:a", "k:b"]);
+        let hs = HotStore::open(&hot_dir(dir.path()), Geometry::default()).unwrap();
+        let mut txn = hs.rw().unwrap();
+        txn.put(
+            Table::DictRev(DictKind::Account),
+            &2u32.to_be_bytes(),
+            b"k:a",
+        )
+        .unwrap();
+        txn.put(
+            Table::DictFwd(DictKind::Account),
+            b"k:a",
+            &2u32.to_be_bytes(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        // One MDBX env per process: the read-only open (another process in production,
+        // as `inspect`) needs the writer's env closed here.
+        drop(hs);
+        let e = dict(dir.path(), false).unwrap_err().to_string();
+        assert!(e.contains("1 names under more than one id"), "{e}");
+        let r =
+            kdx_hot::dict_verify::check(&HotStore::open_ro(&hot_dir(dir.path())).unwrap()).unwrap();
+        let t = dict_text(&r);
+        assert!(t.contains("duplicate \"k:a\" ids [0, 2]"), "{t}");
     }
 }

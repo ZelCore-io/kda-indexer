@@ -456,6 +456,56 @@ Backfill does not halt. A mismatch there leaves the block's `merkle_verified` bi
 adds a line to `<data_dir>/merkle-unverified.jsonl`. `kda-indexer verify merkle --sample N`
 (or `--all`) re-checks stored blocks at any time, read-only, beside a running indexer.
 
+## Checking the name dictionaries (`verify dict`)
+
+Account, module, event-name, public-key and module-hash names are stored once per kind, as
+`DictRev` (id → name, ids dense from 0) and `DictFwd` (name → id). Every stored row refers to
+names by id, frozen segments included. A store whose dictionary holds one name under two ids
+refuses to start (`Account name N repeats`). `verify dict` finds that, and the other ways
+the two tables can disagree, without stopping the indexer:
+
+```sh
+kda-indexer --config /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml verify dict [--data-dir DIR] [--json]
+```
+
+- Read-only, no data dir lock: it runs beside `run` or `serve`, as `inspect` does. It reads
+  10,000 rows per read txn, so it never holds one long.
+- Memory does not grow with the dictionary: one chunk of rows (a few MB) plus the problem
+  rows it finds, at most 100,000 per kind for matching up duplicates. A healthy mainnet store
+  needs well under 50 MB.
+- Per kind it prints the `DictRev` and `DictFwd` row counts and:
+  - `duplicates`: names held under more than one id, with the ids and the id `DictFwd`
+    holds;
+  - `rev_mismatch`: a `DictRev` row whose `DictFwd` row is missing or names another id
+    (every duplicate shows here too);
+  - `fwd_mismatch`: a `DictFwd` row whose id has no `DictRev` row or one with another name;
+  - `gaps`: ids that are not dense; `bad_keys` / `not_utf8`: malformed rows.
+- Up to 100 rows of each class are listed. Exit 0 when every count is 0, exit 1 otherwise.
+- Names are only appended, so a run beside a writer is consistent. If it reports a problem
+  while a backfill resumes (resume deletes names past its frontier), run it again.
+
+### A store with a repeated name
+
+Before the fix that came with `verify dict`, a `run` that backfilled and then
+followed in one process kept the dictionary it loaded at start for the GraphQL miss feed
+(`[graphql.account_miss]`). Once the tail began, that feed could store an account under an
+id the backfill had already given to another account. The result is a name under two ids,
+and `DictRev` rows naming the wrong account. The rows that use those ids are still right:
+only the dictionary rows are wrong. The feed's dirty marks were read back by the reconciler
+under the other account's name, and the node's answer was stored for it.
+
+1. Stop the service and run `verify dict --json`. Keep the output.
+2. The expected shape: each wrong id `i` shows as a `fwd_mismatch` (`key` = the account
+   that belongs at `i`, `rev` = the account written over it). The overwritten account then
+   shows as a duplicate, or holds `i` alone in `DictFwd`.
+3. Repairing only the dictionary rows (put `key` back at `DictRev(i)`, then point `DictFwd`
+   of the overwritten account at its remaining id, or delete it when no other id holds it)
+   restores the store without touching postings, balances or segments. There is no
+   command for it yet. Get the `verify dict` output reviewed before writing to the store.
+4. Any other shape, for example two ids that both have postings or segment data, cannot be
+   fixed in the dictionary alone: frozen segments embed ids. Restore a snapshot taken
+   before the problem, or backfill again into a new data dir.
+
 ## Behind a load balancer
 
 To serve the compat routes through HAProxy next to chainweb-data, and move them all in one
