@@ -28,8 +28,8 @@ cut_poll_secs = 10
 
 [api]
 native = "127.0.0.1:31361"     # internal only: loopback or a private address
-compat = "127.0.0.1:31362"
-graphql = "127.0.0.1:31363"    # GraphQL; loopback until the cutover host config
+compat = "127.0.0.1:31362"     # behind a balancer add a private address (docs/load-balancer.md)
+graphql = "127.0.0.1:31363"    # GraphQL; behind a balancer add a private address (docs/load-balancer.md)
 admin = "127.0.0.1:31369"      # /healthz /readyz /status /metrics; loopback or private only
 trusted_proxies = []           # proxy IPs or CIDRs whose X-Forwarded-For is trusted
 rate_per_ip = 20
@@ -42,13 +42,17 @@ rate_per_ip = 20
 
 [graphql]
 # GraphQL limits (docs/graphql.md); the listener address is api.graphql. All optional.
-# Depth (9) and complexity (4000) refusals are the stock indexer's, fixed (docs/graphql.md).
+# Requests are refused only by the stock indexer's fixed limits: depth 9 and complexity 4000
+# (docs/graphql.md). max_depth, max_complexity and introspection_depth do not refuse a served
+# request, and `kda-indexer graphql check-ops` always runs with the defaults.
+# max_page caps default_page, and prices totalCount and fields the walk cannot resolve in the
+# read budget.
 # default_page = 20          # page size when first/last are omitted (stock's 20)
-# max_page = 100             # legacy cost model only; pages, quantity, NFT holdings cap at 1,000 (fixed)
-# max_depth = 10             # read-budget model only, not enforced
-# max_complexity = 2000      # read budget: logged above it, never refused
+# max_page = 100             # served pages, quantity and NFT holdings cap at 1,000 (fixed)
+# max_depth = 10             # unused when serving
+# max_complexity = 2000      # unused when serving
 # introspection = true
-# introspection_depth = 14   # read-budget model only, not enforced
+# introspection_depth = 14   # unused when serving
 # max_batch = 10             # operations per batched request (N rate tokens)
 # max_query_bytes = 32768
 # max_variables_bytes = 65536

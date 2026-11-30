@@ -24,7 +24,7 @@ traffic. Before that it was validated against chainweb-data, the GraphQL indexer
   (15 November 2026; the last record was accepted on node evidence).
 - In the 24-hour replay of real production traffic (November 2026), every difference from the
   stock services was explained, and none was wrong data from kda-indexer.
-- A full mainnet backfill measured 7 h 37 min and 8 h 31 min (two runs) on host C, an 8 vCPU VM
+- A full mainnet backfill measured 7 h 37 min and 8 h 31 min (two runs) on an 8 vCPU VM
   that shares CPU and storage with a node and a stock indexer, at fetch settings 8 / 200
   ([docs/operations.md](docs/operations.md#backfill-speed-november-2026)).
 - Where it is slower: `/txs/search` slowest 1% is

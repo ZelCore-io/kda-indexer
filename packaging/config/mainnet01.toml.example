@@ -3,7 +3,7 @@ data_dir = "/opt/coins/data/kadena/kda-indexer/mainnet01"
 
 [node]
 url = "http://127.0.0.1:31351"          # service API on the same host
-# p2p_url = "https://127.0.0.1:31350"   # fallback, self-signed
+# p2p_url = "https://127.0.0.1:31350"   # P2P API (self-signed); only `kda-indexer probe` reads it
 # p2p_cert_sha256 = "..."               # pin
 timeout_ms = 30000
 max_body_bytes = 67108864               # per response, after decompression
@@ -74,11 +74,16 @@ heavy_waiting_per_client = 32  # heavy reads one client may have waiting behind 
 [graphql]
 # GraphQL limits (docs/graphql.md); the listener address is api.graphql. All optional.
 # default_page = 20          # page size when first/last are omitted
-# max_page = 100             # larger first/last are clamped to this
-# max_depth = 10
-# max_complexity = 2000
+# Requests are refused only by the stock indexer's fixed limits: depth 9 and complexity 4000
+# (docs/graphql.md). max_depth, max_complexity and introspection_depth do not refuse a served
+# request, and `kda-indexer graphql check-ops` always runs with the defaults.
+# max_page caps default_page, and prices totalCount and fields the walk cannot resolve in the
+# read budget.
+# max_page = 100             # served pages, quantity and NFT holdings cap at 1,000 (fixed)
+# max_depth = 10             # unused when serving
+# max_complexity = 2000      # unused when serving
 # introspection = true
-# introspection_depth = 14   # introspection is exempt from max_depth, capped here
+# introspection_depth = 14   # unused when serving
 # max_batch = 10             # operations per batched request (N rate tokens)
 # max_query_bytes = 32768
 # max_variables_bytes = 65536
@@ -96,6 +101,37 @@ heavy_waiting_per_client = 32  # heavy reads one client may have waiting behind 
 # feed_ring_mb = 64          # decoded blocks the subscription feed's ring holds at most
 # sender_index = true       # sender lists read the sndr postings once complete; false forces the old scan
 # network_host = ""          # networkInfo.networkHost: a public name, never the node URL
+# count_walk_slots = 2       # unbounded totalCount walks at once, process-wide; unset (default): half the heavy read slots, at least 2
+# count_budget_ms = 0        # retired: accepted and ignored (totalCount runs to api.deadline_ms)
+# apq = false                # automatic persisted queries are not built; true is refused
+
+# [graphql.pact]             # pactQuery / gasLimitEstimate: read-only client Pact on node.url's /local, never /send
+# enabled = false            # off: both fields answer NOT_SUPPORTED
+# max_items = 20             # pactQuery items plus gas inputs per request (1 to 100)
+# max_in_flight = 8          # /local calls in flight, process-wide (1 to 256)
+# per_ip_rps = 5             # calls per second per client; 0 = no per-client limit
+# per_ip_burst = 20          # at least max_items
+# timeout_ms = 10000         # per item, slot wait included (1000 to 60000)
+# max_input_bytes = 65536    # code + data of one item
+# max_gas_limit = 150000     # largest meta.gasLimit a client may ask for
+# max_response_bytes = 1048576  # largest node answer read
+# node_rps = 16              # node calls per second, process-wide (1 to 64); calls wait for a token
+
+# [graphql.account_miss]     # fungibleAccount / fungibleChainAccount(s): read <module>.details on node.url
+#                            # for an asked chain the store has no row for (docs/graphql.md)
+# enabled = true             # off: answer from the store only
+# max_reads_per_request = 40 # node reads per request, all fields together (1 to 400)
+# per_ip_rps = 2             # reads per second per client; 0 = no per-client limit
+# per_ip_burst = 20          # at least 20 (one account's chains)
+# max_in_flight = 16         # reads in flight, process-wide (1 to 256)
+# slot_wait_ms = 150         # longest wait for a slot (at most 1000); past it the chain answers store-only
+# node_rps = 20              # node calls per second, process-wide (1 to 25), on top of balances.local_rps
+# node_burst = 40            # 20 to 64
+# timeout_ms = 3000          # per read, slot wait included (500 to 30000)
+# ttl_found_secs = 30        # how long a found row is reused (at most 3600)
+# ttl_absent_secs = 21600    # how long an absent answer is reused (1 to 86400)
+# ttl_error_secs = 30        # how long a node error is reused (at most 600; 0 = not cached)
+# cache_entries = 100000     # cached answers at most (1 to 1000000)
 
 [search]
 min_len = 4               # literal chars name/param need without modulename (search has no minimum)
@@ -116,13 +152,45 @@ rebuild_window_heights = 30000   # or when tip - rebuilt_through_height reaches 
 
 [balances]
 enabled = true             # seed and /local reconciler inside run
-local_rps = 50             # /local calls per second
-local_concurrency = 8      # /local calls in flight
+local_rps = 50             # /local calls per second, per read node (1 to 50, the cap)
+local_concurrency = 8      # /local calls in flight, per read node (1 to 64)
+# local_batch_keys = 25      # accounts per batched `details` call, per chain and module (1 to 100; 1 = one call a key)
+# refill_window_batches = 8  # reconcile batches one walk of the dirty table fills (1 to 32)
+# Read nodes for the `details` reads, at most 8; empty (default) = node.url alone. List node.url too
+# to keep reading from it. /local has no state proof: list only nodes you run.
+# local_urls = ["http://127.0.0.1:31351", "http://<read-node-1>:31351"]
+# module_share = 32          # dirty keys of one non-coin module per batch before the others get theirs
+# module_rows = 1000000      # most balance rows of one non-coin module
+# fungible_module_rows = 1262460  # most balance rows of one fungible-v2 module other than coin
+# account_rows = 1000        # most balance rows of one account (coin rows are always kept)
+# recheck_hours = 24         # hours before a module's fungible check is done again
+# Modules GET /keys/{pubkey}/accounts lists without `token` (governance-trusted). Default ["coin"];
+# setting it replaces the default.
+# key_modules = ["coin"]
 # Modules the key listing never reads, on any chain: the node blocks its cut while it answers a
 # `keys` of a huge table. Default ["free.crankk01"]; setting it replaces the default.
 # keylist_skip = ["free.crankk01"]
-# Threads that decode the token receivers (D3) history walk of newly tracked tokens; 0 = cores less 2.
+# Threads that decode the token receivers history walk of newly tracked tokens (0 to 256); 0 = cores less 2.
 # history_walk_threads = 0
+
+# [nft]
+# Ledger modules whose events update the NFT balances; anyone can deploy a module named `ledger`,
+# so none is trusted by name. Setting it replaces the default.
+# ledgers = ["marmalade.ledger", "marmalade-v2.ledger"]
+
+# [dex_usd]                  # KDA/USD rate from DIA (stock's source) for the DEX USD fields (docs/graphql.md)
+# enabled = false            # off: every DEX USD value is 0; on: the indexer polls url over the internet
+# url = "https://api.diadata.org/v1/assetQuotation/Kadena/0x0000000000000000000000000000000000000000"
+# allow_http = false         # http:// URLs only for tests and local mirrors
+# interval_s = 300           # 60 to 86400
+# timeout_ms = 10000         # per poll (1000 to 60000)
+# user_agent = "kda-indexer" # keep it generic (1 to 64 ASCII characters)
+# max_response_bytes = 16384
+# min_price = 0.000001       # accepted range, USD per KDA
+# max_price = 10000.0
+# max_jump_pct = 50.0        # a larger move is held back until confirm_polls polls in a row agree
+# confirm_polls = 3
+# max_age_s = 7200           # oldest accepted answer (300 to 86400)
 
 [metrics]
 textfile = "/var/lib/node_exporter/textfile_collector/kda_indexer.prom"   # optional

@@ -1,10 +1,15 @@
 # Running kda-indexer behind HAProxy
 
-This page shows how to put kda-indexer's compat API behind an existing HAProxy that already
-sends the chainweb-data routes (`/txs/*`, `/stats`, `/coins`) to chainweb-data and `/v1/txs`
-to the old wallet-history service, and how to move those routes to kda-indexer: **all at once
-in one step** (the default, section 3), or one route group at a time (section 3a). Either way the
-rollback takes under a minute.
+This page shows how any operator puts kda-indexer's client-facing APIs (compat REST and
+GraphQL) behind a load balancer, with HAProxy as the example: the indexer host's listeners,
+health check, client IPs, firewall and TLS (section 1), the backend (section 2), and GraphQL
+(section 7). A new deployment with nothing to migrate sends its routes straight to the
+backend of section 2.
+
+Sections 3 to 6 are an example of a migration: a balancer that already sends the
+chainweb-data routes (`/txs/*`, `/stats`, `/coins`) to chainweb-data and `/v1/txs` to an older
+wallet-history service, moved to kda-indexer **all at once in one step** (the default, section
+3), or one route group at a time (section 3a). Either way the rollback takes under a minute.
 
 Names in angle brackets are placeholders:
 
@@ -16,8 +21,8 @@ Names in angle brackets are placeholders:
 | `<indexer-1-private-ip>`, `<indexer-2-private-ip>` | their private LAN addresses |
 | `<old-host-N>`, `<old-N-private-ip>` | hosts running chainweb-data (`:31352`) and the `/v1/txs` service (`:9876`) |
 
-Nothing here changes chainweb-data. It keeps running and stays the fallback until every route
-has moved and you decide to retire it.
+If you run chainweb-data, nothing here changes it. It keeps running and stays the fallback
+until every route has moved and you decide to retire it.
 
 ## 1. The indexer host
 
@@ -86,13 +91,42 @@ The per-client budgets behind a balancer:
 
 - `api.rate_per_ip` (default 20 requests/s) and `api.rate_burst` (default 40) shape each
   client's request rate; past them the answer is 429. Wallets and explorers that page in
-  bursts may need a larger burst: production runs `rate_burst = 200`.
+  bursts may need a larger burst (one deployment runs `rate_burst = 200`).
 - A client runs one heavy read at a time (event scans, account lists, `/v1/txs`), with up to
   `api.heavy_waiting_per_client` (default 32, at most `api.max_in_flight / 8` minus 1) more
   waiting their turn within the request deadline; one more is refused at once (503,
   `Retry-After: 1`).
 - Searches have their own gate: `search.per_client` (default 1) at a time per client, up to 3
   more waiting, 429 past that; `search.concurrency` (default 4) over all clients, 503 past it.
+
+### Firewall and TLS
+
+The listeners speak plain HTTP; the indexer has no TLS of its own.
+
+- **Bind private addresses only.** `config check` refuses a public address on `native` and
+  `admin`. It accepts any address on `compat` and `graphql`, a public one included, so keeping
+  those off the internet is up to you: bind loopback plus the private LAN address, never
+  `0.0.0.0` on a host with a public interface.
+- **Terminate TLS at the balancer.** Clients connect to the balancer over HTTPS (and `wss://`
+  for GraphQL subscriptions), for example `bind :443 ssl crt <your-cert.pem>` on the HAProxy
+  frontend; the balancer forwards plain HTTP to the indexer over the private LAN.
+- **Allow only the balancer to the private ports.** With ufw, keep your SSH rule and add one
+  line per balancer (here a balancer at `192.0.2.10`):
+
+  ```sh
+  sudo ufw allow from 192.0.2.10 to any port 31362,31363,31369 proto tcp   # compat, graphql, admin
+  sudo ufw status numbered
+  ```
+
+  The native port (31361) is not routed by the balancer: open it only to the internal
+  consumers that need it, the same way.
+- **Trust exactly the balancers.** Set `api.trusted_proxies` to the addresses the balancers
+  connect from, one `/32` each (`trusted_proxies = ["192.0.2.10/32"]`), never a subnet clients
+  can reach (see "Client IPs" above).
+- **Keep `/metrics` off the public path.** The balancer only health-checks `/readyz` on the
+  admin port; never route client traffic to the admin listener. Scrape `/metrics` from your
+  monitoring host over the private LAN (allow that host to port 31369 as above, for example
+  `198.51.100.5`), or use the node_exporter textfile ([install.md](install.md#metrics)).
 
 ## 2. The backend
 
