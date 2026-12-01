@@ -1,7 +1,8 @@
 //! Non-fungible accounts and token balances, served from `NftBalances`: every row the account
 //! has, zero balances included, as the stock indexer lists its `Balances` rows (a row appears
 //! when a ledger event names the account for the token and never goes away; the native
-//! `/nft/accounts` route lists balances above zero only). `NonFungibleTokenBalance.guard` and `.info` come from
+//! `/nft/accounts` route lists balances above zero only). A zero balance is listed once its
+//! guard has been read, and only within the holdings cap (see [`nft_rows`]). `NonFungibleTokenBalance.guard` and `.info` come from
 //! `NftDetails`, which the reconciler fills with two fixed `/local` forms; resolvers never call
 //! the node. Details read before the balance row last moved are served (stale, as stale
 //! balances are served). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
@@ -12,6 +13,7 @@ use async_graphql::{Context, Object, Result, SimpleObject, ID};
 use kdx_api::{ApiResult, View};
 use kdx_hot::nft::{self, parse_nft_key, HolderDetails, NftRow, TokenDetails};
 use kdx_hot::{Table, Txn};
+use kdx_node::local::V1_URI_UNKNOWN;
 use kdx_types::{Dict, DictKind};
 
 use super::guard::{map_guard, RawGuard};
@@ -40,8 +42,16 @@ pub struct NftItem {
     pub info: Option<TokenDetails>,
 }
 
-/// The holdings of `account` (on `chain` when given), zero balances included, at most `cap`,
-/// in key order, and whether there are more (a cut list is never served as complete).
+/// The holdings of `account` (on `chain` when given) and whether they were cut.
+///
+/// Balances above zero come first, in key order, at most `cap`; when there are more, the list
+/// is cut there and says so (a cut list is never served as complete). Zero balances follow, in
+/// key order, while the whole list stays within `cap`; zero rows past it are left out without
+/// a cut (stock has no cap; an account whose positive holdings fit is never answered with a
+/// `LIMIT` error because of its zero rows). A zero balance is listed only once the fill has
+/// stored its holder details row (any status): a store written by an older binary has no
+/// guard rows for zero balances, and listing them before the fill reads their guards would
+/// add `NOT_AVAILABLE` errors to answers that were clean, so they appear as the fill reads them.
 pub fn nft_rows(
     view: &View,
     account: &str,
@@ -55,6 +65,7 @@ pub fn nft_rows(
     let prefix = a.to_be_bytes();
     let mut from = prefix.to_vec();
     let mut out = Vec::new();
+    let mut zero = Vec::new();
     loop {
         let rows = view
             .txn
@@ -71,11 +82,20 @@ pub fn nft_rows(
             if chain.is_some_and(|x| x != c) {
                 continue;
             }
-            if out.len() == cap {
+            let positive = r.positive();
+            if positive && out.len() == cap {
                 return Ok((out, true));
             }
+            if !positive && out.len() + zero.len() >= cap {
+                // No room left for this zero row, whatever comes after it.
+                continue;
+            }
             let (holder, info) = nft::details(&view.txn, &key)?;
-            out.push(NftItem {
+            if !positive && holder.is_none() {
+                continue;
+            }
+            let rows_of = if positive { &mut out } else { &mut zero };
+            rows_of.push(NftItem {
                 token_id: r.token_id.clone(),
                 ledger: d
                     .name(DictKind::Module, r.ledger)
@@ -92,7 +112,11 @@ pub fn nft_rows(
                 from = k.clone();
                 from.push(0);
             }
-            _ => return Ok((out, false)),
+            _ => {
+                zero.truncate(cap.saturating_sub(out.len()));
+                out.append(&mut zero);
+                return Ok((out, false));
+            }
         }
     }
 }
@@ -331,11 +355,14 @@ pub struct NonFungibleTokenBalance {
     pub item: NftItem,
 }
 
+/// Marmalade v1's ledger, whose token info is read with `get-policy-info`.
+const V1_LEDGER: &str = "marmalade.ledger";
+
 /// `version` of a ledger: `v1` for `marmalade.ledger`, `v2` for `marmalade-v2.ledger`, else
 /// the ledger's name.
 pub fn ledger_version(ledger: &str) -> String {
     match ledger {
-        "marmalade.ledger" => "v1".into(),
+        V1_LEDGER => "v1".into(),
         "marmalade-v2.ledger" => "v2".into(),
         other => other.to_owned(),
     }
@@ -383,7 +410,8 @@ impl NonFungibleTokenBalance {
     }
     /// The token's info from `NftDetails` (marmalade v1's from `get-policy-info`); `null` for a
     /// ledger without `get-token-info` (and not marmalade v1), `null` with `NOT_AVAILABLE`
-    /// when there is no usable row.
+    /// when there is no usable row. On marmalade v1, a policy read that failed or found no
+    /// row answers stock's `{uri: "unknown", supply: 0, precision: 0}` with no error.
     async fn info(&self) -> Result<Option<NonFungibleToken>> {
         match &self.item.info {
             Some(t) if t.status == nft::DETAIL_FOUND => Ok(Some(NonFungibleToken {
@@ -392,6 +420,16 @@ impl NonFungibleTokenBalance {
                 uri: t.uri.clone(),
             })),
             Some(t) if t.status == nft::DETAIL_UNDEFINED => Ok(None),
+            Some(t)
+                if self.item.ledger == V1_LEDGER
+                    && (t.status == nft::DETAIL_FAILED || t.status == nft::DETAIL_ABSENT) =>
+            {
+                Ok(Some(NonFungibleToken {
+                    precision: 0,
+                    supply: 0,
+                    uri: V1_URI_UNKNOWN.to_owned(),
+                }))
+            }
             t => Err(not_available(
                 "NonFungibleTokenBalance.info",
                 t.as_ref().map(|t| t.status),
@@ -424,7 +462,7 @@ fn not_available(field: &str, status: Option<u8>) -> async_graphql::Error {
 }
 
 /// `nonFungibleAccount` / `nonFungibleChainAccount` (`chain`): `null` when the account has no
-/// row there (not even a zero balance). Every holding, as stock returns them, up to the safety cap
+/// listed row there (not even a zero balance, see [`nft_rows`]). Every holding, as stock returns them, up to the safety cap
 /// [`crate::MAX_NFT_HOLDINGS`], and whether they were cut
 /// there ([`holdings_cut`] says so on the list field).
 pub async fn non_fungible(

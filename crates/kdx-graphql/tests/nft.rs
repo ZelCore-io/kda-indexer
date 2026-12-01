@@ -208,6 +208,12 @@ async fn holdings_are_not_cut_at_max_page() {
 
 /// `n` holdings of `k:big` on chain 0 (no details read: select `tokenId` only).
 async fn big_holder(n: usize, q: &str) -> Value {
+    big_holder_with_zeros(n, 0, q).await
+}
+
+/// `n` holdings of `k:big` on chain 0 (`t:0`..) and `zeros` zero balances (`z:0`..) whose
+/// guards the fill has read.
+async fn big_holder_with_zeros(n: usize, zeros: usize, q: &str) -> Value {
     let d = tempfile::tempdir().unwrap();
     let g = kdx_hot::Geometry {
         max_gb: 1,
@@ -222,6 +228,17 @@ async fn big_holder(n: usize, q: &str) -> Value {
         dict.persist(&mut txn).unwrap();
         for i in 0..n {
             nft::upsert_event(&mut txn, a, &format!("t:{i}"), 0, v2, 10, "1.0").unwrap();
+        }
+        for i in 0..zeros {
+            let t = format!("z:{i}");
+            nft::upsert_event(&mut txn, a, &t, 0, v2, 10, "0.0").unwrap();
+            let k = nft::nft_key(a, v2, &nft::token_hash(&t), 0);
+            let h = HolderDetails {
+                status: nft::DETAIL_FOUND,
+                as_of: 20,
+                guard: r#"{"keys":["k1"],"pred":"keys-all"}"#.into(),
+            };
+            nft::put_holder_details(&mut txn, &k, &h).unwrap();
         }
         txn.commit().unwrap();
     }
@@ -383,4 +400,131 @@ async fn zero_balances_are_listed_and_v1_info_answers() {
         "{v}"
     );
     assert_eq!(v["data"]["n"], Value::Null, "{v}");
+}
+
+/// Zero balances never put an account over the holdings cap: they are listed after the
+/// positive holdings while the list stays within it, and the rest are left out with no
+/// `LIMIT` error (an account whose positive holdings fit answers cleanly, as before). Positive
+/// holdings over the cap answer as before: the first 10,000 and a `LIMIT` error.
+#[tokio::test]
+async fn zero_balances_fill_the_cap_but_never_cut_it() {
+    let max = kdx_graphql::MAX_NFT_HOLDINGS;
+    let q = "{ nonFungibleAccount(accountName: \"k:big\") { \
+             nonFungibleTokenBalances { tokenId balance } } }";
+    let v = big_holder_with_zeros(max - 3, 10, q).await;
+    assert!(v.get("errors").is_none(), "{}", v["errors"]);
+    let items = v["data"]["nonFungibleAccount"]["nonFungibleTokenBalances"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), max);
+    let positive = items.iter().filter(|i| i["balance"] == 1).count();
+    assert_eq!(positive, max - 3, "every positive holding is listed");
+    assert!(
+        items[..max - 3].iter().all(|i| i["balance"] == 1),
+        "positive holdings come first"
+    );
+    assert!(items[max - 3..]
+        .iter()
+        .all(|i| i["balance"] == 0 && i["tokenId"].as_str().unwrap().starts_with("z:")));
+
+    let v = big_holder_with_zeros(max + 1, 10, q).await;
+    let items = v["data"]["nonFungibleAccount"]["nonFungibleTokenBalances"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), max);
+    assert!(items.iter().all(|i| i["balance"] == 1), "no zero row");
+    let errs = v["errors"].as_array().expect("a limit error");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0]["extensions"]["limit"], "nft_holdings");
+}
+
+/// The store right after the binary upgrade: zero balances have no guard row yet. Such a row
+/// is not listed and adds no error; once the fill stores its guard row (any status) it is.
+/// Marmalade v1 info: stored undefined (not read again yet) is `null`; a policy read that
+/// failed or found no row answers stock's `{uri: "unknown", supply: 0, precision: 0}`; none
+/// of them adds an error. A v2 info failure still answers `null` with `NOT_AVAILABLE`.
+#[tokio::test]
+async fn unread_zero_rows_are_hidden_and_v1_failures_answer_unknown() {
+    let build = |read_zero: bool| {
+        let d = tempfile::tempdir().unwrap();
+        let g = kdx_hot::Geometry {
+            max_gb: 1,
+            growth_mb: 16,
+        };
+        let hot = Arc::new(kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap());
+        let mut txn = hot.rw().unwrap();
+        let mut dict = HotDict::load(&txn).unwrap();
+        let a = dict.intern(DictKind::Account, "k:seller");
+        let z = dict.intern(DictKind::Account, "k:sold-out");
+        let v2 = dict.intern(DictKind::Module, V2);
+        let v1 = dict.intern(DictKind::Module, V1);
+        dict.persist(&mut txn).unwrap();
+        let guard = r#"{"keys":["k1"],"pred":"keys-all"}"#;
+        let found = |as_of| HolderDetails {
+            status: nft::DETAIL_FOUND,
+            as_of,
+            guard: guard.into(),
+        };
+        // (account, ledger, token, balance, info status)
+        let rows = [
+            (a, v1, "t:held", "1.0", nft::DETAIL_UNDEFINED),
+            (a, v1, "t:failed", "1.0", nft::DETAIL_FAILED),
+            (a, v1, "t:absent", "1.0", nft::DETAIL_ABSENT),
+            (a, v2, "t:v2failed", "1.0", nft::DETAIL_FAILED),
+            (a, v1, "t:sold", "0.0", nft::DETAIL_FAILED),
+            (z, v2, "t:gone", "0.0", nft::DETAIL_ABSENT),
+        ];
+        for (acct, ledger, t, b, info) in rows {
+            nft::upsert_event(&mut txn, acct, t, 0, ledger, 10, b).unwrap();
+            let k = nft::nft_key(acct, ledger, &nft::token_hash(t), 0);
+            if b != "0.0" || read_zero {
+                nft::put_holder_details(&mut txn, &k, &found(20)).unwrap();
+            }
+            let i = TokenDetails::empty(info, 10);
+            nft::put_token_details(&mut txn, &nft::token_details_key_of(&k), &i).unwrap();
+        }
+        txn.commit().unwrap();
+        (d, hot)
+    };
+    let q = "{ a: nonFungibleAccount(accountName: \"k:seller\") { \
+                 nonFungibleTokenBalances { tokenId balance guard { raw } \
+                   info { precision supply uri } } } \
+             z: nonFungibleAccount(accountName: \"k:sold-out\") { \
+                 nonFungibleTokenBalances { tokenId } } }";
+    let unknown = json!({"precision": 0, "supply": 0, "uri": "unknown"});
+    for read_zero in [false, true] {
+        let (d, hot) = build(read_zero);
+        let v = serve(&d, hot, q, GraphqlSettings::default()).await;
+        let items = v["data"]["a"]["nonFungibleTokenBalances"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"));
+        let info = |t: &str| {
+            items
+                .iter()
+                .find(|i| i["tokenId"] == t)
+                .map(|i| i["info"].clone())
+        };
+        assert_eq!(info("t:held"), Some(Value::Null), "{v}");
+        assert_eq!(info("t:failed"), Some(unknown.clone()), "{v}");
+        assert_eq!(info("t:absent"), Some(unknown.clone()), "{v}");
+        assert_eq!(info("t:v2failed"), Some(Value::Null), "{v}");
+        // Only the v2 info failure is an error, before and after the zero rows are read.
+        let errors = v["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{v}");
+        assert_eq!(errors[0]["extensions"]["code"], "NOT_AVAILABLE");
+        assert_eq!(errors[0]["path"][3], "info", "{v}");
+        if read_zero {
+            assert_eq!(items.len(), 5, "{v}");
+            assert_eq!(info("t:sold"), Some(unknown.clone()), "{v}");
+            assert_eq!(
+                v["data"]["z"],
+                json!({"nonFungibleTokenBalances": [{"tokenId": "t:gone"}]}),
+                "{v}"
+            );
+        } else {
+            assert_eq!(items.len(), 4, "the unread zero row is not listed: {v}");
+            assert_eq!(info("t:sold"), None, "{v}");
+            assert_eq!(v["data"]["z"], Value::Null, "nothing listed yet: {v}");
+        }
+    }
 }

@@ -1642,14 +1642,20 @@ guard (every row, zero balances included, as GraphQL lists them) and
 `({ledger}.get-token-info (read-msg "t"))` for its token's info; marmalade v1
 (`marmalade.ledger`), which has no `get-token-info`, is read with
 `(marmalade.ledger.get-policy-info (read-msg "t"))`. A row is read again
-once its balance row moves.
+once its balance row moves. An unusable answer is stored as failed until then, with no back-off.
 
 Upgrading a store from a binary that skipped zero balances and stored v1 info as undefined
 needs nothing: no resync, no command, no config change. After the restart the same walk finds
-the zero-balance rows without a guard and the v1 tokens stored undefined, and reads them at
-the `local_rps` budget (at most 32 calls per loop) until every row is covered; until then
-those holdings answer `guard` with `NOT_AVAILABLE` and v1 `info` as `null`, as before. The
-walk's progress shows in `nft_details_rows` (`reconcile-balances --status`). An unusable answer is stored as failed until then, with no back-off.
+the zero-balance rows without a guard row and the v1 tokens stored undefined, and reads them
+at the `local_rps` budget (at most 32 calls per loop, shared with the balance reconciler)
+until every row is covered. GraphQL lists a zero balance only once its guard row is stored,
+so zero-balance holdings appear progressively as the walk reaches them, never with a
+`NOT_AVAILABLE` error; until its token is read again, v1 `info` stays `null` with no error, as
+on the older binary. Expect, per host, one-off extra node reads of roughly 50,000 to 120,000
+(one per zero-balance row plus one per v1 token and chain) and about 1 to 3 hours until the
+walk is done; balance reconcile throughput drops by the share these calls take meanwhile. If
+several hosts read the same node, stagger their restarts. The walk's progress shows in
+`nft_details_rows` (`reconcile-balances --status`), which grows until the walk is done.
 A node error stores nothing and, when it is the majority of a step's calls, the cursor stays.
 `reconcile-balances --status` prints `nft_details_rows`. On a store from before the GraphQL tables the first `run` creates the
 table, and the first laps fill it; until then `guard`/`info` answer `NOT_AVAILABLE`. A `serve`

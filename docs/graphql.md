@@ -919,10 +919,16 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
   `transfers(accountName, isNFT: true[, chainId])`. `totalCount` is a count walk to the
   request deadline (`COUNT_TIMEOUT` when cut), one of the two an operation may run.
 - `nonFungibleAccount`/`nonFungibleChainAccount` list every NFT row of the account, zero
-  balances included (all of them, up to the 10,000-row safety cap, past which the first
-  10,000 come with a `nft_holdings` `LIMIT` error); `version` is `v1` (`marmalade.ledger`),
-  `v2` (`marmalade-v2.ledger`) or the ledger name. The account is `null` only when it has no
-  row at all.
+  balances included; `version` is `v1` (`marmalade.ledger`), `v2` (`marmalade-v2.ledger`) or
+  the ledger name. The account is `null` only when it has no listed row.
+  - Safety cap (stock has none): balances above zero are listed first, up to 10,000, past
+    which the first 10,000 come with a `nft_holdings` `LIMIT` error. Zero balances follow
+    while the list stays within 10,000; those past it are left out with no error, so an
+    account whose positive holdings fit never gets a `LIMIT` error from its zero rows.
+  - A zero balance is listed once the reconciler has read its guard (any outcome). On a store
+    upgraded from a binary that did not read zero-balance guards, zero balances therefore
+    appear progressively as the fill reaches them (see `docs/operations.md`), never with an
+    error.
   - Stock's rows are its `Balances` rows of the two marmalade ledgers with a token id: one per
     (chain, account, ledger, token), inserted when a ledger `MINT` names the account, a
     `TRANSFER` names it as receiver, or a 4-param `RECONCILE` names it as sender or receiver
@@ -946,16 +952,21 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
     `(marmalade.ledger.get-policy-info (read-msg "t"))`: `uri` is `data:<scheme>,<data>` from
     the answer's `token.manifest.uri` (`unknown` when either part is missing or empty),
     `supply` is `token.supply` and `precision` `token.precision`. Where stock's parse loses the
-    node's value, ours keeps it: a precision sent as a plain number (stock reads only
-    `{"int": n}` and answers 0), and a supply stock answers from an earlier read. A store
-    written before this was read holds v1 info as undefined (`null`); the fill reads those
-    tokens again by itself after the upgrade, at the `local_rps` budget, and serves `null`
-    with no error until then.
+    node's value, ours keeps it: a supply stock answers from an earlier read, and a precision
+    sent as a plain number. Precision difference: stock reads only `{"int": n}` and answers 0
+    for a plain number; ours answers the number. Mainnet sends `{"int": n}` today, so the two
+    agree; if the node ever sends plain integers, every v1 precision above 0 would differ from
+    stock. A float precision (`2.0`) is not an integer and counts as an unusable answer.
+    When the policy read fails or finds no row, `info` is stock's
+    `{uri: "unknown", supply: 0, precision: 0}` with no error. A node error stores nothing and
+    the token is read again. A store written before this was read holds v1 info as undefined
+    (`null`); the fill reads those tokens again by itself after the upgrade, at the
+    `local_rps` budget, and serves `null` with no error until then.
   - Details read before the holding's balance last changed are served, as stale balances are.
   - `info` is `null` with no error for another ledger without `get-token-info`. `supply` is
     truncated toward zero, like `balance`.
   - A holding whose details are not read yet, or whose node answer was absent or unusable, gets
-    a `NOT_AVAILABLE` error on that field only. `info` is then `null`. `guard` is non-null, so
+    a `NOT_AVAILABLE` error on that field only (except marmalade v1 `info`, above). `info` is then `null`. `guard` is non-null, so
     it answers an empty `RawGuard` (`raw: ""`, no keys) beside the error: the account and its
     other holdings still answer.
 

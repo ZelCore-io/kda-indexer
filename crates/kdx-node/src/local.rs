@@ -1014,6 +1014,13 @@ mod tests {
             .supply,
             "2.5"
         );
+        // An integer supply in Pact's `{"int": n}` form is accepted as its number.
+        assert_eq!(
+            info(row(json!({"int": 0}), json!({"int": 1}), uri.clone()))
+                .0
+                .supply,
+            "1"
+        );
         // No usable uri parts: stock's "unknown".
         for u in [
             json!(null),
@@ -1029,6 +1036,9 @@ mod tests {
             json!({"token": {"id": "t:1", "supply": "lots", "precision": 0}}),
             json!({"token": {"id": "t:1", "supply": 1, "precision": -1}}),
             json!({"token": {"id": "t:1", "supply": 1}}),
+            // A float precision is not an integer: refused, so the fill stores the row failed
+            // (GraphQL then answers stock's `unknown` info for it).
+            row(json!(2.0), json!(1), uri.clone()),
             row(
                 json!(0),
                 json!(1),

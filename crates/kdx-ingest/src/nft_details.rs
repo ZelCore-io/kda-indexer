@@ -30,7 +30,8 @@
 //! Upgrade: a store written before v1 info was read holds marmalade v1 info rows stored
 //! undefined and no guard rows for zero balances. Both are due to this walk (an undefined
 //! v1 row is never final, see [`info_covers`]), so the walk fills them by itself after the
-//! binary upgrade, at the `local_rps` budget, with no resync and no config change.
+//! binary upgrade, at the `local_rps` budget, with no resync and no config change. GraphQL
+//! lists a zero balance only once its guard row is stored, so the transition adds no error.
 
 use std::collections::HashSet;
 
@@ -416,6 +417,10 @@ mod tests {
                 } else if code.contains(".get-policy-info ") {
                     if t == "t:nopolicy" {
                         fail(&format!("Module {V1} has no such member: get-policy-info"))
+                    } else if t == "t:float" {
+                        ok(json!({"token": {"id": t, "supply": 1, "precision": 2.0,
+                                            "manifest": {"hash": "h", "data": [], "uri": null}},
+                                  "policy": {}}))
                     } else {
                         ok(json!({"token": {"id": t, "supply": 1, "precision": {"int": 0},
                                             "manifest": {"hash": "h", "data": [],
@@ -661,6 +666,70 @@ mod tests {
         );
         assert_eq!(
             details_of(&hot, 2, 0, "t:nopolicy").1.unwrap().status,
+            nft::DETAIL_FAILED
+        );
+        let st = step(&hot, &local, &mut cursor).await.unwrap();
+        assert_eq!(st.calls(), 0, "nothing loops: {st:?}");
+    }
+
+    /// A node error on a marmalade v1 info row stored undefined by an older binary leaves the
+    /// row in place (`info` stays `null`, no error) and due; the next step against a live node
+    /// reads it. A float precision is not an integer: that row is stored failed (GraphQL
+    /// answers stock's `unknown` info) and not read again.
+    #[tokio::test]
+    async fn a_node_error_keeps_an_undefined_v1_row_due() {
+        let d = tempfile::tempdir().unwrap();
+        let hot = store(
+            d.path(),
+            &[
+                ("k:alice", V1, "t:old", "1.0"),
+                ("k:bob", V1, "t:float", "1.0"),
+            ],
+        );
+        let mut txn = hot.rw().unwrap();
+        for (a, t) in [(0u32, "t:old"), (1, "t:float")] {
+            let key = nft::nft_key(a, 0, &nft::token_hash(t), 0);
+            nft::put_holder_details(
+                &mut txn,
+                &key,
+                &HolderDetails {
+                    status: nft::DETAIL_FOUND,
+                    as_of: 50,
+                    guard: r#"{"keys":["k1"],"pred":"keys-all"}"#.into(),
+                },
+            )
+            .unwrap();
+            nft::put_token_details(
+                &mut txn,
+                &nft::token_details_key_of(&key),
+                &TokenDetails::empty(nft::DETAIL_UNDEFINED, 50),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let mut cursor = None;
+        let st = step(&hot, &client(&dead), &mut cursor).await.unwrap();
+        assert_eq!((st.node_errors, st.calls()), (2, 2), "{st:?}");
+        for (a, t) in [(0u32, "t:old"), (1, "t:float")] {
+            let i = details_of(&hot, a, 0, t).1.unwrap();
+            assert_eq!((i.status, i.as_of), (nft::DETAIL_UNDEFINED, 50), "{t}");
+        }
+        let st = step(&hot, &client(&dead), &mut cursor).await.unwrap();
+        assert_eq!(st.calls(), 2, "still due: {st:?}");
+
+        let local = client(&fake_node(Arc::new(Mutex::new(Vec::new()))));
+        let st = step(&hot, &local, &mut cursor).await.unwrap();
+        assert_eq!((st.ok, st.failures, st.calls()), (1, 1, 2), "{st:?}");
+        assert_eq!(
+            details_of(&hot, 0, 0, "t:old").1.unwrap().status,
+            nft::DETAIL_FOUND
+        );
+        assert_eq!(
+            details_of(&hot, 1, 0, "t:float").1.unwrap().status,
             nft::DETAIL_FAILED
         );
         let st = step(&hot, &local, &mut cursor).await.unwrap();
