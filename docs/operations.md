@@ -1637,9 +1637,31 @@ as balances) between its balance batches. `kda-indexer inspect nft-check --count
 
 For GraphQL the reconciler also fills `NftDetails`: each loop walks up to 4,096
 `NftBalances` rows from a cursor that wraps, and makes at most 32 calls in the same `/local`
-budget. The calls are `({ledger}.details (read-msg "t") (read-msg "a"))` for a positive holding's
-guard and `({ledger}.get-token-info (read-msg "t"))` for its token's info. A row is read again
+budget. The calls are `({ledger}.details (read-msg "t") (read-msg "a"))` for a holding's
+guard (every row, zero balances included, as GraphQL lists them) and
+`({ledger}.get-token-info (read-msg "t"))` for its token's info; marmalade v1
+(`marmalade.ledger`), which has no `get-token-info`, is read with
+`(marmalade.ledger.get-policy-info (read-msg "t"))`. A row is read again
 once its balance row moves. An unusable answer is stored as failed until then, with no back-off.
+
+Upgrading a store from a binary that skipped zero balances and stored v1 info as undefined
+needs nothing: no resync, no command, no config change. After the restart the same walk finds
+the zero-balance rows without a guard row and the v1 tokens stored undefined, and reads them
+at the `local_rps` budget (at most 32 calls per loop, shared with the balance reconciler)
+until every row is covered. GraphQL lists a zero balance only once its guard is read and
+found and its token info answers with no error (`docs/graphql.md`), so zero-balance holdings
+appear progressively as the walk reads them, never with a `NOT_AVAILABLE` error. A row whose
+read hit a node error is read again when the walk next reaches it: during the fill that is
+the next lap, after the first one ends (up to the fill's 1 to 3 hours); afterwards a lap
+takes about one loop per 4,096 `NftBalances` rows. A zero balance whose guard read failed or
+found no row stays unlisted until its balance row moves. On a positive v1 holding, until its
+token is read again, `info` stays `null` with no error, as on the older binary. Expect, per host, one-off extra node reads of roughly 50,000 to 120,000
+(one per zero-balance row plus one per v1 token and chain) and about 1 to 3 hours until the
+walk is done; balance reconcile throughput drops by the share these calls take meanwhile. If
+several hosts read the same node, stagger their restarts. During the fill, load-balanced hosts
+can list different zero-balance rows (and a different tail order) for the same account for a
+few hours, until every host's walk is done; never with an error. The walk's progress shows in
+`nft_details_rows` (`reconcile-balances --status`), which grows until the walk is done.
 A node error stores nothing and, when it is the majority of a step's calls, the cursor stays.
 `reconcile-balances --status` prints `nft_details_rows`. On a store from before the GraphQL tables the first `run` creates the
 table, and the first laps fill it; until then `guard`/`info` answer `NOT_AVAILABLE`. A `serve`

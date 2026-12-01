@@ -2,14 +2,15 @@
 //! §3.9).
 //!
 //! Safety:
-//! - Only seven code forms are ever sent, each a fixed text with names passed in `data`:
+//! - Only eight code forms are ever sent, each a fixed text with names passed in `data`:
 //!   `({m}.details (read-msg "a"))`, its batched form
 //!   `(map (lambda (a) (try {"account": a, "absent": true} ({m}.details a))) (read-msg "as"))`,
 //!   `(describe-keyset (read-msg "k"))`,
 //!   `({m}.get-balance (read-msg "t") (read-msg "a"))`, the fungible check
 //!   `(contains "fungible-v2" (at 'interfaces (describe-module (read-msg "m"))))`, and the two
-//!   NFT details forms for a trusted NFT ledger, `({m}.details (read-msg "t") (read-msg "a"))` and
-//!   `({m}.get-token-info (read-msg "t"))`. Account, keyset and token names come from chain
+//!   NFT details forms for a trusted NFT ledger, `({m}.details (read-msg "t") (read-msg "a"))`,
+//!   `({m}.get-token-info (read-msg "t"))` and, for marmalade v1, which has no `get-token-info`,
+//!   `({m}.get-policy-info (read-msg "t"))`. Account, keyset and token names come from chain
 //!   data and may be hostile; they never enter code.
 //! - `m` must match `^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_\-]*)?$`, otherwise the
 //!   call is not made ([`LocalError::Skipped`]).
@@ -747,6 +748,22 @@ impl LocalClient {
         let r = self.call(chain, &code, json!({ "t": token_id })).await?;
         token_info_of(r, token_id)
     }
+
+    /// `({ledger}.get-policy-info (read-msg "t"))` with `data {"t": token}`: marmalade v1's
+    /// token row (`{token: {id, precision, supply, manifest}, policy}`), read into the same
+    /// [`TokenInfo`] as `get-token-info` (see [`policy_info_of`]).
+    pub async fn nft_policy_info(
+        &self,
+        chain: u8,
+        ledger: &str,
+        token_id: &str,
+    ) -> LocalResult<TokenInfo> {
+        check_module(ledger)?;
+        check_name("token", token_id)?;
+        let code = format!("({ledger}.get-policy-info (read-msg \"t\"))");
+        let r = self.call(chain, &code, json!({ "t": token_id })).await?;
+        policy_info_of(r, token_id)
+    }
 }
 
 /// A `describe-module` code answer: the code text; a module not on the chain is absent.
@@ -894,9 +911,144 @@ fn token_info_of(r: Local<Value>, token_id: &str) -> LocalResult<TokenInfo> {
     })
 }
 
+/// The uri of a marmalade v1 token whose manifest has no usable uri (the stock indexer's text).
+pub const V1_URI_UNKNOWN: &str = "unknown";
+
+/// A marmalade v1 `get-policy-info` answer as [`TokenInfo`], read as the stock indexer reads
+/// it where the node's value is plain: `uri` is `data:<scheme>,<data>` from
+/// `token.manifest.uri` (both non-empty strings, else [`V1_URI_UNKNOWN`]), `supply` is
+/// `token.supply` and `precision` `token.precision`. Where stock's parse loses the value
+/// (a precision sent as a plain number, which stock answers as 0), the node's value is kept.
+fn policy_info_of(r: Local<Value>, token_id: &str) -> LocalResult<TokenInfo> {
+    let (value, height, prev_hash) = match r {
+        Local::Absent => return Ok(Local::Absent),
+        Local::Found {
+            value,
+            height,
+            prev_hash,
+        } => (value, height, prev_hash),
+    };
+    let Some(token) = value.get("token").filter(|t| t.is_object()) else {
+        return Err(invalid("policy info: no token object"));
+    };
+    if !echoes(token, "id", token_id) {
+        return Err(invalid("policy info: another token"));
+    }
+    let precision = token
+        .get("precision")
+        .and_then(|p| p.as_i64().or_else(|| p.get("int").and_then(Value::as_i64)))
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|p| *p >= 0)
+        .ok_or_else(|| invalid("policy info: no integer precision"))?;
+    let supply = token
+        .get("supply")
+        .and_then(decimal_text)
+        .ok_or_else(|| invalid("policy info: no decimal supply"))?;
+    let part = |k: &str| {
+        token
+            .pointer(&format!("/manifest/uri/{k}"))
+            .and_then(Value::as_str)
+            .filter(|x| !x.is_empty())
+    };
+    let uri = match (part("scheme"), part("data")) {
+        (Some(scheme), Some(data)) => format!("data:{scheme},{data}"),
+        _ => V1_URI_UNKNOWN.to_owned(),
+    };
+    if uri.len() > MAX_NFT_TEXT {
+        return Err(invalid("policy info: uri over the size cap"));
+    }
+    Ok(Local::Found {
+        value: TokenInfo {
+            precision,
+            supply,
+            uri,
+        },
+        height,
+        prev_hash,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marmalade v1's `get-policy-info` answer (shape measured on mainnet01, chain 8): the uri
+    /// joins the manifest's scheme and data, supply and precision are the node's values.
+    #[test]
+    fn v1_policy_info_answers() {
+        let found = |v: Value| Local::Found {
+            value: v,
+            height: 9,
+            prev_hash: Some("P".into()),
+        };
+        let row = |precision: Value, supply: Value, uri: Value| {
+            json!({"token": {"id": "t:1", "supply": supply, "precision": precision,
+                             "manifest": {"hash": "h", "data": [], "uri": uri}},
+                   "policy": {"refName": {"namespace": "free", "name": "p"}}})
+        };
+        let info = |v: Value| match policy_info_of(found(v), "t:1").unwrap() {
+            Local::Found { value, height, .. } => (value, height),
+            Local::Absent => panic!("absent"),
+        };
+        let uri = json!({"scheme": "https://a.example/assets/", "data": "abc"});
+        assert_eq!(
+            info(row(json!({"int": 0}), json!(1), uri.clone())),
+            (
+                TokenInfo {
+                    precision: 0,
+                    supply: "1".into(),
+                    uri: "data:https://a.example/assets/,abc".into()
+                },
+                9
+            )
+        );
+        // A plain-number precision is the node's value (stock answers 0 for it).
+        assert_eq!(info(row(json!(2), json!(0), uri.clone())).0.precision, 2);
+        assert_eq!(
+            info(row(
+                json!({"int": 1}),
+                json!({"decimal": "2.5"}),
+                uri.clone()
+            ))
+            .0
+            .supply,
+            "2.5"
+        );
+        // An integer supply in Pact's `{"int": n}` form is accepted as its number.
+        assert_eq!(
+            info(row(json!({"int": 0}), json!({"int": 1}), uri.clone()))
+                .0
+                .supply,
+            "1"
+        );
+        // No usable uri parts: stock's "unknown".
+        for u in [
+            json!(null),
+            json!({"scheme": "s"}),
+            json!({"scheme": "", "data": "d"}),
+            json!({"scheme": 1, "data": "d"}),
+        ] {
+            assert_eq!(info(row(json!(0), json!(1), u)).0.uri, V1_URI_UNKNOWN);
+        }
+        for bad in [
+            json!({"policy": {}}),
+            json!({"token": {"id": "t:2", "supply": 1, "precision": 0}}),
+            json!({"token": {"id": "t:1", "supply": "lots", "precision": 0}}),
+            json!({"token": {"id": "t:1", "supply": 1, "precision": -1}}),
+            json!({"token": {"id": "t:1", "supply": 1}}),
+            // A float precision is not an integer: refused, so the fill stores the row failed
+            // (GraphQL then answers stock's `unknown` info for it).
+            row(json!(2.0), json!(1), uri.clone()),
+            row(
+                json!(0),
+                json!(1),
+                json!({"scheme": "s", "data": "x".repeat(MAX_NFT_TEXT)}),
+            ),
+        ] {
+            assert!(policy_info_of(found(bad.clone()), "t:1").is_err(), "{bad}");
+        }
+        assert_eq!(policy_info_of(Local::Absent, "t:1").unwrap(), Local::Absent);
+    }
 
     /// The two NFT forms keep the token and account in `data`; answers are checked.
     #[test]

@@ -21,12 +21,14 @@
 //!   `get-balance`.
 //! - An event at height `h` replaces a row unless the row is newer (`as_of > h`), or equal and
 //!   read from the node: a fill or a replay never moves a row back.
-//! - Zero balances are kept (they carry `as_of`, so an older event cannot resurrect a balance);
-//!   the route lists positive balances only.
+//! - Zero balances are kept and never deleted (they carry `as_of`, so an older event cannot
+//!   resurrect a balance); the native route lists positive balances only, GraphQL lists every
+//!   row, as the stock indexer lists its `Balances` rows.
 //! - `NftDetails` caches what GraphQL's `NonFungibleTokenBalance.guard` and `.info` show, read
-//!   by the reconciler with `{ledger}.details` and `{ledger}.get-token-info` (`kdx-ingest`
-//!   `nft_details`). A row is fresh while its `as_of` is at least the balance row's `as_of`;
-//!   holder rows of a zero balance are deleted, token rows stay (one per token).
+//!   by the reconciler with `{ledger}.details` and `{ledger}.get-token-info` (marmalade v1:
+//!   `get-policy-info`; `kdx-ingest` `nft_details`). A row is fresh while its `as_of` is at
+//!   least the balance row's `as_of`; there is one holder row per balance row, zero balances
+//!   included, and one token row per token and chain.
 //! - An account that is not in the account dictionary (a non-principal name never seen as a tx
 //!   sender or a `TRANSFER` party) has no AccountId and gets no row.
 
@@ -289,7 +291,8 @@ pub const DETAIL_ABSENT: u8 = 2;
 /// The call failed in Pact, its answer was unusable, or the module name check refused it: a property of the key,
 /// retried only once the balance row moves past `as_of`.
 pub const DETAIL_FAILED: u8 = 3;
-/// The ledger has no `get-token-info` (marmalade v1): `info` is `null`, not an error.
+/// The ledger has no `get-token-info`: `info` is `null`, not an error. Marmalade v1 is read
+/// with `get-policy-info` instead; its rows stored undefined by older binaries are read again.
 pub const DETAIL_UNDEFINED: u8 = 4;
 
 /// Longest guard JSON and token uri kept (bytes); a longer answer is unusable.
