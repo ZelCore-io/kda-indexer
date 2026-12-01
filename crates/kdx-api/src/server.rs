@@ -2133,6 +2133,46 @@ pub(crate) mod tests {
         drop(held);
     }
 
+    /// `/v1/txs` without an account (real client requests `/v1/txs?chain=2` and
+    /// `/v1/txs?search=chips&chain=2`) is kda-txs' 404 with an empty body; a negative
+    /// `limit` keeps its `Not Found` text and an account still answers.
+    #[tokio::test]
+    async fn v1txs_without_an_account_is_an_empty_404() {
+        use tower::ServiceExt;
+        let (_d, store) = alice_store();
+        let st = Api::new(store, settings(2), TipWatch::default()).state();
+        let search = crate::search::SearchCtx::new(crate::compat::SearchSettings::default(), None);
+        let app = crate::compat::router(search)
+            .layer(middleware::from_fn_with_state(st.clone(), guard))
+            .with_state(st.clone());
+        let get = |uri: &str| {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            app.clone().oneshot(req)
+        };
+        let body = |r: axum::response::Response| async move {
+            axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()
+        };
+        for uri in [
+            "/v1/txs?chain=2",
+            "/v1/txs?search=chips&chain=2",
+            "/v1/txs",
+            "/v1/txs/",
+            "/v1/txs?account=",
+            "/v1/txs//coin/0",
+        ] {
+            let r = get(uri).await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert!(body(r).await.is_empty(), "{uri}");
+        }
+        let r = get("/v1/txs/k:alice/coin/-1").await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(&body(r).await[..], b"Not Found");
+        let r = get("/v1/txs?account=k:alice&limit=1").await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = get("/v1/txs/k:alice/coin/1").await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
     /// Suite run 4: `/txs/account?chain=` beyond an i64 is chainweb-data's 400 (its `chain`
     /// is a 64-bit `Int`); a whole number that is no chain stays an empty page.
     #[tokio::test]
