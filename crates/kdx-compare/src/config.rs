@@ -150,9 +150,13 @@ pub enum FieldRuleKind {
     /// A count our response flags as a lower bound (`extensions.totalCountLowerBound`)
     /// below the oracle's. Visible hit `/~graphql-r58-count-lower-bound`.
     CountLowerBound,
-    /// Row rule; `field` names a root connection of transactions. A request key the oracle
-    /// lists twice loses each copy outside our block once the node shows our block is
-    /// canonical (`oracle_orphans`); the oracle's `totalCount` drops by the copies dropped.
+    /// Row rule; `field` names a root connection of transactions (`transactions`,
+    /// `transactionsByPublicKey`) or of blocks (`blocksFromHeight`, `blocksFromDepth`,
+    /// `completedBlockHeights`); any other root is refused by validation. A request key the
+    /// oracle lists twice loses each copy outside our block once the node shows our block is
+    /// canonical (`oracle_orphans`); on a block root, a block the oracle repeats at one (chain,
+    /// height) where ours lists one is settled on the node's canonical header there. The
+    /// oracle's `totalCount` drops by the copies dropped.
     /// Visible hit `/~graphql-r58-oracle-orphan-dupes`.
     OracleOrphanDupes,
     /// Row rule; `field` names a root by-key account list. A row only ours lists leaves when
@@ -187,6 +191,15 @@ pub enum FieldRuleKind {
     /// allowlist entry is scoped to Transactions-9e58b95d (on another operation the hit stays
     /// unexplained).
     OracleCountsHeights,
+    /// Row order only; `field` is `transfers` (a root connection's edges) or
+    /// `<root>.nonFungibleTokenBalances` (a plain list). The two lists hold the same rows as a
+    /// multiset (every selected field, after normalisation) in another order, and ours is in
+    /// its documented order: `transfers` by block height, newest first (rows of one height are
+    /// not ordered by this check); NFT holdings in key order (ledger, then blake2b-128 of the
+    /// token id, then chain; one ascending run without `version`). The oracle's list then
+    /// takes ours' order. A row missing, extra or changed (a `last: N` window over other rows
+    /// among them) stays a diff. Visible hit `/~graphql-oracle-row-order`.
+    OracleRowOrder,
 }
 
 impl FieldRuleKind {
@@ -405,6 +418,26 @@ impl CompareConfig {
                 bail!(
                     "graphql.field_rules: {:?} needs `<root>.totalCount`, not {:?}",
                     r.rule,
+                    r.field
+                );
+            }
+            if r.rule == FieldRuleKind::OracleRowOrder
+                && !(r.field == "transfers"
+                    || matches!(r.field.split_once('.'), Some((root, "nonFungibleTokenBalances")) if !root.contains('.')))
+            {
+                bail!(
+                    "graphql.field_rules: {:?} takes `transfers` or `<root>.nonFungibleTokenBalances`, not {:?}",
+                    r.rule,
+                    r.field
+                );
+            }
+            if r.rule == FieldRuleKind::OracleOrphanDupes
+                && !crate::graphql_norm::ORPHAN_DUPES_ROOTS.contains(&r.field.as_str())
+            {
+                bail!(
+                    "graphql.field_rules: {:?} takes one of {:?}, not {:?}",
+                    r.rule,
+                    crate::graphql_norm::ORPHAN_DUPES_ROOTS,
                     r.field
                 );
             }
@@ -675,5 +708,47 @@ field_rules = [
             assert!(c.validate().is_err(), "{bad}");
         }
         assert!(toml::from_str::<CompareConfig>(&text.replace("127.0.0.1\"", "lo0\"")).is_err());
+    }
+
+    /// The 2026-12-01 known classes' config lines parse and validate; `oracle_row_order`
+    /// takes only the two lists whose order is documented.
+    #[test]
+    fn known_class_field_rules_parse_and_validate() {
+        let rules = r#"[graphql]
+field_rules = [
+  { field = "blocksFromHeight",                            rule = "oracle_orphan_dupes" },
+  { field = "transfers",                                   rule = "oracle_row_order" },
+  { field = "nonFungibleAccount.nonFungibleTokenBalances", rule = "oracle_row_order" },
+]
+[node]"#;
+        let text = BASE.replace("[node]", rules);
+        let c: CompareConfig = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        for root in crate::graphql_norm::ORPHAN_DUPES_ROOTS {
+            let t = text.replace("\"blocksFromHeight\"", &format!("\"{root}\""));
+            toml::from_str::<CompareConfig>(&t)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+        let r = &c.graphql.field_rules;
+        assert!(r[0].rule.is_row());
+        assert_eq!(r[1].rule, FieldRuleKind::OracleRowOrder);
+        for bad in [
+            text.replace("\"transfers\", ", "\"events\", "),
+            text.replace("\"transfers\", ", "\"transfers.edges\", "),
+            text.replace(
+                "\"nonFungibleAccount.nonFungibleTokenBalances\"",
+                "\"a.b.nonFungibleTokenBalances\"",
+            ),
+            // `oracle_orphan_dupes` only on block and transaction roots (review finding 1):
+            // an event or transfer root would read equal rows as copies of one block.
+            text.replace("\"blocksFromHeight\", ", "\"events\", "),
+            text.replace("\"blocksFromHeight\", ", "\"transfers\", "),
+            text.replace("\"blocksFromHeight\", ", "\"blocksFromHeight.edges\", "),
+        ] {
+            let c: CompareConfig = toml::from_str(&bad).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
     }
 }

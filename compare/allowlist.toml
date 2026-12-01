@@ -124,10 +124,10 @@ route = "other"
 json_path_glob = "/~graphql-r58-oracle-orphan-dupes"
 condition = "any"
 request_contains = "graphql:"
-reason = "Unresolved counts, kind oracle_orphan_dupes: the reference server listed a request key twice, and the node's canonical header at our copy's (chain, height) is our block, so its copy in the other block is an orphan. That copy left its list and its totalCount dropped by one (oracle_orphans, the rule). Copies the node does not settle stay, and a count difference beyond the copies dropped stays unexplained."
+reason = "Unresolved counts, kind oracle_orphan_dupes: the reference server listed a request key twice, and the node's canonical header at our copy's (chain, height) is our block, so its copy in the other block is an orphan. That copy left its list and its totalCount dropped by one (oracle_orphans, the rule). Copies the node does not settle stay, and a count difference beyond the copies dropped stays unexplained. On a block connection (blocksFromHeight) the same kind drops the reference server's repeated blocks at one (chain, height) where ours lists exactly one: with hash selected on every row there, exactly one of its rows must carry ours' hash and the node's canonical header there (header/branch from the node's cut) must be ours', and the others leave; without hash selected, its rows there must be equal on every selected field and the node must hold a canonical header there (below its cut), and the copies past the first leave (two rows at one chain and height cannot both be canonical). Ours listing no block or two there, copies that differ, a hash on some rows only, or a node with no canonical header there (or another one) stay unexplained. The block path runs only on the block roots (blocksFromHeight, blocksFromDepth, completedBlockHeights); config validation refuses oracle_orphan_dupes on any root but those and transactions, transactionsByPublicKey."
 status = "PROPOSED"
-ruling = "Added after review (oracle_orphan_dupes)."
-owner_note = "Added after review (22:40Z: transactionsByPublicKey orphan duplicates are an oracle defect)."
+ruling = "Added after review (oracle_orphan_dupes); extended to blocksFromHeight after the 2026-12-01 hourly-replay review."
+owner_note = "Added after review (22:40Z: transactionsByPublicKey orphan duplicates are an oracle defect). blocksFromHeight (2026-12-01): node-checked on the cut's branch, chain 16 height 6286451 (the reference server's Gq11q2J4... beside the canonical 7Mbp-rsy5..., its own canonical: false), chain 4 height 7416212 (UUwdbvhm... beside FTUVn0EE...); also seen at chain 7 h 6376791, chain 18 h 6388266, chain 15 h 6286121 and h 6354542."
 
 [[entry]]
 id = "graphql-r58-by-key-extra-row"
@@ -993,3 +993,38 @@ reason = "Stock's tokens cursor is its Balances row id, an unmatchable internal 
 status = "PROPOSED"
 ruling = "Decided 2026-11-26: match stock except its plain mistakes, each documented (docs/graphql.md Sushi DEX)."
 owner_note = "PROPOSED: new with the DEX compare."
+
+# --- From the 2026-12-01 hourly-replay review (five known reference-side classes) ---
+
+[[entry]]
+id = "not-a-request-key"
+route = "*"
+json_path_glob = "/~not-a-request-key"
+condition = "changed"
+request_any = ["/txs/tx?", "/txs/txs?"]
+reason = "The node pair of a /txs/tx or /txs/txs request whose requestkey is not a request key (seen live from clients: requestkey=<coinbase>): the node has no /poll answer for it, so it is not asked. The hit carries ours' status and appears only when ours rejects the key with a 4xx and no row; chainweb-data's own answer for the same request is compared in the chainweb-data pair, status included (both answer 404 Tx not found, seen live). Ours serving a row, a 2xx or a 3xx stays bad-request-key, unexplained, and so does a value that percent-decodes to a request key (a client's %2D for -); a status other than chainweb-data's stays a /@status diff in that pair."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-01 hourly-replay review (class bad-request-key, counted unexplained every hour)."
+owner_note = "PROPOSED: ours and chainweb-data both answer 404 for requestkey=%3Ccoinbase%3E (2026-12-01)."
+
+[[entry]]
+id = "graphql-cont-payload-data"
+route = "other"
+json_path_glob = "/~graphql-cont-payload-data"
+condition = "any"
+request_contains = "graphql:"
+reason = "A continuation's cmd.payload.data: the reference server sends \"{}\" and ours the JSON text of the node's cont.data for the same request key, read single-row (/poll, the header at its height, that block's payload; at most 5 keys per compare, with the exec matcher). Explained only when the oracle's value is exactly \"{}\" and ours, parsed, equals the node's cont.data. Exec payloads are graphql-r75-exec-payload-data's; another oracle value, a node value that is not ours, or a failed read stays unexplained."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-01 hourly-replay review."
+owner_note = "PROPOSED: seen live, WSt_lYb6klcZ... (a marmalade buy continuation): ours the node's cont.data object, the reference server \"{}\"."
+
+[[entry]]
+id = "graphql-oracle-row-order"
+route = "other"
+json_path_glob = "/~graphql-oracle-row-order"
+condition = "any"
+request_contains = "graphql:"
+reason = "Kind oracle_row_order ([graphql] field_rules: transfers, nonFungibleAccount.nonFungibleTokenBalances): both lists hold the same rows as a multiset, every selected field after normalisation, in another order, and ours is in its documented order as far as this check reads it: transfers by block height, newest first (rows of one height are not ordered by this check: the documented chain-descending order inside a height is not tested, the list read is normalised with ties at one height already sorted); NFT holdings in key order (ledger, blake2b-128 of the token id, chain), one ascending run per version when version is selected, and a single ascending run without it (two runs could be one ledger out of order, so a holder of both ledgers stays unexplained unless the query selects version). The reference server sorts transfers by creationTime, so rows at one creationTime and different heights come the other way round (seen live: account 6e3d0a77..., last: 4, heights 1842008 and 1841997). A row missing, extra or changed stays unexplained, and so does a last: N or first: N window over other rows (last: 1 there: ours 1841997, the reference server 1842008)."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-01 hourly-replay review."
+owner_note = "PROPOSED: transfers order seen live (6e3d0a77..., last: 4); NFT holdings, the same 9 rows of k:e8f42f8c... in another order (ours in key order, checked)."

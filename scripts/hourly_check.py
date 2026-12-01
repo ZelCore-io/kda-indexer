@@ -37,7 +37,8 @@ difference: the node re-encoded an old tx's cmd, every compared field agrees); (
 (the harness's skew/reorg rules), or a difference the re-check finds equal or allowlisted
 (a re-check that answers ours-error counts as ours-error; any other re-check keeps the
 difference unexplained); stock-unavailable
-(the stock side failed: not counted against us); ours-error; unexplained (open, the (b)
+(the stock side failed, or answered a server fault where ours answered well: not counted
+against us and not compared); ours-error; unexplained (open, the (b)
 candidates). The replay happens after the request was served (up to an hour later), so it
 judges the answer for the same request now, not the bytes served; tip-dependent answers move in
 between, which is what the timing class and the re-check absorb.
@@ -96,7 +97,11 @@ EQUAL = {"match"}
 ALLOWED = {"allowlisted"}
 GAP = {"known-gap"}
 TIMING = {"skew", "reorg", "oracle-tip"}
-STOCK = {"b-error"}
+# kda-compare's `oracle-fault`: stock answered a server fault (GraphQL 5xx or
+# INTERNAL_SERVER_ERROR; chainweb-data 5xx on a `next` cursor in our format, which it cannot
+# read) while ours answered well (a 2xx with data; kda-compare reports ours failing too as a
+# difference instead). Not compared, so never equal; any other pair of the item still counts.
+STOCK = {"b-error", "oracle-fault"}
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error"}
 OURS = {"a-error"}
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash

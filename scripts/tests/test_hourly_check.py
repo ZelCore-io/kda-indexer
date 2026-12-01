@@ -163,6 +163,13 @@ class Classes(unittest.TestCase):
                          "no record: not proof of equality")
         self.assertEqual(H.item_class(verdict_line(1, "something-new")), "unexplained")
         self.assertEqual(H.item_class(verdict_line(1, "b-error")), "stock-unavailable")
+        # Stock's server fault where ours answered well: stock-unavailable, never equal; a
+        # difference on another pair of the item still wins.
+        self.assertEqual(H.item_class(verdict_line(1, "oracle-fault")), "stock-unavailable")
+        self.assertEqual(H.item_class(verdict_line(1, "oracle-fault", "no-oracle")),
+                         "stock-unavailable")
+        self.assertEqual(H.item_class(verdict_line(1, "oracle-fault", "diff")), "unexplained")
+        self.assertEqual(H.item_class(verdict_line(1, "oracle-fault", "a-error")), "ours-error")
         self.assertEqual(H.item_class(verdict_line(1, "a-error", "diff")), "ours-error")
         self.assertEqual(H.item_class(verdict_line(1, skip="tip-only")), "not-compared")
         self.assertEqual(H.item_class(verdict_line(1, "known-gap", "match")), "known-gap")

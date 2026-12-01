@@ -1049,6 +1049,68 @@ pub struct Answer {
     pub ms: Vec<u64>,
 }
 
+/// Visible diff of an oracle fault where ours did not answer well either (no allowlist entry).
+pub const ORACLE_FAULT_OURS_UNCHECKED_PATH: &str = "/~oracle-fault-ours-unchecked";
+
+/// Ours answered well: a 2xx whose body is a JSON object with a `data` object holding every
+/// requested root's response key (its alias or its name) with a non-null value, and no
+/// `errors` (an empty `errors` list counts as none). The condition for counting an oracle
+/// fault as the oracle's alone (`oracle-fault`, or `b-error` where the oracle did not answer).
+/// A document whose root response keys cannot be read (a fragment at the root, or a document
+/// that does not parse) never answers well, so the fault stays a visible diff.
+pub(crate) fn answered_well(a: &Answer, op: &GqlOp) -> bool {
+    let Some(keys) = root_response_keys(op) else {
+        return false;
+    };
+    (200..300).contains(&a.status)
+        && a.body
+            .get("data")
+            .and_then(Value::as_object)
+            .is_some_and(|d| {
+                !keys.is_empty() && keys.iter().all(|k| d.get(k).is_some_and(|v| !v.is_null()))
+            })
+        && a.body
+            .get("errors")
+            .is_none_or(|e| e.is_null() || e.as_array().is_some_and(Vec::is_empty))
+}
+
+/// The response keys (alias, else name) of the operation's root fields, in document order.
+/// `None` where they cannot be read: the document does not parse, the operation is not found,
+/// or the root selection holds a fragment.
+fn root_response_keys(op: &GqlOp) -> Option<Vec<String>> {
+    use async_graphql_parser::types::{DocumentOperations, Selection};
+    let doc = async_graphql_parser::parse_query(&op.query).ok()?;
+    let o = match (&doc.operations, op.operation_name.as_deref()) {
+        (DocumentOperations::Single(o), _) => o,
+        (DocumentOperations::Multiple(ops), Some(n)) => {
+            ops.iter().find(|(k, _)| k.as_str() == n).map(|(_, o)| o)?
+        }
+        (DocumentOperations::Multiple(ops), None) if ops.len() == 1 => ops.values().next()?,
+        (DocumentOperations::Multiple(_), None) => return None,
+    };
+    o.node
+        .selection_set
+        .node
+        .items
+        .iter()
+        .map(|s| match &s.node {
+            Selection::Field(f) => Some(f.node.response_key().node.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The oracle gave no data: no `data`, a null `data`, or a `data` object whose every value
+/// (every requested root's response key it holds) is null. Any non-null value is data, and
+/// an answer with data is compared as usual even beside an `INTERNAL_SERVER_ERROR`.
+fn oracle_gave_no_data(b: &Answer) -> bool {
+    match b.body.get("data") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => m.values().all(Value::is_null),
+        Some(_) => false,
+    }
+}
+
 impl Answer {
     fn error_codes(&self) -> Vec<String> {
         self.body
@@ -1190,6 +1252,9 @@ pub fn compare_answers_with(
             a: Some(json!({ "lists": left })),
             b: None,
         });
+    }
+    if crate::graphql_norm::oracle_row_order(rules, &na, &mut nb) {
+        hits.push(hit(crate::graphql_norm::ROW_ORDER_PATH));
     }
     if crate::graphql_norm::count_self_consistent(rules, &na, &mut nb) {
         hits.push(hit(crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH));
@@ -1853,6 +1918,21 @@ impl Ctx {
                         .is_some_and(reqwest::Error::is_timeout)
                 });
                 self.gql.note_oracle(timed_out);
+                // The oracle did not answer (transport error, timeout, or a 5xx that is not
+                // JSON): `b-error` (the hourly check's stock-unavailable) only where ours
+                // answered well, as for `oracle-fault` below; else the visible diff.
+                if !answered_well(&a, op) {
+                    return self.gql_oracle_fault_unchecked(
+                        op,
+                        vars,
+                        ta,
+                        &tb.name,
+                        &a,
+                        None,
+                        "",
+                        format!("oracle did not answer ({e:#}); ours did not answer well"),
+                    );
+                }
                 return self.gql_record(
                     op,
                     vars,
@@ -1868,10 +1948,29 @@ impl Ctx {
                 );
             }
         };
-        // Oracle server faults are its own, not a compare. Class
-        // `oracle-fault` (shown in errB): a node pair that covers the operation stands in for
-        // it at the gate.
-        if b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR") {
+        // Oracle server faults with no data are its own, not a compare. Class
+        // `oracle-fault` (shown in errB; the hourly check's stock-unavailable, never equal):
+        // a node pair that covers the operation stands in for it at the gate. Only where the
+        // oracle gave no data ([`oracle_gave_no_data`]): a partial answer, some data beside an
+        // `INTERNAL_SERVER_ERROR`, is compared as usual. And only where ours answered well
+        // ([`answered_well`]): ours failing too, or answering errors, no data or a missing
+        // root, is the visible diff `/~oracle-fault-ours-unchecked`, which no allowlist entry
+        // explains, so the fault never hides ours' own answer.
+        if (b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR"))
+            && oracle_gave_no_data(&b)
+        {
+            if !answered_well(&a, op) {
+                return self.gql_oracle_fault_unchecked(
+                    op,
+                    vars,
+                    ta,
+                    &tb.name,
+                    &a,
+                    Some(b.status),
+                    &b.raw,
+                    "oracle server error; ours did not answer well".into(),
+                );
+            }
             return self.gql_record(
                 op,
                 vars,
@@ -1890,6 +1989,48 @@ impl Ctx {
             .gql_rules(ta, H6::Live(tb), op, vars, &mut a, &mut b, max)
             .await;
         self.gql_classify(op, vars, ta, &tb.name, &a, b.status, &b.raw, d, note)
+    }
+
+    /// The oracle did not answer, or answered a server fault with no data, and ours did not
+    /// answer well either: the one entry `/~oracle-fault-ours-unchecked`, which no allowlist
+    /// entry matches, so the record stays a visible diff.
+    #[allow(clippy::too_many_arguments)]
+    fn gql_oracle_fault_unchecked(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        b_name: &str,
+        a: &Answer,
+        b_status: Option<u16>,
+        b_raw: &str,
+        note: String,
+    ) -> Outcome {
+        let d = vec![DiffEntry {
+            path: ORACLE_FAULT_OURS_UNCHECKED_PATH.into(),
+            kind: DiffKind::Changed,
+            a: Some(json!(a.status)),
+            b: Some(json!(b_status)),
+        }];
+        let c = self
+            .allow
+            .classify_known(&RouteKind::Other, &Self::gql_request(op, vars), &[], &d);
+        let (class, _) = c.class(&d);
+        let ids = c.ids.clone();
+        let o = self.gql_record(
+            op,
+            vars,
+            ta,
+            b_name,
+            Some(a),
+            b_status,
+            b_raw,
+            d,
+            class,
+            &ids,
+            Some(note),
+        );
+        Self::with_known_gap(o, &c)
     }
 
     /// A fetch that stopped at a follow-page fault of ours or the merged-bytes cap:
@@ -2602,6 +2743,11 @@ impl Ctx {
         let (Some(ca), Some(cb)) = (a.body.pointer(&ptr), b.body.pointer(&ptr)) else {
             return 0;
         };
+        // A block connection (`blocksFromHeight`): repeated blocks at one (chain, height).
+        let blocks = crate::graphql_norm::block_dupes(root, ca, cb);
+        if !blocks.is_empty() {
+            return self.oracle_orphan_blocks(&ptr, blocks, b).await;
+        }
         let mut va = Vec::new();
         let mut vb = Vec::new();
         for (rk, copies) in dupe_copies(cb).into_iter().take(ROW_RULE_CHECKS) {
@@ -2649,6 +2795,42 @@ impl Ctx {
         b.body
             .pointer_mut(&ptr)
             .map_or(0, |cb| drop_copies(cb, &drop, cap))
+    }
+
+    /// `oracle_orphan_dupes` on a block connection: each (chain, height) the oracle repeats
+    /// ([`crate::graphql_norm::block_dupes`], at most [`ROW_RULE_CHECKS`]) asks the node's
+    /// canonical header there, on its cut's branch (`header/branch`, the REST orphan rule's
+    /// cache and budget). Seen live: chain 16 height 6286451, the oracle's `Gq11q2J4...`
+    /// (its own `canonical: false`) beside the canonical `7Mbp-rsy5...`, ours' only block; chain 4
+    /// height 7416212, `UUwdbvhm...` beside `FTUVn0EE...`. The copies leave only when the node
+    /// has a canonical block there and, with hashes selected, it is ours'. Returns the rows
+    /// dropped.
+    async fn oracle_orphan_blocks(
+        &self,
+        ptr: &str,
+        blocks: Vec<crate::graphql_norm::BlockDupe>,
+        b: &mut Answer,
+    ) -> usize {
+        let mut cache = HashMap::new();
+        let mut checks = 0usize;
+        let mut drop = Vec::new();
+        for d in blocks.into_iter().take(ROW_RULE_CHECKS) {
+            let canon = self
+                .canon_cached(&mut cache, &mut checks, d.chain, d.height)
+                .await;
+            let ok = match (&canon, &d.ours_hash) {
+                (Some(Some(c)), Some(ours)) => c == ours,
+                (Some(Some(_)), None) => true,
+                _ => false,
+            };
+            if ok {
+                drop.extend(d.drop);
+            }
+        }
+        let cap = self.cfg.graphql.total_count_cap;
+        b.body
+            .pointer_mut(ptr)
+            .map_or(0, |cb| crate::graphql_norm::drop_edges(cb, &drop, cap))
     }
 
     /// `by_key_extra_row` on the root list `root`: a row only ours lists (at most
@@ -4848,6 +5030,101 @@ mod tests {
         let real = [entry("/data/block/hash", DiffKind::Changed)];
         let (un, _) = allow.classify_request(&RouteKind::Other, "graphql:QBlock", &[], &real);
         assert_eq!(un.len(), 1);
+    }
+
+    /// The 2026-12-01 known classes through the whole compare (`compare_answers_with`):
+    /// the live transfers pair (`last: 4`) is the row-order hit alone, the `last: 1` pair
+    /// stays a diff; the live `isCoinbase` pair (same rows, `badResult` key order, the
+    /// oracle's count 1) is the count hit and the JSON-object hit alone, and with one row
+    /// changed the count stays a diff.
+    #[test]
+    fn known_classes_through_the_compare() {
+        use crate::config::{FieldRule, FieldRuleKind};
+        let ans = |body: Value| Answer {
+            body,
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        };
+        let rules = [
+            FieldRule::new("transfers", FieldRuleKind::OracleRowOrder),
+            FieldRule::new(
+                "transactions.totalCount",
+                FieldRuleKind::CountSelfConsistent,
+            ),
+        ];
+        let paths = |a: Value, b: Value| -> Vec<String> {
+            compare_answers_with(&mut ans(a), &mut ans(b), u64::MAX, 10_000, &rules, false)
+                .into_iter()
+                .map(|d| d.path)
+                .collect()
+        };
+        let t = |h: u64, rk: &str, amt: &str| {
+            json!({"cursor": "x", "node": {"amount": amt, "requestKey": rk,
+                "creationTime": "2021-07-30T15:58:19.000Z", "block": {"height": h, "chainId": "0"}}})
+        };
+        let xfers = |rows: Vec<Value>| {
+            json!({"data": {"transfers": {"totalCount": 47, "edges": rows,
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": true}}}})
+        };
+        let p = paths(
+            xfers(vec![
+                t(1842054, "YM", "5"),
+                t(1842008, "QZ", "150000"),
+                t(1841997, "Rt", "1"),
+            ]),
+            xfers(vec![
+                t(1842054, "YM", "5"),
+                t(1841997, "Rt", "1"),
+                t(1842008, "QZ", "150000"),
+            ]),
+        );
+        assert_eq!(p, [crate::graphql_norm::ROW_ORDER_PATH], "{p:?}");
+        let p = paths(
+            xfers(vec![t(1841997, "Rt", "1")]),
+            xfers(vec![t(1842008, "QZ", "150000")]),
+        );
+        assert!(p.iter().any(|x| !x.starts_with("/~")), "{p:?}");
+        let tx = |h: &str, bad: &str| {
+            json!({"cursor": "c", "node": {"hash": h, "cmd": {"meta": {"chainId": 2}},
+                "result": {"badResult": bad, "gas": "800", "block": {"height": 3474957, "canonical": true}}}})
+        };
+        let txs = |n: u64, rows: Vec<Value>| {
+            json!({"data": {"transactions": {"totalCount": n, "edges": rows,
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": false}}}})
+        };
+        let ours = || {
+            txs(
+                3,
+                vec![
+                    tx("ImtWNHl4", "null"),
+                    tx("bp0-5rbQ", r#"{"callStack":[],"type":"EvalError"}"#),
+                    tx("TsfyhGLX", r#"{"callStack":[],"type":"EvalError"}"#),
+                ],
+            )
+        };
+        let theirs = |third: &str| {
+            txs(
+                1,
+                vec![
+                    tx("ImtWNHl4", "null"),
+                    tx("bp0-5rbQ", r#"{"type":"EvalError","callStack":[]}"#),
+                    tx(third, r#"{"type":"EvalError","callStack":[]}"#),
+                ],
+            )
+        };
+        let p = paths(ours(), theirs("TsfyhGLX"));
+        assert!(p.iter().all(|x| x.starts_with("/~")), "{p:?}");
+        assert!(
+            p.iter()
+                .any(|x| x == crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH),
+            "{p:?}"
+        );
+        let p = paths(ours(), theirs("OTHERrow"));
+        assert!(
+            p.iter().any(|x| x == "/data/transactions/totalCount"),
+            "{p:?}"
+        );
     }
 
     /// The bounded-list set compare in the compare: nested block and tx lists, and a root list of

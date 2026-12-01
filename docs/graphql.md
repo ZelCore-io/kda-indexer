@@ -774,6 +774,7 @@ agreed with ours every time:
 | `payload.rollback` of a continuation | the command's `rollback` | another value (196 records) |
 | exec `payload.data` | the command's data | another value (71 records) |
 | continuation `payload.data` that the node holds as `null` | `"null"` | `"{}"` |
+| continuation `payload.data` that the node holds as a value | the command's `cont.data` | `"{}"` |
 | `result.transactionId` of a failed tx | `null` (the node has no tx id for it) | `"0"` |
 | `result.goodResult` when the node's result data is the empty string | `"\"\""` | `null` |
 | numbers inside `goodResult`, `continuation`, `Event.parameters` and capability `args` | the node's decimal text | another text for the same value (more or fewer fraction digits); equal as decimals |
