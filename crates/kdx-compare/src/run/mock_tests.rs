@@ -51,6 +51,10 @@ pub(super) struct NodeMock {
     /// A tip that moves: the k-th cut read answers hashes `cut-<c>-<k>` at `tip + k - 1`, and
     /// `header/branch` from that cut answers nothing above that height.
     pub moving_cut: Option<Arc<Mutex<u64>>>,
+    /// `header/branch` answers 500 (`branch_fail`), or answers only after `branch_stall_ms`
+    /// (a read the client's timeout cuts).
+    pub branch_fail: bool,
+    pub branch_stall_ms: u64,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -109,6 +113,12 @@ async fn node_server(n: NodeMock) -> String {
                       Query(q): Query<HashMap<String, u64>>,
                       body: axum::body::Bytes| async move {
                     log(&n, &uri);
+                    if n.branch_stall_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(n.branch_stall_ms)).await;
+                    }
+                    if n.branch_fail {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     let (lo, hi) = (q["minheight"], q["maxheight"]);
                     // A moving cut: the branch from the k-th cut tops at `tip + k - 1`.
                     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -139,7 +149,7 @@ async fn node_server(n: NodeMock) -> String {
                             }
                         })
                         .collect();
-                    Json(json!({"items": items, "next": null, "limit": items.len()}))
+                    Json(json!({"items": items, "next": null, "limit": items.len()})).into_response()
                 },
             ),
         )
@@ -8807,6 +8817,19 @@ async fn known_class_ctx(
     pairs: &str,
     field_rules: &str,
 ) -> Ctx {
+    known_class_ctx_t(node, out, a_kind, a_url, pairs, field_rules, 5000).await
+}
+
+/// [`known_class_ctx`] with the node client's timeout `node_timeout_ms`.
+async fn known_class_ctx_t(
+    node: NodeMock,
+    out: &std::path::Path,
+    a_kind: &str,
+    a_url: &str,
+    pairs: &str,
+    field_rules: &str,
+    node_timeout_ms: u64,
+) -> Ctx {
     let nu = node_server(node).await;
     let allow =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
@@ -8818,7 +8841,7 @@ allowlist = {allow:?}
 out_dir = {out:?}
 [node]
 url = "{nu}"
-timeout_ms = 5000
+timeout_ms = {node_timeout_ms}
 [graphql]
 own_ops_dir = "no-such-dir"
 field_rules = {field_rules}
@@ -8841,8 +8864,8 @@ max_height = 7000000
 /// row; ours answering 200 with a row, or 200 with an empty list, stays `bad-request-key`.
 #[tokio::test]
 async fn not_a_request_key_is_explained_only_where_ours_rejects_it() {
-    let path = "/txs/txs?requestkey=%3Ccoinbase%3E";
-    let run = |status: u16, body: &'static str, ctype: &'static str| async move {
+    let coinbase = "/txs/txs?requestkey=%3Ccoinbase%3E";
+    let run_at = |path: &'static str, status: u16, body: &'static str, ctype: &'static str| async move {
         let dir = tempfile::tempdir().unwrap();
         let node = NodeMock::default();
         let calls = node.calls.clone();
@@ -8874,6 +8897,7 @@ async fn not_a_request_key_is_explained_only_where_ours_rejects_it() {
         );
         (o[0].class.clone(), o[0].allowlist_ids.clone())
     };
+    let run = |status, body, ctype| run_at(coinbase, status, body, ctype);
     let (class, ids) = run(404, "Tx not found", "text/plain").await;
     assert_eq!(class, "allowlisted");
     assert_eq!(ids, ["not-a-request-key"]);
@@ -8887,6 +8911,19 @@ async fn not_a_request_key_is_explained_only_where_ours_rejects_it() {
         "bad-request-key"
     );
     assert_eq!(run(404, row, "application/json").await.0, "bad-request-key");
+    // Review finding 4: a real request key a client percent-encodes (`-` sent as `%2D`) is
+    // not a request key as sent, but it decodes to one. Ours rejecting it is not explained.
+    let encoded = "/txs/txs?requestkey=76FjB_p0%2DLrq2h4m8gDxxhorAx-f3CNtlQEWLyacxlM";
+    assert!(!crate::gen::is_request_key(
+        "76FjB_p0%2DLrq2h4m8gDxxhorAx-f3CNtlQEWLyacxlM"
+    ));
+    assert!(crate::gen::is_request_key(
+        "76FjB_p0-Lrq2h4m8gDxxhorAx-f3CNtlQEWLyacxlM"
+    ));
+    assert_eq!(
+        run_at(encoded, 404, "Tx not found", "text/plain").await.0,
+        "bad-request-key"
+    );
 }
 
 /// `blocksFromHeight` (`oracle_orphan_dupes` on a block connection): the oracle repeats a
@@ -9000,6 +9037,143 @@ async fn oracle_orphan_blocks_settled_on_the_nodes_canonical_header() {
         .is_empty());
 }
 
+/// `oracle_orphan_dupes` on `blocksFromHeight`, the near misses the review listed (finding 5):
+/// a node read that fails or times out, a spent node-read budget, a hash on some rows only,
+/// ours listing two blocks at one (chain, height), and the oracle repeating ours' hash. Each
+/// leaves the oracle's rows as they were (the difference stays reported).
+#[tokio::test]
+async fn oracle_orphan_blocks_near_misses_leave_the_rows() {
+    use crate::graphql::Answer;
+    let ans = |rows: Vec<Value>| Answer {
+        body: json!({"data": {"blocksFromHeight": {"edges": rows}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let blk = |c: &str, h: u64| json!({"node": {"chainId": c, "height": h}});
+    let hb =
+        |c: &str, h: u64, hash: &str| json!({"node": {"chainId": c, "height": h, "hash": hash}});
+    let edges = |b: &Answer| b.body["data"]["blocksFromHeight"]["edges"].clone();
+    let rules = r#"[{ field = "blocksFromHeight", rule = "oracle_orphan_dupes" }]"#;
+    let none = serde_json::Map::new();
+    let node = |fail: bool, stall: u64| {
+        let mut n = NodeMock {
+            tip: 7_000_000,
+            branch_fail: fail,
+            branch_stall_ms: stall,
+            ..NodeMock::default()
+        };
+        n.canon.insert((16, 6_286_451), "7Mbp".into());
+        n.canon.insert((4, 7_416_212), "FTUV".into());
+        n
+    };
+    // Hash-less copies (the live shape): the node's read fails, times out, or the budget is
+    // spent. No canonical header is known, so nothing is dropped.
+    for (fail, stall, spent) in [(true, 0, false), (false, 2_000, false), (false, 0, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = known_class_ctx_t(
+            node(fail, stall),
+            dir.path(),
+            "kda_indexer_graphql",
+            "http://127.0.0.1:9/graphql",
+            r#"[["a", "b"]]"#,
+            rules,
+            300,
+        )
+        .await;
+        if spent {
+            ctx.gql
+                .node_budget
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let ta = &ctx.targets["a"];
+        let mut a = ans(vec![blk("16", 6_286_451)]);
+        let oracle = vec![blk("16", 6_286_451), blk("16", 6_286_451)];
+        let mut b = ans(oracle.clone());
+        let hits = ctx.gql_row_rules(ta, &none, &mut a, &mut b).await;
+        assert!(
+            hits.is_empty(),
+            "fail {fail} stall {stall} spent {spent}: {hits:?}"
+        );
+        assert_eq!(edges(&b), json!(oracle));
+        // The same with hashes: the orphan UUwd stays beside ours' FTUV.
+        let mut a = ans(vec![hb("4", 7_416_212, "FTUV")]);
+        let oracle = vec![hb("4", 7_416_212, "UUwd"), hb("4", 7_416_212, "FTUV")];
+        let mut b = ans(oracle.clone());
+        assert!(ctx
+            .gql_row_rules(ta, &none, &mut a, &mut b)
+            .await
+            .is_empty());
+        assert_eq!(edges(&b), json!(oracle));
+    }
+    // A node that answers: the shape cases.
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = known_class_ctx(
+        node(false, 0),
+        dir.path(),
+        "kda_indexer_graphql",
+        "http://127.0.0.1:9/graphql",
+        r#"[["a", "b"]]"#,
+        rules,
+    )
+    .await;
+    let ta = &ctx.targets["a"];
+    let cases: Vec<(Vec<Value>, Vec<Value>)> = vec![
+        // A hash on some of the oracle's rows only.
+        (
+            vec![hb("4", 7_416_212, "FTUV")],
+            vec![hb("4", 7_416_212, "FTUV"), blk("4", 7_416_212)],
+        ),
+        // Ours with a hash, the oracle's rows without.
+        (
+            vec![hb("4", 7_416_212, "FTUV")],
+            vec![blk("4", 7_416_212), blk("4", 7_416_212)],
+        ),
+        // Ours without a hash, the oracle's rows with.
+        (
+            vec![blk("4", 7_416_212)],
+            vec![hb("4", 7_416_212, "UUwd"), hb("4", 7_416_212, "FTUV")],
+        ),
+        // Ours lists two blocks at one (chain, height).
+        (
+            vec![blk("16", 6_286_451), blk("16", 6_286_451)],
+            vec![
+                blk("16", 6_286_451),
+                blk("16", 6_286_451),
+                blk("16", 6_286_451),
+            ],
+        ),
+        (
+            vec![hb("4", 7_416_212, "FTUV"), hb("4", 7_416_212, "UUwd")],
+            vec![
+                hb("4", 7_416_212, "FTUV"),
+                hb("4", 7_416_212, "UUwd"),
+                hb("4", 7_416_212, "QQQQ"),
+            ],
+        ),
+        // The oracle repeats ours' hash (two rows carry FTUV, one UUwd).
+        (
+            vec![hb("4", 7_416_212, "FTUV")],
+            vec![
+                hb("4", 7_416_212, "FTUV"),
+                hb("4", 7_416_212, "FTUV"),
+                hb("4", 7_416_212, "UUwd"),
+            ],
+        ),
+        (
+            vec![hb("4", 7_416_212, "FTUV")],
+            vec![hb("4", 7_416_212, "FTUV"), hb("4", 7_416_212, "FTUV")],
+        ),
+    ];
+    for (ours, oracle) in cases {
+        let mut a = ans(ours.clone());
+        let mut b = ans(oracle.clone());
+        let hits = ctx.gql_row_rules(ta, &none, &mut a, &mut b).await;
+        assert!(hits.is_empty(), "{ours:?} / {oracle:?}: {hits:?}");
+        assert_eq!(edges(&b), json!(oracle));
+    }
+}
+
 /// A continuation's `payload.data` (seen live: WSt_lYb6..., ours the node's cont.data, the
 /// oracle `"{}"`): explained only when the oracle sends exactly `"{}"` and ours, parsed,
 /// is the node's `cont.data`.
@@ -9061,4 +9235,236 @@ async fn cont_payload_data_only_where_ours_is_the_nodes_cont_data() {
     )
     .await;
     assert!(!only_hits(&d), "{d:?}");
+}
+
+/// The continuation `payload.data` rule when the node cannot answer (review finding 5): a
+/// failed `/poll`, a block whose header the node does not hold, and a payload the node does
+/// not serve. Ours equal to what the node would have said is not enough without the read:
+/// the difference stays reported.
+#[tokio::test]
+async fn cont_payload_data_stays_when_the_node_read_fails() {
+    use crate::graphql_window::CONT_PAYLOAD_DATA_PATH;
+    use kdx_types::hash::b64url_encode;
+    let data = json!({"buyer": "k:40", "quote": {"price": 1}});
+    let cmd = |rk: &str, payload: Value| {
+        let c = json!({"payload": payload, "meta": {"chainId": "0"}}).to_string();
+        let w = json!({"hash": rk, "sigs": [], "cmd": c}).to_string();
+        json!([b64url_encode(w.as_bytes()), b64url_encode(b"{}")])
+    };
+    let cont =
+        json!({"cont": {"pactId": "p", "step": 1, "rollback": false, "data": data, "proof": null}});
+    // (poll fails, header held, payload served)
+    for (poll_fail, header, payload) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = NodeMock {
+            poll_fail,
+            ..NodeMock::default()
+        };
+        if payload {
+            node.payloads.insert(
+                "PP".into(),
+                json!({"transactions": [cmd("c3", cont.clone())]}),
+            );
+        }
+        if header {
+            node.headers.insert(
+                (0, 50),
+                vec![json!({"hash": "BP", "height": 50, "payloadHash": "PP"})],
+            );
+        }
+        let (k, v) = h7_poll("c3", "BP", 50, json!([]));
+        node.polls.insert(k, v);
+        let ctx = gql_ctx(node, dir.path()).await;
+        let tx = |data: &str| crate::graphql::Answer {
+            body: json!({"data": {"transaction": {"hash": "c3",
+                "cmd": {"meta": {"chainId": "0"}, "payload": {"data": data}}}}}),
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        };
+        let vars = serde_json::Map::new();
+        let mut a = tx(r#"{"buyer":"k:40","quote":{"price":1}}"#);
+        let mut b = tx("{}");
+        let (d, _) = ctx
+            .gql_settle(&ctx.targets["a"], &vars, &mut a, &mut b, 7_000_000, false)
+            .await;
+        let case = format!("poll_fail {poll_fail} header {header} payload {payload}");
+        assert!(
+            !d.iter().any(|e| e.path == CONT_PAYLOAD_DATA_PATH),
+            "{case}: {d:?}"
+        );
+        assert!(d.iter().any(|e| !e.path.starts_with("/~")), "{case}: {d:?}");
+    }
+}
+
+/// `/txs/account/{account}` with ours' `next` cursor (seen live 2026-12-01: chainweb-data
+/// answers 500, it cannot read our cursor; ours 200 with rows): `oracle-fault`, never
+/// `match`, and only there. Ours failing, a stock status other than 5xx, or a request
+/// without our cursor stays a normal compare.
+#[tokio::test]
+async fn account_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
+    let ours_rows = r#"[{"amount":"20.0","blockHash":"rW7X","chain":2,"height":7453371,"idx":0,"requestKey":"3efs","token":"coin"}]"#;
+    let run = |path: &'static str,
+               (sa, a_body): (u16, &'static str),
+               (sb, b_body): (u16, &'static str)| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let side = |status: u16, body: &'static str| {
+            Router::new().fallback(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/json")],
+                    body,
+                )
+            })
+        };
+        let (nu, au, bu) = (
+            node_server(NodeMock::default()).await,
+            serve(side(sa, a_body)).await,
+            serve(side(sb, b_body)).await,
+        );
+        let allow =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+        let out = dir.path();
+        let cfg: CompareConfig = toml::from_str(&format!(
+            r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "b"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 5000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+[targets.b]
+url = "{bu}"
+kind = "chainweb_data"
+"#
+        ))
+        .unwrap();
+        let ctx = Ctx::new(cfg).await.unwrap();
+        compare(&ctx, path).await.0
+    };
+    let ours_cursor = "/txs/account/w:EY2C:keys-any?limit=100&next=AQBxursCABAAAACtbtcs";
+    assert!(super::has_our_cursor(ours_cursor));
+    assert_eq!(
+        run(ours_cursor, (200, ours_rows), (500, "Something went wrong")).await,
+        "oracle-fault"
+    );
+    assert_eq!(
+        run(ours_cursor, (200, "[]"), (502, "")).await,
+        "oracle-fault"
+    );
+    // Near misses: ours answers no list, ours a 4xx, stock a 4xx, stock 200 with other rows,
+    // no cursor, a cursor that is not ours (stock's own format).
+    assert_ne!(
+        run(ours_cursor, (200, "not json"), (500, "x")).await,
+        "oracle-fault"
+    );
+    assert_eq!(
+        run(ours_cursor, (400, "invalid cursor"), (500, "x")).await,
+        "diff"
+    );
+    // (Stock's 4xx against ours' 200 is a normal compare: whatever the allowlist says of it,
+    // it is not this class.)
+    let c = run(ours_cursor, (200, ours_rows), (400, "x")).await;
+    assert!(c != "oracle-fault" && c != "match", "{c}");
+    let c = run(ours_cursor, (200, ours_rows), (200, "[]")).await;
+    assert!(c != "oracle-fault" && c != "match", "{c}");
+    let no_cursor = "/txs/account/w:EY2C:keys-any?limit=100";
+    let c = run(no_cursor, (200, ours_rows), (500, "x")).await;
+    assert!(c != "oracle-fault" && c != "match", "{c}");
+    let stock_cursor = "/txs/account/w:EY2C:keys-any?limit=100&next=NzQ1MzM3MSwzZWZzLDA";
+    assert!(!super::has_our_cursor(stock_cursor));
+    let c = run(stock_cursor, (200, ours_rows), (500, "x")).await;
+    assert!(c != "oracle-fault" && c != "match", "{c}");
+}
+
+/// The oracle's server fault (seen live 2026-12-01: `blocksFromHeight` with an `after`
+/// cursor, stock 500): `oracle-fault` (the hourly check's stock-unavailable, never equal)
+/// only where ours answered well, a 2xx with a `data` object and no `errors`. Ours with
+/// errors, without data, or a 4xx is the unexplained diff `/~oracle-fault-ours-unchecked`.
+#[tokio::test]
+async fn oracle_fault_only_where_ours_answered_well() {
+    use crate::graphql::ORACLE_FAULT_OURS_UNCHECKED_PATH;
+    use axum::http::StatusCode;
+    let dir = tempfile::tempdir().unwrap();
+    let ours = Router::new().route(
+        "/graphql",
+        post(|Json(req): Json<Value>| async move {
+            let rows = json!({"data": {"transfers": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "edges": [{"cursor": "c1", "node": {"requestKey": "k1"}}]}}});
+            match req["variables"]["accountName"].as_str().unwrap_or("") {
+                "errors" => {
+                    Json(json!({"errors": [{"message": "x"}], "data": null})).into_response()
+                }
+                "partial" => {
+                    let mut v = rows;
+                    v["errors"] = json!([{"message": "COUNT_TIMEOUT"}]);
+                    Json(v).into_response()
+                }
+                "no-data" => Json(json!({})).into_response(),
+                "bad-input" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"errors": [{"message": "x"}]})),
+                )
+                    .into_response(),
+                _ => Json(rows).into_response(),
+            }
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(|Json(req): Json<Value>| async move {
+            match req["variables"]["accountName"].as_str().unwrap_or("") {
+                "isr" => Json(json!({"data": null, "errors": [{"message": "boom",
+                    "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}))
+                .into_response(),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"errors": [{"message": "Unexpected error."}]})),
+                )
+                    .into_response(),
+            }
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
+    let op = h7_op("transfers");
+    for (mode, well) in [
+        ("well", true),
+        ("isr", true),
+        ("errors", false),
+        ("partial", false),
+        ("no-data", false),
+        ("bad-input", false),
+    ] {
+        let vars = h7_vars(&[("accountName", json!(mode)), ("first", json!(1))]);
+        let o = ctx
+            .gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
+            .await;
+        if well {
+            assert_eq!(o.class, "oracle-fault", "{mode}: {o:?}");
+        } else {
+            assert_eq!(o.class, "diff", "{mode}: {o:?}");
+            let rec = o.record.unwrap();
+            // Ours' 4xx stops at its own first-page fault before the oracle is read.
+            let want = if mode == "bad-input" {
+                "/~graphql-first-page-fault"
+            } else {
+                ORACLE_FAULT_OURS_UNCHECKED_PATH
+            };
+            assert_eq!(rec.diff.len(), 1, "{mode}: {rec:?}");
+            assert_eq!(rec.diff[0].path, want, "{mode}");
+        }
+    }
 }

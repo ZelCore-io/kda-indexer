@@ -979,6 +979,39 @@ impl Ctx {
                 String::new(),
             );
         }
+        // chainweb-data answers 500 to a `next` cursor in our format (seen live on
+        // /txs/account/{account}: the request a client sent with ours' Chainweb-Next): it
+        // cannot read our cursor, so there is no answer of its to compare. Class
+        // `oracle-fault` (errB; the hourly check's stock-unavailable, never equal), and only
+        // where ours answered a 2xx with a JSON list; ours failing too, any other stock
+        // status, or a request without our cursor stays a normal compare.
+        if tb.kind == crate::config::TargetKind::ChainwebData
+            && req.route == RouteKind::Account
+            && sb >= 500
+            && (200..300).contains(&sa)
+            && pa.items.is_array()
+            && pa.pages[0].json().is_some_and(|v| v.is_array())
+            && has_our_cursor(&req.path_and_query)
+        {
+            let rec = self.record(
+                req,
+                ta,
+                &tb.name,
+                Some(&pa),
+                Some(sb),
+                String::from_utf8_lossy(&pb.pages[0].body).into_owned(),
+                Vec::new(),
+                "oracle-fault",
+                &[],
+                String::new(),
+                Some("chainweb-data 5xx on a next cursor in our format".into()),
+            );
+            return Outcome {
+                allowlist_ids: Vec::new(),
+                class: "oracle-fault".into(),
+                record: Some(rec),
+            };
+        }
         // A large in-memory /v1/txs answer waits for the process-wide permit,
         // held to the end of this compare.
         let bytes = |p: &Paged| p.pages.iter().map(|c| c.body.len()).sum::<usize>();
@@ -2376,7 +2409,11 @@ impl Ctx {
             // own answer is compared in the chainweb-data pair, status included), the outcome
             // is the visible hit `/~not-a-request-key` (allowlist id `not-a-request-key`).
             // Ours serving a row, a 2xx or a 3xx for it stays `bad-request-key`
-            // (unexplained).
+            // (unexplained), and so does a value that percent-decodes to a request key (a
+            // client's `%2D` for `-`): ours rejecting a real key is not this class.
+            if crate::gen::is_request_key(&percent_decode(rk)) {
+                return Self::simple("bad-request-key");
+            }
             let sa = pa.pages[0].status;
             let rows = match a_body {
                 Value::Array(xs) => !xs.is_empty(),
@@ -3837,6 +3874,17 @@ pub async fn replay_batch(
     }
     ctx.flush_summary();
     Ok(())
+}
+
+/// Whether the request's `next` is a cursor in our format (kdx-api `cursor.rs`: unpadded
+/// base64url of 15 bytes, version byte 1), which chainweb-data cannot read.
+fn has_our_cursor(path_and_query: &str) -> bool {
+    let Some((_, q)) = path_and_query.split_once('?') else {
+        return false;
+    };
+    url::form_urlencoded::parse(q.as_bytes())
+        .filter(|(k, _)| k == "next")
+        .any(|(_, v)| kdx_types::hash::b64url_decode(&v).is_ok_and(|b| b.len() == 15 && b[0] == 1))
 }
 
 /// Percent-decoded path segment.

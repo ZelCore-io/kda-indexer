@@ -1049,6 +1049,20 @@ pub struct Answer {
     pub ms: Vec<u64>,
 }
 
+/// Visible diff of an oracle fault where ours did not answer well either (no allowlist entry).
+pub const ORACLE_FAULT_OURS_UNCHECKED_PATH: &str = "/~oracle-fault-ours-unchecked";
+
+/// Ours answered well: a 2xx whose body is a JSON object with a non-null `data` object and
+/// no `errors` (an empty `errors` list counts as none). The condition for counting an oracle
+/// fault as the oracle's alone (`oracle-fault`).
+pub(crate) fn answered_well(a: &Answer) -> bool {
+    (200..300).contains(&a.status)
+        && a.body.get("data").is_some_and(Value::is_object)
+        && a.body
+            .get("errors")
+            .is_none_or(|e| e.is_null() || e.as_array().is_some_and(Vec::is_empty))
+}
+
 impl Answer {
     fn error_codes(&self) -> Vec<String> {
         self.body
@@ -1872,9 +1886,43 @@ impl Ctx {
             }
         };
         // Oracle server faults are its own, not a compare. Class
-        // `oracle-fault` (shown in errB): a node pair that covers the operation stands in for
-        // it at the gate.
+        // `oracle-fault` (shown in errB; the hourly check's stock-unavailable, never equal):
+        // a node pair that covers the operation stands in for it at the gate. Only where ours
+        // answered well ([`answered_well`]): ours failing too, or answering errors or no
+        // data, is the visible diff `/~oracle-fault-ours-unchecked`, which no allowlist entry
+        // explains, so the fault never hides ours' own answer.
         if b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR") {
+            if !answered_well(&a) {
+                let d = vec![DiffEntry {
+                    path: ORACLE_FAULT_OURS_UNCHECKED_PATH.into(),
+                    kind: DiffKind::Changed,
+                    a: Some(json!(a.status)),
+                    b: Some(json!(b.status)),
+                }];
+                let c = self.allow.classify_known(
+                    &RouteKind::Other,
+                    &Self::gql_request(op, vars),
+                    &[],
+                    &d,
+                );
+                let (class, _) = c.class(&d);
+                let ids = c.ids.clone();
+                let note = Some("oracle server error; ours did not answer well".into());
+                let o = self.gql_record(
+                    op,
+                    vars,
+                    ta,
+                    &tb.name,
+                    Some(&a),
+                    Some(b.status),
+                    &b.raw,
+                    d,
+                    class,
+                    &ids,
+                    note,
+                );
+                return Self::with_known_gap(o, &c);
+            }
             return self.gql_record(
                 op,
                 vars,
@@ -2606,7 +2654,7 @@ impl Ctx {
             return 0;
         };
         // A block connection (`blocksFromHeight`): repeated blocks at one (chain, height).
-        let blocks = crate::graphql_norm::block_dupes(ca, cb);
+        let blocks = crate::graphql_norm::block_dupes(root, ca, cb);
         if !blocks.is_empty() {
             return self.oracle_orphan_blocks(&ptr, blocks, b).await;
         }

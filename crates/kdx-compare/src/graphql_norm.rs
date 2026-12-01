@@ -456,11 +456,14 @@ fn whole(v: &Value) -> Option<u128> {
 /// An NFT holding's order key: blake2b-128 of the token id, the chain, the `version` if selected.
 type NftKey = ([u8; 16], u128, Option<Value>);
 
-/// Whether ours' rows are in our documented order: `transfers` by block height, newest first
-/// (rows of one height in any order); NFT holdings in key order, ledger then blake2b-128 of
-/// the token id then chain, so within one ledger strictly ascending by (token hash, chain).
+/// Whether ours' rows are in our documented order: `transfers` by block height, newest first.
+/// Rows of one height are not ordered by this check (the documented chain-descending order
+/// inside a height is not tested: the list read here is normalised, and normalisation already
+/// sorts the rows of one height as a tie). NFT holdings in key order, ledger then blake2b-128
+/// of the token id then chain, so within one ledger strictly ascending by (token hash, chain).
 /// The ledger is our store's id: with `version` selected each version's rows must be one
-/// run, without it ours must be at most two ascending runs (the two marmalade ledgers).
+/// run; without it ours must be one ascending run (two runs could be one ledger out of
+/// order, so a holder of both ledgers stays a diff unless the query selects `version`).
 /// A row without the fields the order needs: `false`.
 fn ours_documented_order(nft: bool, rows: &[Value]) -> bool {
     if !nft {
@@ -503,8 +506,10 @@ fn ours_documented_order(nft: bool, rows: &[Value]) -> bool {
             runs.push(k.2.clone());
         }
     }
+    // Without `version` nothing tells the two ledgers apart, so a list in two runs could be
+    // one ledger's holdings out of order (rotated): only one ascending run is ours' order.
     let versioned = keys.first().is_some_and(|k| k.2.is_some());
-    versioned || runs.len() <= 2
+    versioned || runs.len() <= 1
 }
 
 /// `oracle_row_order` on the normalised answers `a` (ours) and `b` (the oracle's): for each
@@ -1145,6 +1150,26 @@ pub struct BlockDupe {
     pub ours_hash: Option<String>,
 }
 
+/// The root connections whose rows are blocks: the only roots where `oracle_orphan_dupes`
+/// takes its block path ([`block_dupes`]). On any other root a row with a top-level `chainId`
+/// and `height` may be an event or a transfer, and two equal rows there are not two copies of
+/// one block.
+pub const BLOCK_ROOTS: &[&str] = &[
+    "blocksFromHeight",
+    "blocksFromDepth",
+    "completedBlockHeights",
+];
+
+/// The roots `oracle_orphan_dupes` takes (config validation): the block roots and the
+/// transaction connections, whose rows the request-key path reads by their `Transaction` id.
+pub const ORPHAN_DUPES_ROOTS: &[&str] = &[
+    "blocksFromHeight",
+    "blocksFromDepth",
+    "completedBlockHeights",
+    "transactions",
+    "transactionsByPublicKey",
+];
+
 /// The block rows' (chain, height) groups of a connection's edges; `None` when a row has no
 /// `chainId` and `height`.
 fn block_groups(conn: &Value) -> Option<std::collections::BTreeMap<(u8, u64), Vec<usize>>> {
@@ -1168,8 +1193,12 @@ fn block_groups(conn: &Value) -> Option<std::collections::BTreeMap<(u8, u64), Ve
 /// `hash` on any of them, the oracle's rows there must be equal on every selected field (so
 /// which copy stays does not matter); the copies past the first are dropped once the node has
 /// a canonical block there (below its cut). Anything else (ours lists none or two, a hash on
-/// some rows only, copies that differ) is left as it was.
-pub fn block_dupes(ca: &Value, cb: &Value) -> Vec<BlockDupe> {
+/// some rows only, copies that differ) is left as it was. Only on a block root
+/// ([`BLOCK_ROOTS`]): on any other root nothing is dropped.
+pub fn block_dupes(root: &str, ca: &Value, cb: &Value) -> Vec<BlockDupe> {
+    if !BLOCK_ROOTS.contains(&root) {
+        return Vec::new();
+    }
     let (Some(ga), Some(gb)) = (block_groups(ca), block_groups(cb)) else {
         return Vec::new();
     };
@@ -2092,6 +2121,43 @@ mod tests {
         );
     }
 
+    /// Review probe (finding 1): `block_dupes` reads blocks only on a block root. Ours
+    /// lists one TRANSFER event at (chain 1, height 50), the oracle two equal copies: on an
+    /// event root nothing is dropped (ours missing one of two identical events stays a
+    /// diff); the same shape on `blocksFromHeight` is a block copy for the node to settle.
+    #[test]
+    fn block_dupes_only_on_block_roots() {
+        let e = json!({"node": {"chainId": 1, "height": 50, "name": "TRANSFER", "parameters": "[\"a\",\"b\",1]"}});
+        let ours = json!({"edges": [e.clone()]});
+        let oracle = json!({"edges": [e.clone(), e]});
+        for root in [
+            "events",
+            "transfers",
+            "transactions",
+            "transactionsByPublicKey",
+            "x",
+        ] {
+            assert!(block_dupes(root, &ours, &oracle).is_empty(), "{root}");
+        }
+        let b = json!({"node": {"chainId": 1, "height": 50}});
+        let (ours, oracle) = (
+            json!({"edges": [b.clone()]}),
+            json!({"edges": [b.clone(), b]}),
+        );
+        for root in BLOCK_ROOTS {
+            assert_eq!(
+                block_dupes(root, &ours, &oracle),
+                vec![BlockDupe {
+                    chain: 1,
+                    height: 50,
+                    drop: vec![1],
+                    ours_hash: None
+                }],
+                "{root}"
+            );
+        }
+    }
+
     /// `oracle_row_order` on NFT holdings: ours in key order (token hash then chain within a
     /// ledger), the oracle's the same rows in another order.
     #[test]
@@ -2132,6 +2198,17 @@ mod tests {
         let mut bare_b = bare.clone();
         bare_b.reverse();
         assert!(!run(list(bare), list(bare_b)).0);
+        // Review probe (finding 2): one ledger, no `version`, ours rotated `[t1, t2, t0]`
+        // against the oracle's `[t0, t1, t2]`. Two ascending runs without a ledger signal
+        // could be one ledger out of order: stays a diff, the oracle's list untouched.
+        let nv = |i: usize| json!({"tokenId": toks[i], "chainId": "8"});
+        let rotated = list(vec![nv(1), nv(2), nv(0)]);
+        let sorted = list(vec![nv(0), nv(1), nv(2)]);
+        let (hit, b) = run(rotated, sorted.clone());
+        assert!(!hit);
+        assert_eq!(b, sorted);
+        // Without `version`, one ascending run is still ours' order: explained.
+        assert!(run(sorted, list(vec![nv(2), nv(0), nv(1)])).0);
         // Near miss: a row missing on the oracle's side.
         assert!(!run(list(ours.clone()), list(theirs[1..].to_vec())).0);
         // Near miss: a balance changed.
