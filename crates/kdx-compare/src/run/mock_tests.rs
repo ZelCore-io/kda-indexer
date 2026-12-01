@@ -9389,20 +9389,30 @@ kind = "chainweb_data"
 
 /// The oracle's server fault (seen live 2026-12-01: `blocksFromHeight` with an `after`
 /// cursor, stock 500): `oracle-fault` (the hourly check's stock-unavailable, never equal)
-/// only where ours answered well, a 2xx with a `data` object and no `errors`. Ours with
-/// errors, without data, or a 4xx is the unexplained diff `/~oracle-fault-ours-unchecked`.
+/// only where the oracle gave no data and ours answered well, a 2xx with every root in a
+/// `data` object and no `errors`. Ours with errors, without data, with `{"data":{}}` or a
+/// null root, or a 4xx is a diff. A partial oracle answer (data beside an
+/// `INTERNAL_SERVER_ERROR`, or a 5xx with data) is compared as usual, so ours' wrong rows
+/// stay an unexplained diff. The same gate holds where the oracle did not answer at all
+/// (`b-error`: here a 502 HTML page).
 #[tokio::test]
 async fn oracle_fault_only_where_ours_answered_well() {
     use crate::graphql::ORACLE_FAULT_OURS_UNCHECKED_PATH;
     use axum::http::StatusCode;
     let dir = tempfile::tempdir().unwrap();
+    // `accountName` is `<ours mode>|<stock mode>`.
+    let mode = |req: &Value, i: usize| -> String {
+        let n = req["variables"]["accountName"].as_str().unwrap_or("");
+        n.split('|').nth(i).unwrap_or("").to_string()
+    };
     let ours = Router::new().route(
         "/graphql",
-        post(|Json(req): Json<Value>| async move {
+        post(move |Json(req): Json<Value>| async move {
             let rows = json!({"data": {"transfers": {
+                "totalCount": 1,
                 "pageInfo": {"hasNextPage": false, "endCursor": null},
                 "edges": [{"cursor": "c1", "node": {"requestKey": "k1"}}]}}});
-            match req["variables"]["accountName"].as_str().unwrap_or("") {
+            match mode(&req, 0).as_str() {
                 "errors" => {
                     Json(json!({"errors": [{"message": "x"}], "data": null})).into_response()
                 }
@@ -9412,6 +9422,8 @@ async fn oracle_fault_only_where_ours_answered_well() {
                     Json(v).into_response()
                 }
                 "no-data" => Json(json!({})).into_response(),
+                "empty-data" => Json(json!({"data": {}})).into_response(),
+                "null-root" => Json(json!({"data": {"transfers": null}})).into_response(),
                 "bad-input" => (
                     StatusCode::BAD_REQUEST,
                     Json(json!({"errors": [{"message": "x"}]})),
@@ -9423,11 +9435,31 @@ async fn oracle_fault_only_where_ours_answered_well() {
     );
     let stock = Router::new().route(
         "/graphql",
-        post(|Json(req): Json<Value>| async move {
-            match req["variables"]["accountName"].as_str().unwrap_or("") {
-                "isr" => Json(json!({"data": null, "errors": [{"message": "boom",
-                    "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}))
-                .into_response(),
+        post(move |Json(req): Json<Value>| async move {
+            let isr = json!([{"message": "boom", "path": ["transfers", "edges", 0, "node", "x"],
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]);
+            let other = json!({"transfers": {
+                "totalCount": 1,
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "edges": [{"cursor": "c1", "node": {"requestKey": "OTHER"}}]}});
+            match mode(&req, 1).as_str() {
+                "isr" => Json(json!({"data": null, "errors": isr})).into_response(),
+                "isr-null-root" => {
+                    Json(json!({"data": {"transfers": null}, "errors": isr})).into_response()
+                }
+                // The reviewer's probe: a partial answer, rows beside an ISR.
+                "isr-partial" => Json(json!({"data": other, "errors": isr})).into_response(),
+                "500-data" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"data": other, "errors": [{"message": "Unexpected error."}]})),
+                )
+                    .into_response(),
+                "html502" => (
+                    StatusCode::BAD_GATEWAY,
+                    [("content-type", "text/html")],
+                    "<html>502 Bad Gateway</html>",
+                )
+                    .into_response(),
                 _ => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"errors": [{"message": "Unexpected error."}]})),
@@ -9440,31 +9472,114 @@ async fn oracle_fault_only_where_ours_answered_well() {
     let bu = format!("{}graphql", serve(stock).await);
     let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
     let op = h7_op("transfers");
-    for (mode, well) in [
-        ("well", true),
-        ("isr", true),
-        ("errors", false),
-        ("partial", false),
-        ("no-data", false),
-        ("bad-input", false),
+    // (ours|stock, the class, the one diff path where the class is `diff` and it is pinned)
+    let unchecked = Some(ORACLE_FAULT_OURS_UNCHECKED_PATH);
+    for (modes, want, path) in [
+        ("well|500", "oracle-fault", None),
+        ("well|isr", "oracle-fault", None),
+        ("well|isr-null-root", "oracle-fault", None),
+        ("errors|500", "diff", unchecked),
+        ("partial|500", "diff", unchecked),
+        ("no-data|500", "diff", unchecked),
+        ("empty-data|500", "diff", unchecked),
+        ("null-root|500", "diff", unchecked),
+        ("empty-data|isr", "diff", unchecked),
+        // Ours' 4xx stops at its own first-page fault before the oracle is read.
+        ("bad-input|500", "diff", Some("/~graphql-first-page-fault")),
+        // Near misses: the oracle gave data, so ours' wrong rows are compared and reported.
+        ("well|isr-partial", "diff", None),
+        ("well|500-data", "diff", None),
+        // The oracle did not answer: `b-error` only where ours answered well.
+        ("well|html502", "b-error", None),
+        ("errors|html502", "diff", unchecked),
+        ("empty-data|html502", "diff", unchecked),
     ] {
-        let vars = h7_vars(&[("accountName", json!(mode)), ("first", json!(1))]);
+        let vars = h7_vars(&[("accountName", json!(modes)), ("first", json!(1))]);
         let o = ctx
             .gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
             .await;
-        if well {
-            assert_eq!(o.class, "oracle-fault", "{mode}: {o:?}");
-        } else {
-            assert_eq!(o.class, "diff", "{mode}: {o:?}");
+        assert_eq!(o.class, want, "{modes}: {o:?}");
+        let rec = o.record.unwrap();
+        match path {
+            Some(p) => {
+                assert_eq!(rec.diff.len(), 1, "{modes}: {rec:?}");
+                assert_eq!(rec.diff[0].path, p, "{modes}");
+            }
+            None if want == "diff" => {
+                assert!(
+                    rec.diff.iter().any(|d| d.path.contains("requestKey")),
+                    "{modes}: {rec:?}"
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+/// A multi-root document (one root under an alias): the oracle failing one root and answering
+/// the other is compared (ours' wrong rows under the other root stay a diff); every root null
+/// is `oracle-fault`; ours leaving out a root (by response key) against that fault is the
+/// unchecked diff.
+#[tokio::test]
+async fn oracle_fault_multi_root_needs_every_root_null() {
+    use crate::graphql::ORACLE_FAULT_OURS_UNCHECKED_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = |rk: &str| {
+        json!({"totalCount": 1, "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "edges": [{"cursor": "c1", "node": {"requestKey": rk}}]})
+    };
+    let mode = |req: &Value, i: usize| -> String {
+        let n = req["variables"]["accountName"].as_str().unwrap_or("");
+        n.split('|').nth(i).unwrap_or("").to_string()
+    };
+    let ours = Router::new().route(
+        "/graphql",
+        post(move |Json(req): Json<Value>| async move {
+            match mode(&req, 0).as_str() {
+                "missing-root" => Json(json!({"data": {"transfers": conn("k1")}})),
+                _ => Json(json!({"data": {"transfers": conn("k1"), "other": conn("k2")}})),
+            }
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(move |Json(req): Json<Value>| async move {
+            let isr = json!([{"message": "boom", "path": ["transfers"],
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]);
+            match mode(&req, 1).as_str() {
+                "one-fails" => Json(json!({"data": {"transfers": null, "other": conn("OTHER")},
+                    "errors": isr})),
+                _ => Json(json!({"data": {"transfers": null, "other": null}, "errors": isr})),
+            }
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
+    let sel = "totalCount pageInfo { hasNextPage endCursor } edges { cursor node { requestKey } }";
+    let q = format!(
+        "query QM($accountName: String, $first: Int) {{ transfers(accountName: $accountName, \
+         first: $first) {{ {sel} }} other: transfers(accountName: $accountName, first: $first) \
+         {{ {sel} }} }}"
+    );
+    let op = crate::graphql::parse_op("QM", &q, false).unwrap();
+    for (modes, want) in [
+        ("well|all-null", "oracle-fault"),
+        ("well|one-fails", "diff"),
+        ("missing-root|all-null", "diff"),
+    ] {
+        let vars = h7_vars(&[("accountName", json!(modes)), ("first", json!(1))]);
+        let o = ctx
+            .gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
+            .await;
+        assert_eq!(o.class, want, "{modes}: {o:?}");
+        if modes == "missing-root|all-null" {
             let rec = o.record.unwrap();
-            // Ours' 4xx stops at its own first-page fault before the oracle is read.
-            let want = if mode == "bad-input" {
-                "/~graphql-first-page-fault"
-            } else {
-                ORACLE_FAULT_OURS_UNCHECKED_PATH
-            };
-            assert_eq!(rec.diff.len(), 1, "{mode}: {rec:?}");
-            assert_eq!(rec.diff[0].path, want, "{mode}");
+            assert_eq!(rec.diff.len(), 1, "{modes}: {rec:?}");
+            assert_eq!(
+                rec.diff[0].path, ORACLE_FAULT_OURS_UNCHECKED_PATH,
+                "{modes}"
+            );
         }
     }
 }

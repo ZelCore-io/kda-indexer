@@ -1052,15 +1052,63 @@ pub struct Answer {
 /// Visible diff of an oracle fault where ours did not answer well either (no allowlist entry).
 pub const ORACLE_FAULT_OURS_UNCHECKED_PATH: &str = "/~oracle-fault-ours-unchecked";
 
-/// Ours answered well: a 2xx whose body is a JSON object with a non-null `data` object and
-/// no `errors` (an empty `errors` list counts as none). The condition for counting an oracle
-/// fault as the oracle's alone (`oracle-fault`).
-pub(crate) fn answered_well(a: &Answer) -> bool {
+/// Ours answered well: a 2xx whose body is a JSON object with a `data` object holding every
+/// requested root's response key (its alias or its name) with a non-null value, and no
+/// `errors` (an empty `errors` list counts as none). The condition for counting an oracle
+/// fault as the oracle's alone (`oracle-fault`, or `b-error` where the oracle did not answer).
+/// A document whose root response keys cannot be read (a fragment at the root, or a document
+/// that does not parse) never answers well, so the fault stays a visible diff.
+pub(crate) fn answered_well(a: &Answer, op: &GqlOp) -> bool {
+    let Some(keys) = root_response_keys(op) else {
+        return false;
+    };
     (200..300).contains(&a.status)
-        && a.body.get("data").is_some_and(Value::is_object)
+        && a.body
+            .get("data")
+            .and_then(Value::as_object)
+            .is_some_and(|d| {
+                !keys.is_empty() && keys.iter().all(|k| d.get(k).is_some_and(|v| !v.is_null()))
+            })
         && a.body
             .get("errors")
             .is_none_or(|e| e.is_null() || e.as_array().is_some_and(Vec::is_empty))
+}
+
+/// The response keys (alias, else name) of the operation's root fields, in document order.
+/// `None` where they cannot be read: the document does not parse, the operation is not found,
+/// or the root selection holds a fragment.
+fn root_response_keys(op: &GqlOp) -> Option<Vec<String>> {
+    use async_graphql_parser::types::{DocumentOperations, Selection};
+    let doc = async_graphql_parser::parse_query(&op.query).ok()?;
+    let o = match (&doc.operations, op.operation_name.as_deref()) {
+        (DocumentOperations::Single(o), _) => o,
+        (DocumentOperations::Multiple(ops), Some(n)) => {
+            ops.iter().find(|(k, _)| k.as_str() == n).map(|(_, o)| o)?
+        }
+        (DocumentOperations::Multiple(ops), None) if ops.len() == 1 => ops.values().next()?,
+        (DocumentOperations::Multiple(_), None) => return None,
+    };
+    o.node
+        .selection_set
+        .node
+        .items
+        .iter()
+        .map(|s| match &s.node {
+            Selection::Field(f) => Some(f.node.response_key().node.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The oracle gave no data: no `data`, a null `data`, or a `data` object whose every value
+/// (every requested root's response key it holds) is null. Any non-null value is data, and
+/// an answer with data is compared as usual even beside an `INTERNAL_SERVER_ERROR`.
+fn oracle_gave_no_data(b: &Answer) -> bool {
+    match b.body.get("data") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => m.values().all(Value::is_null),
+        Some(_) => false,
+    }
 }
 
 impl Answer {
@@ -1870,6 +1918,21 @@ impl Ctx {
                         .is_some_and(reqwest::Error::is_timeout)
                 });
                 self.gql.note_oracle(timed_out);
+                // The oracle did not answer (transport error, timeout, or a 5xx that is not
+                // JSON): `b-error` (the hourly check's stock-unavailable) only where ours
+                // answered well, as for `oracle-fault` below; else the visible diff.
+                if !answered_well(&a, op) {
+                    return self.gql_oracle_fault_unchecked(
+                        op,
+                        vars,
+                        ta,
+                        &tb.name,
+                        &a,
+                        None,
+                        "",
+                        format!("oracle did not answer ({e:#}); ours did not answer well"),
+                    );
+                }
                 return self.gql_record(
                     op,
                     vars,
@@ -1885,43 +1948,28 @@ impl Ctx {
                 );
             }
         };
-        // Oracle server faults are its own, not a compare. Class
+        // Oracle server faults with no data are its own, not a compare. Class
         // `oracle-fault` (shown in errB; the hourly check's stock-unavailable, never equal):
-        // a node pair that covers the operation stands in for it at the gate. Only where ours
-        // answered well ([`answered_well`]): ours failing too, or answering errors or no
-        // data, is the visible diff `/~oracle-fault-ours-unchecked`, which no allowlist entry
+        // a node pair that covers the operation stands in for it at the gate. Only where the
+        // oracle gave no data ([`oracle_gave_no_data`]): a partial answer, some data beside an
+        // `INTERNAL_SERVER_ERROR`, is compared as usual. And only where ours answered well
+        // ([`answered_well`]): ours failing too, or answering errors, no data or a missing
+        // root, is the visible diff `/~oracle-fault-ours-unchecked`, which no allowlist entry
         // explains, so the fault never hides ours' own answer.
-        if b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR") {
-            if !answered_well(&a) {
-                let d = vec![DiffEntry {
-                    path: ORACLE_FAULT_OURS_UNCHECKED_PATH.into(),
-                    kind: DiffKind::Changed,
-                    a: Some(json!(a.status)),
-                    b: Some(json!(b.status)),
-                }];
-                let c = self.allow.classify_known(
-                    &RouteKind::Other,
-                    &Self::gql_request(op, vars),
-                    &[],
-                    &d,
-                );
-                let (class, _) = c.class(&d);
-                let ids = c.ids.clone();
-                let note = Some("oracle server error; ours did not answer well".into());
-                let o = self.gql_record(
+        if (b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR"))
+            && oracle_gave_no_data(&b)
+        {
+            if !answered_well(&a, op) {
+                return self.gql_oracle_fault_unchecked(
                     op,
                     vars,
                     ta,
                     &tb.name,
-                    Some(&a),
+                    &a,
                     Some(b.status),
                     &b.raw,
-                    d,
-                    class,
-                    &ids,
-                    note,
+                    "oracle server error; ours did not answer well".into(),
                 );
-                return Self::with_known_gap(o, &c);
             }
             return self.gql_record(
                 op,
@@ -1941,6 +1989,48 @@ impl Ctx {
             .gql_rules(ta, H6::Live(tb), op, vars, &mut a, &mut b, max)
             .await;
         self.gql_classify(op, vars, ta, &tb.name, &a, b.status, &b.raw, d, note)
+    }
+
+    /// The oracle did not answer, or answered a server fault with no data, and ours did not
+    /// answer well either: the one entry `/~oracle-fault-ours-unchecked`, which no allowlist
+    /// entry matches, so the record stays a visible diff.
+    #[allow(clippy::too_many_arguments)]
+    fn gql_oracle_fault_unchecked(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        b_name: &str,
+        a: &Answer,
+        b_status: Option<u16>,
+        b_raw: &str,
+        note: String,
+    ) -> Outcome {
+        let d = vec![DiffEntry {
+            path: ORACLE_FAULT_OURS_UNCHECKED_PATH.into(),
+            kind: DiffKind::Changed,
+            a: Some(json!(a.status)),
+            b: Some(json!(b_status)),
+        }];
+        let c = self
+            .allow
+            .classify_known(&RouteKind::Other, &Self::gql_request(op, vars), &[], &d);
+        let (class, _) = c.class(&d);
+        let ids = c.ids.clone();
+        let o = self.gql_record(
+            op,
+            vars,
+            ta,
+            b_name,
+            Some(a),
+            b_status,
+            b_raw,
+            d,
+            class,
+            &ids,
+            Some(note),
+        );
+        Self::with_known_gap(o, &c)
     }
 
     /// A fetch that stopped at a follow-page fault of ours or the merged-bytes cap:
