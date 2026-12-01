@@ -317,7 +317,8 @@ pub fn rule_explains(
         FieldRuleKind::OracleOrphanDupes
         | FieldRuleKind::ByKeyExtraRow
         | FieldRuleKind::CountSelfConsistent
-        | FieldRuleKind::OracleCountsHeights => false,
+        | FieldRuleKind::OracleCountsHeights
+        | FieldRuleKind::OracleRowOrder => false,
     };
     ok.then_some(match r.rule {
         FieldRuleKind::OracleEmpty => ORACLE_EMPTY_PATH,
@@ -370,6 +371,14 @@ fn page_whole(c: &Value) -> bool {
 /// edge count and the oracle's count is below its own edge count (the refereed direction,
 /// seen live: node = ours 4/4 against the oracle's 1). An oracle count above its edges stays a
 /// diff, since ours may be the one that undercounts. Returns whether any count was explained.
+///
+/// The edge sets match as whole rows, or else by row identity
+/// ([`crate::graphql_window::row_id`]: kind, request key, block, height, index as selected) when
+/// every row on both sides has one and no identity comes twice on a side. Identity is enough
+/// for the count: the rows' fields still compare one by one in the diff (seen live,
+/// `isCoinbase: true` pages of one block: the same 11 and 38 rows on both sides, the oracle's
+/// count 1, its `badResult` JSON in another key order, which `graphql-r57-json-object` explains
+/// per field). A row set that differs by one identity stays a diff.
 pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
     let edges = |c: &Value| {
         c.get("edges").and_then(Value::as_array).map(|e| {
@@ -377,6 +386,19 @@ pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> b
             s.sort();
             s
         })
+    };
+    // Row identities, sorted; `None` when a row has none or one comes twice.
+    let ids = |c: &Value| -> Option<Vec<String>> {
+        let mut s = c
+            .get("edges")?
+            .as_array()?
+            .iter()
+            .map(|e| crate::graphql_window::row_id(e).key())
+            .collect::<Option<Vec<String>>>()?;
+        s.sort();
+        let n = s.len();
+        s.dedup();
+        (s.len() == n).then_some(s)
     };
     let count = |c: &Value| c.get("totalCount").and_then(Value::as_u64);
     let mut hit = false;
@@ -397,7 +419,7 @@ pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> b
         };
         if page_whole(ca)
             && page_whole(cb)
-            && ea == eb
+            && (ea == eb || ids(ca).is_some_and(|x| Some(x) == ids(cb)))
             && na == ea.len() as u64
             && nb < eb.len() as u64
         {
@@ -405,6 +427,124 @@ pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> b
                 *n = Value::from(na);
                 hit = true;
             }
+        }
+    }
+    hit
+}
+
+/// Visible hit of `oracle_row_order` (allowlist id `graphql-oracle-row-order`).
+pub const ROW_ORDER_PATH: &str = "/~graphql-oracle-row-order";
+
+/// A whole number in a normalised answer: a JSON number, a decimal string, or
+/// `normalize_gql`'s `#<digits>e<exp>` text.
+fn whole(v: &Value) -> Option<u128> {
+    match v {
+        Value::Number(n) => n.as_u64().map(u128::from),
+        Value::String(s) => {
+            if let Some(t) = s.strip_prefix('#') {
+                let (d, e) = t.split_once('e')?;
+                let e: u32 = e.parse().ok().filter(|e| *e <= 20)?;
+                d.parse::<u128>().ok()?.checked_mul(10u128.checked_pow(e)?)
+            } else {
+                s.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An NFT holding's order key: blake2b-128 of the token id, the chain, the `version` if selected.
+type NftKey = ([u8; 16], u128, Option<Value>);
+
+/// Whether ours' rows are in our documented order: `transfers` by block height, newest first
+/// (rows of one height in any order); NFT holdings in key order, ledger then blake2b-128 of
+/// the token id then chain, so within one ledger strictly ascending by (token hash, chain).
+/// The ledger is our store's id: with `version` selected each version's rows must be one
+/// run, without it ours must be at most two ascending runs (the two marmalade ledgers).
+/// A row without the fields the order needs: `false`.
+fn ours_documented_order(nft: bool, rows: &[Value]) -> bool {
+    if !nft {
+        let hs: Option<Vec<u128>> = rows
+            .iter()
+            .map(|e| {
+                let n = e.get("node")?;
+                ["/block/height", "/height"]
+                    .iter()
+                    .find_map(|p| n.pointer(p))
+                    .and_then(whole)
+            })
+            .collect();
+        return hs.is_some_and(|hs| hs.windows(2).all(|w| w[0] >= w[1]));
+    }
+    let keys: Option<Vec<NftKey>> = rows
+        .iter()
+        .map(|r| {
+            let t = r.get("tokenId")?.as_str()?;
+            let c = whole(r.get("chainId")?)?;
+            Some((
+                kdx_types::hash::blake2b_128(t.as_bytes()),
+                c,
+                r.get("version").cloned(),
+            ))
+        })
+        .collect();
+    let Some(keys) = keys else {
+        return false;
+    };
+    let mut runs: Vec<Option<Value>> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let new_run = i == 0
+            || (k.2.is_some() && k.2 != keys[i - 1].2)
+            || (k.0, k.1) <= (keys[i - 1].0, keys[i - 1].1);
+        if new_run {
+            if k.2.is_some() && runs.contains(&k.2) {
+                return false;
+            }
+            runs.push(k.2.clone());
+        }
+    }
+    let versioned = keys.first().is_some_and(|k| k.2.is_some());
+    versioned || runs.len() <= 2
+}
+
+/// `oracle_row_order` on the normalised answers `a` (ours) and `b` (the oracle's): for each
+/// rule, where both lists hold the same rows as a multiset (every selected field), in another
+/// order, and ours is in its documented order ([`ours_documented_order`]), the oracle's
+/// list takes ours' order. Seen live: `transfers(accountName, last: 4)`, two rows at one
+/// `creationTime` (the oracle's sort key) at heights 1842008 and 1841997, which the oracle
+/// lists the other way round; `nonFungibleTokenBalances`, the same 9 holdings in another order.
+/// A `last: N` page whose rows differ (`last: 1`: ours 1841997, the oracle's 1842008) is
+/// not a multiset match and stays a diff. Returns whether any list was reordered.
+pub fn oracle_row_order(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
+    let mut hit = false;
+    for r in rules
+        .iter()
+        .filter(|r| r.rule == FieldRuleKind::OracleRowOrder)
+    {
+        let nft = r.field.ends_with(".nonFungibleTokenBalances");
+        let mut ptr = format!("/data/{}", r.field.replace('.', "/"));
+        if !nft {
+            ptr.push_str("/edges");
+        }
+        let (Some(Value::Array(ra)), Some(Value::Array(rb))) = (a.pointer(&ptr), b.pointer(&ptr))
+        else {
+            continue;
+        };
+        if ra == rb || ra.len() != rb.len() {
+            continue;
+        }
+        let bag = |xs: &[Value]| {
+            let mut s: Vec<String> = xs.iter().map(Value::to_string).collect();
+            s.sort();
+            s
+        };
+        if bag(ra) != bag(rb) || !ours_documented_order(nft, ra) {
+            continue;
+        }
+        let ordered = ra.clone();
+        if let Some(Value::Array(rb)) = b.pointer_mut(&ptr) {
+            *rb = ordered;
+            hit = true;
         }
     }
     hit
@@ -989,6 +1129,126 @@ pub fn dupe_copies(conn: &Value) -> Vec<(String, Vec<String>)> {
         }
     }
     by.into_iter().filter(|(_, v)| v.len() > 1).collect()
+}
+
+/// One (chain, height) where the oracle's block list repeats a block ours lists once
+/// (`oracle_orphan_dupes` on a block connection, `blocksFromHeight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockDupe {
+    pub chain: u8,
+    pub height: u64,
+    /// The oracle's edges (indexes) to drop once the node's check holds.
+    pub drop: Vec<usize>,
+    /// Ours' block hash, which the node's canonical block there must be; `None` when the rows
+    /// select no hash (then the copies are equal on every selected field, and the node's
+    /// check is that it has its one canonical block there).
+    pub ours_hash: Option<String>,
+}
+
+/// The block rows' (chain, height) groups of a connection's edges; `None` when a row has no
+/// `chainId` and `height`.
+fn block_groups(conn: &Value) -> Option<std::collections::BTreeMap<(u8, u64), Vec<usize>>> {
+    let mut g: std::collections::BTreeMap<(u8, u64), Vec<usize>> = Default::default();
+    for (i, e) in conn.get("edges")?.as_array()?.iter().enumerate() {
+        let n = e.get("node")?;
+        if n.get("requestKey").is_some() {
+            return None;
+        }
+        let c = u8::try_from(whole(n.get("chainId")?)?).ok()?;
+        let h = u64::try_from(whole(n.get("height")?)?).ok()?;
+        g.entry((c, h)).or_default().push(i);
+    }
+    Some(g)
+}
+
+/// The oracle's repeated blocks in a block connection (ours `ca`, the oracle's `cb`): at a
+/// (chain, height) where ours lists one block and the oracle two or more, at most one can be
+/// canonical. With `hash` selected on every row there, exactly one oracle row must carry
+/// ours' hash; the others are dropped once the node's canonical block there is ours'. Without
+/// `hash` on any of them, the oracle's rows there must be equal on every selected field (so
+/// which copy stays does not matter); the copies past the first are dropped once the node has
+/// a canonical block there (below its cut). Anything else (ours lists none or two, a hash on
+/// some rows only, copies that differ) is left as it was.
+pub fn block_dupes(ca: &Value, cb: &Value) -> Vec<BlockDupe> {
+    let (Some(ga), Some(gb)) = (block_groups(ca), block_groups(cb)) else {
+        return Vec::new();
+    };
+    let edge = |c: &Value, i: usize| {
+        c.pointer(&format!("/edges/{i}/node"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let hash = |n: &Value| n.get("hash").and_then(Value::as_str).map(str::to_string);
+    let mut out = Vec::new();
+    for ((c, h), ib) in gb {
+        let Some([ia]) = ga.get(&(c, h)).map(Vec::as_slice) else {
+            continue;
+        };
+        if ib.len() < 2 {
+            continue;
+        }
+        let na = edge(ca, *ia);
+        let nb: Vec<Value> = ib.iter().map(|i| edge(cb, *i)).collect();
+        let hashes: Vec<Option<String>> = nb.iter().map(hash).collect();
+        match hash(&na) {
+            Some(ah) if hashes.iter().all(Option::is_some) => {
+                if hashes
+                    .iter()
+                    .filter(|x| x.as_deref() == Some(ah.as_str()))
+                    .count()
+                    != 1
+                {
+                    continue;
+                }
+                let drop = ib
+                    .iter()
+                    .zip(&hashes)
+                    .filter(|(_, x)| x.as_deref() != Some(ah.as_str()))
+                    .map(|(i, _)| *i)
+                    .collect();
+                out.push(BlockDupe {
+                    chain: c,
+                    height: h,
+                    drop,
+                    ours_hash: Some(ah),
+                });
+            }
+            None if hashes.iter().all(Option::is_none) => {
+                if nb.iter().any(|x| *x != nb[0]) {
+                    continue;
+                }
+                out.push(BlockDupe {
+                    chain: c,
+                    height: h,
+                    drop: ib[1..].to_vec(),
+                    ours_hash: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Drops the oracle's edges `idx` from its connection and lowers its `totalCount` by as many
+/// (left alone at or above `cap`). Returns the rows dropped.
+pub fn drop_edges(conn: &mut Value, idx: &[usize], cap: u64) -> usize {
+    let Some(edges) = conn.get_mut("edges").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let n = edges.len();
+    let mut i = 0;
+    edges.retain(|_| {
+        i += 1;
+        !idx.contains(&(i - 1))
+    });
+    let gone = n - edges.len();
+    if let Some(t) = conn.get_mut("totalCount") {
+        if let Some(c) = t.as_u64().filter(|c| *c < cap) {
+            *t = Value::from(c.saturating_sub(gone as u64));
+        }
+    }
+    gone
 }
 
 /// The block of `rk`'s row in the connection (ours).
@@ -1673,6 +1933,211 @@ mod tests {
             &conn(4, &ids, false),
             &mut b
         ));
+    }
+
+    /// `isCoinbase: true` pages of one block (seen live: chain 2 height 3474957, ours 11 of 11,
+    /// the oracle's count 1 over the same 11 rows; chain 0 height 3466350, 38 of 38): the rows
+    /// differ in a field a per-field rule explains (`badResult` key order), so they match by
+    /// identity. A different row, an identity twice, or a row without one stays a diff.
+    #[test]
+    fn count_self_consistent_matches_rows_by_identity() {
+        let r = [rule(
+            "transactions.totalCount",
+            FieldRuleKind::CountSelfConsistent,
+        )];
+        let row = |h: &str, bad: &str| {
+            json!({"node": {"hash": h, "cmd": {"meta": {"chainId": 2}},
+                "result": {"badResult": bad, "block": {"height": 3474957}}}})
+        };
+        let conn = |n: u64, rows: Vec<Value>| {
+            json!({"data": {"transactions": {"totalCount": n, "edges": rows,
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": false}}}})
+        };
+        let ours = || {
+            conn(
+                3,
+                vec![
+                    row("ImtWNHl4", "null"),
+                    row("bp0-5rbQ", r#"{"callStack":[],"type":"EvalError"}"#),
+                    row("TsfyhGLX", r#"{"callStack":[],"type":"EvalError"}"#),
+                ],
+            )
+        };
+        let run = |a: Value, mut b: Value| {
+            let hit = count_self_consistent(&r, &a, &mut b);
+            (hit, b["data"]["transactions"]["totalCount"].clone())
+        };
+        // The same three rows, another order and another badResult key order: explained.
+        let theirs = conn(
+            1,
+            vec![
+                row("TsfyhGLX", r#"{"type":"EvalError","callStack":[]}"#),
+                row("ImtWNHl4", "null"),
+                row("bp0-5rbQ", r#"{"type":"EvalError","callStack":[]}"#),
+            ],
+        );
+        assert_eq!(run(ours(), theirs), (true, json!(3)));
+        // Near miss: one row is another tx (same count of rows): a diff.
+        let other = conn(
+            1,
+            vec![
+                row("TsfyhGLX", "x"),
+                row("ImtWNHl4", "null"),
+                row("OTHERxxx", "x"),
+            ],
+        );
+        assert_eq!(run(ours(), other), (false, json!(1)));
+        // Near miss: an identity twice on the oracle's side (one row lost, one copied).
+        let twice = conn(
+            1,
+            vec![
+                row("TsfyhGLX", "x"),
+                row("TsfyhGLX", "y"),
+                row("ImtWNHl4", "null"),
+            ],
+        );
+        assert_eq!(run(ours(), twice), (false, json!(1)));
+        // Near miss: rows without an identity (no hash) that differ: a diff.
+        let bare = |b: &str| json!({"node": {"cmd": {"meta": {}}, "result": {"badResult": b}}});
+        assert_eq!(
+            run(conn(1, vec![bare("p")]), conn(0, vec![bare("q")])),
+            (false, json!(0))
+        );
+        // Near miss: ours' count off its own rows.
+        let mut off = ours();
+        off["data"]["transactions"]["totalCount"] = json!(4);
+        let theirs = conn(
+            1,
+            vec![
+                row("TsfyhGLX", "x"),
+                row("ImtWNHl4", "null"),
+                row("bp0-5rbQ", "x"),
+            ],
+        );
+        assert_eq!(run(off, theirs), (false, json!(1)));
+    }
+
+    /// `oracle_row_order` (seen live: account 6e3d0a77..., `last: 4`, two rows at one
+    /// creationTime at heights 1842008 and 1841997, the oracle lists them the other way round).
+    /// Explained only for the same multiset with ours newest first; `last: 1` over other rows,
+    /// a row changed or extra, and ours out of its order stay diffs.
+    #[test]
+    fn oracle_row_order_transfers_same_rows_ours_newest_first() {
+        let r = [rule("transfers", FieldRuleKind::OracleRowOrder)];
+        let t = |h: u64, rk: &str, amt: &str| {
+            json!({"node": {"amount": amt, "requestKey": rk,
+                "creationTime": "2021-07-30T15:58:19.000Z", "block": {"height": format!("#{h}e0")}}})
+        };
+        let conn = |rows: Vec<Value>| json!({"data": {"transfers": {"edges": rows}}});
+        let run = |a: Value, mut b: Value| (oracle_row_order(&r, &a, &mut b), b);
+        let ours = || {
+            conn(vec![
+                t(1842054, "YM", "5"),
+                t(1842008, "QZ", "150000"),
+                t(1841997, "Rt", "1"),
+            ])
+        };
+        let (hit, b) = run(
+            ours(),
+            conn(vec![
+                t(1842054, "YM", "5"),
+                t(1841997, "Rt", "1"),
+                t(1842008, "QZ", "150000"),
+            ]),
+        );
+        assert!(hit);
+        assert_eq!(b, ours());
+        // Near miss, `last: 1`: other rows in the two windows.
+        let one = |h, rk: &str, amt: &str| conn(vec![t(h, rk, amt)]);
+        assert!(!run(one(1841997, "Rt", "1"), one(1842008, "QZ", "150000")).0);
+        // Near miss: a row changed (amount) besides the order.
+        assert!(
+            !run(
+                ours(),
+                conn(vec![
+                    t(1842054, "YM", "5"),
+                    t(1841997, "Rt", "2"),
+                    t(1842008, "QZ", "150000")
+                ])
+            )
+            .0
+        );
+        // Near miss: a row extra on the oracle's side (and one missing).
+        assert!(
+            !run(
+                ours(),
+                conn(vec![
+                    t(1842054, "YM", "5"),
+                    t(1841997, "Rt", "1"),
+                    t(1841990, "XX", "1")
+                ])
+            )
+            .0
+        );
+        // Near miss: ours out of its own order (oldest first) against the oracle's.
+        let asc = conn(vec![
+            t(1841997, "Rt", "1"),
+            t(1842008, "QZ", "150000"),
+            t(1842054, "YM", "5"),
+        ]);
+        assert!(!run(asc, ours()).0);
+        // Near miss: no height selected, so ours' order cannot be checked.
+        let bare = |rk: &str| json!({"node": {"requestKey": rk}});
+        assert!(
+            !run(
+                conn(vec![bare("a"), bare("b")]),
+                conn(vec![bare("b"), bare("a")])
+            )
+            .0
+        );
+    }
+
+    /// `oracle_row_order` on NFT holdings: ours in key order (token hash then chain within a
+    /// ledger), the oracle's the same rows in another order.
+    #[test]
+    fn oracle_row_order_nft_holdings_in_key_order_only() {
+        let r = [rule(
+            "nonFungibleAccount.nonFungibleTokenBalances",
+            FieldRuleKind::OracleRowOrder,
+        )];
+        let row = |t: &str, v: &str| json!({"tokenId": t, "chainId": "8", "balance": "#1e0", "version": v});
+        let hash = |t: &str| kdx_types::hash::blake2b_128(t.as_bytes());
+        let mut toks: Vec<String> = (0..6).map(|i| format!("t:tok{i}")).collect();
+        toks.sort_by_key(|t| hash(t));
+        let list = |rows: Vec<Value>| json!({"data": {"nonFungibleAccount": {"nonFungibleTokenBalances": rows}}});
+        let ours: Vec<Value> = toks.iter().map(|t| row(t, "v2")).collect();
+        let mut theirs = ours.clone();
+        theirs.reverse();
+        let run = |a: Value, mut b: Value| (oracle_row_order(&r, &a, &mut b), b);
+        let (hit, b) = run(list(ours.clone()), list(theirs.clone()));
+        assert!(hit);
+        assert_eq!(b, list(ours.clone()));
+        // Two ledgers, each one run in key order: explained.
+        let mut two = vec![row(&toks[1], "v1"), row(&toks[4], "v1")];
+        two.extend([0, 2, 3, 5].iter().map(|i| row(&toks[*i], "v2")));
+        let mut two_b = two.clone();
+        two_b.rotate_left(3);
+        assert!(run(list(two.clone()), list(two_b)).0);
+        // Near miss: ours not in key order (a version split in two runs).
+        let mut split = two.clone();
+        split.swap(0, 5);
+        let mut split_b = split.clone();
+        split_b.reverse();
+        assert!(!run(list(split), list(split_b)).0);
+        // Near miss: ours out of key order without `version` (three runs).
+        let bare: Vec<Value> = [5, 4, 3, 2, 1, 0]
+            .iter()
+            .map(|i| json!({"tokenId": toks[*i], "chainId": "8"}))
+            .collect();
+        let mut bare_b = bare.clone();
+        bare_b.reverse();
+        assert!(!run(list(bare), list(bare_b)).0);
+        // Near miss: a row missing on the oracle's side.
+        assert!(!run(list(ours.clone()), list(theirs[1..].to_vec())).0);
+        // Near miss: a balance changed.
+        let mut changed = theirs.clone();
+        changed[0]["balance"] = json!("#2e0");
+        assert!(!run(list(ours), list(changed)).0);
     }
 
     /// Amendment 1: `signers.clist.args` numbers by value (node = ours 2/2:

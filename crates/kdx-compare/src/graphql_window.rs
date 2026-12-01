@@ -171,6 +171,10 @@ pub const NESTED_ORDER_INDEX_PATH: &str = "/~graphql-r75-nested-order-index";
 /// K, a tx's exec `cmd.payload.data` against the node's command
 /// (allowlist id `graphql-r75-exec-payload-data`).
 pub const EXEC_PAYLOAD_DATA_PATH: &str = "/~graphql-r75-exec-payload-data";
+/// Visible hit of the continuation `payload.data` matcher (allowlist id
+/// `graphql-cont-payload-data`): the oracle's `"{}"` against ours, which is the node's
+/// `cont.data` for that request key.
+pub const CONT_PAYLOAD_DATA_PATH: &str = "/~graphql-cont-payload-data";
 /// Next to [`WINDOW_PATH`] when the window referee settled a one-sided row whose identity
 /// has no index (D's node-confirmed duplicates, F's key-only rows, an oracle-only
 /// row placed outside our window): it lists those rows per side (allowlist id
@@ -6608,8 +6612,11 @@ fn node_field(cmd: &Value, suffix: &str, ours_tx: &Value) -> Option<Value> {
         return cmd.pointer("/payload/cont/rollback").cloned();
     }
     if suffix == "/cmd/payload/data" {
-        let exec = cmd.pointer("/payload/exec")?;
-        return Some(exec.get("data").cloned().unwrap_or(Value::Null));
+        // An exec's `exec.data`, else a continuation's `cont.data`.
+        let p = cmd
+            .pointer("/payload/exec")
+            .or_else(|| cmd.pointer("/payload/cont"))?;
+        return Some(p.get("data").cloned().unwrap_or(Value::Null));
     }
     let i = suffix
         .strip_prefix("/cmd/signers/")?
@@ -6624,7 +6631,7 @@ fn node_field(cmd: &Value, suffix: &str, ours_tx: &Value) -> Option<Value> {
 
 impl Ctx {
     /// K and L (rule (a), exact, against the node): where ours and the oracle
-    /// differ on a tx's `cmd.payload.rollback`, its exec `cmd.payload.data` or a signer's
+    /// differ on a tx's `cmd.payload.rollback`, its exec or continuation `cmd.payload.data` or a signer's
     /// `address`, the oracle's value takes ours only when ours equals the node's command for
     /// that request key (`cont.rollback`; `exec.data`, ours' JSON text by value, extending the
     /// Matcher; the signer's `addr`, at the same index and public key). At most
@@ -6644,7 +6651,7 @@ impl Ctx {
             .and_then(|c| c.parse::<u8>().ok());
         let node0 = st.node;
         let mut cmds: HashMap<String, Option<Value>> = HashMap::new();
-        let mut ev: [Vec<Value>; 3] = Default::default();
+        let mut ev: [Vec<Value>; 4] = Default::default();
         for (rk, chain_b, pb) in theirs {
             let Some((_, chain_a, pa)) = ours.iter().find(|(k, _, _)| *k == rk) else {
                 continue;
@@ -6690,20 +6697,26 @@ impl Ctx {
                 let Some(node) = node_field(&cmd, &s, &ours_tx) else {
                     continue;
                 };
+                let theirs = at(&b.body, &pb, &s);
+                let data_is_node = || {
+                    mine.as_str()
+                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                        .is_some_and(|o| o == node)
+                };
                 let (class, ok) = match s.as_str() {
                     "/cmd/payload/rollback" => (0, mine == node),
-                    "/cmd/payload/data" => (
-                        1,
-                        mine.as_str()
-                            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                            .is_some_and(|o| o == node),
-                    ),
+                    // A continuation (seen live: WSt_lYb6..., ours the node's cont.data
+                    // object, the oracle "{}"): only against the oracle's "{}", the class
+                    // seen; any other oracle value stays.
+                    "/cmd/payload/data" if cmd.pointer("/payload/cont").is_some() => {
+                        (3, theirs == Some(json!("{}")) && data_is_node())
+                    }
+                    "/cmd/payload/data" => (1, data_is_node()),
                     _ => (2, mine == node),
                 };
                 if !ok {
                     continue;
                 }
-                let theirs = at(&b.body, &pb, &s);
                 if let Some(v) = b.body.pointer_mut(&format!("{pb}{s}")) {
                     *v = mine.clone();
                 }
@@ -6712,12 +6725,17 @@ impl Ctx {
             }
         }
         let reads = st.node - node0;
-        [ROLLBACK_PATH, EXEC_PAYLOAD_DATA_PATH, SIGNER_ADDRESS_PATH]
-            .iter()
-            .zip(ev)
-            .filter(|(_, e)| !e.is_empty())
-            .map(|(p, e)| entry(p, Some(json!({"nodeReads": reads})), Some(Value::Array(e))))
-            .collect()
+        [
+            ROLLBACK_PATH,
+            EXEC_PAYLOAD_DATA_PATH,
+            SIGNER_ADDRESS_PATH,
+            CONT_PAYLOAD_DATA_PATH,
+        ]
+        .iter()
+        .zip(ev)
+        .filter(|(_, e)| !e.is_empty())
+        .map(|(p, e)| entry(p, Some(json!({"nodeReads": reads})), Some(Value::Array(e))))
+        .collect()
     }
 
     /// The orderIndex check on the transfer lists nested in a transaction (QTransactionByKey's

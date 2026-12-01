@@ -1191,6 +1191,9 @@ pub fn compare_answers_with(
             b: None,
         });
     }
+    if crate::graphql_norm::oracle_row_order(rules, &na, &mut nb) {
+        hits.push(hit(crate::graphql_norm::ROW_ORDER_PATH));
+    }
     if crate::graphql_norm::count_self_consistent(rules, &na, &mut nb) {
         hits.push(hit(crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH));
     }
@@ -2602,6 +2605,11 @@ impl Ctx {
         let (Some(ca), Some(cb)) = (a.body.pointer(&ptr), b.body.pointer(&ptr)) else {
             return 0;
         };
+        // A block connection (`blocksFromHeight`): repeated blocks at one (chain, height).
+        let blocks = crate::graphql_norm::block_dupes(ca, cb);
+        if !blocks.is_empty() {
+            return self.oracle_orphan_blocks(&ptr, blocks, b).await;
+        }
         let mut va = Vec::new();
         let mut vb = Vec::new();
         for (rk, copies) in dupe_copies(cb).into_iter().take(ROW_RULE_CHECKS) {
@@ -2649,6 +2657,42 @@ impl Ctx {
         b.body
             .pointer_mut(&ptr)
             .map_or(0, |cb| drop_copies(cb, &drop, cap))
+    }
+
+    /// `oracle_orphan_dupes` on a block connection: each (chain, height) the oracle repeats
+    /// ([`crate::graphql_norm::block_dupes`], at most [`ROW_RULE_CHECKS`]) asks the node's
+    /// canonical header there, on its cut's branch (`header/branch`, the REST orphan rule's
+    /// cache and budget). Seen live: chain 16 height 6286451, the oracle's `Gq11q2J4...`
+    /// (its own `canonical: false`) beside the canonical `7Mbp-rsy5...`, ours' only block; chain 4
+    /// height 7416212, `UUwdbvhm...` beside `FTUVn0EE...`. The copies leave only when the node
+    /// has a canonical block there and, with hashes selected, it is ours'. Returns the rows
+    /// dropped.
+    async fn oracle_orphan_blocks(
+        &self,
+        ptr: &str,
+        blocks: Vec<crate::graphql_norm::BlockDupe>,
+        b: &mut Answer,
+    ) -> usize {
+        let mut cache = HashMap::new();
+        let mut checks = 0usize;
+        let mut drop = Vec::new();
+        for d in blocks.into_iter().take(ROW_RULE_CHECKS) {
+            let canon = self
+                .canon_cached(&mut cache, &mut checks, d.chain, d.height)
+                .await;
+            let ok = match (&canon, &d.ours_hash) {
+                (Some(Some(c)), Some(ours)) => c == ours,
+                (Some(Some(_)), None) => true,
+                _ => false,
+            };
+            if ok {
+                drop.extend(d.drop);
+            }
+        }
+        let cap = self.cfg.graphql.total_count_cap;
+        b.body
+            .pointer_mut(ptr)
+            .map_or(0, |cb| crate::graphql_norm::drop_edges(cb, &drop, cap))
     }
 
     /// `by_key_extra_row` on the root list `root`: a row only ours lists (at most
@@ -4848,6 +4892,101 @@ mod tests {
         let real = [entry("/data/block/hash", DiffKind::Changed)];
         let (un, _) = allow.classify_request(&RouteKind::Other, "graphql:QBlock", &[], &real);
         assert_eq!(un.len(), 1);
+    }
+
+    /// The 2026-12-01 known classes through the whole compare (`compare_answers_with`):
+    /// the live transfers pair (`last: 4`) is the row-order hit alone, the `last: 1` pair
+    /// stays a diff; the live `isCoinbase` pair (same rows, `badResult` key order, the
+    /// oracle's count 1) is the count hit and the JSON-object hit alone, and with one row
+    /// changed the count stays a diff.
+    #[test]
+    fn known_classes_through_the_compare() {
+        use crate::config::{FieldRule, FieldRuleKind};
+        let ans = |body: Value| Answer {
+            body,
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        };
+        let rules = [
+            FieldRule::new("transfers", FieldRuleKind::OracleRowOrder),
+            FieldRule::new(
+                "transactions.totalCount",
+                FieldRuleKind::CountSelfConsistent,
+            ),
+        ];
+        let paths = |a: Value, b: Value| -> Vec<String> {
+            compare_answers_with(&mut ans(a), &mut ans(b), u64::MAX, 10_000, &rules, false)
+                .into_iter()
+                .map(|d| d.path)
+                .collect()
+        };
+        let t = |h: u64, rk: &str, amt: &str| {
+            json!({"cursor": "x", "node": {"amount": amt, "requestKey": rk,
+                "creationTime": "2021-07-30T15:58:19.000Z", "block": {"height": h, "chainId": "0"}}})
+        };
+        let xfers = |rows: Vec<Value>| {
+            json!({"data": {"transfers": {"totalCount": 47, "edges": rows,
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": true}}}})
+        };
+        let p = paths(
+            xfers(vec![
+                t(1842054, "YM", "5"),
+                t(1842008, "QZ", "150000"),
+                t(1841997, "Rt", "1"),
+            ]),
+            xfers(vec![
+                t(1842054, "YM", "5"),
+                t(1841997, "Rt", "1"),
+                t(1842008, "QZ", "150000"),
+            ]),
+        );
+        assert_eq!(p, [crate::graphql_norm::ROW_ORDER_PATH], "{p:?}");
+        let p = paths(
+            xfers(vec![t(1841997, "Rt", "1")]),
+            xfers(vec![t(1842008, "QZ", "150000")]),
+        );
+        assert!(p.iter().any(|x| !x.starts_with("/~")), "{p:?}");
+        let tx = |h: &str, bad: &str| {
+            json!({"cursor": "c", "node": {"hash": h, "cmd": {"meta": {"chainId": 2}},
+                "result": {"badResult": bad, "gas": "800", "block": {"height": 3474957, "canonical": true}}}})
+        };
+        let txs = |n: u64, rows: Vec<Value>| {
+            json!({"data": {"transactions": {"totalCount": n, "edges": rows,
+                "pageInfo": {"hasNextPage": false, "hasPreviousPage": false}}}})
+        };
+        let ours = || {
+            txs(
+                3,
+                vec![
+                    tx("ImtWNHl4", "null"),
+                    tx("bp0-5rbQ", r#"{"callStack":[],"type":"EvalError"}"#),
+                    tx("TsfyhGLX", r#"{"callStack":[],"type":"EvalError"}"#),
+                ],
+            )
+        };
+        let theirs = |third: &str| {
+            txs(
+                1,
+                vec![
+                    tx("ImtWNHl4", "null"),
+                    tx("bp0-5rbQ", r#"{"type":"EvalError","callStack":[]}"#),
+                    tx(third, r#"{"type":"EvalError","callStack":[]}"#),
+                ],
+            )
+        };
+        let p = paths(ours(), theirs("TsfyhGLX"));
+        assert!(p.iter().all(|x| x.starts_with("/~")), "{p:?}");
+        assert!(
+            p.iter()
+                .any(|x| x == crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH),
+            "{p:?}"
+        );
+        let p = paths(ours(), theirs("OTHERrow"));
+        assert!(
+            p.iter().any(|x| x == "/data/transactions/totalCount"),
+            "{p:?}"
+        );
     }
 
     /// The bounded-list set compare in the compare: nested block and tx lists, and a root list of

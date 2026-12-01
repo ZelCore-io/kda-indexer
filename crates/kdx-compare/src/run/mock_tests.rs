@@ -8796,3 +8796,269 @@ async fn e2_s_the_referee_settles_a_stored_native_gap_by_the_nodes_coinbases() {
         );
     }
 }
+
+/// A `Ctx` for the 2026-12-01 known-class tests: ours (`a`, of `a_kind`) at `a_url`, pairs
+/// `pairs`, `field_rules` as given (TOML array text).
+async fn known_class_ctx(
+    node: NodeMock,
+    out: &std::path::Path,
+    a_kind: &str,
+    a_url: &str,
+    pairs: &str,
+    field_rules: &str,
+) -> Ctx {
+    let nu = node_server(node).await;
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+pairs = {pairs}
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 5000
+[graphql]
+own_ops_dir = "no-such-dir"
+field_rules = {field_rules}
+[targets.a]
+url = "{a_url}"
+kind = "{a_kind}"
+[targets.b]
+url = "https://oracle.invalid/graphql"
+kind = "graphql_oracle"
+max_height = 7000000
+"#
+    ))
+    .unwrap();
+    cfg.validate().unwrap();
+    Ctx::new(cfg).await.unwrap()
+}
+
+/// `requestkey=<coinbase>` against the node pair (seen live every hour): the node is not
+/// asked. Explained (`not-a-request-key`) only when ours rejects the key with a 4xx and no
+/// row; ours answering 200 with a row, or 200 with an empty list, stays `bad-request-key`.
+#[tokio::test]
+async fn not_a_request_key_is_explained_only_where_ours_rejects_it() {
+    let path = "/txs/txs?requestkey=%3Ccoinbase%3E";
+    let run = |status: u16, body: &'static str, ctype: &'static str| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NodeMock::default();
+        let calls = node.calls.clone();
+        let app = Router::new().fallback(move || async move {
+            (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                [("content-type", ctype)],
+                body,
+            )
+        });
+        let au = serve(app).await;
+        let ctx = known_class_ctx(
+            node,
+            dir.path(),
+            "kda_indexer_compat",
+            au.trim_end_matches('/'),
+            r#"[["a", "node"]]"#,
+            "[]",
+        )
+        .await;
+        let req = Request::new(path.into(), Origin::Replay, super::poll_oracle(path));
+        let o = ctx.process(&req).await;
+        assert_eq!(o.len(), 1);
+        // The node is never asked for a key that is not one.
+        assert!(
+            !calls.lock().unwrap().iter().any(|c| c.contains("poll")),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        (o[0].class.clone(), o[0].allowlist_ids.clone())
+    };
+    let (class, ids) = run(404, "Tx not found", "text/plain").await;
+    assert_eq!(class, "allowlisted");
+    assert_eq!(ids, ["not-a-request-key"]);
+    let (class, _) = run(400, "bad request key", "text/plain").await;
+    assert_eq!(class, "allowlisted");
+    // Near misses: ours serves data, or a 2xx, for a key that is not one.
+    let row = r#"[{"requestKey": "<coinbase>", "result": {"status": "success"}}]"#;
+    assert_eq!(run(200, row, "application/json").await.0, "bad-request-key");
+    assert_eq!(
+        run(200, "[]", "application/json").await.0,
+        "bad-request-key"
+    );
+    assert_eq!(run(404, row, "application/json").await.0, "bad-request-key");
+}
+
+/// `blocksFromHeight` (`oracle_orphan_dupes` on a block connection): the oracle repeats a
+/// block at one (chain, height) where ours lists one. Without `hash` selected (seen live:
+/// chain 16 height 6286451), the equal copies leave once the node has a canonical block
+/// there; with `hash` selected, only the rows that are not ours' block, once the node's
+/// canonical block there is ours'. Near misses stay.
+#[tokio::test]
+async fn oracle_orphan_blocks_settled_on_the_nodes_canonical_header() {
+    use crate::graphql::Answer;
+    use crate::graphql_norm::ORPHAN_DUPES_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    node.canon.insert((16, 6_286_451), "7Mbp".into());
+    node.canon.insert((4, 7_416_212), "FTUV".into());
+    // (5, 100): canonical "C5", which is neither ours' nor the oracle's kept copy.
+    node.canon.insert((5, 100), "C5".into());
+    let ctx = known_class_ctx(
+        node,
+        dir.path(),
+        "kda_indexer_graphql",
+        "http://127.0.0.1:9/graphql",
+        r#"[["a", "b"]]"#,
+        r#"[{ field = "blocksFromHeight", rule = "oracle_orphan_dupes" }]"#,
+    )
+    .await;
+    let ta = &ctx.targets["a"];
+    let none = serde_json::Map::new();
+    let ans = |rows: Vec<Value>| Answer {
+        body: json!({"data": {"blocksFromHeight": {"edges": rows}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let blk = |c: &str, h: u64| json!({"node": {"chainId": c, "height": h}});
+    let hb =
+        |c: &str, h: u64, hash: &str| json!({"node": {"chainId": c, "height": h, "hash": hash}});
+    let edges = |b: &Answer| b.body["data"]["blocksFromHeight"]["edges"].clone();
+    // Seen live, no hash selected: chains 15, 14, 16 at 6286449..6286451.
+    let ours = || {
+        ans(vec![
+            blk("16", 6_286_450),
+            blk("16", 6_286_451),
+            blk("15", 6_286_451),
+        ])
+    };
+    let mut a = ours();
+    let mut b = ans(vec![
+        blk("16", 6_286_450),
+        blk("16", 6_286_451),
+        blk("16", 6_286_451),
+        blk("15", 6_286_451),
+    ]);
+    assert_eq!(
+        ctx.gql_row_rules(ta, &none, &mut a, &mut b).await,
+        [ORPHAN_DUPES_PATH]
+    );
+    assert_eq!(edges(&b), edges(&ours()));
+    // With hashes: the orphan UUwd leaves, ours' FTUV stays.
+    let mut a = ans(vec![hb("4", 7_416_212, "FTUV")]);
+    let mut b = ans(vec![hb("4", 7_416_212, "UUwd"), hb("4", 7_416_212, "FTUV")]);
+    assert_eq!(
+        ctx.gql_row_rules(ta, &none, &mut a, &mut b).await,
+        [ORPHAN_DUPES_PATH]
+    );
+    assert_eq!(edges(&b), json!([hb("4", 7_416_212, "FTUV")]));
+    // Near miss: ours' block is not the node's canonical one: both copies stay.
+    let mut a = ans(vec![hb("5", 100, "X")]);
+    let mut b = ans(vec![hb("5", 100, "Y"), hb("5", 100, "X")]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+    assert_eq!(edges(&b).as_array().unwrap().len(), 2);
+    // Near miss: no canonical block on the node there (above its cut).
+    let mut a = ans(vec![blk("3", 7_000_005)]);
+    let mut b = ans(vec![blk("3", 7_000_005), blk("3", 7_000_005)]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+    // Near miss: the copies differ in a selected field (no hash): both stay.
+    let ev = |n: u64| json!({"node": {"chainId": "16", "height": 6_286_451, "events": {"totalCount": n}}});
+    let mut a = ans(vec![ev(2)]);
+    let mut b = ans(vec![ev(2), ev(3)]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+    // Near miss: ours lists no block there (ours lacks the canonical block): the oracle's stay.
+    let mut a = ans(vec![blk("15", 6_286_451)]);
+    let mut b = ans(vec![
+        blk("16", 6_286_451),
+        blk("16", 6_286_451),
+        blk("15", 6_286_451),
+    ]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+    // Near miss: a single oracle-only block beside ours (two different hashes, ours not
+    // among the oracle's): nothing.
+    let mut a = ans(vec![hb("4", 7_416_212, "FTUV")]);
+    let mut b = ans(vec![hb("4", 7_416_212, "UUwd"), hb("4", 7_416_212, "ZZZZ")]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+}
+
+/// A continuation's `payload.data` (seen live: WSt_lYb6..., ours the node's cont.data, the
+/// oracle `"{}"`): explained only when the oracle sends exactly `"{}"` and ours, parsed,
+/// is the node's `cont.data`.
+#[tokio::test]
+async fn cont_payload_data_only_where_ours_is_the_nodes_cont_data() {
+    use crate::graphql_window::CONT_PAYLOAD_DATA_PATH;
+    use kdx_types::hash::b64url_encode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = NodeMock::default();
+    let cmd = |rk: &str, payload: Value| {
+        let c = json!({"payload": payload, "meta": {"chainId": "0"}}).to_string();
+        let w = json!({"hash": rk, "sigs": [], "cmd": c}).to_string();
+        json!([b64url_encode(w.as_bytes()), b64url_encode(b"{}")])
+    };
+    let cont = |data: Value| json!({"cont": {"pactId": "p", "step": 1, "rollback": false, "data": data, "proof": null}});
+    let data = json!({"buyer": "k:40", "quote": {"price": 1}});
+    node.payloads.insert(
+        "PP".into(),
+        json!({"transactions": [cmd("c3", cont(data.clone()))]}),
+    );
+    node.headers.insert(
+        (0, 50),
+        vec![json!({"hash": "BP", "height": 50, "payloadHash": "PP"})],
+    );
+    let (k, v) = h7_poll("c3", "BP", 50, json!([]));
+    node.polls.insert(k, v);
+    let ctx = gql_ctx(node, dir.path()).await;
+    let tx = |data: &str| crate::graphql::Answer {
+        body: json!({"data": {"transaction": {"hash": "c3",
+            "cmd": {"meta": {"chainId": "0"}, "payload": {"data": data}}}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let vars = serde_json::Map::new();
+    let settle = |mut a: crate::graphql::Answer, mut b: crate::graphql::Answer| {
+        let (ctx, vars) = (&ctx, &vars);
+        async move {
+            ctx.gql_settle(&ctx.targets["a"], vars, &mut a, &mut b, 7_000_000, false)
+                .await
+                .0
+        }
+    };
+    let only_hits = |d: &[crate::report::DiffEntry]| d.iter().all(|e| e.path.starts_with("/~"));
+    // Ours in another key order than the node's text: equal by value.
+    let d = settle(tx(r#"{"quote":{"price":1},"buyer":"k:40"}"#), tx("{}")).await;
+    assert!(only_hits(&d), "{d:?}");
+    assert!(d.iter().any(|e| e.path == CONT_PAYLOAD_DATA_PATH), "{d:?}");
+    // Near miss: ours is not the node's value.
+    let d = settle(tx(r#"{"buyer":"k:41","quote":{"price":1}}"#), tx("{}")).await;
+    assert!(!only_hits(&d), "{d:?}");
+    // Near miss: a number in another form (1.0 against the node's 1).
+    let d = settle(tx(r#"{"buyer":"k:40","quote":{"price":1.0}}"#), tx("{}")).await;
+    assert!(!only_hits(&d), "{d:?}");
+    // Near miss: the oracle sends another value than "{}".
+    let d = settle(
+        tx(r#"{"buyer":"k:40","quote":{"price":1}}"#),
+        tx(r#"{"buyer":"k:40"}"#),
+    )
+    .await;
+    assert!(!only_hits(&d), "{d:?}");
+}
