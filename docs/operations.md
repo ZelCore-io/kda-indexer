@@ -1655,10 +1655,11 @@ read hit a node error is read again when the walk next reaches it: during the fi
 the next lap, after the first one ends (up to the fill's 1 to 3 hours); afterwards a lap
 takes about one loop per 4,096 `NftBalances` rows. A zero balance whose guard read failed or
 found no row stays unlisted until its balance row moves. On a positive v1 holding, until its
-token is read again, `info` stays `null` with no error, as on the older binary. Expect, per host, one-off extra node reads of roughly 50,000 to 120,000
-(one per zero-balance row plus one per v1 token and chain) and about 1 to 3 hours until the
-walk is done; balance reconcile throughput drops by the share these calls take meanwhile. If
-several hosts read the same node, stagger their restarts. During the fill, load-balanced hosts
+token is read again, `info` stays `null` with no error, as on the older binary. Expect, per
+host, one-off extra node reads of roughly 50,000 to 120,000 (one per zero-balance row plus
+one per v1 token and chain) and about 1 to 3 hours until the walk is done; balance
+reconcile throughput drops by the share these calls take meanwhile. If several hosts read
+the same node, stagger their restarts. During the fill, load-balanced hosts
 can list different zero-balance rows (and a different tail order) for the same account for a
 few hours, until every host's walk is done; never with an error. The walk's progress shows in
 `nft_details_rows` (`reconcile-balances --status`), which grows until the walk is done.
