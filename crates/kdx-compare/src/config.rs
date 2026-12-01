@@ -200,6 +200,15 @@ pub enum FieldRuleKind {
     /// takes ours' order. A row missing, extra or changed (a `last: N` window over other rows
     /// among them) stays a diff. Visible hit `/~graphql-oracle-row-order`.
     OracleRowOrder,
+    /// Node-checked; `field` is `<root>.totalCount` of a root `transactions` connection. A
+    /// request pinned to one chain and one height (`chainId`, `minHeight` = `maxHeight`) with
+    /// `isCoinbase: true` and no other filter: the oracle counts 1, ours counts the block's
+    /// transactions plus its coinbase. Explained only when the oracle's count is 1 and ours'
+    /// count equals the node's canonical block at that (chain, height) (cut branch, then its
+    /// payload): its transactions + 1. A failed read, a spent read budget, ours off by any
+    /// amount, a height range or an oracle count other than 1 stays a diff; the rows still
+    /// compare as usual. Visible hit `/~graphql-oracle-coinbase-count-one`.
+    OracleCoinbaseCountOne,
 }
 
 impl FieldRuleKind {
@@ -216,7 +225,9 @@ impl FieldRuleKind {
     pub fn is_connection(self) -> bool {
         matches!(
             self,
-            FieldRuleKind::CountSelfConsistent | FieldRuleKind::OracleCountsHeights
+            FieldRuleKind::CountSelfConsistent
+                | FieldRuleKind::OracleCountsHeights
+                | FieldRuleKind::OracleCoinbaseCountOne
         )
     }
 
@@ -746,6 +757,33 @@ field_rules = [
             text.replace("\"blocksFromHeight\", ", "\"events\", "),
             text.replace("\"blocksFromHeight\", ", "\"transfers\", "),
             text.replace("\"blocksFromHeight\", ", "\"blocksFromHeight.edges\", "),
+        ] {
+            let c: CompareConfig = toml::from_str(&bad).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// The deploy line of `oracle_coinbase_count_one` parses and validates; the kind names a
+    /// root's own `totalCount` only and takes no matcher.
+    #[test]
+    fn oracle_coinbase_count_one_rule_parses_and_validates() {
+        let line = r#"{ field = "transactions.totalCount", rule = "oracle_coinbase_count_one" }"#;
+        let text = BASE.replace(
+            "[node]",
+            &format!("[graphql]\nfield_rules = [\n  {line},\n]\n[node]"),
+        );
+        let c: CompareConfig = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        let r = &c.graphql.field_rules[0];
+        assert_eq!(r.rule, FieldRuleKind::OracleCoinbaseCountOne);
+        assert!(r.rule.is_connection() && !r.rule.is_row());
+        for bad in [
+            text.replace("\"transactions.totalCount\"", "\"transactions\""),
+            text.replace(
+                "\"transactions.totalCount\"",
+                "\"block.transactions.totalCount\"",
+            ),
+            text.replace("\" }", "\", ours = \"1\" }"),
         ] {
             let c: CompareConfig = toml::from_str(&bad).unwrap();
             assert!(c.validate().is_err(), "{bad}");

@@ -361,6 +361,14 @@ its doc.
   everywhere in GraphQL lists, `graphql-r57-height-ties`). NFT holdings without `version`
   selected must be one ascending run; a holder of both ledgers is then reported unless the
   query selects `version`.
+- `transactions(isCoinbase: true)` pinned to one chain and one height (`chainId`,
+  `minHeight` = `maxHeight`, no other filter): stock counts 1, ours counts the block's
+  transactions plus its coinbase (an exact count, see `docs/graphql.md`). Accepted only when
+  stock's count is 1 and ours equals the node's canonical block there (the cut branch's
+  header and its payload): its transactions + 1 (`graphql-oracle-coinbase-count-one`, field
+  rule `oracle_coinbase_count_one` on `transactions.totalCount`). Ours off by any amount, a
+  height range, a failed node read or a spent read budget is reported; the rows still compare
+  one by one.
 - A `/txs/tx` or `/txs/txs` request key that is not one (clients send `requestkey=<coinbase>`)
   is not asked of the node; ours and chainweb-data both answer 404, compared in the
   chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row and
@@ -375,7 +383,8 @@ its doc.
   no `errors`, on `/txs/account` a 2xx JSON list, and for chainweb-data only with our
   cursor. Ours failing too is the unexplained diff `/~oracle-fault-ours-unchecked` (GraphQL)
   or a normal compare (REST). The same GraphQL gate applies where stock did not answer at
-  all (transport error, timeout, or a 5xx that is not JSON, class `b-error`).
+  all (transport error, timeout, or a 5xx that is not JSON, class `b-error`), `pactQuery`
+  included.
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data

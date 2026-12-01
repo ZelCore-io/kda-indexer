@@ -1028,3 +1028,14 @@ reason = "Kind oracle_row_order ([graphql] field_rules: transfers, nonFungibleAc
 status = "PROPOSED"
 ruling = "Added after the 2026-12-01 hourly-replay review."
 owner_note = "PROPOSED: transfers order seen live (6e3d0a77..., last: 4); NFT holdings, the same 9 rows of k:e8f42f8c... in another order (ours in key order, checked)."
+
+[[entry]]
+id = "graphql-oracle-coinbase-count-one"
+route = "other"
+json_path_glob = "/~graphql-oracle-coinbase-count-one"
+condition = "any"
+request_contains = "graphql:"
+reason = "Kind oracle_coinbase_count_one ([graphql] field_rules: transactions.totalCount), node-checked: transactions(isCoinbase: true) pinned to one chain and one height (chainId, minHeight = maxHeight, no other filter). The reference server counts 1; ours counts the block's transactions plus its coinbase, as it lists them. Explained only when the reference server's count is exactly 1 and ours' count equals the node's canonical block at that chain and height (the cut branch's header, then its payload, under the compare's read cap): its transactions + 1. Ours off by any amount, a height range, another filter, a reference count other than 1, a failed read or a spent read budget stay unexplained, and the rows still compare one by one (a row difference stays reported). Seen live every hour: chain 0 heights 5431964, 5718679, 4492413, 5368416, 3987493, 4412122, 4340761, ours = node payload transactions + 1 each time."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-01 hourly-replay review (coinbase totalCount, counted unexplained every hour)."
+owner_note = "PROPOSED: seen live at seven chain-0 heights, ours = node payload transactions + 1 coinbase, the reference server 1."

@@ -2303,6 +2303,68 @@ fn var_default(query: &str, var: &str) -> bool {
     false
 }
 
+/// Kind `oracle_coinbase_count_one`: the one block a request pins, as (chain, height), for
+/// root `key` of document `query`. The root must be the `transactions` field, with
+/// `isCoinbase: true`, one `chainId` and `minHeight` = `maxHeight`, and no other argument
+/// with a value (paging aside): ours then counts the block's transactions plus its coinbase.
+/// A value the harness cannot read (a variable left to its default, a literal that is not
+/// JSON) refuses. `Err`: why the request does not pin one block.
+pub fn coinbase_one_block(
+    query: &str,
+    key: &str,
+    vars: &Map<String, Value>,
+) -> Result<(u8, u64), String> {
+    const READ: [&str; 4] = ["chainId", "minHeight", "maxHeight", "isCoinbase"];
+    let (field, _) = root_selection(query, key).ok_or("the root is not found")?;
+    if field != "transactions" {
+        return Err(format!("the root field is {field}, not transactions"));
+    }
+    let args = root_args(query, key).ok_or("the root's arguments cannot be read")?;
+    let mut got: BTreeMap<String, Value> = BTreeMap::new();
+    for (name, value) in args {
+        if PAGE_ARGS.contains(&name.as_str()) || value == "null" {
+            continue;
+        }
+        let v = match value.strip_prefix('$') {
+            Some(var) => match vars.get(var) {
+                Some(v) if !v.is_null() => v.clone(),
+                Some(_) => continue,
+                None if var_default(query, var) => {
+                    return Err(format!(
+                        "{name} is left to a default the harness does not read"
+                    ))
+                }
+                None => continue,
+            },
+            None => serde_json::from_str(&value)
+                .map_err(|_| format!("a literal {name} the harness cannot read"))?,
+        };
+        if !READ.contains(&name.as_str()) {
+            return Err(format!("under a filter the rule does not read: {name}"));
+        }
+        if got.insert(name.clone(), v).is_some() {
+            return Err(format!("{name} given twice"));
+        }
+    }
+    if got.get("isCoinbase") != Some(&Value::Bool(true)) {
+        return Err("the request is not isCoinbase: true".into());
+    }
+    let digits = |k: &str| {
+        got.get(k)
+            .and_then(text)
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let chain: u8 = digits("chainId")
+        .and_then(|t| t.parse().ok())
+        .ok_or("the request names no single chain")?;
+    let lo: Option<u64> = digits("minHeight").and_then(|t| t.parse().ok());
+    let hi: Option<u64> = digits("maxHeight").and_then(|t| t.parse().ok());
+    match (lo, hi) {
+        (Some(lo), Some(hi)) if lo == hi => Ok((chain, lo)),
+        _ => Err("the request names no single height (minHeight = maxHeight)".into()),
+    }
+}
+
 /// The arguments of the root `root` the harness does not check: any other than
 /// the paging ones with a literal value, or with a variable that is set (or has a default),
 /// unless [`Filter`] reads it from that variable. Without a document: none (the tests'
@@ -6065,6 +6127,98 @@ impl Ctx {
             "cursorPosition": 0, "ours": p.a.len(), "oracle": p.b.len(),
             "paired": pairs.len()});
         Ok((pairs, ev))
+    }
+}
+
+impl Ctx {
+    /// Kind `oracle_coinbase_count_one` (`[graphql] field_rules`, `<root>.totalCount`): a root
+    /// count entry left in the diff `d` where the oracle counts 1 and the request pins one
+    /// block ([`coinbase_one_block`]) becomes the visible hit
+    /// [`crate::graphql_norm::COINBASE_COUNT_ONE_PATH`] only when ours' count equals the
+    /// node's canonical block at that (chain, height) (the cut branch's header, then its
+    /// payload, under the compare's read cap): its transactions plus one coinbase. Anything
+    /// else (ours off by any amount, an oracle count other than 1, no single block, a failed
+    /// read or a spent budget) leaves the entry, with why in `note` once the rule applied.
+    /// Rows are not touched: they compare as usual.
+    pub(crate) async fn gql_coinbase_count_one(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        d: &mut [DiffEntry],
+        note: &mut Option<String>,
+        st: &mut Reads,
+    ) {
+        let roots: Vec<String> = self
+            .cfg
+            .graphql
+            .field_rules
+            .iter()
+            .filter(|r| r.rule == crate::config::FieldRuleKind::OracleCoinbaseCountOne)
+            .filter_map(|r| match r.field.split_once('.') {
+                Some((root, "totalCount")) => Some(root.to_string()),
+                _ => None,
+            })
+            .collect();
+        for root in roots {
+            let path = format!("/data/{root}/totalCount");
+            let Some(i) = d.iter().position(|e| e.path == path) else {
+                continue;
+            };
+            let count = |v: &Option<Value>| v.as_ref().and_then(Value::as_u64);
+            let (Some(na), Some(1)) = (count(&d[i].a), count(&d[i].b)) else {
+                continue;
+            };
+            let Ok((chain, h)) = coinbase_one_block(&op.query, &root, vars) else {
+                continue;
+            };
+            let why = match self.node_block_txs(chain, h, st).await {
+                Ok((hash, n)) if n.checked_add(1) == Some(na) => {
+                    d[i] = entry(
+                        crate::graphql_norm::COINBASE_COUNT_ONE_PATH,
+                        Some(json!({"chain": chain, "height": h, "block": hash,
+                            "nodeTxs": n, "ours": na})),
+                        Some(json!({"oracle": 1})),
+                    );
+                    continue;
+                }
+                Ok((_, n)) => format!(
+                    "ours counts {na}, the node's block at chain {chain} height {h} holds {n} \
+                     transactions and a coinbase"
+                ),
+                Err(w) => w,
+            };
+            let why = format!("oracle coinbase count 1 not settled: {why}");
+            *note = Some(match note.take() {
+                Some(n) => format!("{n}; {why}"),
+                None => why,
+            });
+        }
+    }
+
+    /// The node's canonical block at `(chain, h)` (the cut branch's header) and the number of
+    /// transactions in its payload, under the compare's read cap.
+    async fn node_block_txs(
+        &self,
+        chain: u8,
+        h: u64,
+        st: &mut Reads,
+    ) -> Result<(String, u64), String> {
+        let hd = self
+            .h7_canonical(chain, h, st)
+            .await?
+            .ok_or("no canonical header at the height")?;
+        let hash = hd
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or("the header has no hash")?
+            .to_string();
+        let ph = hd
+            .get("payloadHash")
+            .and_then(Value::as_str)
+            .ok_or("the header has no payload hash")?;
+        let payload = self.h7_payload(chain, ph, st).await?;
+        let n = block_request_keys(&payload)?.len() as u64;
+        Ok((hash, n))
     }
 }
 
