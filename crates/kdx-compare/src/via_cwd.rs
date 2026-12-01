@@ -218,7 +218,8 @@ pub async fn fetch(cwd: &Target, path_and_query: &str) -> anyhow::Result<HttpCap
     let t0 = Instant::now();
     let p = parse(path_and_query);
     if p.account.is_empty() {
-        return Ok(text(400, "Bad Request", t0));
+        // kda-txs answers a missing or empty account 404 with an empty body.
+        return Ok(text(404, "", t0));
     }
     let Ok(limit) = p.limit else {
         return Ok(text(404, "Not Found", t0));
@@ -319,6 +320,10 @@ mod tests {
         let p = parse("/v1/txs//coin/5?account=q%3Ar");
         assert_eq!(p.account, "q:r");
         let p = parse("/v1/txs/");
+        assert!(p.account.is_empty());
+        let p = parse("/v1/txs?chain=2");
+        assert!(p.account.is_empty());
+        let p = parse("/v1/txs//coin/0");
         assert!(p.account.is_empty());
         assert_eq!(p.namespace, "coin");
         let p = parse("/v1/txs/a%20b/coin/-1");

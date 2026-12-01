@@ -200,7 +200,7 @@ pub enum FieldRuleKind {
     /// takes ours' order. A row missing, extra or changed (a `last: N` window over other rows
     /// among them) stays a diff. Visible hit `/~graphql-oracle-row-order`.
     OracleRowOrder,
-    /// Node-checked; `field` is `<root>.totalCount` of a root `transactions` connection. A
+    /// Node-checked; `field` is `transactions.totalCount` (no alias, no other root). A
     /// request pinned to one chain and one height (`chainId`, `minHeight` = `maxHeight`) with
     /// `isCoinbase: true` and no other filter: the oracle counts 1, ours counts the block's
     /// transactions plus its coinbase. Explained only when the oracle's count is 1 and ours'
@@ -428,6 +428,15 @@ impl CompareConfig {
             {
                 bail!(
                     "graphql.field_rules: {:?} needs `<root>.totalCount`, not {:?}",
+                    r.rule,
+                    r.field
+                );
+            }
+            if r.rule == FieldRuleKind::OracleCoinbaseCountOne
+                && r.field != "transactions.totalCount"
+            {
+                bail!(
+                    "graphql.field_rules: {:?} takes `transactions.totalCount`, not {:?}",
                     r.rule,
                     r.field
                 );
@@ -784,6 +793,8 @@ field_rules = [
                 "\"block.transactions.totalCount\"",
             ),
             text.replace("\" }", "\", ours = \"1\" }"),
+            // A root that is not `transactions` could never apply: refused at load.
+            text.replace("\"transactions.totalCount\"", "\"transfers.totalCount\""),
         ] {
             let c: CompareConfig = toml::from_str(&bad).unwrap();
             assert!(c.validate().is_err(), "{bad}");

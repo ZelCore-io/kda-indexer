@@ -2304,7 +2304,8 @@ fn var_default(query: &str, var: &str) -> bool {
 }
 
 /// Kind `oracle_coinbase_count_one`: the one block a request pins, as (chain, height), for
-/// root `key` of document `query`. The root must be the `transactions` field, with
+/// root `key` of document `query` (the rule applies to the response key `transactions`
+/// only, so an aliased request is never explained). The root must be the `transactions` field, with
 /// `isCoinbase: true`, one `chainId` and `minHeight` = `maxHeight`, and no other argument
 /// with a value (paging aside): ours then counts the block's transactions plus its coinbase.
 /// A value the harness cannot read (a variable left to its default, a literal that is not

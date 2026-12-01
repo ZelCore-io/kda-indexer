@@ -8119,8 +8119,9 @@ async fn e2_referee_capped(
 
 /// The referee reads a stored record's KNOWN-GAP hits with
 /// the live run's request text. #520's shape (a follow-page fault on a P key) and #37's
-/// (QNonFungibleAccount, ours without the oracle's one chain row) are known gaps, never
-/// explained; the same fault on another account stays unexplained.
+/// (QFungibleAccount, ours without the oracle's one chain row) are known gaps, never
+/// explained; the same fault on another account stays unexplained, and the same missing
+/// chain row on QNonFungibleAccount is unexplained too (the NFT half was narrowed out).
 #[tokio::test]
 async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
     use crate::report::{DiffEntry, DiffKind};
@@ -8131,6 +8132,12 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
         ops.join("QNonFungibleAccount.graphql"),
         "# kdx: oracle\nquery QNonFungibleAccount($accountName: String!) { nonFungibleAccount(\
          accountName: $accountName) { id accountName chainAccounts { id chainId accountName } } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ops.join("QFungibleAccount.graphql"),
+        "# kdx: oracle\nquery QFungibleAccount($accountName: String!) { fungibleAccount(\
+         accountName: $accountName) { accountName chainAccounts { chainId accountName } } }\n",
     )
     .unwrap();
     let cfg = || {
@@ -8170,8 +8177,23 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
         json!({"data": {"nonFungibleAccount": {"id": "n", "accountName": "k:a",
             "chainAccounts": rows}}})
     };
+    let fung = |rows: Value| json!({"data": {"fungibleAccount": {"accountName": "k:a", "chainAccounts": rows}}});
     let row = json!({"id": "c8", "chainId": "8", "accountName": "k:a"});
+    let frow = |c: &str| json!({"chainId": c, "accountName": "k:a"});
     let q = e2_stored(
+        "QFungibleAccount",
+        json!({"accountName": "k:a"}),
+        fung(json!([frow("1")])),
+        fung(json!([frow("1"), frow("8")])),
+        vec![DiffEntry {
+            path: "/data/fungibleAccount/chainAccounts/1".into(),
+            kind: DiffKind::Missing,
+            a: None,
+            b: Some(frow("8")),
+        }],
+    );
+    // The same missing chain row on the NFT operation is unexplained.
+    let nq = e2_stored(
         "QNonFungibleAccount",
         json!({"accountName": "k:a"}),
         nft(json!([])),
@@ -8202,6 +8224,9 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
     assert!(rep.passed(), "a known gap is no unexplained record");
     let rep = e2_referee(cfg(), dir.path(), &[other]).await;
     assert_eq!((rep.unexplained, rep.known_gap), (1, 0), "{rep:?}");
+    let rep = e2_referee(cfg(), dir.path(), &[nq]).await;
+    assert_eq!((rep.unexplained, rep.known_gap), (1, 0), "{rep:?}");
+    assert!(!rep.passed(), "an NFT chain-row difference is unexplained");
 }
 
 /// A ctx whose node holds tx `t2` at chain 0 height 100 (block B100, payload P100) with
@@ -9811,7 +9836,70 @@ async fn oracle_coinbase_count_one_only_against_the_nodes_block() {
     assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
 }
 
-/// The request shapes `coinbase_one_block` reads: variables or literals, an alias; a
+/// The count rule reads the node's CANONICAL block at the height. The node also holds an
+/// orphan at (chain 0, H), listed before the canonical header, with 10 transactions; the
+/// canonical block `BLKCB` has 30. Ours 31 is explained, naming `BLKCB`; ours 11 (the
+/// orphan's count + 1) stays the count diff, with the "not settled" note.
+#[tokio::test]
+async fn oracle_coinbase_count_one_uses_the_canonical_block_not_an_orphan() {
+    use crate::graphql_norm::COINBASE_COUNT_ONE_PATH;
+    const H: u64 = 5_431_964;
+    let count = "/data/transactions/totalCount";
+    let rule = r#"[{ field = "transactions.totalCount", rule = "oracle_coinbase_count_one" }]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    // The orphan first: a read of "the first header at the height" would take it.
+    let orphan_rks: Vec<String> = (0..10).map(|i| format!("o{i:03}")).collect();
+    d3_block(&mut node, "BLKOR", H, &orphan_rks);
+    let orphan_hdr = node.headers.remove(&(0, H)).unwrap();
+    let canon_rks: Vec<String> = (0..30).map(|i| format!("t{i:03}")).collect();
+    d3_block(&mut node, "BLKCB", H, &canon_rks);
+    let mut both = orphan_hdr;
+    both.extend(node.headers.remove(&(0, H)).unwrap());
+    node.headers.insert((0, H), both);
+    node.canon.insert((0, H), "BLKCB".into());
+    let au = ours_fn_server(|_: &Value| json!({"data": null})).await;
+    let ctx = known_class_ctx(
+        node,
+        dir.path(),
+        "kda_indexer_graphql",
+        au.trim_end_matches('/'),
+        r#"[["a", "b"]]"#,
+        rule,
+    )
+    .await;
+    let vars = h7_vars(&[
+        ("chainId", json!("0")),
+        ("minHeight", json!(H)),
+        ("maxHeight", json!(H)),
+        ("first", json!(25)),
+    ]);
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    // The canonical count + 1 is the hit, on the canonical block.
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars, (31, 1), "t024").await;
+    assert!(has(&d, COINBASE_COUNT_ONE_PATH) && !has(&d, count), "{d:?}");
+    assert!(note.is_none(), "{note:?}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == COINBASE_COUNT_ONE_PATH)
+        .unwrap();
+    assert_eq!(hit.a.as_ref().unwrap()["block"], json!("BLKCB"));
+    assert_eq!(hit.a.as_ref().unwrap()["nodeTxs"], json!(30));
+    // The orphan's count + 1 does not explain the difference.
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars, (11, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    assert!(
+        note.unwrap_or_default()
+            .contains("oracle coinbase count 1 not settled"),
+        "orphan count"
+    );
+}
+
+/// The request shapes `coinbase_one_block` reads: variables or literals (an alias is read
+/// here, though the rule's field only names the response key `transactions`); a
 /// variable left to its default, another root field or a non-numeric chain refuse.
 #[test]
 fn coinbase_one_block_reads_one_chain_and_one_height() {

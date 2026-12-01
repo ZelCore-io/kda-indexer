@@ -659,24 +659,34 @@ mod tests {
             known(&req("QTransactionsByAccount", "k:00465174a5"), &d).0,
             "diff"
         );
-        // Q: the marker on the four operations is a known gap, elsewhere a diff.
+        // Q: the marker on the two fungible operations is a known gap, elsewhere a diff.
         let q = vec![DiffEntry {
             path: crate::graphql_norm::MISSING_CHAIN_ROWS_PATH.into(),
             kind: DiffKind::Missing,
             a: None,
             b: Some(serde_json::json!({"list": "/data/x", "missing": [["1", null]]})),
         }];
-        // The four operations' names come from the entry (no capture stem in the sources).
+        // The two fungible operations' names come from the entry (no capture stem in the
+        // sources).
         let qe = al
             .entries
             .iter()
             .find(|e| e.id == "known-gap-q-missing-chain-rows")
             .unwrap();
-        assert_eq!(qe.request_any.len(), 4);
+        assert_eq!(qe.request_any.len(), 2);
         for r in &qe.request_any {
             let stem = r.trim_start_matches("graphql:").trim_end();
+            assert!(!stem.contains("NonFungible"), "{stem}");
             assert_eq!(known(&req(stem, "k:a"), &q).0, "known-gap", "{stem}");
         }
+        // The non-fungible operations are no longer covered: the marker is a plain diff.
+        assert_eq!(known(&req("QNonFungibleAccount", "k:a"), &q).0, "diff");
+        assert!(
+            !al.entries
+                .iter()
+                .any(|e| e.id == qe.id && e.request_any.iter().any(|r| r.contains("NonFungible"))),
+            "no non-fungible operation in the entry"
+        );
         assert_eq!(
             known(&req("QFungibleAccountsByPublicKey", "k:a"), &q).0,
             "diff"

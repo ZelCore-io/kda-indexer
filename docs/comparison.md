@@ -440,8 +440,9 @@ its doc.
   `accountName: ""`, and bad block or depth arguments. Stock answers `[]`, a value, or
   `INTERNAL_SERVER_ERROR` for the same requests (final cycle 2026-11-27: 119 rows in 9
   groups; run 2 met them too).
-- Malformed `/v1/txs` paths: `//coin/0` answers 400 on ours and 404 on kda-txs;
-  `..%2F..%2Fx` answers 200 `[]` on ours and 404 on kda-txs (8 rows in 2 groups).
+- Malformed `/v1/txs` paths: `..%2F..%2Fx` answers 200 `[]` on ours and 404 on kda-txs.
+  (`//coin/0` and a request with no account answer 404 with an empty body on both sides
+  since PR #93. The 8 rows in 2 groups of the final cycle counted both paths.)
 - A coinbase's request key: GraphQL `transaction(requestKey:)` answers the coinbase, as stock
   does (since PR #81), and REST `/txs/txs?requestkey=` answers 404 `Tx not found` on both
   sides. One key is a stock quirk: the first blocks of chains 10 to 19 (height 852054) share

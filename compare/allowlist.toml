@@ -644,11 +644,11 @@ route = "other"
 json_path_glob = "/~known-gap-missing-chain-rows"
 condition = "any"
 request_contains = "graphql:"
-request_any = ["graphql:QFungibleAccount ", "graphql:FungibleAccount-78665e6d ", "graphql:NonFungibleAccount-f77b27d1 ", "graphql:QNonFungibleAccount "]
-baseline_per_hour = 2.22
-reason = "(OUR DEFECT, stored bytes; on the post-cutover gap list): an ours-side chain row missing. The harness's marker: a plain chain-row list where ours' (chainId, tokenId) keys are a strict subset of the oracle's; the oracle's extra rows leave and the rows both hold still compare field by field. On the non-fungible path (`nonFungibleAccount.chainAccounts`) an empty list of ours is the marker too (every oracle chain row missing); on the fungible path it stays a diff. Scoped to QFungibleAccount, FungibleAccount-78665e6d, NonFungibleAccount-f77b27d1 and QNonFungibleAccount; on any other operation the marker is a plain diff. A row only ours holds, or any other difference in the record, stays unexplained. Live-run baseline: 9 records (QFungibleAccount 5, FungibleAccount-78665e6d 2, NonFungibleAccount-f77b27d1 1, QNonFungibleAccount 1) in the 00:55:00-04:58:10Z window (4.05 h) = 2.22/h; gate limit 3.33/h."
+request_any = ["graphql:QFungibleAccount ", "graphql:FungibleAccount-78665e6d "]
+baseline_per_hour = 1.73
+reason = "(OUR DEFECT, stored bytes; on the post-cutover gap list): an ours-side chain row missing. The harness's marker: a plain chain-row list where ours' (chainId, tokenId) keys are a strict subset of the oracle's; the oracle's extra rows leave and the rows both hold still compare field by field. Scoped to the fungible operations QFungibleAccount and FungibleAccount-78665e6d; on any other operation, the two non-fungible ones (NonFungibleAccount-f77b27d1, QNonFungibleAccount) included, the marker is a plain diff and counts as unexplained. The non-fungible half was removed after the NFT parity release (the skipped v1 rows it covered are fixed; a live check shows ours equal to stock on NFT holdings). A row only ours holds, or any other difference in the record, stays unexplained. Live-run baseline: 7 records (QFungibleAccount 5, FungibleAccount-78665e6d 2) in the 00:55:00-04:58:10Z window (4.05 h) = 1.73/h; gate limit 2.59/h."
 status = "KNOWN-GAP"
-ruling = "Added after review (the non-fungible chainAccounts path; the cap unchanged)."
+ruling = "Added after review (the non-fungible chainAccounts path; the cap unchanged). Narrowed to the fungible operations (controller ruling, PR #93): NFT chain-row differences count as unexplained."
 owner_note = "KNOWN-GAP (accepted for the production cutover after review): never explained; listed for the owner in the cutover package."
 
 [[entry]]

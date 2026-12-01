@@ -48,8 +48,9 @@ const MAX_LIMIT: u64 = 10_000;
 /// parse; an empty, zero or non-numeric value means the default 50; above 10,000 it is
 /// capped, before its fraction is looked at). A negative value, or a fractional one up to
 /// 10,000, is `404 Not Found`, as is a fourth path segment. A missing or empty account is
-/// `404` with an empty body, as kda-txs answers it (`/v1/txs?chain=2`). Genesis transactions are hidden. The answer is capped at
-/// `api.v1txs_max_body_mb` (32 MB by default; `503` past it, use a smaller `limit`).
+/// `404` with an empty body, as kda-txs answers it (`/v1/txs?chain=2`). Genesis transactions
+/// are hidden. The answer is capped at `api.v1txs_max_body_mb` (32 MB by default; `503` past
+/// it, use a smaller `limit`).
 ///
 /// The read has its own time budget and slot pool, apart from the other routes: it runs for
 /// up to `api.v1txs_deadline_ms` (30 s by default; `504` past it, where kda-txs answers 404)

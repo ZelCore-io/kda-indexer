@@ -562,7 +562,8 @@ pub fn oracle_row_order(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
 }
 
 /// Marker: ours lacks chain rows the oracle lists (KNOWN-GAP entry
-/// `known-gap-q-missing-chain-rows`, scoped to the four account operations; never explained).
+/// `known-gap-q-missing-chain-rows`, scoped to the two fungible account operations; on any
+/// other operation, the non-fungible ones included, it is a plain diff; never explained).
 pub const MISSING_CHAIN_ROWS_PATH: &str = "/~known-gap-missing-chain-rows";
 
 /// On the normalised answers: in each plain list (not a connection's `edges`)
