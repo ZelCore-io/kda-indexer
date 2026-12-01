@@ -351,6 +351,16 @@ its doc.
   build sent whole seconds (`graphql-h9-creation-time-fraction`, no longer hit).
 - JSON texts that hold objects (`payload.data`, results) may order keys differently
   (`graphql-r57-json-object`).
+- Row order: `transfers` lists the same rows newest block first, where stock sorts by
+  `creationTime` and so lists rows of one `creationTime` at different heights the other way
+  round; `nonFungibleTokenBalances` lists holdings in our key order (ledger, blake2b-128 of the
+  token id, chain). Accepted only when both lists hold the same rows, every selected field
+  equal, and ours is in that order (`graphql-oracle-row-order`, field rule `oracle_row_order`);
+  a `first`/`last` page over other rows, or a row missing, extra or changed, is reported.
+- A `/txs/tx` or `/txs/txs` request key that is not one (clients send `requestkey=<coinbase>`)
+  is not asked of the node; ours and chainweb-data both answer 404, compared in the
+  chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row
+  (`not-a-request-key`).
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data
@@ -423,7 +433,11 @@ wrong. Each entry names the function and the read in `node_read`:
 - orphan rows: stock lists rows or counts from non-canonical blocks; the node's canonical header
   at the row's chain and height says another block (`orphan-rows-txs`, `oracle-orphan`,
   `oracle-orphan-rows`, `graphql-r58-oracle-orphan-dupes`, `graphql-r97-oracle-chain-dupes`).
-  The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network));
+  The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
+  where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
+  ours lists once: by hash when selected (the node's canonical block there must be ours'),
+  else only copies equal on every selected field, with the node holding a canonical block
+  there (two blocks at one chain and height cannot both be canonical);
 - missing rows: stock lacks rows the node's `/poll` puts in a canonical block
   (`cwd-missing-node`, `cwd-missing-node-coinbase`, `cwd-events-missing-node`,
   `kdatxs-missing-node`, `kdatxs-events-node`, `oracle-gap`, `graphql-r75-h7-unindexed`,
@@ -432,9 +446,13 @@ wrong. Each entry names the function and the read in `node_read`:
   ([graphql.md](graphql.md#accounts));
 - wrong counts: stock's `totalCount` disagrees with the rows the node holds
   (`graphql-oracle-count-short`, `graphql-r97-oracle-list-over-count`,
-  `graphql-r75-oracle-counts-heights`, `graphql-r58-by-key-extra-row`);
+  `graphql-r75-oracle-counts-heights`, `graphql-r58-by-key-extra-row`), and a complete page
+  whose count stock gives below its own rows, ours' count equal to its rows and the rows the
+  same by identity (`graphql-r60-count-self-consistent`; seen on `isCoinbase: true` pages of
+  one block, stock's count 1);
 - wrong values: stock's field differs from the node's command or output for that request key
-  (`graphql-r62-payload-data`, `graphql-r75-exec-payload-data`, `graphql-r75-payload-rollback`,
+  (`graphql-r62-payload-data`, `graphql-r75-exec-payload-data`, `graphql-cont-payload-data`,
+  `graphql-r75-payload-rollback`,
   `graphql-r75-signer-address`, `graphql-r75-nested-order-index`,
   `graphql-oracle-decimal-zeros`), and signer order (`cmd.signers`: stock lists one
   transaction's signers in another order; the node's command order and ours agree, 1 record,
