@@ -2,7 +2,8 @@
 //! has, zero balances included, as the stock indexer lists its `Balances` rows (a row appears
 //! when a ledger event names the account for the token and never goes away; the native
 //! `/nft/accounts` route lists balances above zero only). A zero balance is listed once its
-//! guard has been read, and only within the holdings cap (see [`nft_rows`]). `NonFungibleTokenBalance.guard` and `.info` come from
+//! guard and token info are read and answer with no error, and only within the holdings cap
+//! (see [`nft_rows`]). `NonFungibleTokenBalance.guard` and `.info` come from
 //! `NftDetails`, which the reconciler fills with two fixed `/local` forms; resolvers never call
 //! the node. Details read before the balance row last moved are served (stale, as stale
 //! balances are served). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
@@ -48,10 +49,12 @@ pub struct NftItem {
 /// is cut there and says so (a cut list is never served as complete). Zero balances follow, in
 /// key order, while the whole list stays within `cap`; zero rows past it are left out without
 /// a cut (stock has no cap; an account whose positive holdings fit is never answered with a
-/// `LIMIT` error because of its zero rows). A zero balance is listed only once the fill has
-/// stored its holder details row (any status): a store written by an older binary has no
-/// guard rows for zero balances, and listing them before the fill reads their guards would
-/// add `NOT_AVAILABLE` errors to answers that were clean, so they appear as the fill reads them.
+/// `LIMIT` error because of its zero rows). A zero balance is listed only when every field of
+/// it answers with no error ([`NftItem::answers_cleanly`]: its guard read and found, and its
+/// token info read and answering cleanly). The older binary listed no zero balance, so listing
+/// one whose guard or info is not read yet, failed, or held back by a node error would add a
+/// `NOT_AVAILABLE` error to an answer that was clean; such a row appears once the fill has read
+/// both (a node error is retried on the walk's next lap, a failed guard once its balance moves).
 pub fn nft_rows(
     view: &View,
     account: &str,
@@ -91,11 +94,7 @@ pub fn nft_rows(
                 continue;
             }
             let (holder, info) = nft::details(&view.txn, &key)?;
-            if !positive && holder.is_none() {
-                continue;
-            }
-            let rows_of = if positive { &mut out } else { &mut zero };
-            rows_of.push(NftItem {
+            let item = NftItem {
                 token_id: r.token_id.clone(),
                 ledger: d
                     .name(DictKind::Module, r.ledger)
@@ -105,7 +104,12 @@ pub fn nft_rows(
                 balance: r.balance.clone(),
                 holder,
                 info,
-            });
+            };
+            if positive {
+                out.push(item);
+            } else if item.answers_cleanly() {
+                zero.push(item);
+            }
         }
         match rows.last() {
             Some((k, _)) if rows.len() == 256 => {
@@ -384,13 +388,7 @@ impl NonFungibleTokenBalance {
     /// null the whole account).
     async fn guard(&self, ctx: &Context<'_>) -> Sel<IGuard> {
         let field = "NonFungibleTokenBalance.guard";
-        let found = self
-            .item
-            .holder
-            .as_ref()
-            .filter(|h| h.status == nft::DETAIL_FOUND)
-            .and_then(|h| serde_json::from_str::<serde_json::Value>(&h.guard).ok());
-        if let Some(g) = found {
+        if let Some(g) = self.item.guard_value() {
             return Sel(map_guard(&g, None));
         }
         let e = not_available(field, self.item.holder.as_ref().map(|h| h.status));
@@ -413,27 +411,12 @@ impl NonFungibleTokenBalance {
     /// when there is no usable row. On marmalade v1, a policy read that failed or found no
     /// row answers stock's `{uri: "unknown", supply: 0, precision: 0}` with no error.
     async fn info(&self) -> Result<Option<NonFungibleToken>> {
-        match &self.item.info {
-            Some(t) if t.status == nft::DETAIL_FOUND => Ok(Some(NonFungibleToken {
-                precision: t.precision,
-                supply: int_of(&t.supply),
-                uri: t.uri.clone(),
-            })),
-            Some(t) if t.status == nft::DETAIL_UNDEFINED => Ok(None),
-            Some(t)
-                if self.item.ledger == V1_LEDGER
-                    && (t.status == nft::DETAIL_FAILED || t.status == nft::DETAIL_ABSENT) =>
-            {
-                Ok(Some(NonFungibleToken {
-                    precision: 0,
-                    supply: 0,
-                    uri: V1_URI_UNKNOWN.to_owned(),
-                }))
+        match self.item.info_answer() {
+            InfoAnswer::Clean(t) => Ok(t),
+            InfoAnswer::Unsettled => Ok(None),
+            InfoAnswer::Unavailable(status) => {
+                Err(not_available("NonFungibleTokenBalance.info", status))
             }
-            t => Err(not_available(
-                "NonFungibleTokenBalance.info",
-                t.as_ref().map(|t| t.status),
-            )),
         }
     }
     async fn token_id(&self) -> &str {
@@ -441,6 +424,58 @@ impl NonFungibleTokenBalance {
     }
     async fn version(&self) -> String {
         ledger_version(&self.item.ledger)
+    }
+}
+
+/// What `NonFungibleTokenBalance.info` answers for a holding.
+#[derive(Debug, Clone)]
+pub enum InfoAnswer {
+    /// Read and settled: the token (found, or marmalade v1's stock `{unknown, 0, 0}` when its
+    /// policy read failed or found no row), or `null` for a ledger without `get-token-info`.
+    Clean(Option<NonFungibleToken>),
+    /// Marmalade v1 info stored undefined (by an older binary, kept on a node error): `null`
+    /// with no error, as the older binary answered, but not read by this binary yet.
+    Unsettled,
+    /// No usable row (`status` of the stored row, if any): `null` with `NOT_AVAILABLE`.
+    Unavailable(Option<u8>),
+}
+
+impl NftItem {
+    /// The holding's guard, when it was read, found and parses (else the field errors).
+    pub fn guard_value(&self) -> Option<serde_json::Value> {
+        self.holder
+            .as_ref()
+            .filter(|h| h.status == nft::DETAIL_FOUND)
+            .and_then(|h| serde_json::from_str(&h.guard).ok())
+    }
+
+    /// The token info answer (the one source for both the `info` field and the zero-balance
+    /// listing rule, so the two cannot disagree).
+    pub fn info_answer(&self) -> InfoAnswer {
+        let v1 = self.ledger == V1_LEDGER;
+        match &self.info {
+            Some(t) if t.status == nft::DETAIL_FOUND => InfoAnswer::Clean(Some(NonFungibleToken {
+                precision: t.precision,
+                supply: int_of(&t.supply),
+                uri: t.uri.clone(),
+            })),
+            Some(t) if t.status == nft::DETAIL_UNDEFINED && v1 => InfoAnswer::Unsettled,
+            Some(t) if t.status == nft::DETAIL_UNDEFINED => InfoAnswer::Clean(None),
+            Some(t) if v1 && (t.status == nft::DETAIL_FAILED || t.status == nft::DETAIL_ABSENT) => {
+                InfoAnswer::Clean(Some(NonFungibleToken {
+                    precision: 0,
+                    supply: 0,
+                    uri: V1_URI_UNKNOWN.to_owned(),
+                }))
+            }
+            t => InfoAnswer::Unavailable(t.as_ref().map(|t| t.status)),
+        }
+    }
+
+    /// Whether every field of this holding answers with no error and from a settled read: the
+    /// rule for listing a zero balance (positive balances are listed whatever their details).
+    pub fn answers_cleanly(&self) -> bool {
+        self.guard_value().is_some() && matches!(self.info_answer(), InfoAnswer::Clean(_))
     }
 }
 

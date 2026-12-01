@@ -925,10 +925,17 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
     which the first 10,000 come with a `nft_holdings` `LIMIT` error. Zero balances follow
     while the list stays within 10,000; those past it are left out with no error, so an
     account whose positive holdings fit never gets a `LIMIT` error from its zero rows.
-  - A zero balance is listed once the reconciler has read its guard (any outcome). On a store
-    upgraded from a binary that did not read zero-balance guards, zero balances therefore
-    appear progressively as the fill reaches them (see `docs/operations.md`), never with an
-    error.
+  - A zero balance is listed only when every field of it answers with no error: its guard
+    was read and found, and its token info was read and answers cleanly (found; on marmalade
+    v1 a policy read that failed or found no row, answered `{uri: "unknown", supply: 0,
+    precision: 0}`; `null` for a ledger without `get-token-info`). A zero balance whose guard
+    or info is not read yet, failed (v2 info, or any guard), or is held back by a node error
+    is not listed; a v1 info stored undefined by an older binary is not listed until read
+    again. Positive balances are listed whatever their details, as before. On a store upgraded
+    from a binary that did not list zero balances, they therefore appear progressively as the
+    fill reads them (see `docs/operations.md`), never with an error. A zero balance whose guard
+    read failed or found no row stays unlisted until its balance row moves and is read again
+    (stock would list it).
   - Stock's rows are its `Balances` rows of the two marmalade ledgers with a token id: one per
     (chain, account, ledger, token), inserted when a ledger `MINT` names the account, a
     `TRANSFER` names it as receiver, or a 4-param `RECONCILE` names it as sender or receiver

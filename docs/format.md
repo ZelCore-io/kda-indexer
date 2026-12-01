@@ -761,7 +761,7 @@ the one-time fill.
 `NftDetails` (`nft.rs`) caches the GraphQL `NonFungibleTokenBalance.guard` and `.info`. `as_of`
 is the node tip of the answer, or, without an answer, the chain's tail (at least the balance
 row's `as_of`). A row is due again once its balance row's `as_of` passes it. Every balance
-row gets a guard row, zero balances included (GraphQL lists them). Status 4 (undefined) is
+row gets a guard row, zero balances included (GraphQL lists one once its guard and info answer cleanly). Status 4 (undefined) is
 final except on `marmalade.ledger`, whose info is read with `get-policy-info`: a status-4 row
 there, written by an older binary, is read again and replaced. Guard JSON and uri are capped
 at 4,096 bytes. Like the other additive

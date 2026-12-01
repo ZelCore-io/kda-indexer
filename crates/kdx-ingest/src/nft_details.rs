@@ -31,7 +31,11 @@
 //! undefined and no guard rows for zero balances. Both are due to this walk (an undefined
 //! v1 row is never final, see [`info_covers`]), so the walk fills them by itself after the
 //! binary upgrade, at the `local_rps` budget, with no resync and no config change. GraphQL
-//! lists a zero balance only once its guard row is stored, so the transition adds no error.
+//! lists a zero balance only once its guard is read and found and its token info answers with
+//! no error, so the transition adds no error. A node error stores nothing, so the row is read
+//! again when the walk next reaches it (the next lap: during the post-upgrade fill, that is
+//! after the first lap ends); a failed or absent guard keeps the row unlisted until its
+//! balance row moves.
 
 use std::collections::HashSet;
 
@@ -366,6 +370,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
+            let mut flaked = false;
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
                 let mut buf = Vec::new();
@@ -412,6 +417,16 @@ mod tests {
                 let fail =
                     |m: &str| json!({"result": {"status": "failure", "error": {"message": m}}});
                 let ok = |d: Value| json!({"result": {"status": "success", "data": d}, "metaData": {"blockHeight": 21}});
+                if t == "t:flaky" && code.contains(".get-token-info ") && !flaked {
+                    // One node error (a non-2xx the client does not retry) on this token's first info read.
+                    flaked = true;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    continue;
+                }
                 let body = if t == HOSTILE || t == "t:gone" {
                     fail("No value found in table marmalade-v2.ledger_ledger for key: t:x\") (coi...")
                 } else if code.contains(".get-policy-info ") {
@@ -734,6 +749,40 @@ mod tests {
         );
         let st = step(&hot, &local, &mut cursor).await.unwrap();
         assert_eq!(st.calls(), 0, "nothing loops: {st:?}");
+    }
+
+    /// A zero balance whose guard was read but whose token info call hit a node error (so
+    /// GraphQL does not list it yet) is read again on the walk's next lap, not left until its
+    /// balance moves: here the table is shorter than a step, so the next step is the next lap.
+    #[tokio::test]
+    async fn a_node_error_on_a_zero_rows_info_is_retried_on_the_next_lap() {
+        let d = tempfile::tempdir().unwrap();
+        let hot = store(
+            d.path(),
+            &[
+                ("k:alice", V2, "t:1", "1.0"),
+                ("k:bob", V2, "t:2", "1.0"),
+                ("k:erin", V2, "t:flaky", "0.0"),
+            ],
+        );
+        let local = client(&fake_node(Arc::new(Mutex::new(Vec::new()))));
+        let mut cursor = None;
+        let st = step(&hot, &local, &mut cursor).await.unwrap();
+        assert_eq!((st.ok, st.node_errors, st.calls()), (5, 1, 6), "{st:?}");
+        assert!(!st.node_failing());
+        assert_eq!(cursor, None, "the walk wraps");
+        let (g, i) = details_of(&hot, 2, 0, "t:flaky");
+        assert_eq!(g.unwrap().status, nft::DETAIL_FOUND);
+        assert!(i.is_none(), "nothing stored on a node error");
+
+        let st = step(&hot, &local, &mut cursor).await.unwrap();
+        assert_eq!((st.ok, st.calls()), (1, 1), "only the info, again: {st:?}");
+        assert_eq!(
+            details_of(&hot, 2, 0, "t:flaky").1.unwrap().status,
+            nft::DETAIL_FOUND
+        );
+        let st = step(&hot, &local, &mut cursor).await.unwrap();
+        assert_eq!(st.calls(), 0, "{st:?}");
     }
 
     /// An outage (connection refused) stores nothing, parks nothing and keeps the cursor; the

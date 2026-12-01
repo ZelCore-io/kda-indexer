@@ -212,7 +212,7 @@ async fn big_holder(n: usize, q: &str) -> Value {
 }
 
 /// `n` holdings of `k:big` on chain 0 (`t:0`..) and `zeros` zero balances (`z:0`..) whose
-/// guards the fill has read.
+/// guards and token info the fill has read.
 async fn big_holder_with_zeros(n: usize, zeros: usize, q: &str) -> Value {
     let d = tempfile::tempdir().unwrap();
     let g = kdx_hot::Geometry {
@@ -239,6 +239,14 @@ async fn big_holder_with_zeros(n: usize, zeros: usize, q: &str) -> Value {
                 guard: r#"{"keys":["k1"],"pred":"keys-all"}"#.into(),
             };
             nft::put_holder_details(&mut txn, &k, &h).unwrap();
+            let info = TokenDetails {
+                status: nft::DETAIL_FOUND,
+                as_of: 20,
+                precision: 0,
+                supply: "1.0".into(),
+                uri: "ipfs://z".into(),
+            };
+            nft::put_token_details(&mut txn, &nft::token_details_key_of(&k), &info).unwrap();
         }
         txn.commit().unwrap();
     }
@@ -439,7 +447,9 @@ async fn zero_balances_fill_the_cap_but_never_cut_it() {
 }
 
 /// The store right after the binary upgrade: zero balances have no guard row yet. Such a row
-/// is not listed and adds no error; once the fill stores its guard row (any status) it is.
+/// is not listed and adds no error; once the fill has read its guard and its token info answers
+/// cleanly it is. A zero row whose v2 info has no usable row stays unlisted (even for a query
+/// that asks no `info`: the rule is per row, not per query).
 /// Marmalade v1 info: stored undefined (not read again yet) is `null`; a policy read that
 /// failed or found no row answers stock's `{uri: "unknown", supply: 0, precision: 0}`; none
 /// of them adds an error. A v2 info failure still answers `null` with `NOT_AVAILABLE`.
@@ -516,15 +526,238 @@ async fn unread_zero_rows_are_hidden_and_v1_failures_answer_unknown() {
         if read_zero {
             assert_eq!(items.len(), 5, "{v}");
             assert_eq!(info("t:sold"), Some(unknown.clone()), "{v}");
-            assert_eq!(
-                v["data"]["z"],
-                json!({"nonFungibleTokenBalances": [{"tokenId": "t:gone"}]}),
-                "{v}"
-            );
+            assert_eq!(v["data"]["z"], Value::Null, "v2 info absent: {v}");
         } else {
             assert_eq!(items.len(), 4, "the unread zero row is not listed: {v}");
             assert_eq!(info("t:sold"), None, "{v}");
             assert_eq!(v["data"]["z"], Value::Null, "nothing listed yet: {v}");
         }
     }
+}
+
+/// Fix round 2 (owner rule: no `errors` entry on an answer that is clean today). A zero row is
+/// listed only when every field it can be asked for answers with no error:
+/// - guard read, info not stored (the info call hit a node timeout): not listed;
+/// - guard failed, absent, or unparseable: not listed;
+/// - v2 info failed, v1 info stored undefined (not settled): not listed;
+/// - guard found and info found: listed; v1 info failed: listed with stock's `{unknown, 0, 0}`.
+/// An account with positive rows and only unlistable zero rows answers exactly today's rows
+/// with no error; one with only unlistable zero rows answers `null`, as today.
+#[tokio::test]
+async fn zero_rows_are_listed_only_when_every_field_answers_cleanly() {
+    let d = tempfile::tempdir().unwrap();
+    let g = kdx_hot::Geometry {
+        max_gb: 1,
+        growth_mb: 16,
+    };
+    let hot = Arc::new(kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap());
+    {
+        let mut txn = hot.rw().unwrap();
+        let mut dict = HotDict::load(&txn).unwrap();
+        let mixed = dict.intern(DictKind::Account, "k:mixed");
+        let today = dict.intern(DictKind::Account, "k:today");
+        let only = dict.intern(DictKind::Account, "k:only-unread");
+        let v2 = dict.intern(DictKind::Module, V2);
+        let v1 = dict.intern(DictKind::Module, V1);
+        dict.persist(&mut txn).unwrap();
+        let guard = r#"{"keys":["k1"],"pred":"keys-all"}"#;
+        const NONE: u8 = 0;
+        // (account, ledger, token, balance, holder status (NONE: no row), guard text,
+        //  info status (NONE: no row))
+        let rows = [
+            (
+                mixed,
+                v2,
+                "t:p",
+                "1.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_FOUND,
+            ),
+            (
+                mixed,
+                v2,
+                "t:ok",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_FOUND,
+            ),
+            (
+                mixed,
+                v1,
+                "t:v1fb",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_FAILED,
+            ),
+            (
+                mixed,
+                v1,
+                "t:v1ab",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_ABSENT,
+            ),
+            (mixed, v2, "t:noinfo", "0.0", nft::DETAIL_FOUND, guard, NONE),
+            (
+                mixed,
+                v2,
+                "t:gfail",
+                "0.0",
+                nft::DETAIL_FAILED,
+                "",
+                nft::DETAIL_FOUND,
+            ),
+            (
+                mixed,
+                v2,
+                "t:gabs",
+                "0.0",
+                nft::DETAIL_ABSENT,
+                "",
+                nft::DETAIL_FOUND,
+            ),
+            (
+                mixed,
+                v2,
+                "t:gbad",
+                "0.0",
+                nft::DETAIL_FOUND,
+                "{",
+                nft::DETAIL_FOUND,
+            ),
+            (
+                mixed,
+                v2,
+                "t:v2fail",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_FAILED,
+            ),
+            (
+                mixed,
+                v1,
+                "t:v1undef",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_UNDEFINED,
+            ),
+            (
+                today,
+                v2,
+                "t:p",
+                "1.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_FOUND,
+            ),
+            (today, v2, "t:noinfo", "0.0", nft::DETAIL_FOUND, guard, NONE),
+            (
+                today,
+                v2,
+                "t:gfail",
+                "0.0",
+                nft::DETAIL_FAILED,
+                "",
+                nft::DETAIL_FOUND,
+            ),
+            (
+                today,
+                v1,
+                "t:v1undef",
+                "0.0",
+                nft::DETAIL_FOUND,
+                guard,
+                nft::DETAIL_UNDEFINED,
+            ),
+            (only, v2, "t:noinfo", "0.0", nft::DETAIL_FOUND, guard, NONE),
+            (
+                only,
+                v2,
+                "t:gabs",
+                "0.0",
+                nft::DETAIL_ABSENT,
+                "",
+                nft::DETAIL_FOUND,
+            ),
+        ];
+        for (acct, ledger, t, b, hs, gt, is) in rows {
+            nft::upsert_event(&mut txn, acct, t, 0, ledger, 10, b).unwrap();
+            let k = nft::nft_key(acct, ledger, &nft::token_hash(t), 0);
+            if hs != NONE {
+                let h = HolderDetails {
+                    status: hs,
+                    as_of: 20,
+                    guard: gt.into(),
+                };
+                nft::put_holder_details(&mut txn, &k, &h).unwrap();
+            }
+            let tk = nft::token_details_key_of(&k);
+            if is == nft::DETAIL_FOUND {
+                let info = TokenDetails {
+                    status: is,
+                    as_of: 20,
+                    precision: 0,
+                    supply: "1.0".into(),
+                    uri: "ipfs://x".into(),
+                };
+                nft::put_token_details(&mut txn, &tk, &info).unwrap();
+            } else if is != NONE {
+                nft::put_token_details(&mut txn, &tk, &TokenDetails::empty(is, 20)).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+    let fields = "nonFungibleTokenBalances { tokenId balance chainId version \
+                  guard { raw } info { precision supply uri } }";
+    let q = format!(
+        "{{ m: nonFungibleAccount(accountName: \"k:mixed\") {{ {fields} }} \
+           t: nonFungibleAccount(accountName: \"k:today\") {{ {fields} }} \
+           o: nonFungibleAccount(accountName: \"k:only-unread\") {{ {fields} }} \
+           c: nonFungibleChainAccount(accountName: \"k:today\", chainId: \"0\") {{ {fields} }} }}"
+    );
+    let v = serve(&d, hot, &q, GraphqlSettings::default()).await;
+    assert!(v.get("errors").is_none(), "no error anywhere: {v}");
+    let tokens = |acct: &str| {
+        let mut t: Vec<String> = v["data"][acct]["nonFungibleTokenBalances"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{acct}: {v}"))
+            .iter()
+            .map(|i| i["tokenId"].as_str().unwrap().to_owned())
+            .collect();
+        // Positive rows first (one here), zero rows after in key (hash) order.
+        assert_eq!(t[0], "t:p", "{v}");
+        t[1..].sort();
+        t
+    };
+    assert_eq!(tokens("m"), ["t:p", "t:ok", "t:v1ab", "t:v1fb"], "{v}");
+    let row = |acct: &str, t: &str| {
+        v["data"][acct]["nonFungibleTokenBalances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tokenId"] == t)
+            .cloned()
+            .unwrap()
+    };
+    let unknown = json!({"precision": 0, "supply": 0, "uri": "unknown"});
+    assert_eq!(row("m", "t:v1fb")["info"], unknown, "{v}");
+    assert_eq!(row("m", "t:v1ab")["info"], unknown, "{v}");
+    assert_eq!(row("m", "t:v1fb")["version"], "v1", "{v}");
+    assert_eq!(
+        row("m", "t:ok")["info"],
+        json!({"precision": 0, "supply": 1, "uri": "ipfs://x"}),
+        "{v}"
+    );
+    assert_eq!(row("m", "t:ok")["balance"], 0, "{v}");
+    // Exactly today's answer: the positive row only.
+    for acct in ["t", "c"] {
+        assert_eq!(tokens(acct), ["t:p"], "{acct}: {v}");
+    }
+    assert_eq!(v["data"]["o"], Value::Null, "{v}");
 }
