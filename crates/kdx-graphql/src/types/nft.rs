@@ -1,5 +1,7 @@
-//! Non-fungible accounts and token balances, served from `NftBalances`
-//! (balances above zero only, as native). `NonFungibleTokenBalance.guard` and `.info` come from
+//! Non-fungible accounts and token balances, served from `NftBalances`: every row the account
+//! has, zero balances included, as the stock indexer lists its `Balances` rows (a row appears
+//! when a ledger event names the account for the token and never goes away; the native
+//! `/nft/accounts` route lists balances above zero only). `NonFungibleTokenBalance.guard` and `.info` come from
 //! `NftDetails`, which the reconciler fills with two fixed `/local` forms; resolvers never call
 //! the node. Details read before the balance row last moved are served (stale, as stale
 //! balances are served). A holding with no usable details gets a `NOT_AVAILABLE` error on that field
@@ -38,8 +40,8 @@ pub struct NftItem {
     pub info: Option<TokenDetails>,
 }
 
-/// The positive holdings of `account` (on `chain` when given), at most `cap`, in key order,
-/// and whether there are more (a cut list is never served as complete).
+/// The holdings of `account` (on `chain` when given), zero balances included, at most `cap`,
+/// in key order, and whether there are more (a cut list is never served as complete).
 pub fn nft_rows(
     view: &View,
     account: &str,
@@ -66,7 +68,7 @@ pub fn nft_rows(
             ) else {
                 continue;
             };
-            if !r.positive() || chain.is_some_and(|x| x != c) {
+            if chain.is_some_and(|x| x != c) {
                 continue;
             }
             if out.len() == cap {
@@ -379,8 +381,9 @@ impl NonFungibleTokenBalance {
             chain: self.item.chain.to_string(),
         })))
     }
-    /// The token's info from `NftDetails`; `null` for a ledger without `get-token-info`
-    /// (marmalade v1), `null` with `NOT_AVAILABLE` when there is no usable row.
+    /// The token's info from `NftDetails` (marmalade v1's from `get-policy-info`); `null` for a
+    /// ledger without `get-token-info` (and not marmalade v1), `null` with `NOT_AVAILABLE`
+    /// when there is no usable row.
     async fn info(&self) -> Result<Option<NonFungibleToken>> {
         match &self.item.info {
             Some(t) if t.status == nft::DETAIL_FOUND => Ok(Some(NonFungibleToken {
@@ -420,8 +423,8 @@ fn not_available(field: &str, status: Option<u8>) -> async_graphql::Error {
     err(Code::NotAvailable, format!("{field}: {why}"))
 }
 
-/// `nonFungibleAccount` / `nonFungibleChainAccount` (`chain`): `null` when the account holds
-/// no token there. Every holding, as stock returns them, up to the safety cap
+/// `nonFungibleAccount` / `nonFungibleChainAccount` (`chain`): `null` when the account has no
+/// row there (not even a zero balance). Every holding, as stock returns them, up to the safety cap
 /// [`crate::MAX_NFT_HOLDINGS`], and whether they were cut
 /// there ([`holdings_cut`] says so on the list field).
 pub async fn non_fungible(

@@ -20,7 +20,8 @@ const V1: &str = "marmalade.ledger";
 /// One holder with four holdings at height 10:
 /// - `t:1` (v2): guard and info read at 20;
 /// - `t:2` (v2): nothing read yet;
-/// - `t:3` (v1): guard read at 5, before the row moved (stale), and no `get-token-info`;
+/// - `t:3` (v1): guard read at 5, before the row moved (stale), and info stored undefined by
+///   a binary that read v1 info with `get-token-info` (served `null` until the fill re-reads it);
 /// - `t:4` (v2): the node had no ledger row, and its info call failed.
 async fn answer(q: &str) -> Value {
     answer_with(q, GraphqlSettings::default()).await
@@ -136,7 +137,7 @@ async fn nft_guard_and_info_resolve_and_missing_details_error_per_field() {
         i1["info"],
         json!({"precision": 0, "supply": 1, "uri": "ipfs://x"})
     );
-    // Stale details are served; a v1 token has no info and no error.
+    // Stale details are served; a v1 token's undefined info is `null` with no error.
     let i3 = &items[at("t:3")];
     assert_eq!(
         (i3["version"].as_str(), &i3["guard"]["keys"]),
@@ -269,4 +270,117 @@ async fn holdings_over_the_cap_are_served_with_a_limit_error() {
             "nonFungibleTokenBalances"
         ])
     );
+}
+
+/// Zero balances are listed as stock lists them: a row stays once a ledger event named the
+/// account, at any balance, with its guard and info (marmalade v1's from `get-policy-info`).
+/// An account whose rows are all zero answers its rows, not `null`; an account with no row
+/// at all is `null`.
+#[tokio::test]
+async fn zero_balances_are_listed_and_v1_info_answers() {
+    let d = tempfile::tempdir().unwrap();
+    let g = kdx_hot::Geometry {
+        max_gb: 1,
+        growth_mb: 16,
+    };
+    let hot = Arc::new(kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap());
+    {
+        let mut txn = hot.rw().unwrap();
+        let mut dict = HotDict::load(&txn).unwrap();
+        let a = dict.intern(DictKind::Account, "k:seller");
+        let z = dict.intern(DictKind::Account, "k:sold-out");
+        dict.intern(DictKind::Account, "k:none");
+        let v2 = dict.intern(DictKind::Module, V2);
+        let v1 = dict.intern(DictKind::Module, V1);
+        dict.persist(&mut txn).unwrap();
+        let guard = r#"{"keys":["k1"],"pred":"keys-all"}"#;
+        let rows = [
+            (a, v1, "t:held", "1.0", 1),
+            (a, v1, "t:sold", "0.0", 1),
+            (a, v2, "t:gone", "0.0", 2),
+            (z, v1, "t:sold", "0.0", 1),
+        ];
+        for (acct, ledger, t, b, chain) in rows {
+            nft::upsert_event(&mut txn, acct, t, chain, ledger, 10, b).unwrap();
+            let k = nft::nft_key(acct, ledger, &nft::token_hash(t), chain);
+            let h = HolderDetails {
+                status: nft::DETAIL_FOUND,
+                as_of: 20,
+                guard: guard.into(),
+            };
+            nft::put_holder_details(&mut txn, &k, &h).unwrap();
+            let info = TokenDetails {
+                status: nft::DETAIL_FOUND,
+                as_of: 20,
+                precision: 0,
+                supply: if t == "t:held" { "1" } else { "0" }.into(),
+                uri: format!("data:https://a.example/,{t}"),
+            };
+            nft::put_token_details(&mut txn, &nft::token_details_key_of(&k), &info).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let q = "{ a: nonFungibleAccount(accountName: \"k:seller\") { \
+                 chainAccounts { chainId nonFungibleTokenBalances { tokenId } } \
+                 nonFungibleTokenBalances { tokenId chainId balance version \
+                   guard { ... on KeysetGuard { keys } } info { precision supply uri } } } \
+             z: nonFungibleAccount(accountName: \"k:sold-out\") { \
+                 nonFungibleTokenBalances { tokenId balance } } \
+             c: nonFungibleChainAccount(accountName: \"k:seller\", chainId: \"2\") { \
+                 nonFungibleTokenBalances { tokenId balance } } \
+             n: nonFungibleAccount(accountName: \"k:none\") { accountName } }";
+    let v = serve(&d, hot, q, GraphqlSettings::default()).await;
+    assert!(v.get("errors").is_none(), "{v}");
+    let items = v["data"]["a"]["nonFungibleTokenBalances"]
+        .as_array()
+        .unwrap();
+    let mut got: Vec<(String, String, i64, String)> = items
+        .iter()
+        .map(|i| {
+            assert_eq!(i["guard"]["keys"], json!(["k1"]), "{v}");
+            (
+                i["tokenId"].as_str().unwrap().to_owned(),
+                i["chainId"].as_str().unwrap().to_owned(),
+                i["balance"].as_i64().unwrap(),
+                i["version"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("t:gone".into(), "2".into(), 0, "v2".into()),
+            ("t:held".into(), "1".into(), 1, "v1".into()),
+            ("t:sold".into(), "1".into(), 0, "v1".into()),
+        ],
+        "{v}"
+    );
+    let held = items.iter().find(|i| i["tokenId"] == "t:held").unwrap();
+    assert_eq!(
+        held["info"],
+        json!({"precision": 0, "supply": 1, "uri": "data:https://a.example/,t:held"})
+    );
+    let chains: Vec<&str> = v["data"]["a"]["chainAccounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["chainId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        chains,
+        ["1", "2"],
+        "a chain with only zero rows is listed: {v}"
+    );
+    assert_eq!(
+        v["data"]["z"]["nonFungibleTokenBalances"],
+        json!([{"tokenId": "t:sold", "balance": 0}]),
+        "{v}"
+    );
+    assert_eq!(
+        v["data"]["c"]["nonFungibleTokenBalances"],
+        json!([{"tokenId": "t:gone", "balance": 0}]),
+        "{v}"
+    );
+    assert_eq!(v["data"]["n"], Value::Null, "{v}");
 }
