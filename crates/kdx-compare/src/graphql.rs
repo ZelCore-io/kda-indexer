@@ -1101,7 +1101,8 @@ fn root_response_keys(op: &GqlOp) -> Option<Vec<String>> {
 }
 
 /// The oracle gave no data: no `data`, a null `data`, or a `data` object whose every value
-/// (every requested root's response key it holds) is null. Any non-null value is data, and
+/// is null (every key it holds, requested root or not: any extra non-null key counts as
+/// data). Any non-null value is data, and
 /// an answer with data is compared as usual even beside an `INTERNAL_SERVER_ERROR`.
 fn oracle_gave_no_data(b: &Answer) -> bool {
     match b.body.get("data") {
@@ -2132,6 +2133,9 @@ impl Ctx {
             .gql_settle_op_st(ta, Some(op), vars, a, b, max, root_scoped, st)
             .await;
         note = note.or(cap_note);
+        // The oracle's count 1 on a one-block coinbase list, against the node's block.
+        self.gql_coinbase_count_one(op, vars, &mut d, &mut note, st)
+            .await;
         d.extend(h6);
         d.extend(n_hit);
         d.extend(row_hits.into_iter().map(|p| DiffEntry {
@@ -3155,6 +3159,20 @@ impl Ctx {
         let mut b = match self.gql_fetch(tb, op, vars, 0, false).await {
             Ok(b) => b,
             Err(e) => {
+                // `b-error` (the hourly check's stock-unavailable) only where ours answered
+                // well, as in [`Ctx::gql_vs_oracle`]; else the visible diff.
+                if !answered_well(&a, op) {
+                    return self.gql_oracle_fault_unchecked(
+                        op,
+                        vars,
+                        ta,
+                        &tb.name,
+                        &a,
+                        None,
+                        "",
+                        format!("oracle did not answer ({e:#}); ours did not answer well"),
+                    );
+                }
                 return self.gql_record(
                     op,
                     vars,
@@ -3167,7 +3185,7 @@ impl Ctx {
                     "b-error",
                     &[],
                     Some(format!("{e:#}")),
-                )
+                );
             }
         };
         normalize_pact(&mut a.body);

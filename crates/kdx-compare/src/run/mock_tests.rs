@@ -8119,8 +8119,9 @@ async fn e2_referee_capped(
 
 /// The referee reads a stored record's KNOWN-GAP hits with
 /// the live run's request text. #520's shape (a follow-page fault on a P key) and #37's
-/// (QNonFungibleAccount, ours without the oracle's one chain row) are known gaps, never
-/// explained; the same fault on another account stays unexplained.
+/// (QFungibleAccount, ours without the oracle's one chain row) are known gaps, never
+/// explained; the same fault on another account stays unexplained, and the same missing
+/// chain row on QNonFungibleAccount is unexplained too (the NFT half was narrowed out).
 #[tokio::test]
 async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
     use crate::report::{DiffEntry, DiffKind};
@@ -8131,6 +8132,12 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
         ops.join("QNonFungibleAccount.graphql"),
         "# kdx: oracle\nquery QNonFungibleAccount($accountName: String!) { nonFungibleAccount(\
          accountName: $accountName) { id accountName chainAccounts { id chainId accountName } } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ops.join("QFungibleAccount.graphql"),
+        "# kdx: oracle\nquery QFungibleAccount($accountName: String!) { fungibleAccount(\
+         accountName: $accountName) { accountName chainAccounts { chainId accountName } } }\n",
     )
     .unwrap();
     let cfg = || {
@@ -8170,8 +8177,23 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
         json!({"data": {"nonFungibleAccount": {"id": "n", "accountName": "k:a",
             "chainAccounts": rows}}})
     };
+    let fung = |rows: Value| json!({"data": {"fungibleAccount": {"accountName": "k:a", "chainAccounts": rows}}});
     let row = json!({"id": "c8", "chainId": "8", "accountName": "k:a"});
+    let frow = |c: &str| json!({"chainId": c, "accountName": "k:a"});
     let q = e2_stored(
+        "QFungibleAccount",
+        json!({"accountName": "k:a"}),
+        fung(json!([frow("1")])),
+        fung(json!([frow("1"), frow("8")])),
+        vec![DiffEntry {
+            path: "/data/fungibleAccount/chainAccounts/1".into(),
+            kind: DiffKind::Missing,
+            a: None,
+            b: Some(frow("8")),
+        }],
+    );
+    // The same missing chain row on the NFT operation is unexplained.
+    let nq = e2_stored(
         "QNonFungibleAccount",
         json!({"accountName": "k:a"}),
         nft(json!([])),
@@ -8202,6 +8224,9 @@ async fn e2_pq_the_referee_reads_known_gaps_on_stored_records() {
     assert!(rep.passed(), "a known gap is no unexplained record");
     let rep = e2_referee(cfg(), dir.path(), &[other]).await;
     assert_eq!((rep.unexplained, rep.known_gap), (1, 0), "{rep:?}");
+    let rep = e2_referee(cfg(), dir.path(), &[nq]).await;
+    assert_eq!((rep.unexplained, rep.known_gap), (1, 0), "{rep:?}");
+    assert!(!rep.passed(), "an NFT chain-row difference is unexplained");
 }
 
 /// A ctx whose node holds tx `t2` at chain 0 height 100 (block B100, payload P100) with
@@ -9581,5 +9606,345 @@ async fn oracle_fault_multi_root_needs_every_root_null() {
                 "{modes}"
             );
         }
+    }
+}
+
+/// The `pactQuery` lane: the oracle not answering (a 502 that is not JSON) is `b-error` (the
+/// hourly check's stock-unavailable) only where ours answered well; ours answering errors, no
+/// data or a null root is the unchecked diff, as in the oracle lane.
+#[tokio::test]
+async fn pact_b_error_only_where_ours_answered_well() {
+    use crate::graphql::ORACLE_FAULT_OURS_UNCHECKED_PATH;
+    use axum::http::StatusCode;
+    let dir = tempfile::tempdir().unwrap();
+    let ours = Router::new().route(
+        "/graphql",
+        post(move |Json(req): Json<Value>| async move {
+            match req["variables"]["q"][0]["code"].as_str().unwrap_or("") {
+                "errors" => {
+                    Json(json!({"errors": [{"message": "x"}], "data": null})).into_response()
+                }
+                "null-root" => Json(json!({"data": {"pactQuery": null}})).into_response(),
+                "no-data" => Json(json!({})).into_response(),
+                "bad-input" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"errors": [{"message": "x"}]})),
+                )
+                    .into_response(),
+                _ => Json(json!({"data": {"pactQuery": [{"chainId": "0", "result": "3"}]}}))
+                    .into_response(),
+            }
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(|| async {
+            (
+                StatusCode::BAD_GATEWAY,
+                [("content-type", "text/html")],
+                "<html>502 Bad Gateway</html>",
+            )
+                .into_response()
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
+    let op = crate::graphql::parse_op(
+        "P",
+        "query P($q: [PactQuery!]!) { pactQuery(pactQuery: $q) { chainId result } }",
+        false,
+    )
+    .unwrap();
+    for (mode, want) in [
+        ("(+ 1 2)", "b-error"),
+        ("errors", "diff"),
+        ("null-root", "diff"),
+        ("no-data", "diff"),
+        // Ours' 4xx is ours' own error before the oracle is read.
+        ("bad-input", "a-error"),
+    ] {
+        let vars = h7_vars(&[("q", json!([{"code": mode, "chainId": "0"}]))]);
+        let o = ctx
+            .gql_pact(&ctx.targets["a"], &ctx.targets["b"], &op, &vars)
+            .await;
+        assert_eq!(o.class, want, "{mode}: {o:?}");
+        if want == "diff" {
+            let rec = o.record.unwrap();
+            assert_eq!(rec.diff.len(), 1, "{mode}: {rec:?}");
+            assert_eq!(rec.diff[0].path, ORACLE_FAULT_OURS_UNCHECKED_PATH, "{mode}");
+        }
+    }
+}
+
+/// The document of the hourly coinbase count FAIL: one chain, one height, `isCoinbase: true`.
+const COINBASE_ONE_DOC: &str = "query QC($chainId: String, $minHeight: Int, $maxHeight: Int, \
+    $first: Int, $accountName: String) { transactions(chainId: $chainId, isCoinbase: true, \
+    minHeight: $minHeight, maxHeight: $maxHeight, first: $first, accountName: $accountName) { \
+    totalCount pageInfo { hasNextPage endCursor } edges { cursor node { id hash } } } }";
+
+/// One `oracle_coinbase_count_one` compare through the rules (stored, so the oracle is not
+/// read): ours counts `na` and the oracle `nb` over the same 25 rows of block BLKCB, except
+/// that the oracle's last row is `last_b`.
+async fn coinbase_one_run(
+    ctx: &Ctx,
+    doc: &str,
+    vars: &serde_json::Map<String, Value>,
+    (na, nb): (u64, u64),
+    last_b: &str,
+) -> (Vec<crate::report::DiffEntry>, Option<String>) {
+    let op = crate::graphql::parse_op("QC", doc, false).unwrap();
+    let rows: Vec<String> = (0..25).map(|i| format!("t{i:03}")).collect();
+    let page = |n: u64, last: &str| {
+        let mut edges: Vec<Value> = rows.iter().map(|k| d3_row("BLKCB", k)).collect();
+        edges[24] = d3_row("BLKCB", last);
+        crate::graphql::Answer {
+            body: json!({"data": {"transactions": {"totalCount": n,
+                "pageInfo": {"hasNextPage": true, "endCursor": "e"}, "edges": edges}}}),
+            status: 200,
+            raw: String::new(),
+            ms: vec![0],
+        }
+    };
+    let (mut a, mut b) = (page(na, "t024"), page(nb, last_b));
+    ctx.gql_rules(
+        &ctx.targets["a"],
+        crate::graphql::H6::Stored(&[]),
+        &op,
+        vars,
+        &mut a,
+        &mut b,
+        7_000_000,
+    )
+    .await
+}
+
+/// Kind `oracle_coinbase_count_one` (the hourly FAIL at chain 0 heights 5431964, 5718679, …:
+/// the oracle 1, ours the node's payload transactions + 1 coinbase). Explained only when the
+/// request pins one chain and one height, the oracle counts 1 and ours equals the node's
+/// canonical block + 1; ours off by one, a node count without the coinbase, a height range,
+/// an oracle count other than 1, another filter, a failed node read, a spent read budget
+/// and an unconfigured rule stay the count diff; a row difference stays reported beside the
+/// hit.
+#[tokio::test]
+async fn oracle_coinbase_count_one_only_against_the_nodes_block() {
+    use crate::graphql_norm::COINBASE_COUNT_ONE_PATH;
+    const H: u64 = 5_431_964;
+    let count = "/data/transactions/totalCount";
+    let rule = r#"[{ field = "transactions.totalCount", rule = "oracle_coinbase_count_one" }]"#;
+    let mk = |branch_fail: bool, rules: &'static str| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = NodeMock {
+            tip: 7_000_000,
+            branch_fail,
+            ..NodeMock::default()
+        };
+        let rks: Vec<String> = (0..30).map(|i| format!("t{i:03}")).collect();
+        d3_block(&mut node, "BLKCB", H, &rks);
+        let au = ours_fn_server(|_: &Value| json!({"data": null})).await;
+        let ctx = known_class_ctx(
+            node,
+            dir.path(),
+            "kda_indexer_graphql",
+            au.trim_end_matches('/'),
+            r#"[["a", "b"]]"#,
+            rules,
+        )
+        .await;
+        (dir, ctx)
+    };
+    let vars = |lo: u64, hi: u64| {
+        h7_vars(&[
+            ("chainId", json!("0")),
+            ("minHeight", json!(lo)),
+            ("maxHeight", json!(hi)),
+            ("first", json!(25)),
+        ])
+    };
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let (_dir, ctx) = mk(false, rule).await;
+    // Explained: ours 31 = the node's 30 transactions + 1 coinbase, the oracle 1.
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars(H, H), (31, 1), "t024").await;
+    assert!(has(&d, COINBASE_COUNT_ONE_PATH) && !has(&d, count), "{d:?}");
+    assert!(only_hits(&d) && note.is_none(), "{d:?} {note:?}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == COINBASE_COUNT_ONE_PATH)
+        .unwrap();
+    assert_eq!(hit.a.as_ref().unwrap()["nodeTxs"], json!(30));
+    assert_eq!(hit.a.as_ref().unwrap()["block"], json!("BLKCB"));
+    // The hit is allowlisted and the record is not a diff.
+    let req = Ctx::gql_request(
+        &crate::graphql::parse_op("QC", COINBASE_ONE_DOC, false).unwrap(),
+        &vars(H, H),
+    );
+    let c = ctx
+        .allow
+        .classify_known(&crate::normalize::RouteKind::Other, &req, &[], &d);
+    assert_eq!(c.class(&d).0, "allowlisted", "{d:?}");
+    // A row difference stays reported beside the hit.
+    let (d, _) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars(H, H), (31, 1), "t999").await;
+    assert!(has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    assert!(!only_hits(&d), "the row difference is reported: {d:?}");
+    // Near misses: the count diff stays.
+    for (what, v, n, want_note) in [
+        ("ours off by one", vars(H, H), (32, 1), true),
+        ("ours without the coinbase", vars(H, H), (30, 1), true),
+        ("ours one short", vars(H, H), (29, 1), true),
+        ("a height range", vars(H, H + 1), (31, 1), false),
+        ("the oracle counts 2", vars(H, H), (31, 2), false),
+        ("the oracle counts 0", vars(H, H), (31, 0), false),
+    ] {
+        let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &v, n, "t024").await;
+        assert!(
+            has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH),
+            "{what}: {d:?}"
+        );
+        assert_eq!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("oracle coinbase count 1 not settled")),
+            want_note,
+            "{what}: {note:?}"
+        );
+    }
+    // Another filter, or `isCoinbase` not true: not one block's coinbase list.
+    let mut acct = vars(H, H);
+    acct.insert("accountName".into(), json!("k:abc"));
+    let (d, _) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &acct, (31, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    let no_cb = COINBASE_ONE_DOC.replace("isCoinbase: true", "isCoinbase: false");
+    let (d, _) = coinbase_one_run(&ctx, &no_cb, &vars(H, H), (31, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    // A spent run budget: no read, the diff stays.
+    ctx.gql
+        .node_budget
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars(H, H), (31, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    assert!(note.unwrap_or_default().contains("node read cap"), "budget");
+    // A failed node read.
+    let (_dir2, ctx) = mk(true, rule).await;
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars(H, H), (31, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    assert!(
+        note.unwrap_or_default().contains("not settled"),
+        "node failure"
+    );
+    // Without the rule configured.
+    let (_dir3, ctx) = mk(false, "[]").await;
+    let (d, _) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars(H, H), (31, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+}
+
+/// The count rule reads the node's CANONICAL block at the height. The node also holds an
+/// orphan at (chain 0, H), listed before the canonical header, with 10 transactions; the
+/// canonical block `BLKCB` has 30. Ours 31 is explained, naming `BLKCB`; ours 11 (the
+/// orphan's count + 1) stays the count diff, with the "not settled" note.
+#[tokio::test]
+async fn oracle_coinbase_count_one_uses_the_canonical_block_not_an_orphan() {
+    use crate::graphql_norm::COINBASE_COUNT_ONE_PATH;
+    const H: u64 = 5_431_964;
+    let count = "/data/transactions/totalCount";
+    let rule = r#"[{ field = "transactions.totalCount", rule = "oracle_coinbase_count_one" }]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    // The orphan first: a read of "the first header at the height" would take it.
+    let orphan_rks: Vec<String> = (0..10).map(|i| format!("o{i:03}")).collect();
+    d3_block(&mut node, "BLKOR", H, &orphan_rks);
+    let orphan_hdr = node.headers.remove(&(0, H)).unwrap();
+    let canon_rks: Vec<String> = (0..30).map(|i| format!("t{i:03}")).collect();
+    d3_block(&mut node, "BLKCB", H, &canon_rks);
+    let mut both = orphan_hdr;
+    both.extend(node.headers.remove(&(0, H)).unwrap());
+    node.headers.insert((0, H), both);
+    node.canon.insert((0, H), "BLKCB".into());
+    let au = ours_fn_server(|_: &Value| json!({"data": null})).await;
+    let ctx = known_class_ctx(
+        node,
+        dir.path(),
+        "kda_indexer_graphql",
+        au.trim_end_matches('/'),
+        r#"[["a", "b"]]"#,
+        rule,
+    )
+    .await;
+    let vars = h7_vars(&[
+        ("chainId", json!("0")),
+        ("minHeight", json!(H)),
+        ("maxHeight", json!(H)),
+        ("first", json!(25)),
+    ]);
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    // The canonical count + 1 is the hit, on the canonical block.
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars, (31, 1), "t024").await;
+    assert!(has(&d, COINBASE_COUNT_ONE_PATH) && !has(&d, count), "{d:?}");
+    assert!(note.is_none(), "{note:?}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == COINBASE_COUNT_ONE_PATH)
+        .unwrap();
+    assert_eq!(hit.a.as_ref().unwrap()["block"], json!("BLKCB"));
+    assert_eq!(hit.a.as_ref().unwrap()["nodeTxs"], json!(30));
+    // The orphan's count + 1 does not explain the difference.
+    let (d, note) = coinbase_one_run(&ctx, COINBASE_ONE_DOC, &vars, (11, 1), "t024").await;
+    assert!(has(&d, count) && !has(&d, COINBASE_COUNT_ONE_PATH), "{d:?}");
+    assert!(
+        note.unwrap_or_default()
+            .contains("oracle coinbase count 1 not settled"),
+        "orphan count"
+    );
+}
+
+/// The request shapes `coinbase_one_block` reads: variables or literals (an alias is read
+/// here, though the rule's field only names the response key `transactions`); a
+/// variable left to its default, another root field or a non-numeric chain refuse.
+#[test]
+fn coinbase_one_block_reads_one_chain_and_one_height() {
+    use crate::graphql_window::coinbase_one_block;
+    let v = h7_vars(&[("c", json!("3")), ("h", json!(77))]);
+    let q = "query($c: String, $h: Int) { t: transactions(chainId: $c, minHeight: $h, \
+             maxHeight: $h, isCoinbase: true, first: 25) { totalCount } }";
+    assert_eq!(coinbase_one_block(q, "t", &v), Ok((3, 77)));
+    let lit = "{ transactions(chainId: \"0\", minHeight: 5, maxHeight: 5, isCoinbase: true) \
+               { totalCount } }";
+    assert_eq!(coinbase_one_block(lit, "transactions", &v), Ok((0, 5)));
+    for (q, why) in [
+        (
+            "query($d: String = \"1\") { transactions(chainId: $d, minHeight: 5, maxHeight: 5, \
+             isCoinbase: true) { totalCount } }",
+            "a default",
+        ),
+        (
+            "{ transfers(chainId: \"0\", minHeight: 5, maxHeight: 5) { totalCount } }",
+            "another root",
+        ),
+        (
+            "{ transactions(chainId: \"x\", minHeight: 5, maxHeight: 5, isCoinbase: true) \
+             { totalCount } }",
+            "a chain that is no number",
+        ),
+        (
+            "{ transactions(minHeight: 5, maxHeight: 5, isCoinbase: true) { totalCount } }",
+            "no chain",
+        ),
+        (
+            "{ transactions(chainId: \"0\", minHeight: 5, isCoinbase: true) { totalCount } }",
+            "no maxHeight",
+        ),
+        (
+            "{ transactions(chainId: \"0\", minHeight: 5, maxHeight: 5, isCoinbase: true, \
+             minimumDepth: 3) { totalCount } }",
+            "another filter",
+        ),
+    ] {
+        let key = if q.contains("transfers(") {
+            "transfers"
+        } else {
+            "transactions"
+        };
+        assert!(coinbase_one_block(q, key, &v).is_err(), "{why}");
     }
 }

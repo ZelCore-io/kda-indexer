@@ -936,7 +936,9 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
     from a binary that did not list zero balances, they therefore appear progressively as the
     fill reads them (see `docs/operations.md`), never with an error. A zero balance whose guard
     read failed or found no row stays unlisted until its balance row moves and is read again
-    (stock would list it).
+    (stock would list it). A zero balance whose v2 token info read failed stays unlisted until
+    a balance row of that token on that chain (any holder's) moves and the token is read
+    again (stock would list it).
   - Stock's rows are its `Balances` rows of the two marmalade ledgers with a token id: one per
     (chain, account, ledger, token), inserted when a ledger `MINT` names the account, a
     `TRANSFER` names it as receiver, or a 4-param `RECONCILE` names it as sender or receiver

@@ -47,9 +47,10 @@ const MAX_LIMIT: u64 = 10_000;
 /// produce no entry. `limit` follows JavaScript `Number()` (hex, exponent and fractions
 /// parse; an empty, zero or non-numeric value means the default 50; above 10,000 it is
 /// capped, before its fraction is looked at). A negative value, or a fractional one up to
-/// 10,000, is `404 Not Found`, as is a fourth path segment. A missing account is
-/// `400 Bad Request`. Genesis transactions are hidden. The answer is capped at
-/// `api.v1txs_max_body_mb` (32 MB by default; `503` past it, use a smaller `limit`).
+/// 10,000, is `404 Not Found`, as is a fourth path segment. A missing or empty account is
+/// `404` with an empty body, as kda-txs answers it (`/v1/txs?chain=2`). Genesis transactions
+/// are hidden. The answer is capped at `api.v1txs_max_body_mb` (32 MB by default; `503` past
+/// it, use a smaller `limit`).
 ///
 /// The read has its own time budget and slot pool, apart from the other routes: it runs for
 /// up to `api.v1txs_deadline_ms` (30 s by default; `504` past it, where kda-txs answers 404)
@@ -62,14 +63,13 @@ const MAX_LIMIT: u64 = 10_000;
     operation_id = "compat_v1_txs_query",
     tag = "transfers",
     params(
-        ("account" = Option<String>, Query, description = "Account name (required: without it `400 Bad Request`)."),
+        ("account" = Option<String>, Query, description = "Account name (required: without it `404` with an empty body, as kda-txs)."),
         ("namespace" = Option<String>, Query, description = "Fungible module.", example = "coin"),
         ("limit" = Option<String>, Query, description = "Transfer rows to read: a JavaScript number, default 50, capped at 10,000.", example = "50"),
     ),
     responses(
         (status = 200, description = "Transactions, newest transfer first", body = Vec<TxDetail>, content_type = "application/json"),
-        (status = 400, description = "No account", body = String, content_type = "text/plain"),
-        (status = 404, description = "`Not Found`: a negative `limit`, a fractional `limit` up to 10,000, or more than three path segments", body = String, content_type = "text/plain"),
+        (status = 404, description = "An empty body without an account (as kda-txs); `Not Found`: a negative `limit`, a fractional `limit` up to 10,000, or more than three path segments", body = String, content_type = "text/plain"),
         V1TxsLimitErrors,
     )
 )]
@@ -98,8 +98,7 @@ pub fn doc_query_form() {}
     ),
     responses(
         (status = 200, description = "Transactions, newest transfer first", body = Vec<TxDetail>, content_type = "application/json"),
-        (status = 400, description = "No account", body = String, content_type = "text/plain"),
-        (status = 404, description = "`Not Found`: a negative `limit`, a fractional `limit` up to 10,000, or more than three path segments", body = String, content_type = "text/plain"),
+        (status = 404, description = "An empty body without an account (as kda-txs); `Not Found`: a negative `limit`, a fractional `limit` up to 10,000, or more than three path segments", body = String, content_type = "text/plain"),
         V1TxsLimitErrors,
     )
 )]
@@ -354,8 +353,10 @@ async fn handler(
     let Some(p) = params(uri.path(), &q) else {
         return not_found();
     };
+    // kda-txs answers a request without an account (`/v1/txs?chain=2`, `/v1/txs//coin/0`)
+    // with 404 and an empty body.
     if p.account.is_empty() {
-        return text(StatusCode::BAD_REQUEST, "Bad Request");
+        return text(StatusCode::NOT_FOUND, "");
     }
     let Ok(limit) = p.limit else {
         return not_found();

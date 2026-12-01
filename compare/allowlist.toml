@@ -644,11 +644,11 @@ route = "other"
 json_path_glob = "/~known-gap-missing-chain-rows"
 condition = "any"
 request_contains = "graphql:"
-request_any = ["graphql:QFungibleAccount ", "graphql:FungibleAccount-78665e6d ", "graphql:NonFungibleAccount-f77b27d1 ", "graphql:QNonFungibleAccount "]
-baseline_per_hour = 2.22
-reason = "(OUR DEFECT, stored bytes; on the post-cutover gap list): an ours-side chain row missing. The harness's marker: a plain chain-row list where ours' (chainId, tokenId) keys are a strict subset of the oracle's; the oracle's extra rows leave and the rows both hold still compare field by field. On the non-fungible path (`nonFungibleAccount.chainAccounts`) an empty list of ours is the marker too (every oracle chain row missing); on the fungible path it stays a diff. Scoped to QFungibleAccount, FungibleAccount-78665e6d, NonFungibleAccount-f77b27d1 and QNonFungibleAccount; on any other operation the marker is a plain diff. A row only ours holds, or any other difference in the record, stays unexplained. Live-run baseline: 9 records (QFungibleAccount 5, FungibleAccount-78665e6d 2, NonFungibleAccount-f77b27d1 1, QNonFungibleAccount 1) in the 00:55:00-04:58:10Z window (4.05 h) = 2.22/h; gate limit 3.33/h."
+request_any = ["graphql:QFungibleAccount ", "graphql:FungibleAccount-78665e6d "]
+baseline_per_hour = 1.73
+reason = "(OUR DEFECT, stored bytes; on the post-cutover gap list): an ours-side chain row missing. The harness's marker: a plain chain-row list where ours' (chainId, tokenId) keys are a strict subset of the oracle's; the oracle's extra rows leave and the rows both hold still compare field by field. Scoped to the fungible operations QFungibleAccount and FungibleAccount-78665e6d; on any other operation, the two non-fungible ones (NonFungibleAccount-f77b27d1, QNonFungibleAccount) included, the marker is a plain diff and counts as unexplained. The non-fungible half was removed after the NFT parity release (the skipped v1 rows it covered are fixed; a live check shows ours equal to stock on NFT holdings). A row only ours holds, or any other difference in the record, stays unexplained. Live-run baseline: 7 records (QFungibleAccount 5, FungibleAccount-78665e6d 2) in the 00:55:00-04:58:10Z window (4.05 h) = 1.73/h; gate limit 2.59/h."
 status = "KNOWN-GAP"
-ruling = "Added after review (the non-fungible chainAccounts path; the cap unchanged)."
+ruling = "Added after review (the non-fungible chainAccounts path; the cap unchanged). Narrowed to the fungible operations (controller ruling, PR #93): NFT chain-row differences count as unexplained."
 owner_note = "KNOWN-GAP (accepted for the production cutover after review): never explained; listed for the owner in the cutover package."
 
 [[entry]]
@@ -1028,3 +1028,14 @@ reason = "Kind oracle_row_order ([graphql] field_rules: transfers, nonFungibleAc
 status = "PROPOSED"
 ruling = "Added after the 2026-12-01 hourly-replay review."
 owner_note = "PROPOSED: transfers order seen live (6e3d0a77..., last: 4); NFT holdings, the same 9 rows of k:e8f42f8c... in another order (ours in key order, checked)."
+
+[[entry]]
+id = "graphql-oracle-coinbase-count-one"
+route = "other"
+json_path_glob = "/~graphql-oracle-coinbase-count-one"
+condition = "any"
+request_contains = "graphql:"
+reason = "Kind oracle_coinbase_count_one ([graphql] field_rules: transactions.totalCount), node-checked: transactions(isCoinbase: true) pinned to one chain and one height (chainId, minHeight = maxHeight, no other filter). The reference server counts 1; ours counts the block's transactions plus its coinbase, as it lists them. Explained only when the reference server's count is exactly 1 and ours' count equals the node's canonical block at that chain and height (the cut branch's header, then its payload, under the compare's read cap): its transactions + 1. Ours off by any amount, a height range, another filter, a reference count other than 1, a failed read or a spent read budget stay unexplained, and the rows still compare one by one (a row difference stays reported). Seen live every hour: chain 0 heights 5431964, 5718679, 4492413, 5368416, 3987493, 4412122, 4340761, ours = node payload transactions + 1 each time."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-01 hourly-replay review (coinbase totalCount, counted unexplained every hour)."
+owner_note = "PROPOSED: seen live at seven chain-0 heights, ours = node payload transactions + 1 coinbase, the reference server 1."

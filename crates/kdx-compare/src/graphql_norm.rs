@@ -318,6 +318,7 @@ pub fn rule_explains(
         | FieldRuleKind::ByKeyExtraRow
         | FieldRuleKind::CountSelfConsistent
         | FieldRuleKind::OracleCountsHeights
+        | FieldRuleKind::OracleCoinbaseCountOne
         | FieldRuleKind::OracleRowOrder => false,
     };
     ok.then_some(match r.rule {
@@ -431,6 +432,11 @@ pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> b
     }
     hit
 }
+
+/// Visible hit of `oracle_coinbase_count_one` (allowlist id `graphql-oracle-coinbase-count-one`):
+/// the oracle's count 1 on a one-block `isCoinbase: true` list, ours' count the node's block
+/// transactions plus its coinbase (node-checked in [`crate::run::Ctx::gql_coinbase_count_one`]).
+pub const COINBASE_COUNT_ONE_PATH: &str = "/~graphql-oracle-coinbase-count-one";
 
 /// Visible hit of `oracle_row_order` (allowlist id `graphql-oracle-row-order`).
 pub const ROW_ORDER_PATH: &str = "/~graphql-oracle-row-order";
@@ -556,7 +562,8 @@ pub fn oracle_row_order(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
 }
 
 /// Marker: ours lacks chain rows the oracle lists (KNOWN-GAP entry
-/// `known-gap-q-missing-chain-rows`, scoped to the four account operations; never explained).
+/// `known-gap-q-missing-chain-rows`, scoped to the two fungible account operations; on any
+/// other operation, the non-fungible ones included, it is a plain diff; never explained).
 pub const MISSING_CHAIN_ROWS_PATH: &str = "/~known-gap-missing-chain-rows";
 
 /// On the normalised answers: in each plain list (not a connection's `edges`)
