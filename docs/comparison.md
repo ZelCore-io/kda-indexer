@@ -356,11 +356,23 @@ its doc.
   round; `nonFungibleTokenBalances` lists holdings in our key order (ledger, blake2b-128 of the
   token id, chain). Accepted only when both lists hold the same rows, every selected field
   equal, and ours is in that order (`graphql-oracle-row-order`, field rule `oracle_row_order`);
-  a `first`/`last` page over other rows, or a row missing, extra or changed, is reported.
+  a `first`/`last` page over other rows, or a row missing, extra or changed, is reported. The
+  check reads `transfers` by height only: rows of one height are not ordered by it (as
+  everywhere in GraphQL lists, `graphql-r57-height-ties`). NFT holdings without `version`
+  selected must be one ascending run; a holder of both ledgers is then reported unless the
+  query selects `version`.
 - A `/txs/tx` or `/txs/txs` request key that is not one (clients send `requestkey=<coinbase>`)
   is not asked of the node; ours and chainweb-data both answer 404, compared in the
-  chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row
-  (`not-a-request-key`).
+  chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row and
+  the value does not percent-decode to a request key (`not-a-request-key`).
+- Stock answers a server fault (GraphQL 5xx or `INTERNAL_SERVER_ERROR`, seen on
+  `blocksFromHeight` with an `after` cursor; chainweb-data 500 on `/txs/account/{account}`
+  with a `next` cursor in our format, which it cannot read): class `oracle-fault`, counted
+  with stock's errors and as `stock-unavailable` in the hourly check (not compared, never
+  equal). Only where ours answered well: on GraphQL a 2xx with a `data` object and no
+  `errors`, on `/txs/account` a 2xx JSON list, and for chainweb-data only with our cursor.
+  Ours failing too is the unexplained diff `/~oracle-fault-ours-unchecked` (GraphQL) or a
+  normal compare (REST).
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data
@@ -435,7 +447,9 @@ wrong. Each entry names the function and the read in `node_read`:
   `oracle-orphan-rows`, `graphql-r58-oracle-orphan-dupes`, `graphql-r97-oracle-chain-dupes`).
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
-  ours lists once: by hash when selected (the node's canonical block there must be ours'),
+  ours lists once (block roots only: `blocksFromHeight`, `blocksFromDepth`,
+  `completedBlockHeights`; the rule is refused on roots other than those and the transaction
+  connections): by hash when selected (the node's canonical block there must be ours'),
   else only copies equal on every selected field, with the node holding a canonical block
   there (two blocks at one chain and height cannot both be canonical);
 - missing rows: stock lacks rows the node's `/poll` puts in a canonical block

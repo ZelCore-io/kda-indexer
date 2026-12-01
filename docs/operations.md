@@ -726,7 +726,7 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `allowlisted` (a) | a documented difference ([comparison.md](comparison.md)) | no |
    | `known-gap` (d) | a known gap the allowlist names | no |
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check finds `equal` or `allowlisted` | no |
-   | `stock-unavailable` | the stock side failed | no |
+   | `stock-unavailable` | the stock side failed, or answered a server fault where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
