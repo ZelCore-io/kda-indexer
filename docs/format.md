@@ -728,7 +728,7 @@ reorg marks the affected balance rows dirty instead.
 | `NftBalances` | AccountId u32, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 | source u8 (1 = ledger event, 2 = `/local`), ledger ModuleId u32, as_of u32, token-id length u16, token id, balance text |
 | `NftDirty` | same | marked_height u32, seq u64 (write txn id), ledger ModuleId u32, token id |
 | `NftDetails` (GraphQL) | 1, then the `NftBalances` key (a holding's guard) | status u8 (1 found, 2 absent, 3 failed), as_of u32, guard JSON |
-| `NftDetails` (GraphQL) | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 (a token's info) | status u8 (1 found, 2 absent, 3 failed, 4 the ledger has no `get-token-info`), as_of u32, precision i32, supply length u16, supply text, uri |
+| `NftDetails` (GraphQL) | 2, ledger ModuleId u32, blake2b-128(token id) [16], chain u8 (a token's info) | status u8 (1 found, 2 absent, 3 failed, 4 the ledger has no `get-token-info`; never final on `marmalade.ledger`, see below), as_of u32, precision i32, supply length u16, supply text, uri |
 | `TokenSwaps` (`lastTokenPriceInKda`) | token name (utf-8, at most 256 bytes), chain u8 | the newest swap naming the token on that chain: `meta.creationTime` u64, TxKey u64, then four varint-length strings: element 0's token, its amount as JSON text, element 1's token, its amount as JSON text |
 | `RowCounts` (GraphQL `totalCount`) | kind u8 (0 acct_xfer, 1 xfer, 2 evt_rows, 3 evt_txs, 4 token_xfer, 5 sndr, 6 pk), entity u64 (the kind's posting entity), chain u8 | user rows u64, coinbase rows u64; trusted only while `Meta row_counts_ready` (u64, the `next_txnum` it was built at) is set, every `Meta row_counts_at@<chain>` (the `Tail` checkpoint value the counts follow, written by apply, unwind and `reconcile-counts`) equals that chain's `Tail` checkpoint and `Meta row_counts_txnum` (u64, written by each freeze and `reconcile-counts`) equals `next_txnum` |
 | `ChainCounters` (`networkInfo.countersOfEachChain`) | chain u8 | user txs u64, gas KDA whole part u128, gas KDA fraction u128 (units of 1e-36 KDA, below 10^36); Σ `gas × meta.gasPrice` of the chain's user txs, exact. Kept by tail apply and unwind, and by backfill in each range's MDBX commit; rebuilt by `reconcile-counts`. Trusted only while `Meta chain_counters_ready` (u64, the `next_txnum` it was set at; a new hot store sets it at 0) is set and every `Meta chain_counters_at@<chain>` (the `Tail` checkpoint value the counters follow, written by apply, unwind and `reconcile-counts`) equals that chain's `Tail` checkpoint, `Meta chain_counters_txnum` (u64, written by each backfill range with its totals, each freeze, `reconcile-counts` and a new store) equals `next_txnum`, and no row is damaged. A store whose first range starts above height 0 never sets it |
@@ -760,8 +760,11 @@ the one-time fill.
 
 `NftDetails` (`nft.rs`) caches the GraphQL `NonFungibleTokenBalance.guard` and `.info`. `as_of`
 is the node tip of the answer, or, without an answer, the chain's tail (at least the balance
-row's `as_of`). A row is due again once its balance row's `as_of` passes it. Guard rows of a zero
-balance are deleted. Guard JSON and uri are capped at 4,096 bytes. Like the other additive
+row's `as_of`). A row is due again once its balance row's `as_of` passes it. Every balance
+row gets a guard row, zero balances included (GraphQL lists them). Status 4 (undefined) is
+final except on `marmalade.ledger`, whose info is read with `get-policy-info`: a status-4 row
+there, written by an older binary, is read again and replaced. Guard JSON and uri are capped
+at 4,096 bytes. Like the other additive
 tables it is created by `open` and read as empty by a read-only open of an older store.
 
 `KeyAccounts` is keyed by a hash of the key text, not by a `PubKey` dictionary id: the

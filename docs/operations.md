@@ -1637,9 +1637,19 @@ as balances) between its balance batches. `kda-indexer inspect nft-check --count
 
 For GraphQL the reconciler also fills `NftDetails`: each loop walks up to 4,096
 `NftBalances` rows from a cursor that wraps, and makes at most 32 calls in the same `/local`
-budget. The calls are `({ledger}.details (read-msg "t") (read-msg "a"))` for a positive holding's
-guard and `({ledger}.get-token-info (read-msg "t"))` for its token's info. A row is read again
-once its balance row moves. An unusable answer is stored as failed until then, with no back-off.
+budget. The calls are `({ledger}.details (read-msg "t") (read-msg "a"))` for a holding's
+guard (every row, zero balances included, as GraphQL lists them) and
+`({ledger}.get-token-info (read-msg "t"))` for its token's info; marmalade v1
+(`marmalade.ledger`), which has no `get-token-info`, is read with
+`(marmalade.ledger.get-policy-info (read-msg "t"))`. A row is read again
+once its balance row moves.
+
+Upgrading a store from a binary that skipped zero balances and stored v1 info as undefined
+needs nothing: no resync, no command, no config change. After the restart the same walk finds
+the zero-balance rows without a guard and the v1 tokens stored undefined, and reads them at
+the `local_rps` budget (at most 32 calls per loop) until every row is covered; until then
+those holdings answer `guard` with `NOT_AVAILABLE` and v1 `info` as `null`, as before. The
+walk's progress shows in `nft_details_rows` (`reconcile-balances --status`). An unusable answer is stored as failed until then, with no back-off.
 A node error stores nothing and, when it is the majority of a step's calls, the cursor stays.
 `reconcile-balances --status` prints `nft_details_rows`. On a store from before the GraphQL tables the first `run` creates the
 table, and the first laps fill it; until then `guard`/`info` answer `NOT_AVAILABLE`. A `serve`

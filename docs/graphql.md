@@ -918,16 +918,42 @@ under [Scalars](#scalars), and decimal text under the compat notes of [api.md](a
   first: the same rows, order, cursors and `totalCount` as the root
   `transfers(accountName, isNFT: true[, chainId])`. `totalCount` is a count walk to the
   request deadline (`COUNT_TIMEOUT` when cut), one of the two an operation may run.
-- `nonFungibleAccount`/`nonFungibleChainAccount` list positive NFT holdings (all of them, as
-  stock, up to the 10,000-row safety cap, past which the first 10,000 come with a
-  `nft_holdings` `LIMIT` error); `version` is `v1` (`marmalade.ledger`), `v2` (`marmalade-v2.ledger`) or the
-  ledger name.
+- `nonFungibleAccount`/`nonFungibleChainAccount` list every NFT row of the account, zero
+  balances included (all of them, up to the 10,000-row safety cap, past which the first
+  10,000 come with a `nft_holdings` `LIMIT` error); `version` is `v1` (`marmalade.ledger`),
+  `v2` (`marmalade-v2.ledger`) or the ledger name. The account is `null` only when it has no
+  row at all.
+  - Stock's rows are its `Balances` rows of the two marmalade ledgers with a token id: one per
+    (chain, account, ledger, token), inserted when a ledger `MINT` names the account, a
+    `TRANSFER` names it as receiver, or a 4-param `RECONCILE` names it as sender or receiver
+    (`ON CONFLICT DO NOTHING`), and never deleted, so a token the account sold or burned stays
+    listed at balance 0. Stock reads each row's balance, guard and info from the node per
+    request.
+  - Ours lists the `NftBalances` rows: written for both `RECONCILE` parties (both ledgers emit
+    `RECONCILE` with every mint, transfer and burn), and for every account a ledger event of a
+    tx without `RECONCILE` names (reconciled with `get-balance`), kept at zero and never
+    deleted. So the rows match stock's except: an account outside our account dictionary has
+    no row; an account a ledger event names only outside `RECONCILE` (a `BURN` or `TRANSFER`
+    sender in a tx without `RECONCILE`) gets a row stock does not have.
+  - Order differs: stock lists by its row id, newest first (the order it first saw each row,
+    which depends on its own sync history); ours lists by account, ledger, token-id hash and
+    chain. Compare the lists as sets.
 - `NonFungibleTokenBalance.guard` and `.info` come from the `NftDetails` table. The reconciler
   fills it with `({ledger}.details (read-msg "t") (read-msg "a"))` and
-  `({ledger}.get-token-info (read-msg "t"))`; resolvers never call the node.
+  `({ledger}.get-token-info (read-msg "t"))`, for every row, zero balances included;
+  resolvers never call the node.
+  - Marmalade v1 (`marmalade.ledger`) has no `get-token-info`. As stock, its `info` comes from
+    `(marmalade.ledger.get-policy-info (read-msg "t"))`: `uri` is `data:<scheme>,<data>` from
+    the answer's `token.manifest.uri` (`unknown` when either part is missing or empty),
+    `supply` is `token.supply` and `precision` `token.precision`. Where stock's parse loses the
+    node's value, ours keeps it: a precision sent as a plain number (stock reads only
+    `{"int": n}` and answers 0), and a supply stock answers from an earlier read. A store
+    written before this was read holds v1 info as undefined (`null`); the fill reads those
+    tokens again by itself after the upgrade, at the `local_rps` budget, and serves `null`
+    with no error until then.
   - Details read before the holding's balance last changed are served, as stale balances are.
-  - `info` is `null` with no error for a ledger without `get-token-info` (`marmalade.ledger`).
-    `supply` is truncated toward zero, like `balance`.
+  - `info` is `null` with no error for another ledger without `get-token-info`. `supply` is
+    truncated toward zero, like `balance`.
   - A holding whose details are not read yet, or whose node answer was absent or unusable, gets
     a `NOT_AVAILABLE` error on that field only. `info` is then `null`. `guard` is non-null, so
     it answers an empty `RawGuard` (`raw: ""`, no keys) beside the error: the account and its
