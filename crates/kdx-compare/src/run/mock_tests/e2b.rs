@@ -282,7 +282,7 @@ async fn e2b_x_trailing_zeros_with_ours_equal_to_the_node() {
 
 /// `transaction(requestKey:)` answers: the transfer rows real clients select carry no
 /// `requestKey`, `chainId` or `id`, so the row's request key and chain come from the
-/// enclosing transaction (the `requestKey` variable, else `hash`; `cmd.meta.chainId`).
+/// enclosing transaction (its `hash`, else the `requestKey` variable; `cmd.meta.chainId`).
 /// Ours padded, the oracle trimmed, the node's event holding ours' text: the decimal-zeros
 /// hit. A node value that differs, or no chain anywhere, stays a diff with its why; a row
 /// that names its own key and chain keeps them over the context's.
