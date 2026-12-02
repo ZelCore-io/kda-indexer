@@ -406,9 +406,10 @@ impl Decimal {
         })
     }
 
-    /// The same decimal serialized as a JSON string (the oracle's `Transfer.amount`), in
-    /// plain notation (`0.00000236`, never `2.36e-6`) and without trailing fraction zeros
-    /// (`26.57382000` is `26.57382`).
+    /// The same decimal serialized as a JSON string, in plain notation (`0.00000236`, never
+    /// `2.36e-6`) and without trailing fraction zeros (`26.57382000` is `26.57382`): the
+    /// rendering of `Transfer.amount` for a JSON-number or `{"int": ..}` amount. A
+    /// `{"decimal": "<text>"}` amount keeps the node's text (see `verbatim`).
     pub fn into_text(mut self) -> Decimal {
         self.as_string = true;
         self.text = trim_zeros(plain(&self.text));
