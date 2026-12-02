@@ -66,7 +66,23 @@ impl Transfer {
 /// The exact amount text of a transfer: the decimal of the event's third parameter, else
 /// chainweb-data's rendering.
 fn amount(d: &TxData, t: &shapes::Transfer) -> Decimal {
-    let p = d.evs.get(t.pos).and_then(|e| e.params.get(2));
+    amount_text(d.evs.get(t.pos).and_then(|e| e.params.get(2)), &t.amount)
+}
+
+/// `Transfer.amount` of a TRANSFER event's third parameter `p` (`fallback`: chainweb-data's
+/// rendering, for a missing or unreadable parameter).
+/// - `{"decimal": "<text>"}` with a plain decimal text: the node's text verbatim, trailing
+///   zeros included (`124.715670000000000000000000000000`), as stock sends it;
+/// - a JSON number, `{"int": ..}` and anything else: plain notation without trailing
+///   fraction zeros (`4.6e-06` is `0.0000046`).
+fn amount_text(p: Option<&Value>, fallback: &str) -> Decimal {
+    if let Some(s) = p
+        .and_then(|p| p.get("decimal"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.contains(['e', 'E']) && Decimal::new(s).is_some())
+    {
+        return Decimal::verbatim(s.to_owned());
+    }
     let text = match p {
         Some(Value::Number(n)) => Some(n.to_string()),
         Some(Value::Object(o)) => o.get("decimal").or_else(|| o.get("int")).map(|v| match v {
@@ -77,8 +93,9 @@ fn amount(d: &TxData, t: &shapes::Transfer) -> Decimal {
     };
     text.as_deref()
         .and_then(Decimal::new)
-        .or_else(|| Decimal::new(&t.amount))
+        .or_else(|| Decimal::new(fallback))
         .unwrap_or_else(|| Decimal::new("0").expect("0 is a decimal"))
+        .into_text()
 }
 
 #[Object]
@@ -90,7 +107,7 @@ impl Transfer {
                 .unwrap_or_else(|| Decimal::new("0").expect("0 is a decimal"))
                 .into_text();
         }
-        amount(&self.d, self.t()).into_text()
+        amount(&self.d, self.t())
     }
     /// ZelCore extension: the token id of an NFT transfer; `null` for a fungible one.
     async fn token_id(&self) -> Option<String> {
@@ -167,5 +184,56 @@ impl Transfer {
     }
     async fn transaction(&self) -> Option<Transaction> {
         Transaction::new(self.d.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::amount_text;
+    use serde_json::json;
+
+    fn text(p: serde_json::Value, fallback: &str) -> String {
+        amount_text(Some(&p), fallback).as_str().to_owned()
+    }
+
+    #[test]
+    fn a_decimal_object_amount_is_the_node_text() {
+        // Node /poll TRANSFER param[2] of ghMZb8ED..., UpjUf6_b... (chain 0): stock sends
+        // the text as the node wrote it, trailing zeros included.
+        for t in [
+            "124.715670000000000000000000000000",
+            "29.792520000000000000000000000000",
+            "540796.439262685228",
+            "1.0",
+            "5",
+            "0.000000000001",
+        ] {
+            assert_eq!(text(json!({ "decimal": t }), "0"), t, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_json_number_amount_keeps_its_rendering() {
+        // A plain JSON number: plain notation, no trailing fraction zeros (as stock).
+        let n = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(text(n("4.6e-06"), "0"), "0.0000046");
+        assert_eq!(text(n("2.36e-6"), "0"), "0.00000236");
+        assert_eq!(text(n("26.57382000000000000000000000"), "0"), "26.57382");
+        assert_eq!(text(n("1.0"), "0"), "1");
+        assert_eq!(text(n("6000"), "0"), "6000");
+    }
+
+    #[test]
+    fn other_forms_keep_their_rendering() {
+        // `{"int": ..}`, an exponent or non-number text inside `{"decimal": ..}`, and a
+        // missing parameter go through the existing rendering.
+        assert_eq!(text(json!({"int": 5}), "0"), "5");
+        assert_eq!(text(json!({"int": "7"}), "0"), "7");
+        assert_eq!(text(json!({"decimal": "1.50e-3"}), "0"), "0.0015");
+        assert_eq!(text(json!({"decimal": 2.50}), "0"), "2.5");
+        assert_eq!(text(json!({"decimal": "x"}), "3.25"), "3.25");
+        assert_eq!(text(json!({"decimal": "007.50"}), "7.5"), "7.5");
+        assert_eq!(amount_text(None, "1.50").as_str(), "1.5");
+        assert_eq!(amount_text(None, "nope").as_str(), "0");
     }
 }
