@@ -417,6 +417,46 @@ fn chain_of_text(c: &str) -> Option<u8> {
     format!("{d}{}", "0".repeat(exp.min(3))).parse().ok()
 }
 
+/// The request key and chain a transfer row under `transaction(...)` inherits from its
+/// enclosing transaction, for a row that selects neither: the key is the answer's own
+/// `transaction.hash`, else the query's `requestKey` variable (both present and different:
+/// no key); the chain is the answer's `transaction.cmd.meta.chainId`. `at` is the amount's
+/// path in the normalized answer. Only the transaction's own transfers list qualifies,
+/// `/data/transaction/result/transfers/edges/<n>/node/amount`: a nested row (another
+/// transaction under `block.transactions`, a `crossChainTransfer` or `transaction`
+/// sub-row) and any other place get nothing. A value the answer does not select stays
+/// `None` (never guessed).
+fn transaction_context(
+    at: &str,
+    vars: &Map<String, Value>,
+    body: &Value,
+) -> (Option<String>, Option<u8>) {
+    let own_transfer = at.strip_prefix("/data/transaction/").is_some_and(|rest| {
+        let s: Vec<&str> = rest.split('/').collect();
+        matches!(
+            s.as_slice(),
+            ["result", "transfers", "edges", n, "node", _]
+                if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        )
+    });
+    if !own_transfer {
+        return (None, None);
+    }
+    let tx = body.pointer("/data/transaction").unwrap_or(&Value::Null);
+    let var = vars.get("requestKey").and_then(Value::as_str);
+    let hash = tx.get("hash").and_then(Value::as_str);
+    let rk = match (hash, var) {
+        (Some(h), Some(v)) if h != v => None,
+        (Some(h), _) => Some(h.to_string()),
+        (None, v) => v.map(str::to_string),
+    };
+    let chain = tx
+        .pointer("/cmd/meta/chainId")
+        .and_then(text)
+        .and_then(|c| c.parse().ok());
+    (rk, chain)
+}
+
 /// The identity of a root list row (`edges[i]`) in the shapes the operations select.
 pub fn row_id(e: &Value) -> RowId {
     let n = e.get("node").unwrap_or(&Value::Null);
@@ -4550,8 +4590,16 @@ impl Ctx {
     /// names a request key and chain, the node's `/poll` entry for it holds a TRANSFER event
     /// that is the row (every other selected field), and that event's amount text equals
     /// ours' text exactly. Then the hit is `/~graphql-oracle-decimal-zeros`; otherwise the
-    /// entry goes back to the amount difference, with why.
-    pub(crate) async fn gql_decimal_zeros(&self, d: &mut [DiffEntry], st: &mut Reads) {
+    /// entry goes back to the amount difference, with why. A row that names no request key
+    /// or chain falls back to its enclosing `transaction(...)` ([`transaction_context`]),
+    /// read from the query's variables `vars` and ours' answer `body`.
+    pub(crate) async fn gql_decimal_zeros(
+        &self,
+        d: &mut [DiffEntry],
+        vars: &Map<String, Value>,
+        body: &Value,
+        st: &mut Reads,
+    ) {
         use crate::graphql_norm::{DECIMAL_ZEROS_PATH, DECIMAL_ZEROS_UNCHECKED_PATH};
         for e in d
             .iter_mut()
@@ -4559,7 +4607,8 @@ impl Ctx {
         {
             let a = e.a.clone().unwrap_or(Value::Null);
             let ours = a["amount"].as_str().unwrap_or_default().to_string();
-            match self.decimal_zeros_node(&a["row"], &ours, st).await {
+            let ctx = transaction_context(a["at"].as_str().unwrap_or_default(), vars, body);
+            match self.decimal_zeros_node(&a["row"], &ours, ctx, st).await {
                 Ok(ev) => {
                     e.path = DECIMAL_ZEROS_PATH.into();
                     e.a = Some(json!({"amount": ours, "node": ev}));
@@ -4577,13 +4626,21 @@ impl Ctx {
         &self,
         row: &Value,
         ours: &str,
+        (ctx_rk, ctx_chain): (Option<String>, Option<u8>),
         st: &mut Reads,
     ) -> Result<Value, String> {
         // The request key and chain from any field naming them, the row's relay
-        // id included (a Transfer id holds both).
+        // id included (a Transfer id holds both). A row naming neither takes both
+        // from the enclosing transaction, when there is one; a row naming only one
+        // never mixes its value with the context's other.
         let id = row_id(&json!({ "node": row }));
-        let rk = id.rk.as_deref().ok_or("ours' row selects no requestKey")?;
-        let chain = id.chain.ok_or("ours' row selects no chain")?;
+        let (rk, chain) = if id.rk.is_none() && id.chain.is_none() {
+            (ctx_rk, ctx_chain)
+        } else {
+            (id.rk.clone(), id.chain)
+        };
+        let rk = rk.as_deref().ok_or("ours' row selects no requestKey")?;
+        let chain = chain.ok_or("ours' row selects no chain")?;
         let poll = self
             .h7_poll(chain, rk, st)
             .await?
@@ -4599,6 +4656,8 @@ impl Ctx {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            // Identity is only as strong as the row's selected fields: a bare-amount row
+            // matches any TRANSFER of the tx with that exact value and text.
             .filter(|ev| transfer_matches(&other, ev, false))
             .find_map(|ev| {
                 let at = format!("/params/{}", 2 + transfer_offset(ev));
