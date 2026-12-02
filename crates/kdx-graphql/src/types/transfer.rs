@@ -63,13 +63,19 @@ impl Transfer {
     }
 }
 
-/// The exact amount text of a transfer: the decimal of the event's third parameter, else
-/// chainweb-data's rendering.
+/// The amount text of a fungible transfer: from the event's third parameter (`amount_text`),
+/// else chainweb-data's rendering.
 fn amount(d: &TxData, t: &shapes::Transfer) -> Decimal {
     amount_text(d.evs.get(t.pos).and_then(|e| e.params.get(2)), &t.amount)
 }
 
-/// `Transfer.amount` of a TRANSFER event's third parameter `p` (`fallback`: chainweb-data's
+/// The amount text of an NFT transfer: from the event's fourth parameter (`amount_text`),
+/// else the amount `nft_transfers` read from it.
+fn nft_amount(d: &TxData, t: &shapes::Transfer) -> Decimal {
+    amount_text(d.evs.get(t.pos).and_then(|e| e.params.get(3)), &t.amount)
+}
+
+/// `Transfer.amount` of a TRANSFER event's amount parameter `p` (`fallback`: chainweb-data's
 /// rendering, for a missing or unreadable parameter).
 /// - `{"decimal": "<text>"}` with a plain decimal text: the node's text verbatim, trailing
 ///   zeros included (`124.715670000000000000000000000000`), as stock sends it;
@@ -100,12 +106,12 @@ fn amount_text(p: Option<&Value>, fallback: &str) -> Decimal {
 
 #[Object]
 impl Transfer {
+    /// The amount as a string: a `{"decimal": "<text>"}` parameter keeps the node's text
+    /// verbatim (trailing zeros included), as stock's streaming path does; any other form
+    /// (a JSON number, `{"int": ..}`) is plain notation without trailing fraction zeros.
     async fn amount(&self) -> Decimal {
         if self.nft {
-            let t = self.t();
-            return Decimal::new(&t.amount)
-                .unwrap_or_else(|| Decimal::new("0").expect("0 is a decimal"))
-                .into_text();
+            return nft_amount(&self.d, self.t());
         }
         amount(&self.d, self.t())
     }

@@ -1479,6 +1479,9 @@ mod resolver_regression_tests {
         async fn transfer(&self) -> Transfer {
             Transfer::new(self.0.clone(), 0, None)
         }
+        async fn nft_transfer(&self) -> Transfer {
+            Transfer::nft(self.0.clone(), 0)
+        }
         async fn event(&self) -> Event {
             Event::new(self.0.clone(), 0)
         }
@@ -1579,6 +1582,56 @@ mod resolver_regression_tests {
         );
         // Transfer.amount without trailing zeros.
         assert_eq!(v["transfer"]["amount"], json!("26.57382"));
+    }
+
+    /// A `{"decimal": "<text>"}` amount parameter answers the node's text verbatim, trailing
+    /// zeros included (stock's streaming path), for a fungible and for an NFT transfer.
+    #[tokio::test]
+    async fn decimal_object_amount_keeps_the_node_text() {
+        let out = json!({"result": {"status": "success", "data": ""}});
+        let params: Value =
+            serde_json::from_str(r#"["a","b",{"decimal":"124.715670000000000000000000000000"}]"#)
+                .unwrap();
+        let d = tx(1, out.clone(), None, params);
+        let v = run(d, "{ transfer { amount } }").await;
+        assert_eq!(
+            v["transfer"]["amount"],
+            json!("124.715670000000000000000000000000")
+        );
+
+        // The NFT transfer: the amount is the event's fourth parameter.
+        let params: Value =
+            serde_json::from_str(r#"["t1","a","b",{"decimal":"1.000000000000"}]"#).unwrap();
+        let mut d = Arc::try_unwrap(tx(1, out.clone(), None, params)).unwrap();
+        d.nfts = vec![crate::txlist::NftTransfer {
+            tr: shapes::Transfer {
+                pos: 0,
+                token: "coin".into(),
+                from: "a".into(),
+                to: "b".into(),
+                amount: "1.000000000000".into(),
+            },
+            token_id: "t1".into(),
+        }];
+        let v = run(Arc::new(d), "{ nftTransfer { amount tokenId } }").await;
+        assert_eq!(v["nftTransfer"]["amount"], json!("1.000000000000"));
+        assert_eq!(v["nftTransfer"]["tokenId"], json!("t1"));
+
+        // An NFT JSON-number amount keeps the trimmed rendering.
+        let params: Value = serde_json::from_str(r#"["t1","a","b",1.0]"#).unwrap();
+        let mut d = Arc::try_unwrap(tx(1, out, None, params)).unwrap();
+        d.nfts = vec![crate::txlist::NftTransfer {
+            tr: shapes::Transfer {
+                pos: 0,
+                token: "coin".into(),
+                from: "a".into(),
+                to: "b".into(),
+                amount: "1.0".into(),
+            },
+            token_id: "t1".into(),
+        }];
+        let v = run(Arc::new(d), "{ nftTransfer { amount } }").await;
+        assert_eq!(v["nftTransfer"]["amount"], json!("1"));
     }
 
     /// Coinbase rows carry the node's coinbase reqKey, and their ids follow it.
