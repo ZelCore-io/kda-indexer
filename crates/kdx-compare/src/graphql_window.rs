@@ -418,25 +418,38 @@ fn chain_of_text(c: &str) -> Option<u8> {
 }
 
 /// The request key and chain a transfer row under `transaction(...)` inherits from its
-/// enclosing transaction, for a row that selects neither: the key is the query's
-/// `requestKey` variable, else the answer's `transaction.hash`; the chain is the answer's
-/// `transaction.cmd.meta.chainId`. `at` is the row's path in the normalized answer; any
-/// other place gets nothing, and a value the answer does not select stays `None` (never
-/// guessed).
+/// enclosing transaction, for a row that selects neither: the key is the answer's own
+/// `transaction.hash`, else the query's `requestKey` variable (both present and different:
+/// no key); the chain is the answer's `transaction.cmd.meta.chainId`. `at` is the amount's
+/// path in the normalized answer. Only the transaction's own transfers list qualifies,
+/// `/data/transaction/result/transfers/edges/<n>/node/amount`: a nested row (another
+/// transaction under `block.transactions`, a `crossChainTransfer` or `transaction`
+/// sub-row) and any other place get nothing. A value the answer does not select stays
+/// `None` (never guessed).
 fn transaction_context(
     at: &str,
     vars: &Map<String, Value>,
     body: &Value,
 ) -> (Option<String>, Option<u8>) {
-    if !at.starts_with("/data/transaction/") {
+    let own_transfer = at.strip_prefix("/data/transaction/").is_some_and(|rest| {
+        let s: Vec<&str> = rest.split('/').collect();
+        matches!(
+            s.as_slice(),
+            ["result", "transfers", "edges", n, "node", _]
+                if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        )
+    });
+    if !own_transfer {
         return (None, None);
     }
     let tx = body.pointer("/data/transaction").unwrap_or(&Value::Null);
-    let rk = vars
-        .get("requestKey")
-        .and_then(Value::as_str)
-        .or_else(|| tx.get("hash").and_then(Value::as_str))
-        .map(str::to_string);
+    let var = vars.get("requestKey").and_then(Value::as_str);
+    let hash = tx.get("hash").and_then(Value::as_str);
+    let rk = match (hash, var) {
+        (Some(h), Some(v)) if h != v => None,
+        (Some(h), _) => Some(h.to_string()),
+        (None, v) => v.map(str::to_string),
+    };
     let chain = tx
         .pointer("/cmd/meta/chainId")
         .and_then(text)
@@ -4617,15 +4630,17 @@ impl Ctx {
         st: &mut Reads,
     ) -> Result<Value, String> {
         // The request key and chain from any field naming them, the row's relay
-        // id included (a Transfer id holds both). A value the row lacks comes from
-        // the enclosing transaction, when there is one.
+        // id included (a Transfer id holds both). A row naming neither takes both
+        // from the enclosing transaction, when there is one; a row naming only one
+        // never mixes its value with the context's other.
         let id = row_id(&json!({ "node": row }));
-        let rk = id
-            .rk
-            .as_deref()
-            .or(ctx_rk.as_deref())
-            .ok_or("ours' row selects no requestKey")?;
-        let chain = id.chain.or(ctx_chain).ok_or("ours' row selects no chain")?;
+        let (rk, chain) = if id.rk.is_none() && id.chain.is_none() {
+            (ctx_rk, ctx_chain)
+        } else {
+            (id.rk.clone(), id.chain)
+        };
+        let rk = rk.as_deref().ok_or("ours' row selects no requestKey")?;
+        let chain = chain.ok_or("ours' row selects no chain")?;
         let poll = self
             .h7_poll(chain, rk, st)
             .await?
@@ -4641,6 +4656,8 @@ impl Ctx {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            // Identity is only as strong as the row's selected fields: a bare-amount row
+            // matches any TRANSFER of the tx with that exact value and text.
             .filter(|ev| transfer_matches(&other, ev, false))
             .find_map(|ev| {
                 let at = format!("/params/{}", 2 + transfer_offset(ev));
