@@ -485,19 +485,21 @@ async fn e2b_x_transaction_context_refuses_nested_mixed_and_foreign_rows() {
         );
     }
 
-    // 4. A row naming only its own chain (no key), or only its own key (no chain), is not
-    // completed from the transaction.
+    // 4. A row naming only a chain other than the transaction's (no key), or only a key
+    // other than the transaction's (no chain), is not completed from the transaction. (The
+    // same chain or the same key is: see
+    // `e2b_x_transaction_transfer_naming_the_transactions_own_key_or_chain`.)
     let at = "/data/transaction/result/transfers/edges/0/node/amount";
     let d = settle(vars(), &|a| {
         let mut row = accounts(a);
-        row["chainId"] = json!(0);
+        row["chainId"] = json!(5);
         json!({"transaction": {"cmd": cmd(), "result": xfers(row)}})
     })
     .await;
     stays(&d, at, no_key);
     let d = settle(vars(), &|a| {
         let mut row = accounts(a);
-        row["requestKey"] = json!("t1");
+        row["requestKey"] = json!("t9");
         json!({"transaction": {"cmd": cmd(), "result": xfers(row)}})
     })
     .await;
@@ -520,6 +522,117 @@ async fn e2b_x_transaction_context_refuses_nested_mixed_and_foreign_rows() {
     )
     .await;
     stays(&d, "/data/tx/result/transfers/edges/0/node/amount", no_key);
+}
+
+/// The real client's transfer rows select their own `requestKey` but no chain. A row naming
+/// the transaction's own key takes the transaction's chain; one naming the transaction's own
+/// chain takes its key; a differing key or chain gets no context value (the why stays
+/// "selects no chain" / "selects no requestKey"). A nested `crossChainTransfer`'s own key and
+/// chain are never the row's: the row's identity is read from its top-level fields only.
+#[tokio::test]
+async fn e2b_x_transaction_transfer_naming_the_transactions_own_key_or_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let padded = "0.881500000000000000000000000000";
+    let mut node = NodeMock::default();
+    let (k, v) = h7_xfer_poll("t1", "B100", 100, "s", "r", json!({ "decimal": padded }));
+    node.polls.insert(k, v);
+    let ctx = gql_ctx(node, dir.path()).await;
+    let at = "/data/transaction/result/transfers/edges/0/node/amount";
+    // The live query's transfer row: no chain, its own key, a null crossChainTransfer.
+    let live = |amount: &str, rk: &str| {
+        json!({"amount": amount, "crossChainTransfer": null, "moduleName": "coin",
+            "receiverAccount": "r", "requestKey": rk, "senderAccount": "s"})
+    };
+    let settle = |make: &dyn Fn(&str) -> Value| {
+        let ctx = &ctx;
+        let (ours, theirs) = (make(padded), make("0.8815"));
+        async move {
+            let vars = json!({"requestKey": "t1"}).as_object().unwrap().clone();
+            let answer = |data: Value| crate::graphql::Answer {
+                body: json!({ "data": data }),
+                status: 200,
+                raw: String::new(),
+                ms: Vec::new(),
+            };
+            let (mut a, mut b) = (answer(ours), answer(theirs));
+            ctx.gql_settle(&ctx.targets["a"], &vars, &mut a, &mut b, 7_000_000, false)
+                .await
+                .0
+        }
+    };
+    let tx = |row: Value| {
+        json!({"transaction": {"hash": "t1", "cmd": {"meta": {"chainId": "0"}},
+            "result": {"transfers": {"edges": [{"node": row}]}}}})
+    };
+    let hit = |d: &[DiffEntry]| {
+        let e = d
+            .iter()
+            .find(|e| e.path == crate::graphql_norm::DECIMAL_ZEROS_PATH)
+            .expect("the decimal-zeros hit");
+        e.a.clone().unwrap()["node"].clone()
+    };
+    let stays = |d: &[DiffEntry], why: &str| {
+        assert!(
+            !d.iter()
+                .any(|e| e.path == crate::graphql_norm::DECIMAL_ZEROS_PATH),
+            "{d:?}"
+        );
+        assert!(c3_unexplained(&ctx, d).contains(&at.to_string()), "{d:?}");
+        let e = d.iter().find(|e| e.path == at).expect("the amount diff");
+        assert_eq!(e.b.as_ref().unwrap()["why"].as_str(), Some(why), "{d:?}");
+    };
+
+    // 1. The live shape: the row's key is the transaction's, no chain: the hit, on the
+    // transaction's chain.
+    let d = settle(&|a| tx(live(a, "t1"))).await;
+    assert!(c3_unexplained(&ctx, &d).is_empty(), "{d:?}");
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
+
+    // 2. The row's key is not the transaction's: no chain from the transaction.
+    let d = settle(&|a| tx(live(a, "t9"))).await;
+    stays(&d, "ours' row selects no chain");
+
+    // 3. The row names the transaction's chain, no key: the hit on the transaction's key.
+    let chain_only = |a: &str, c: Value| json!({"amount": a, "senderAccount": "s", "receiverAccount": "r", "chainId": c});
+    let d = settle(&|a| tx(chain_only(a, json!(0)))).await;
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
+    // A chain that is not the transaction's: no key from the transaction.
+    let d = settle(&|a| tx(chain_only(a, json!(3)))).await;
+    stays(&d, "ours' row selects no requestKey");
+
+    // 4. A non-null crossChainTransfer naming another key and chain does not leak into the
+    // row: its own key + the transaction's chain, or its own chain + the transaction's key.
+    let cross = || {
+        json!({"receiverAccount": "z", "requestKey": "x9", "senderAccount": "y",
+            "block": {"canonical": true, "chainId": "7"}})
+    };
+    let d = settle(&|a| {
+        let mut row = live(a, "t1");
+        row["crossChainTransfer"] = cross();
+        tx(row)
+    })
+    .await;
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
+    let d = settle(&|a| {
+        let mut row = chain_only(a, json!(0));
+        row["crossChainTransfer"] = cross();
+        tx(row)
+    })
+    .await;
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
+    // A row naming nothing of its own, with a crossChainTransfer: the transaction's pair.
+    let d = settle(&|a| {
+        let mut row = json!({"amount": a, "senderAccount": "s", "receiverAccount": "r"});
+        row["crossChainTransfer"] = cross();
+        tx(row)
+    })
+    .await;
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
 }
 
 /// A REST side answering its n-th compare request (an account or /v1/txs path) with

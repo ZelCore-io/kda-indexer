@@ -418,7 +418,8 @@ fn chain_of_text(c: &str) -> Option<u8> {
 }
 
 /// The request key and chain a transfer row under `transaction(...)` inherits from its
-/// enclosing transaction, for a row that selects neither: the key is the answer's own
+/// enclosing transaction, for a row that selects neither (or only one of them, equal to the
+/// transaction's own, which completes the other): the key is the answer's own
 /// `transaction.hash`, else the query's `requestKey` variable (both present and different:
 /// no key); the chain is the answer's `transaction.cmd.meta.chainId`. `at` is the amount's
 /// path in the normalized answer. Only the transaction's own transfers list qualifies,
@@ -4631,13 +4632,16 @@ impl Ctx {
     ) -> Result<Value, String> {
         // The request key and chain from any field naming them, the row's relay
         // id included (a Transfer id holds both). A row naming neither takes both
-        // from the enclosing transaction, when there is one; a row naming only one
-        // never mixes its value with the context's other.
+        // from the enclosing transaction, when there is one. A row naming only one
+        // takes the other from the transaction only when the one it names IS the
+        // transaction's own (same key: the transaction's chain; same chain: the
+        // transaction's key); a differing one never mixes with the context's other.
         let id = row_id(&json!({ "node": row }));
-        let (rk, chain) = if id.rk.is_none() && id.chain.is_none() {
-            (ctx_rk, ctx_chain)
-        } else {
-            (id.rk.clone(), id.chain)
+        let (rk, chain) = match (id.rk.clone(), id.chain) {
+            (None, None) => (ctx_rk, ctx_chain),
+            (Some(k), None) if ctx_rk.as_deref() == Some(k.as_str()) => (Some(k), ctx_chain),
+            (None, Some(c)) if ctx_chain == Some(c) => (ctx_rk, Some(c)),
+            (k, c) => (k, c),
         };
         let rk = rk.as_deref().ok_or("ours' row selects no requestKey")?;
         let chain = chain.ok_or("ours' row selects no chain")?;
