@@ -417,6 +417,33 @@ fn chain_of_text(c: &str) -> Option<u8> {
     format!("{d}{}", "0".repeat(exp.min(3))).parse().ok()
 }
 
+/// The request key and chain a transfer row under `transaction(...)` inherits from its
+/// enclosing transaction, for a row that selects neither: the key is the query's
+/// `requestKey` variable, else the answer's `transaction.hash`; the chain is the answer's
+/// `transaction.cmd.meta.chainId`. `at` is the row's path in the normalized answer; any
+/// other place gets nothing, and a value the answer does not select stays `None` (never
+/// guessed).
+fn transaction_context(
+    at: &str,
+    vars: &Map<String, Value>,
+    body: &Value,
+) -> (Option<String>, Option<u8>) {
+    if !at.starts_with("/data/transaction/") {
+        return (None, None);
+    }
+    let tx = body.pointer("/data/transaction").unwrap_or(&Value::Null);
+    let rk = vars
+        .get("requestKey")
+        .and_then(Value::as_str)
+        .or_else(|| tx.get("hash").and_then(Value::as_str))
+        .map(str::to_string);
+    let chain = tx
+        .pointer("/cmd/meta/chainId")
+        .and_then(text)
+        .and_then(|c| c.parse().ok());
+    (rk, chain)
+}
+
 /// The identity of a root list row (`edges[i]`) in the shapes the operations select.
 pub fn row_id(e: &Value) -> RowId {
     let n = e.get("node").unwrap_or(&Value::Null);
@@ -4550,8 +4577,16 @@ impl Ctx {
     /// names a request key and chain, the node's `/poll` entry for it holds a TRANSFER event
     /// that is the row (every other selected field), and that event's amount text equals
     /// ours' text exactly. Then the hit is `/~graphql-oracle-decimal-zeros`; otherwise the
-    /// entry goes back to the amount difference, with why.
-    pub(crate) async fn gql_decimal_zeros(&self, d: &mut [DiffEntry], st: &mut Reads) {
+    /// entry goes back to the amount difference, with why. A row that names no request key
+    /// or chain falls back to its enclosing `transaction(...)` ([`transaction_context`]),
+    /// read from the query's variables `vars` and ours' answer `body`.
+    pub(crate) async fn gql_decimal_zeros(
+        &self,
+        d: &mut [DiffEntry],
+        vars: &Map<String, Value>,
+        body: &Value,
+        st: &mut Reads,
+    ) {
         use crate::graphql_norm::{DECIMAL_ZEROS_PATH, DECIMAL_ZEROS_UNCHECKED_PATH};
         for e in d
             .iter_mut()
@@ -4559,7 +4594,8 @@ impl Ctx {
         {
             let a = e.a.clone().unwrap_or(Value::Null);
             let ours = a["amount"].as_str().unwrap_or_default().to_string();
-            match self.decimal_zeros_node(&a["row"], &ours, st).await {
+            let ctx = transaction_context(a["at"].as_str().unwrap_or_default(), vars, body);
+            match self.decimal_zeros_node(&a["row"], &ours, ctx, st).await {
                 Ok(ev) => {
                     e.path = DECIMAL_ZEROS_PATH.into();
                     e.a = Some(json!({"amount": ours, "node": ev}));
@@ -4577,13 +4613,19 @@ impl Ctx {
         &self,
         row: &Value,
         ours: &str,
+        (ctx_rk, ctx_chain): (Option<String>, Option<u8>),
         st: &mut Reads,
     ) -> Result<Value, String> {
         // The request key and chain from any field naming them, the row's relay
-        // id included (a Transfer id holds both).
+        // id included (a Transfer id holds both). A value the row lacks comes from
+        // the enclosing transaction, when there is one.
         let id = row_id(&json!({ "node": row }));
-        let rk = id.rk.as_deref().ok_or("ours' row selects no requestKey")?;
-        let chain = id.chain.ok_or("ours' row selects no chain")?;
+        let rk = id
+            .rk
+            .as_deref()
+            .or(ctx_rk.as_deref())
+            .ok_or("ours' row selects no requestKey")?;
+        let chain = id.chain.or(ctx_chain).ok_or("ours' row selects no chain")?;
         let poll = self
             .h7_poll(chain, rk, st)
             .await?

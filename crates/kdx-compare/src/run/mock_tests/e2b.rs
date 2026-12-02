@@ -280,6 +280,109 @@ async fn e2b_x_trailing_zeros_with_ours_equal_to_the_node() {
     assert!(!decimal_zeros_only("1e2", "100"));
 }
 
+/// `transaction(requestKey:)` answers: the transfer rows real clients select carry no
+/// `requestKey`, `chainId` or `id`, so the row's request key and chain come from the
+/// enclosing transaction (the `requestKey` variable, else `hash`; `cmd.meta.chainId`).
+/// Ours padded, the oracle trimmed, the node's event holding ours' text: the decimal-zeros
+/// hit. A node value that differs, or no chain anywhere, stays a diff with its why; a row
+/// that names its own key and chain keeps them over the context's.
+#[tokio::test]
+async fn e2b_x_transaction_transfers_take_key_and_chain_from_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let padded = "0.881500000000000000000000000000";
+    let mut node = NodeMock::default();
+    for (rk, amount) in [("t1", padded), ("t2", "0.8816000000000000000000000000")] {
+        let (k, v) = h7_xfer_poll(rk, "B100", 100, "s", "r", json!({ "decimal": amount }));
+        node.polls.insert(k, v);
+    }
+    let ctx = gql_ctx(node, dir.path()).await;
+    let answer = |amount: &str, chain: Option<Value>, hash: Option<&str>, row: Value| {
+        let mut node = row;
+        node["amount"] = json!(amount);
+        let mut tx = json!({"result": {"transfers": {"edges": [{"node": node}]}}});
+        if let Some(c) = chain {
+            tx["cmd"] = json!({"meta": {"chainId": c}});
+        }
+        if let Some(h) = hash {
+            tx["hash"] = json!(h);
+        }
+        crate::graphql::Answer {
+            body: json!({"data": {"transaction": tx}}),
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        }
+    };
+    let accounts = || json!({"senderAccount": "s", "receiverAccount": "r"});
+    let at = "/data/transaction/result/transfers/edges/0/node/amount";
+    let settle = |vars: Value, chain: Option<Value>, hash: Option<&'static str>, row: Value| {
+        let ctx = &ctx;
+        let answer = &answer;
+        async move {
+            let vars = vars.as_object().unwrap().clone();
+            let mut a = answer(padded, chain.clone(), hash, row.clone());
+            let mut b = answer("0.8815", chain, hash, row);
+            ctx.gql_settle(&ctx.targets["a"], &vars, &mut a, &mut b, 7_000_000, false)
+                .await
+                .0
+        }
+    };
+    let hit = |d: &[DiffEntry]| {
+        d.iter()
+            .find(|e| e.path == crate::graphql_norm::DECIMAL_ZEROS_PATH)
+            .cloned()
+    };
+    let why = |d: &[DiffEntry]| {
+        let e = d.iter().find(|e| e.path == at).expect("the amount diff");
+        e.b.as_ref().unwrap()["why"].as_str().unwrap().to_string()
+    };
+
+    // 1. Key from the variable, chain from `cmd.meta.chainId` (a string, as served).
+    let d = settle(
+        json!({"requestKey": "t1"}),
+        Some(json!("0")),
+        None,
+        accounts(),
+    )
+    .await;
+    assert!(c3_unexplained(&ctx, &d).is_empty(), "{d:?}");
+    let node = &hit(&d).expect("the decimal-zeros hit").a.unwrap()["node"];
+    assert_eq!(node["requestKey"], json!("t1"));
+    assert_eq!(node["chain"], json!(0));
+    // The chain as a number, the key from the answer's `hash` (no variable).
+    let d = settle(json!({}), Some(json!(0)), Some("t1"), accounts()).await;
+    assert!(hit(&d).is_some(), "{d:?}");
+
+    // 2. The node's event holds another value: the amount stays a diff, with why.
+    let d = settle(
+        json!({"requestKey": "t2"}),
+        Some(json!("0")),
+        None,
+        accounts(),
+    )
+    .await;
+    assert!(hit(&d).is_none(), "{d:?}");
+    assert!(c3_unexplained(&ctx, &d).contains(&at.to_string()), "{d:?}");
+    assert!(why(&d).contains("no TRANSFER of the row"), "{d:?}");
+
+    // 3. No chain in the row or the transaction: no guess.
+    let d = settle(json!({"requestKey": "t1"}), None, None, accounts()).await;
+    assert!(hit(&d).is_none(), "{d:?}");
+    assert_eq!(why(&d), "ours' row selects no chain");
+    // No key either: the key's own reason.
+    let d = settle(json!({}), Some(json!("0")), None, accounts()).await;
+    assert_eq!(why(&d), "ours' row selects no requestKey");
+
+    // 4. A row that names its own key and chain keeps them over a wrong context.
+    let mut own = accounts();
+    own["requestKey"] = json!("t1");
+    own["chainId"] = json!(0);
+    let d = settle(json!({"requestKey": "t2"}), Some(json!("5")), None, own).await;
+    let node = &hit(&d).expect("the row's own key and chain").a.unwrap()["node"];
+    assert_eq!(node["requestKey"], json!("t1"));
+    assert_eq!(node["chain"], json!(0));
+}
+
 /// A REST side answering its n-th compare request (an account or /v1/txs path) with
 /// `bodies[n]` (the last one after that), and `[]` on any other path (no tip, so no lag
 /// window).

@@ -2237,7 +2237,7 @@ impl Ctx {
             root_scoped,
         );
         // Ours' amount text against the node's TRANSFER event.
-        self.gql_decimal_zeros(&mut d, st).await;
+        self.gql_decimal_zeros(&mut d, vars, &a.body, st).await;
         // Cut nested lists by prefix, ours' rows against the node's payload.
         self.gql_h6_prefix(&mut d, st).await;
         d.extend(h8);
