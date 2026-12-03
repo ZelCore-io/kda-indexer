@@ -304,6 +304,36 @@ pub(crate) fn obligations(p: &ShiftPages) -> Obligations {
     }
 }
 
+/// Whether an event row can belong to the `/txs/events` page `path_and_query` asks for, and
+/// carries only fields the node proof covers (its identity and `orphan_rows::EVENT_PROVEN`).
+/// The node proof shows a row is a true event, not that the query selects it, so a row the
+/// filters exclude under any reading refuses: `requestkey` and `chain` exact, the height
+/// bounds, the row's qualified `name` holding the `name` filter, and its module (the name
+/// less its last segment) being `modulename`. `search` and `param` are not read (refusing
+/// is the caller's default for rows it cannot prove).
+pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
+    let known = |k: &str| {
+        super::orphan_rows::INTRINSIC.contains(&k) || super::orphan_rows::EVENT_PROVEN.contains(&k)
+    };
+    if r.as_object().is_none_or(|m| m.keys().any(|k| !known(k))) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(&format!("http://h{path_and_query}")) else {
+        return false;
+    };
+    let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+    let h = row_height(r);
+    u.query_pairs().all(|(k, v)| match k.as_ref() {
+        "requestkey" => r.get("requestKey").and_then(Value::as_str) == Some(v.as_ref()),
+        "chain" => row_chain(r).is_some_and(|c| c.to_string() == v),
+        "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
+        "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
+        "name" => name.contains(v.as_ref()),
+        "modulename" => name.rsplit_once('.').is_some_and(|(m, _)| m == v),
+        _ => true,
+    })
+}
+
 /// Settles the shift with the node's answers: `canon` holds the canonical hash per (chain,
 /// height) read for [`Obligations::stock_unknown`] (missing or `None`: not settled), and
 /// `verified` the keys of [`Obligations::ours_only`] rows the node confirmed. Any proof
@@ -528,7 +558,8 @@ impl Ctx {
         Some(v)
     }
 
-    /// Ours' event rows the node confirms one by one: `/poll` puts the request key in the
+    /// Ours' event rows the node confirms one by one (each a row of the query's page, with no
+    /// field the proof does not cover: [`event_row_fits_query`]): `/poll` puts the request key in the
     /// row's block at the row's height, the tx's event at the row's `idx` has the row's
     /// (qualified) name, params and `moduleHash` (name and params by strict JSON equality:
     /// numbers as exact decimals, never f64; strings byte for byte), and the node's canonical
@@ -565,6 +596,9 @@ impl Ctx {
                 }
             }
             for r in rs {
+                if !event_row_fits_query(&req.path_and_query, r) {
+                    continue;
+                }
                 let (Some(rk), Some(bh), Some(h), Some(idx)) = (
                     s(r, "requestKey"),
                     s(r, "blockHash"),

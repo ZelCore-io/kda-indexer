@@ -3261,6 +3261,12 @@ impl Ctx {
             let Some(account) = row.get("accountName").and_then(Value::as_str) else {
                 continue;
             };
+            // The node read proves the account exists with the key in its guard, nothing
+            // else: a row with any other field (a balance, a guard, chain accounts) stays.
+            let proven = |k: &str| matches!(k, "accountName" | "fungibleName");
+            if row.as_object().is_none_or(|m| m.keys().any(|k| !proven(k))) {
+                continue;
+            }
             if !coin(row.get("fungibleName")) {
                 continue;
             }

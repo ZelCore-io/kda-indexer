@@ -352,7 +352,7 @@ impl Ctx {
         // `toAccount` of the row's exact amount. Two counted reads per (chain, height, block);
         // every coinbase row of that block is checked against the one payload.
         for ((c, h, bh), group) in coinbases {
-            let payload = self.node_coinbase_payload(req, c, h, &bh).await?;
+            let (_, payload) = self.node_coinbase_payload(req, c, h, &bh).await?;
             for r in group {
                 coinbase_row_matches(&payload, r)
                     .map_err(|w| format!("the coinbase at chain {c} height {h}: {w}"))?;
@@ -398,7 +398,7 @@ impl Ctx {
         c: u8,
         h: u64,
         bh: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Value), String> {
         // On the branch of a cut read now, not the run's cut (a reorg since can leave that
         // one naming an orphan).
         let mut st = crate::graphql_window::Reads::labelled("orphan-check");
@@ -424,12 +424,15 @@ impl Ctx {
             .payload_with_outputs(c, ph)
             .await
             .map_err(|e| format!("payload read failed: {e:#}"))?;
-        Ok(payload)
+        Ok((hd, payload))
     }
 
-    /// A coinbase row only ours lists: the node's canonical block at its (chain, height), on
-    /// the cut's branch, is the row's, and its coinbase output pays `account` exactly the
-    /// row's amount (three node reads, within the run's cap).
+    /// A coinbase row only ours lists, proven field by field: the node's canonical block at
+    /// its (chain, height), on the cut's branch, is the row's, its `creationTime` the row's
+    /// `blockTime`, and its coinbase output pays `account` (the row's `toAccount`) exactly the
+    /// row's amount from the empty account; the row is idx 0 of `coin` with no cross-chain
+    /// side, and has no field the proof does not cover (three node reads, within the run's
+    /// cap).
     async fn node_pays_coinbase(
         &self,
         req: &Request,
@@ -443,7 +446,36 @@ impl Ctx {
         ) else {
             return Err("a coinbase row without its chain, height or block".into());
         };
-        let payload = self.node_coinbase_payload(req, c, h, bh).await?;
+        if let Some(k) = r.as_object().and_then(|m| {
+            m.keys().find(|k| {
+                !orphan_rows::INTRINSIC.contains(&k.as_str())
+                    && !orphan_rows::TRANSFER_PROVEN.contains(&k.as_str())
+            })
+        }) {
+            return Err(format!("a coinbase row field {k} the proof does not cover"));
+        }
+        if r.get("toAccount").and_then(Value::as_str) != Some(account) {
+            return Err("a coinbase row not paying the queried account".into());
+        }
+        let plain = r.get("idx").and_then(Value::as_u64) == Some(0)
+            && r.get("token").and_then(Value::as_str) == Some("coin")
+            && r.get("crossChainAccount") == Some(&Value::Null)
+            && r.get("crossChainId") == Some(&Value::Null);
+        if !plain {
+            return Err(
+                "a coinbase row that is not idx 0 of coin without a cross-chain side".into(),
+            );
+        }
+        let (hd, payload) = self.node_coinbase_payload(req, c, h, bh).await?;
+        if !super::offset_shift::block_time_is(
+            r.get("blockTime").and_then(Value::as_str),
+            hd.get("creationTime").and_then(Value::as_u64),
+        ) {
+            return Err(format!(
+                "the coinbase row's blockTime is not the node's block time at chain {c} height {h}"
+            ));
+        }
+        coinbase_row_matches(&payload, r)?;
         let paid = crate::graphql_window::coinbase_paid(&payload, account).ok_or_else(|| {
             format!("the coinbase at chain {c} height {h} does not pay {account}")
         })?;

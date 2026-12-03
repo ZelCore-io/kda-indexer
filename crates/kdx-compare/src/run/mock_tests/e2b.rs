@@ -740,7 +740,7 @@ pub(super) fn rest_node() -> NodeMock {
         (9, 7_000_104),
         vec![
             json!({"hash": "c7000104", "height": 7_000_104, "chainId": 9,
-            "payloadHash": "P104"}),
+            "payloadHash": "P104", "creationTime": ACCT_TIME_US}),
         ],
     );
     let cb = json!({"reqKey": "cb", "events": [{"name": "TRANSFER", "module": {"name": "coin"},
@@ -2777,4 +2777,44 @@ async fn stock_self_transfer_count_rereads_ours_count_after_a_live_walk() {
     // The same with ours' count right on the re-read: explained.
     let (un, _, note) = st_walk_served(after, 40, 40, stock, 44, false, cap).await;
     assert!(un.is_empty(), "{un:?} {note}");
+}
+
+/// The coinbase part of `e2b_rest_rules_combine_row_by_row` (explained as given) with one
+/// field of ours' coinbase row wrong: the node's block, payee and amount still hold, but the
+/// row's `blockTime`, `idx`, cross-chain side or an extra field are not the node's, so the
+/// record is a diff. RED (allowlisted) with `node_pays_coinbase`'s field checks reverted.
+#[tokio::test]
+async fn coinbase_only_ours_lists_is_proven_field_by_field() {
+    let mut bad = Vec::new();
+    let cases: [(&str, &str, Value); 4] = [
+        (
+            "blockTime",
+            "blockTime",
+            json!("2026-12-03T09:00:01.123456Z"),
+        ),
+        ("idx", "idx", json!(1)),
+        ("cross-chain", "crossChainId", json!(3)),
+        ("extra field", "memo", json!("x")),
+    ];
+    for (case, k, v) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = acct_pair(7_000_099);
+        a[1][k] = v;
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (reads_server(vec![a]).await, reads_server(vec![b]).await);
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(ACCT_REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        if o.class != "diff" {
+            bad.push(format!(
+                "{case}: want diff, got {} {:?}",
+                o.class, o.allowlist_ids
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -1518,3 +1518,209 @@ async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
         assert_eq!(o.class, class, "copy {copy}: {o:?}");
     }
 }
+
+/// A chainweb-data mock: `page` on every account page, `tx` on `/txs/tx`.
+async fn cwd_gap_server(page: Value, tx: Value) -> String {
+    let app = Router::new().fallback(move |uri: Uri| {
+        let (page, tx) = (page.clone(), tx.clone());
+        async move {
+            let p = uri.path();
+            if p.starts_with("/txs/account") {
+                Json(page)
+            } else if p.starts_with("/txs/tx") {
+                Json(tx)
+            } else {
+                Json(json!([]))
+            }
+        }
+    });
+    serve(app).await.trim_end_matches('/').to_string()
+}
+
+/// M-A: the `cwd-transfers-gap` arm. chainweb-data's `/txs/tx` holds u1 in c7000105 with
+/// `coin.TRANSFER x -> account 1.5` (and so does the node). A correct row only ours lists
+/// leaves as cwd-transfers-gap. A wrong amount, a phantom second row of the tx (idx 1, no
+/// such event on the node) and a row ours lists twice are diffs: chainweb-data's event names
+/// only the block and the accounts. RED (allowlisted) with the arm's `node_confirms` (wrong
+/// amount, phantom) or its duplicate guard (duplicate) reverted.
+#[tokio::test]
+async fn transfers_gap_proves_ours_rows_on_the_node() {
+    use super::e2b::{acct_row, reads_server, rest_cfg, rest_node};
+    const REQ: &str = "/txs/account/k:5fd26d23?token=coin&chain=9&limit=5";
+    let s1 = acct_row("s1", 7_000_106, "2.0");
+    let u1 = acct_row("u1", 7_000_105, "1.5");
+    let mut phantom = acct_row("u1", 7_000_105, "9.9");
+    phantom["idx"] = json!(1);
+    let mut bad = Vec::new();
+    let tx = json!({"requestKey": "u1", "blockHash": "c7000105", "events": [
+        {"name": "coin.TRANSFER", "params": ["x", "k:5fd26d23", 1.5]}]});
+    for (case, ours, stock, class) in [
+        ("control", json!([s1, u1]), json!([s1]), "allowlisted"),
+        (
+            "wrong amount",
+            json!([s1, acct_row("u1", 7_000_105, "2.5")]),
+            json!([s1]),
+            "diff",
+        ),
+        ("duplicate", json!([s1, u1, u1]), json!([s1, u1]), "diff"),
+        ("phantom", json!([s1, u1, phantom]), json!([s1, u1]), "diff"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (
+            reads_server(vec![ours]).await,
+            cwd_gap_server(stock, tx.clone()).await,
+        );
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        let ids_ok =
+            class != "allowlisted" || o.allowlist_ids == vec!["cwd-transfers-gap".to_string()];
+        if o.class != class || !ids_ok {
+            bad.push(format!(
+                "{case}: want {class}, got {} {:?}",
+                o.class, o.allowlist_ids
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// L-A: the node-gap arm takes only rows of the queried account's page. w1's events on the
+/// node: `TRANSFER y -> z 3.0` (idx 0), the account's gas `TRANSFER k:5fd26d23 -> miner 0.01`
+/// (idx 1) and `free.tok.TRANSFER k:5fd26d23 -> z 1.0` (idx 2). Ours' gas row leaves as
+/// cwd-missing-node; the `y -> z` row (true on the node, not the account's) and the
+/// `free.tok` row on a `token=coin` page are diffs. RED (allowlisted) with
+/// `account_row_is_queried` reverted.
+#[tokio::test]
+async fn node_gap_takes_only_the_queried_accounts_rows() {
+    use super::e2b::{acct_row, reads_server, rest_cfg, rest_node, ACCT_TIME_US};
+    const REQ: &str = "/txs/account/k:5fd26d23?token=coin&chain=9&limit=5";
+    let w1 = |idx: u64, from: &str, to: &str, amount: &str, token: &str| {
+        let mut r = acct_row("w1", 7_000_105, amount);
+        r["idx"] = json!(idx);
+        r["fromAccount"] = json!(from);
+        r["toAccount"] = json!(to);
+        r["token"] = json!(token);
+        r
+    };
+    let s1 = acct_row("s1", 7_000_106, "2.0");
+    let mut bad = Vec::new();
+    for (case, row, class) in [
+        (
+            "gas",
+            w1(1, "k:5fd26d23", "miner", "0.01", "coin"),
+            "allowlisted",
+        ),
+        ("not the account's", w1(0, "y", "z", "3.0", "coin"), "diff"),
+        (
+            "other token",
+            w1(2, "k:5fd26d23", "z", "1.0", "free.tok"),
+            "diff",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = rest_node();
+        node.polls.insert(
+            "w1".into(),
+            (
+                9,
+                json!({"reqKey": "w1", "metaData": {"blockHash": "c7000105",
+                    "blockHeight": 7_000_105u64, "blockTime": ACCT_TIME_US},
+                "events": [
+                    {"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+                        "params": ["y", "z", 3.0]},
+                    {"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+                        "params": ["k:5fd26d23", "miner", 0.01]},
+                    {"name": "TRANSFER", "module": {"name": "tok", "namespace": "free"},
+                        "params": ["k:5fd26d23", "z", 1.0]}]}),
+            ),
+        );
+        let nu = node_server(node).await;
+        let (au, bu) = (
+            reads_server(vec![json!([s1, row])]).await,
+            reads_server(vec![json!([s1])]).await,
+        );
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        let ids_ok =
+            class != "allowlisted" || o.allowlist_ids == vec!["cwd-missing-node".to_string()];
+        if o.class != class || !ids_ok {
+            bad.push(format!(
+                "{case}: want {class}, got {} {:?}",
+                o.class, o.allowlist_ids
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The `kdatxs-gap` arm (kda-txs as stock, chainweb-data as the third target): a `/v1/txs`
+/// row only ours lists, whose `/txs/tx` on chainweb-data is in ours' block with an event
+/// naming the account, leaves as kdatxs-gap. Listed twice by ours it settles nothing, and
+/// the record is a diff. RED (allowlisted) with the arm's duplicate guard reverted.
+#[tokio::test]
+async fn kdatxs_gap_a_row_ours_lists_twice_is_refused() {
+    use super::e2b::{reads_server, v1_row, V1_REQ};
+    let mut bad = Vec::new();
+    let tx = json!({"requestKey": "r1", "blockHash": "c7006546", "events": [
+        {"name": "coin.TRANSFER", "params": ["k:5fd26d23", "z", 1.5]}]});
+    for (copies, class) in [(1, "allowlisted"), (2, "diff")] {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = Value::Array(vec![v1_row("r1", 7_006_546); copies]);
+        let nu = node_server(super::canon_node(&[0], 7_006_500..7_006_600)).await;
+        let (au, bu, cu) = (
+            reads_server(vec![ours]).await,
+            reads_server(vec![json!([])]).await,
+            cwd_gap_server(json!([]), tx.clone()).await,
+        );
+        let allow =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+        let out = dir.path();
+        let cfg: crate::config::CompareConfig = toml::from_str(&format!(
+            r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "b"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 20000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+[targets.b]
+url = "{bu}"
+kind = "kda_txs"
+[targets.c]
+url = "{cu}"
+kind = "chainweb_data"
+"#
+        ))
+        .unwrap();
+        let ctx = Ctx::new(cfg).await.unwrap();
+        let req = Request::new(V1_REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        let ids_ok = class != "allowlisted" || o.allowlist_ids == vec!["kdatxs-gap".to_string()];
+        if o.class != class || !ids_ok {
+            bad.push(format!(
+                "{copies} copies: want {class}, got {} {:?}",
+                o.class, o.allowlist_ids
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

@@ -560,3 +560,16 @@ async fn shift_an_ours_only_row_in_a_block_reorged_since_the_runs_cut_stays_a_di
     assert_eq!(class, "diff", "{paths:?}");
     assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
 }
+
+/// A gap row the node confirms as a true event but the query does not select (ours lists
+/// the tx's `m.OTHER` event on a `name=DISPATCH-ID` page), or one carrying a field the node
+/// proof does not cover, stays a diff. RED (allowlisted) with `event_row_fits_query`
+/// reverted.
+#[tokio::test]
+async fn gap_a_row_the_query_does_not_select_stays_a_diff() {
+    let rows = gap_ours(|h| h["name"] = json!("m.OTHER"));
+    let n = node_with_h("name", json!("OTHER"));
+    assert_gap_refused(rows, n, "another event name").await;
+    let rows = gap_ours(|h| h["memo"] = json!("x"));
+    assert_gap_refused(rows, node(&["h"]), "an extra field").await;
+}

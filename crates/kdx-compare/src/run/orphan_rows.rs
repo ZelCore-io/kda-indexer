@@ -35,7 +35,7 @@ use super::*;
 pub(crate) const ORPHAN_PAIR_ROWS: usize = 50;
 
 /// Account transfer rows: the block-dependent fields, each proven on the node.
-const TRANSFER_PROVEN: &[&str] = &[
+pub(super) const TRANSFER_PROVEN: &[&str] = &[
     "blockHash",
     "height",
     "blockTime",
@@ -47,7 +47,7 @@ const TRANSFER_PROVEN: &[&str] = &[
     "crossChainId",
 ];
 /// Event rows: the block-dependent fields, each proven on the node.
-const EVENT_PROVEN: &[&str] = &[
+pub(super) const EVENT_PROVEN: &[&str] = &[
     "blockHash",
     "height",
     "blockTime",
@@ -56,7 +56,7 @@ const EVENT_PROVEN: &[&str] = &[
     "moduleHash",
 ];
 /// The row's identity: equal to stock's copy exactly.
-const INTRINSIC: &[&str] = &["requestKey", "chain", "idx"];
+pub(super) const INTRINSIC: &[&str] = &["requestKey", "chain", "idx"];
 
 /// `/txs/search` rows (`TxSummary`): the fields the node's `/poll` and branch prove.
 const SEARCH_PROVEN: &[&str] = &["blockHash", "height", "blockTime", "result", "continuation"];

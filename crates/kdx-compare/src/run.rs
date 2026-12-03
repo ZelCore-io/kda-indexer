@@ -466,6 +466,27 @@ fn query_account(req: &Request) -> String {
         .unwrap_or_default()
 }
 
+/// Whether an account row belongs to the queried account's page: it names `account` as its
+/// sender or receiver, and its token is the request's `token` when one is given. The node
+/// proof of a row ([`orphan_rows::account_row_on_poll`]) shows the row is a true transfer,
+/// not that it belongs on this page (a tx with a gas or second transfer of the account
+/// names it in another event).
+fn account_row_is_queried(req: &Request, row: &Value, account: &str) -> bool {
+    let s = |k: &str| row.get(k).and_then(Value::as_str);
+    if account.is_empty() || (s("fromAccount") != Some(account) && s("toAccount") != Some(account))
+    {
+        return false;
+    }
+    let token = url::Url::parse(&format!("http://h{}", req.path_and_query))
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        });
+    token.is_none_or(|t| s("token") == Some(t.as_str()))
+}
+
 /// Seconds per block height on every chain (Kadena's block time).
 const SECS_PER_HEIGHT: f64 = 30.0;
 
@@ -1375,13 +1396,19 @@ impl Ctx {
         // chainweb-data's transfers table misses some rows whose TRANSFER event it does hold
         // (seen live on chain 0 around heights 1.59M-1.69M). Rows only A lists, when B lists
         // no row of its own, are checked against B's own /txs/tx (at most GAP_CHECKS calls);
-        // confirmed ones leave the diff as the visible hit /~cwd-transfers-gap.
+        // confirmed ones leave the diff as the visible hit /~cwd-transfers-gap. B's /txs/tx
+        // only labels the class (it names B's block and accounts, not ours' amount, idx or
+        // time): each row must also be proven field by field on the node's /poll
+        // (`node_confirms`, as cwd-missing-node), and a row A lists twice settles nothing.
         let mut gap_rows: Vec<Value> = Vec::new();
         if req.route == RouteKind::Account && sa == 200 && sb == 200 {
             let only_a = only_in_first(&va, &vb);
+            let account = query_account(req);
             if !only_a.is_empty()
                 && only_a.len() <= GAP_CHECKS
                 && only_in_first(&vb, &va).is_empty()
+                && !account.is_empty()
+                && !compose::listed_more_than_once(&va, &only_a)
             {
                 let mut all = true;
                 for r in &only_a {
@@ -1390,7 +1417,7 @@ impl Ctx {
                         break;
                     }
                 }
-                if all {
+                if all && self.node_confirms(req, &only_a, &account).await {
                     if let Value::Array(xa) = &mut va {
                         for r in &only_a {
                             if let Some(i) = xa.iter().position(|x| x == r) {
@@ -1407,7 +1434,8 @@ impl Ctx {
         // only A lists, when kda-txs lists no row of its own, are checked against
         // chainweb-data's /txs/tx: same block and an event naming the account. Confirmed rows
         // leave the diff as the visible hit /~kdatxs-gap. A row whose request key kda-txs lists
-        // on its page as fetched (a copy a cut dropped, or in another block) is not asked.
+        // on its page as fetched (a copy a cut dropped, or in another block) is not asked, and
+        // a row A lists twice settles nothing (each copy would pass on its own).
         let mut kt_gap: Vec<Value> = Vec::new();
         if req.route == RouteKind::V1Txs
             && tb.kind == crate::config::TargetKind::KdaTxs
@@ -1419,6 +1447,7 @@ impl Ctx {
                 && only_a.len() <= GAP_CHECKS
                 && only_in_first(&vb, &va).is_empty()
                 && !stock_lists_request_key(&stock_rks0, &only_a)
+                && !compose::listed_more_than_once(&va, &only_a)
             {
                 let account = crate::via_cwd::parse(&req.path_and_query).account;
                 let mut all = true;
@@ -2769,8 +2798,6 @@ impl Ctx {
         Ok(b.txs.into_iter().find(|t| t.hash.to_b64url() == rk))
     }
 
-    /// Whether chainweb-data's own `/txs/tx` for the row's request key, in the row's block,
-    /// carries the row's `{token}.TRANSFER` event from `fromAccount` to `toAccount`.
     /// chainweb-data's `/txs/tx` for `row`'s request key is in the same block and has an
     /// event whose params name `account`.
     async fn cwd_names_account(&self, req: &Request, row: &Value, account: &str) -> bool {
@@ -2869,7 +2896,10 @@ impl Ctx {
                     if !(in_block && names) {
                         return false;
                     }
-                    if field_proof && orphan_rows::account_row_on_poll(row, v).is_err() {
+                    if field_proof
+                        && (!account_row_is_queried(req, row, account)
+                            || orphan_rows::account_row_on_poll(row, v).is_err())
+                    {
                         return false;
                     }
                 }
@@ -2878,6 +2908,9 @@ impl Ctx {
         true
     }
 
+    /// Whether chainweb-data's own `/txs/tx` for the row's request key, in the row's block,
+    /// carries the row's `{token}.TRANSFER` event from `fromAccount` to `toAccount`. A label
+    /// only: it proves no field of ours' row, so its caller also asks [`Self::node_confirms`].
     async fn cwd_has_transfer(&self, req: &Request, tb: &Target, row: &Value) -> bool {
         if tb.kind != crate::config::TargetKind::ChainwebData {
             return false;
@@ -2918,10 +2951,6 @@ impl Ctx {
             })
     }
 
-    /// Moves B rows that list one of A's request keys in another block out of `vb` when the
-    /// node confirms A's block as canonical at that chain and height; an A row left without
-    /// a B counterpart by that (B lists only the orphan copy) leaves `va` as well. Returns
-    /// the moved B rows.
     /// chainweb-data's tip: the max height on its `/txs/recent`, read at most once a minute.
     async fn oracle_tip(&self, tb: &Target) -> Option<u64> {
         if let Some((t, h)) = self.oracle_tips.lock().expect("tips").get(&tb.name) {
