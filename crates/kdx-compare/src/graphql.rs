@@ -1050,7 +1050,7 @@ fn edge_height(e: &Value) -> Option<u64> {
 }
 
 /// Drops rows above `cap` from the root connection; returns how many.
-fn drop_above(data: &mut Value, cap: u64) -> usize {
+pub(crate) fn drop_above(data: &mut Value, cap: u64) -> usize {
     let Some(c) = root_connection(data) else {
         return 0;
     };
@@ -1062,19 +1062,19 @@ fn drop_above(data: &mut Value, cap: u64) -> usize {
     n - edges.len()
 }
 
-fn edges_len(data: &mut Value) -> usize {
+pub(crate) fn edges_len(data: &mut Value) -> usize {
     root_connection(data)
         .and_then(|c| c.get("edges").and_then(Value::as_array).map(Vec::len))
         .unwrap_or(0)
 }
 
-fn has_next(data: &mut Value) -> bool {
+pub(crate) fn has_next(data: &mut Value) -> bool {
     root_connection(data)
         .and_then(|c| c.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool))
         .unwrap_or(false)
 }
 
-fn truncate_edges(data: &mut Value, n: usize) {
+pub(crate) fn truncate_edges(data: &mut Value, n: usize) {
     if let Some(c) = root_connection(data) {
         if let Some(e) = c.get_mut("edges").and_then(Value::as_array_mut) {
             e.truncate(n);
@@ -2098,7 +2098,7 @@ impl Ctx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gql_record(
+    pub(crate) fn gql_record(
         &self,
         op: &GqlOp,
         vars: &Map<String, Value>,
@@ -2140,7 +2140,7 @@ impl Ctx {
         }
     }
 
-    fn gql_a_error(
+    pub(crate) fn gql_a_error(
         &self,
         op: &GqlOp,
         vars: &Map<String, Value>,
@@ -4318,6 +4318,10 @@ pub async fn once(cfg: CompareConfig, stem: &str) -> anyhow::Result<Vec<Outcome>
             .gql_vars(&op, &sample)
             .context("variables unavailable")?;
         let o = match (op.kind, tb) {
+            (OpKind::Tip | OpKind::Subscription, _) => continue,
+            (_, Some(tb)) if tb.kind == TargetKind::KdaIndexerGraphql => {
+                ctx.gql_vs_replica(ta, tb, &op, &vars).await
+            }
             (OpKind::NotSupported, _) => ctx.gql_not_supported(ta, &op, &vars).await,
             (OpKind::Pact, Some(tb)) => ctx.gql_pact(ta, tb, &op, &vars).await,
             (OpKind::Oracle, Some(tb)) => {
@@ -4337,8 +4341,11 @@ pub async fn once(cfg: CompareConfig, stem: &str) -> anyhow::Result<Vec<Outcome>
 
 /// `replay-batch`: one logged GraphQL request (document, `operationName` and variables as the
 /// client sent them; [`replay_op`] rejects anything but queries and ignores `# kdx:` comments)
-/// through every GraphQL pair whose B is an oracle. The operation keeps the stem of the
-/// captured document with the same root fields, so the allowlist entries scoped to that
+/// through every GraphQL pair whose B is a GraphQL server, dispatched by B's kind: the oracle
+/// ([`Ctx::gql_vs_oracle`] and its rules) or a peer of our own build ([`Ctx::gql_vs_replica`]:
+/// exact, tip clamp and re-check, no allowlist); other kinds of B are not replayed. An account
+/// newer than the oracle's ceiling skips only the oracle pair. The operation keeps the stem of
+/// the captured document with the same root fields, so the allowlist entries scoped to that
 /// document apply; other documents get the stem `replay`. Returns `(class, outcomes)`:
 /// `class` is set (and `outcomes` empty) when the request is not compared, with the reason.
 pub(crate) async fn replay_one(
@@ -4364,6 +4371,7 @@ pub(crate) async fn replay_one(
         _ => {}
     }
     let mut out = Vec::new();
+    let mut skipped: Option<&'static str> = None;
     for (a, b) in &ctx.cfg.pairs {
         let Some(ta) = ctx
             .targets
@@ -4375,24 +4383,32 @@ pub(crate) async fn replay_one(
         let Some(tb) = ctx.targets.get(b) else {
             continue;
         };
-        let max = ctx.cfg.targets[&tb.name].max_height.unwrap_or(u64::MAX);
-        let o = match op.kind {
-            OpKind::NotSupported => ctx.gql_not_supported(ta, &op, &vars).await,
-            OpKind::Pact => ctx.gql_pact(ta, tb, &op, &vars).await,
-            OpKind::Oracle | OpKind::NodeTx | OpKind::NodeBlock | OpKind::NodeBalance => {
+        let o = match (tb.kind, op.kind) {
+            (_, OpKind::Tip | OpKind::Subscription) => continue,
+            // A peer: our build on another host, compared exactly at a common tip.
+            (TargetKind::KdaIndexerGraphql, _) => ctx.gql_vs_replica(ta, tb, &op, &vars).await,
+            (TargetKind::GraphqlOracle, OpKind::NotSupported) => {
+                ctx.gql_not_supported(ta, &op, &vars).await
+            }
+            (TargetKind::GraphqlOracle, OpKind::Pact) => ctx.gql_pact(ta, tb, &op, &vars).await,
+            (TargetKind::GraphqlOracle, _) => {
+                let max = ctx.cfg.targets[&tb.name].max_height.unwrap_or(u64::MAX);
                 if let Some(acct) = vars.get("accountName").and_then(Value::as_str) {
                     if !ctx.account_below(ta, acct, max).await {
-                        return (Some("skipped-account-newer"), Vec::new());
+                        // Only this pair skips the item; a peer pair still compares it.
+                        skipped = Some("skipped-account-newer");
+                        continue;
                     }
                 }
                 ctx.gql_vs_oracle(ta, tb, &op, &vars, max).await
             }
-            OpKind::Tip | OpKind::Subscription => continue,
+            // Not a GraphQL server (the native API, REST kinds): no replay compare.
+            _ => continue,
         };
         out.push(o);
     }
     if out.is_empty() {
-        return (Some("no-pair"), out);
+        return (Some(skipped.unwrap_or("no-pair")), out);
     }
     (None, out)
 }
