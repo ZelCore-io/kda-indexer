@@ -8,7 +8,7 @@
 //! | `transactions(blockHash)` | the block's canonicity on the cut's branch first (a block off it: unprovable, its rows not refuted as orphans); then every row as above, and the list exact: the request keys of the block's payload, with a complete first page (never for `after`, `before` or `last`); `totalCount` when it is the number of rows listed |
 //! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and the list complete only for a complete first page (never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
 //! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours and at most [`LAST_HEIGHT_ABOVE`] below it; a difference is checked again after a short wait |
-//! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll`, the event at its index on name, parameters and `moduleHash`, the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index (by count per request key when rows carry no index; the coinbase by count per chain), each listed once; `totalCount` when it is the number of rows listed |
+//! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll` places it; the event at its index in the canonical block's payload output, never `/poll`'s re-rendering, on name, parameters and `moduleHash`; the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index (by count per request key when rows carry no index; the coinbase by count per chain), each listed once; `totalCount` when it is the number of rows listed |
 //! | `networkInfo` | `networkId`, `nodeChains` and `numberOfChains` against the node's `/info`; `countersOfEachChain` `chainId` against the cut's chains and `blocksCount` against the cut's height less the chain's genesis height, within [`MAX_TIP_SKEW`] below and [`LAST_HEIGHT_ABOVE`] above (a difference checked again after a short wait); every other field unprovable; ours' own "not ready" errors (HTTP 200, every code `NOT_AVAILABLE` or `TIMEOUT`) leave the fields they null open and the rest proven (a provable difference wins), any other error answer is `a-error` |
 //! | `pactQuery` | each item's `status`, `result` and `error` against the node's own `/local` of the same code and data ([`query_cmd`]); code that reads the command's metadata is not checked, and ours' own server errors (`[ERROR][...]`, `"{}"`, [`pact_server_error`]) are unprovable, never compared as Pact errors |
 //!
@@ -1024,8 +1024,10 @@ impl Ctx {
 
     /// The rows' events against the node's: for each row with its request key, index and chain,
     /// in the block asked by the node's `/poll` (read once, cached), the transaction's event
-    /// at that index must be one of `qname` and agree on every field the row selects (name,
-    /// qualified name, parameters, module hash). A difference near the node's tip is a race.
+    /// at that index in that canonical block's payload output (never `/poll`'s re-rendering;
+    /// a payload that does not read leaves the row to the row proof) must be one of `qname`
+    /// and agree on every field the row selects (name, qualified name, parameters, module
+    /// hash). A difference near the node's tip is a race.
     async fn nc_event_at_index(
         &self,
         edges: &[Value],
@@ -1061,6 +1063,21 @@ impl Ctx {
             if !in_block || id.block.as_deref().is_some_and(|b| Some(b) != pb) {
                 continue;
             }
+            // The events: the canonical block payload output's, never /poll's re-rendering
+            // (a module reference's `refSpec` sorted).
+            let Some(h) = ph else { continue };
+            let Ok(Some(hd)) = self.h7_canonical(chain, h, st).await else {
+                continue;
+            };
+            if hd.get("hash").and_then(Value::as_str) != pb {
+                continue;
+            }
+            let Ok(tx) = self.node_payload_tx(chain, &hd, rk, st).await else {
+                continue;
+            };
+            let Ok(p) = crate::run::orphan_rows::with_payload_events(&p, &tx, rk) else {
+                continue;
+            };
             let Some(evs) = p.get("events").and_then(Value::as_array) else {
                 continue;
             };

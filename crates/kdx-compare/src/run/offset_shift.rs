@@ -425,11 +425,12 @@ pub(crate) enum EventNodeDiff {
 }
 
 /// The one event rule of the node checks (the offset-shift referee and the node rows
-/// check): ours' row `r` is the event at `idx` of the node's `/poll` result `poll`. Name and
+/// check): ours' row `r` is the event at `idx` of `poll`, the node's `/poll` entry with its
+/// events replaced by the block payload output's ([`super::orphan_rows::with_payload_events`]). Name and
 /// params compared strictly ([`crate::diff::json_exact_eq`]: numbers as exact decimals,
 /// never f64; strings byte for byte, so no ISO time matched at the coarser fraction); a
 /// value the node writes in a form ours does not (Pact's `{"decimal": ..}`) differs, so it
-/// fails closed. The module hash: the `/poll` event carries it (`oracle::v1txs_events`
+/// fails closed. The module hash: the node event carries it (`oracle::v1txs_events`
 /// drops it); both sides must carry it and agree.
 pub(crate) fn event_matches_node(r: &Value, poll: &Value, idx: u64) -> Result<(), EventNodeDiff> {
     let i = usize::try_from(idx).map_err(|_| EventNodeDiff::NoEvent)?;
@@ -678,7 +679,8 @@ impl Ctx {
 
     /// Ours' event rows the node confirms one by one (each a row of the query's page, with no
     /// field the proof does not cover: [`event_row_fits_query`]): `/poll` puts the request key in the
-    /// row's block at the row's height, the tx's event at the row's `idx` has the row's
+    /// row's block at the row's height, the tx's event at the row's `idx` in the canonical
+    /// block's payload output (never `/poll`'s re-rendering) has the row's
     /// (qualified) name, params and `moduleHash` (name and params by strict JSON equality:
     /// numbers as exact decimals, never f64; strings byte for byte), and the node's canonical
     /// header at (chain, height) is
@@ -731,18 +733,31 @@ impl Ctx {
                 {
                     continue;
                 }
-                if event_matches_node(r, v, idx).is_err() {
-                    continue;
-                }
                 let Some(Some(hd)) = self.canon_header(cache, checks, c, h).await else {
                     continue;
                 };
-                if hd.get("hash").and_then(Value::as_str) == Some(bh.as_str())
-                    && block_time_is(
+                if hd.get("hash").and_then(Value::as_str) != Some(bh.as_str())
+                    || !block_time_is(
                         r.get("blockTime").and_then(Value::as_str),
                         hd.get("creationTime").and_then(Value::as_u64),
                     )
                 {
+                    continue;
+                }
+                // The event: the canonical block payload output's, never /poll's
+                // re-rendering (a module reference's `refSpec` sorted). Unread: unconfirmed.
+                let Ok(tx) = self.node_payload_tx(c, &hd, &rk, &mut cache.st).await else {
+                    continue;
+                };
+                let Ok(mut q) = super::orphan_rows::with_payload_events(v, &tx, &rk) else {
+                    continue;
+                };
+                // Ours' row as the compare normalized it: a modref's `refSpec` as a set on
+                // both sides (`normalize`), as in the pair compare itself.
+                let mut rn = r.clone();
+                crate::normalize::refspec_as_set(&mut rn);
+                crate::normalize::refspec_as_set(&mut q["events"]);
+                if event_matches_node(&rn, &q, idx).is_ok() {
                     out.insert(row_key(r));
                 }
             }

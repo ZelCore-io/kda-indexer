@@ -4608,7 +4608,10 @@ impl Ctx {
     /// recomputed up to the canonical header's `payloadHash` ([`Ctx::node_payload_tx`]), so
     /// [`tx_matches`] compares the row with the committed result. Never `/poll`'s: for older
     /// txs it re-renders the result lossily (a guard argument without its `refInfo`; a failure
-    /// with `callStack: []` and `info: "<toplevel>:0"`). Read only where [`poll_verdict_at`]
+    /// with `callStack: []` and `info: "<toplevel>:0"`). An event row: `p`'s `events` become
+    /// the payload output's ([`crate::run::orphan_rows::with_payload_events`]), so
+    /// [`event_matches`] compares the row's parameters with the committed event, never with
+    /// `/poll`'s re-rendering (a module reference's `refSpec` sorted). Read only where [`poll_verdict_at`]
     /// compares content (the row's block and height, when set, are `/poll`'s). `Err`: the
     /// output could not be read or proven, and the row stays undecided (never compared with
     /// `/poll`, never a match).
@@ -4626,7 +4629,8 @@ impl Ctx {
                 .iter()
                 .any(|k| r.get(*k).is_some_and(|x| !x.is_null()))
         });
-        if id.kind != Some(Kind::Tx) || !selects {
+        let event = id.kind == Some(Kind::Event);
+        if !event && (id.kind != Some(Kind::Tx) || !selects) {
             return Ok(());
         }
         let pb = p
@@ -4634,7 +4638,12 @@ impl Ctx {
             .and_then(Value::as_str)
             .map(str::to_string);
         let Some(ph) = p.pointer("/metaData/blockHeight").and_then(Value::as_u64) else {
-            return Ok(());
+            // An event row is never compared on `/poll`'s events: undecided.
+            return if event {
+                Err("payload: the poll has no block height".into())
+            } else {
+                Ok(())
+            };
         };
         if id.block.as_ref().is_some_and(|b| Some(b) != pb.as_ref())
             || id.height.is_some_and(|h| h != ph)
@@ -4654,6 +4663,10 @@ impl Ctx {
             .node_payload_tx(chain, &hd, rk, st)
             .await
             .map_err(why)?;
+        if event {
+            *p = crate::run::orphan_rows::with_payload_events(p, &tx, rk).map_err(why)?;
+            return Ok(());
+        }
         let out = crate::run::orphan_rows::payload_output(&tx, rk).map_err(why)?;
         p["result"] = out.get("result").cloned().unwrap_or(Value::Null);
         Ok(())

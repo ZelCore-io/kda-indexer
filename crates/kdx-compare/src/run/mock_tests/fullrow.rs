@@ -73,6 +73,101 @@ pub(super) fn install_block(node: &mut NodeMock, chain: u8, height: u64, outs: &
     block
 }
 
+/// Gives every block that `node.polls` places a tx in a payload the node serves, its outputs
+/// committed to the block's header: per (chain, block, height), one output per polled tx
+/// carrying its `/poll` `events` (or `events[key]` where given: the payload output's own,
+/// which `/poll` re-renders) and its `result`. The block's header stored in `node.headers` or
+/// `node.branch` (the one whose `hash` is the block) gains the fields a payload read decodes
+/// and the `payloadHash`; a block with no stored header gets no payload. Polled request keys
+/// must be 32-byte hashes ([`key`]). Every block's coinbase output holds `cb_events`. A block
+/// whose stored header already names a `payloadHash` is left as it is.
+pub(super) fn commit_polls(node: &mut NodeMock, events: &HashMap<String, Value>, cb_events: Value) {
+    let enc = |v: &Value| b64url_encode(v.to_string().as_bytes());
+    let mut blocks: std::collections::BTreeMap<(u8, String, u64), Vec<Value>> =
+        std::collections::BTreeMap::new();
+    let mut polled: Vec<(&String, &(u8, Value))> = node.polls.iter().collect();
+    polled.sort_by(|a, b| a.0.cmp(b.0));
+    for (rk, (c, p)) in polled {
+        let (Some(b), Some(h)) = (
+            p.pointer("/metaData/blockHash").and_then(Value::as_str),
+            p.pointer("/metaData/blockHeight").and_then(Value::as_u64),
+        ) else {
+            continue;
+        };
+        let evs = events
+            .get(rk)
+            .cloned()
+            .unwrap_or_else(|| p.get("events").cloned().unwrap_or_else(|| json!([])));
+        let res = p
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| json!({"status": "success", "data": "ok"}));
+        blocks.entry((*c, b.to_string(), h)).or_default().push(
+            json!({"gas": 1, "result": res, "reqKey": rk, "logs": null, "events": evs,
+                "metaData": null, "continuation": null, "txId": null}),
+        );
+    }
+    let cb = json!({"gas": 0, "result": {"status": "success", "data": "ok"},
+        "reqKey": h32("cb"), "logs": null, "events": cb_events, "metaData": null,
+        "continuation": null, "txId": null});
+    let miner = json!({"account": "k:m", "predicate": "keys-all", "public-keys": ["m"]});
+    for ((c, b, h), outs) in blocks {
+        let (out_root, ph) = committed_roots(&cb, &outs.iter().collect::<Vec<_>>());
+        let full = |hd: &mut Value| {
+            let base = json!({"nonce": "1", "creationTime": TX_TIME_US, "parent": h32("parent"),
+                "adjacents": {"1": h32("adj")}, "target": h32("target"),
+                "chainId": c, "weight": h32("weight"), "height": h,
+                "chainwebVersion": "mainnet01", "epochStart": 1, "featureFlags": 0});
+            for (k, v) in base.as_object().unwrap() {
+                if hd.get(k).is_none() {
+                    hd[k] = v.clone();
+                }
+            }
+            hd["payloadHash"] = json!(ph);
+        };
+        // A block whose header already names a payload keeps it (committed earlier).
+        let committed = node
+            .headers
+            .get(&(c, h))
+            .into_iter()
+            .flatten()
+            .chain(node.branch.get(&(c, h)))
+            .any(|x| x["hash"] == json!(b) && x.get("payloadHash").is_some());
+        if committed {
+            continue;
+        }
+        let mut found = false;
+        for hd in node.headers.get_mut(&(c, h)).into_iter().flatten() {
+            if hd["hash"] == json!(b) {
+                full(hd);
+                found = true;
+            }
+        }
+        if let Some(hd) = node
+            .branch
+            .get_mut(&(c, h))
+            .filter(|x| x["hash"] == json!(b))
+        {
+            full(hd);
+            found = true;
+        }
+        if !found {
+            continue;
+        }
+        let rows: Vec<Value> = outs
+            .iter()
+            .map(|o| {
+                let tx = json!({"hash": o["reqKey"], "sigs": [], "cmd": "{}"});
+                json!([enc(&tx), enc(o)])
+            })
+            .collect();
+        let payload = json!({"transactions": rows, "minerData": enc(&miner),
+            "transactionsHash": h32("txs"), "outputsHash": out_root, "payloadHash": ph,
+            "coinbase": enc(&cb)});
+        node.payloads.insert(ph, payload);
+    }
+}
+
 /// One user tx the node serves in full on (chain, height).
 #[derive(Clone)]
 pub(super) struct NodeTx {
@@ -92,17 +187,41 @@ impl NodeTx {
     pub(super) fn exec(chain: u8, height: u64, code: &str) -> Self {
         let payload = json!({"exec": {"code": code, "data": {"ks": {"keys": ["ab"],
             "pred": "keys-all"}}}});
-        Self::build(chain, height, payload, Some(code))
+        Self::build(chain, height, payload, Some(code), |_| {})
+    }
+
+    /// [`NodeTx::exec`] with its block payload output edited by `edit` before the block's
+    /// hashes are computed (the `/poll` entry starts as a copy of that output).
+    pub(super) fn exec_with(
+        chain: u8,
+        height: u64,
+        code: &str,
+        edit: impl FnOnce(&mut Value),
+    ) -> Self {
+        let payload = json!({"exec": {"code": code, "data": {"ks": {"keys": ["ab"],
+            "pred": "keys-all"}}}});
+        Self::build(chain, height, payload, Some(code), edit)
+    }
+
+    /// The block's payload, as the node serves it.
+    pub(super) fn payload_mut(&mut self) -> &mut Value {
+        &mut self.payload
     }
 
     /// A continuation (step 1 of pact `P`) sent by [`ACCT`], with the same transfer.
     pub(super) fn cont(chain: u8, height: u64) -> Self {
         let payload = json!({"cont": {"pactId": "P", "step": 1, "rollback": false,
             "data": {}, "proof": null}});
-        Self::build(chain, height, payload, None)
+        Self::build(chain, height, payload, None, |_| {})
     }
 
-    fn build(chain: u8, height: u64, payload: Value, code: Option<&str>) -> Self {
+    fn build(
+        chain: u8,
+        height: u64,
+        payload: Value,
+        code: Option<&str>,
+        edit: impl FnOnce(&mut Value),
+    ) -> Self {
         let cmd = json!({"payload": payload, "meta": {"chainId": chain.to_string(),
             "sender": ACCT, "gasLimit": 1000, "gasPrice": 0.00000001, "ttl": 28800,
             "creationTime": CREATED}, "signers": [{"pubKey": "ab"}],
@@ -112,9 +231,10 @@ impl NodeTx {
         let block = h32(&format!("block {chain} {height}"));
         let events = json!([{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
             "params": [ACCT, "k:z", 1.5], "moduleHash": "mh"}]);
-        let out = json!({"gas": 5, "result": {"status": "success", "data": "Write succeeded"},
+        let mut out = json!({"gas": 5, "result": {"status": "success", "data": "Write succeeded"},
             "reqKey": rk, "logs": "L1", "events": events, "metaData": null,
             "continuation": null, "txId": 7});
+        edit(&mut out);
         let cb = json!({"gas": 0, "result": {"status": "success", "data": "ok"},
             "reqKey": h32("cb"), "logs": null, "events": [], "metaData": null,
             "continuation": null, "txId": null});

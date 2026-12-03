@@ -361,6 +361,17 @@ fn replica_supply_skew(
     Some(pair)
 }
 
+/// A `/result` difference `/poll`'s cut-down rendering of an older tx can make on its own:
+/// a failure's `callStack` (served `[]`) or `info` (served `<toplevel>:0`), or a `refInfo` the
+/// node's object lacks (a guard served without it).
+fn poll_result_rendering(e: &DiffEntry) -> bool {
+    let p = e.path.as_str();
+    p == "/result/error/callStack"
+        || p.starts_with("/result/error/callStack/")
+        || p == "/result/error/info"
+        || (p.starts_with("/result/") && p.ends_with("/refInfo") && e.b.is_none())
+}
+
 /// Replica pair: splits off the route-intrinsic tolerance entries (`/stats` count and
 /// supply inside their tolerance, which move on every block, so two independently tailing
 /// stores differ there whenever they read different tips). Returns the other entries and
@@ -2381,6 +2392,29 @@ impl Ctx {
         curl_b: String,
         note: Option<String>,
     ) -> Outcome {
+        self.finish_on(
+            req, ta, b_name, pa, b_status, b_body, d, legacy, curl_b, note, false,
+        )
+    }
+
+    /// [`Ctx::finish`]; `bound_node`: B is the node's Merkle-bound payload output and A is
+    /// ours (the compat/node pair of `/txs/tx` and `/txs/txs`), so the allowlist entries
+    /// marked `not_on_bound_node` are skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_on(
+        &self,
+        req: &Request,
+        ta: &Target,
+        b_name: &str,
+        pa: &Paged,
+        b_status: Option<u16>,
+        b_body: String,
+        d: Vec<DiffEntry>,
+        legacy: bool,
+        curl_b: String,
+        note: Option<String>,
+        bound_node: bool,
+    ) -> Outcome {
         // A pair of two kda-indexer targets (primary and replica) has no allowlist: the
         // entries explain differences from chainweb-data, the node or kda-txs, never between
         // two copies of this indexer. Only the route-intrinsic `/stats` tolerances apply
@@ -2397,9 +2431,13 @@ impl Ctx {
         } else {
             let a_headers: Vec<(String, String)> =
                 pa.pages.iter().flat_map(|c| c.headers.clone()).collect();
-            let c = self
-                .allow
-                .classify_known(&req.route, &req.path_and_query, &a_headers, &d);
+            let c = self.allow.classify_known_on(
+                &req.route,
+                &req.path_and_query,
+                &a_headers,
+                &d,
+                bound_node,
+            );
             (c.unexplained.clone(), c.ids.clone(), c)
         };
         let (legacy_entries, other): (Vec<_>, Vec<_>) = if legacy {
@@ -2877,9 +2915,28 @@ impl Ctx {
             (_, Value::Object(_)) => oracle::project_tx_detail(a_body),
             _ => Value::Null,
         };
+        // The result, events, continuation, gas, logs and txId are the Merkle-bound payload
+        // output's when it reads (`bound`), else `/poll`'s re-rendering
+        // ([`oracle::from_poll`]).
+        let bound = oracle::bound_output(&entry, tx.as_ref()).is_some();
+        // Ours' events and continuation are compared exactly, `refSpec` order included,
+        // against the payload's (the set rule of `normalize` stays for stock, whose order is a
+        // stock-compat matter).
+        let compat = ta.kind == crate::config::TargetKind::KdaIndexerCompat;
+        let exact = compat && !va.is_null();
+        let exact_pairs: Vec<(&str, Value, Value)> = ["events", "continuation"]
+            .into_iter()
+            .map(|k| {
+                (
+                    k,
+                    crate::normalize::exact_field(&va, k),
+                    crate::normalize::exact_field(&vb, k),
+                )
+            })
+            .collect();
         normalize(&req.route, &mut va);
         normalize(&req.route, &mut vb);
-        let d = if va.is_null() {
+        let mut d = if va.is_null() {
             // A does not have the tx (or only orphan rows). A genesis tx whose request key A
             // stores on several chains is a 404 on /txs/tx, as in chainweb-data: checked
             // on A's /txs/txs, it gets its own path so the allowlist can name it.
@@ -2900,6 +2957,43 @@ impl Ctx {
         } else {
             diff_route(&req.route, &va, &vb)
         };
+        // Differences only `/poll`'s rendering can make, when the payload output does not
+        // read: never a node-diff, never a match (`node-unprovable`).
+        let mut unprovable = Vec::new();
+        for (k, xa, xb) in exact_pairs {
+            let top = format!("/{k}");
+            let already = d
+                .iter()
+                .any(|e| e.path == top || e.path.starts_with(&format!("{top}/")));
+            if !exact || xa == xb || already {
+                continue;
+            }
+            let e = DiffEntry {
+                path: top,
+                kind: DiffKind::Changed,
+                a: Some(xa),
+                b: Some(xb),
+            };
+            if bound {
+                d.push(e);
+            } else {
+                // `/poll` sorts a `refSpec`: an order the node does not show.
+                unprovable.push(e);
+            }
+        }
+        if !bound && !va.is_null() {
+            // `/poll` cuts an older tx's result down (a guard without `refInfo`, a failure's
+            // `callStack: []` and `info`); its status is never re-rendered. Only those
+            // differences are unprovable; any other under `/result` stays a node-diff.
+            let status = d
+                .iter()
+                .any(|e| e.path == "/result" || e.path == "/result/status");
+            if !status {
+                let (u, rest): (Vec<_>, Vec<_>) = d.into_iter().partition(poll_result_rendering);
+                unprovable.extend(u);
+                d = rest;
+            }
+        }
         let legacy = !va.is_null() && tx.as_ref().is_some_and(|t| !oracle::cmd_hashes(t));
         let note = match (&tx, legacy) {
             (Some(t), true) => {
@@ -2921,18 +3015,43 @@ impl Ctx {
             _ => None,
         };
         let b_body = serde_json::to_string(&entry).unwrap_or_default();
-        self.finish(
+        // Against the bound payload output, the entries marked `not_on_bound_node` do not
+        // apply to ours: their reason (the node's cut-down rendering) is not this side.
+        let o = self.finish_on(
             req,
             ta,
             "node",
             pa,
             Some(200),
-            b_body,
+            b_body.clone(),
             d,
             legacy,
-            curl_b,
+            curl_b.clone(),
             note,
-        )
+            bound && compat,
+        );
+        if unprovable.is_empty() || matches!(o.class.as_str(), "diff" | "known-gap") {
+            return o;
+        }
+        let why = "the block payload's outputs do not read or are not committed to by the header: these differences could come from /poll's re-rendering alone";
+        let rec = self.record(
+            req,
+            ta,
+            "node",
+            Some(pa),
+            Some(200),
+            b_body,
+            unprovable,
+            node_rows::NODE_UNPROVABLE,
+            &[],
+            curl_b,
+            Some(why.into()),
+        );
+        Outcome {
+            allowlist_ids: Vec::new(),
+            class: node_rows::NODE_UNPROVABLE.into(),
+            record: Some(rec),
+        }
     }
 
     async fn payload_tx(
@@ -2947,7 +3066,22 @@ impl Ctx {
             .context("header without payloadHash")?;
         let payload = self.node.payload_with_outputs(chain, ph).await?;
         let b = crate::gen::random::decode_checked(header, &payload)?;
-        Ok(b.txs.into_iter().find(|t| t.hash.to_b64url() == rk))
+        // The outputs are read only when the header commits to them; else the tx keeps its
+        // command (the projection's command fields, each `cmd` bound to its request key) and
+        // its output is `null`, which [`oracle::from_poll`] does not read.
+        let bound = crate::gen::random::outputs_committed(&b);
+        if let Err(e) = &bound {
+            tracing::debug!(error = %format!("{e:#}"), rk, "payload outputs not committed");
+        }
+        Ok(b.txs
+            .into_iter()
+            .find(|t| t.hash.to_b64url() == rk)
+            .map(|mut t| {
+                if bound.is_err() {
+                    t.output = Value::Null;
+                }
+                t
+            }))
     }
 
     /// The tx `rk` of the block whose header `hd` is (the canonical one, read by the caller),
@@ -3759,8 +3893,9 @@ impl Ctx {
 
     /// Node tie-break of per-row events against kda-txs. Rows both sides list (by
     /// request key, block and idx) whose `events` differ are polled on the node (at most
-    /// EVENT_NODE_CHECKS rows). When for every such row the node has the tx in A's block
-    /// with A's events, B's events are set to A's and `[chain, height, requestKey]` of each
+    /// EVENT_NODE_CHECKS rows). When for every such row the node has the tx in A's block,
+    /// that block is canonical, and its payload output (never `/poll`'s re-rendering) holds
+    /// A's events, B's events are set to A's and `[chain, height, requestKey]` of each
     /// row is returned; otherwise nothing changes.
     async fn events_node_tiebreak(&self, req: &Request, va: &Value, vb: &mut Value) -> Vec<Value> {
         let (Value::Array(xa), Value::Array(xb)) = (va, &mut *vb) else {
@@ -3804,6 +3939,8 @@ impl Ctx {
                 }
             }
         }
+        let mut cache = CanonCache::default();
+        let mut checks = 0usize;
         for (_, ra) in &cand {
             let rk = s(ra, "requestKey").unwrap_or_default();
             let Some(n) = node.get(&rk) else {
@@ -3811,10 +3948,33 @@ impl Ctx {
             };
             let in_block = n.pointer("/metaData/blockHash").and_then(Value::as_str)
                 == s(ra, "blockHash").as_deref();
-            let mut ne = oracle::v1txs_events(n);
+            if !in_block {
+                return Vec::new();
+            }
+            // A's events against the canonical block's payload output, never /poll's
+            // re-rendering (a module reference's `refSpec` sorted). Unread: no tie-break.
+            let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+                return Vec::new();
+            };
+            let Some(Some(hd)) = self.canon_header(&mut cache, &mut checks, c, h).await else {
+                return Vec::new();
+            };
+            if hd.get("hash").and_then(Value::as_str) != s(ra, "blockHash").as_deref() {
+                return Vec::new();
+            }
+            let Ok(tx) = self.node_payload_tx(c, &hd, &rk, &mut cache.st).await else {
+                return Vec::new();
+            };
+            let Ok(n) = orphan_rows::with_payload_events(n, &tx, &rk) else {
+                return Vec::new();
+            };
+            let mut ne = oracle::v1txs_events(&n);
             numbers_as_f64(&mut ne);
             let mut ae = ra.get("events").cloned().unwrap_or(Value::Null);
             numbers_as_f64(&mut ae);
+            // A modref's `refSpec` as a set on both sides, as the compare normalized A.
+            crate::normalize::refspec_as_set(&mut ne);
+            crate::normalize::refspec_as_set(&mut ae);
             if !in_block || !same_events(&ae, &ne) {
                 return Vec::new();
             }

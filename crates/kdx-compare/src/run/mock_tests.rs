@@ -2488,10 +2488,18 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = NodeMock::default();
     let xfer = json!([{"name": "TRANSFER", "module": {"name": "coin"}, "params": ["s", "r", 1.5]}]);
-    for rk in ["e1", "e5"] {
-        let (k, v) = h7_poll(rk, "B100", 100, xfer.clone());
+    // The event rows' keys and block as 32-byte hashes: their events are read from the
+    // block payload (committed before the tx rows' blocks get theirs).
+    let (k1, k5, blk) = (fullrow::key("e1"), fullrow::key("e5"), fullrow::key("B100"));
+    for rk in [&k1, &k5] {
+        let (k, v) = h7_poll(rk, &blk, 100, xfer.clone());
         node.polls.insert(k, v);
     }
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": blk, "height": 100, "chainId": 0})],
+    );
+    fullrow::commit_polls(&mut node, &HashMap::new(), json!([]));
     for (rk, h) in [("r105", 105), ("r104", 104)] {
         let (k, mut v) = h7_poll(rk, &format!("B{h}"), h, json!([]));
         v.1["gas"] = json!(50);
@@ -2502,7 +2510,7 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
     let ev = |rk: &str, params: &str| {
         json!({"cursor": "c", "node": {"name": "TRANSFER", "qualifiedName": "coin.TRANSFER",
             "orderIndex": 0, "parameters": params, "chainId": "0",
-            "block": {"hash": "B100", "height": 100}, "requestKey": rk}})
+            "block": {"hash": blk, "height": 100}, "requestKey": rk}})
     };
     let settle = |a: Vec<Value>, b: Vec<Value>, root: &'static str| {
         let ctx = &ctx;
@@ -2520,9 +2528,9 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
             .await
         }
     };
-    let e1 = ev("e1", r#"["s","r",1.5]"#);
+    let e1 = ev(&k1, r#"["s","r",1.5]"#);
     let (d, note) = settle(
-        vec![e1.clone(), ev("e5", r#"["s","r",2.5]"#)],
+        vec![e1.clone(), ev(&k5, r#"["s","r",2.5]"#)],
         vec![e1.clone()],
         "events",
     )
@@ -2535,7 +2543,7 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
         "{note}"
     );
     let (d, _) = settle(
-        vec![e1.clone(), ev("e5", r#"["s","r",1.50]"#)],
+        vec![e1.clone(), ev(&k5, r#"["s","r",1.50]"#)],
         vec![e1],
         "events",
     )
@@ -2560,6 +2568,105 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
     )
     .await;
     assert!(only_hits(&d) && !d.is_empty(), "{d:?}");
+}
+
+/// PR #124 M1 (`h7_payload_result`, the event branch): an ours-only event row is settled on
+/// the block payload output's event, never on `/poll`'s re-rendering (a module reference's
+/// `refSpec` sorted). Ours equal to the payload: only visible hits (RED, a diff, with the event
+/// read from `/poll`). Ours in `/poll`'s order, or another interface: a diff (RED, hits, for
+/// the first with the event read from `/poll`). A payload the header does not commit to:
+/// unsettled, never hits.
+#[tokio::test]
+async fn h7_event_rows_are_settled_on_the_payload_output_not_poll() {
+    let modref = |spec: [&str; 2]| {
+        json!({"refSpec": [{"name": spec[0], "namespace": null},
+            {"name": spec[1], "namespace": null}], "refName": {"name": "tok", "namespace": "ns"}})
+    };
+    let committed = ["fungible-xchain-v1", "fungible-v2"];
+    let sorted = ["fungible-v2", "fungible-xchain-v1"];
+    let ev_of = |spec| {
+        json!([{"name": "TRANSFER", "module": {"name": "coin"},
+            "params": ["s", "r", modref(spec)], "moduleHash": "MH"}])
+    };
+    let (k1, k5, blk) = (fullrow::key("e1"), fullrow::key("e5"), fullrow::key("B100"));
+    let build = |tamper: bool| {
+        let mut node = NodeMock::default();
+        let (k, v) = h7_poll(
+            &k1,
+            &blk,
+            100,
+            json!([{"name": "TRANSFER",
+            "module": {"name": "coin"}, "params": ["s", "r", 1.5], "moduleHash": "MH"}]),
+        );
+        node.polls.insert(k, v);
+        let (k, v) = h7_poll(&k5, &blk, 100, ev_of(sorted));
+        node.polls.insert(k, v);
+        node.headers.insert(
+            (0, 100),
+            vec![json!({"hash": blk, "height": 100, "chainId": 0})],
+        );
+        fullrow::commit_polls(
+            &mut node,
+            &HashMap::from([(k5.clone(), ev_of(committed))]),
+            json!([]),
+        );
+        if tamper {
+            use kdx_types::hash::{b64url_decode, b64url_encode};
+            for p in node.payloads.values_mut() {
+                for t in p["transactions"].as_array_mut().unwrap() {
+                    let raw = b64url_decode(t[1].as_str().unwrap()).unwrap();
+                    let mut out: Value = serde_json::from_slice(&raw).unwrap();
+                    out["logs"] = json!("tampered");
+                    t[1] = json!(b64url_encode(out.to_string().as_bytes()));
+                }
+            }
+        }
+        node
+    };
+    let ev = |rk: &str, params: &str| {
+        json!({"cursor": "c", "node": {"name": "TRANSFER", "qualifiedName": "coin.TRANSFER",
+            "orderIndex": 0, "parameters": params, "chainId": "0",
+            "block": {"hash": blk, "height": 100}, "requestKey": rk}})
+    };
+    let p = |spec| serde_json::to_string(&json!(["s", "r", modref(spec)])).unwrap();
+    let e1 = ev(&k1, r#"["s","r",1.5]"#);
+    let settle = |node: NodeMock, ours5: String| {
+        let e1 = e1.clone();
+        let k5 = k5.clone();
+        let ev = &ev;
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = gql_ctx(node, dir.path()).await;
+            let mut a = h7_page("events", false, vec![e1.clone(), ev(&k5, &ours5)]);
+            let mut b = h7_page("events", false, vec![e1]);
+            ctx.gql_settle(
+                &ctx.targets["a"],
+                &serde_json::Map::new(),
+                &mut a,
+                &mut b,
+                7_000_000,
+                false,
+            )
+            .await
+        }
+    };
+    let (d, note) = settle(build(false), p(committed)).await;
+    assert!(
+        only_hits(&d) && !d.is_empty(),
+        "ours = payload: {d:?} {note:?}"
+    );
+    let (d, _) = settle(build(false), p(sorted)).await;
+    assert!(!only_hits(&d), "ours = /poll: {d:?}");
+    let (d, _) = settle(build(false), p(["fungible-v2", "other"])).await;
+    assert!(!only_hits(&d), "a real diff: {d:?}");
+    for spec in [committed, sorted] {
+        let (d, note) = settle(build(true), p(spec)).await;
+        assert!(!only_hits(&d), "uncommitted payload: {d:?}");
+        assert!(
+            note.unwrap_or_default().contains("payload"),
+            "undecided on the payload"
+        );
+    }
 }
 
 /// A follow page that errors fails the fetch (a-error), never a cut page; a
@@ -5723,21 +5830,27 @@ async fn c6_an_ours_only_event_with_null_parameters_stays_a_diff() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = NodeMock::default();
     let xfer = json!([{"name": "TRANSFER", "module": {"name": "coin"}, "params": ["s", "r", 1.5]}]);
-    for rk in ["e1", "e5"] {
-        let (k, v) = h7_poll(rk, "B100", 100, xfer.clone());
+    // Request keys and block as 32-byte hashes: the events are read from the block payload.
+    let (k1, k5, blk) = (fullrow::key("e1"), fullrow::key("e5"), fullrow::key("B100"));
+    for rk in [&k1, &k5] {
+        let (k, v) = h7_poll(rk, &blk, 100, xfer.clone());
         node.polls.insert(k, v);
     }
-    h7_back_cmds(&mut node, "2024-01-01T10:00:00Z", &[]);
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": blk, "height": 100, "chainId": 0})],
+    );
+    fullrow::commit_polls(&mut node, &HashMap::new(), json!([]));
     let ctx = gql_ctx(node, dir.path()).await;
     let ev = |rk: &str, params: Value| {
         json!({"cursor": "c", "node": {"name": "TRANSFER", "qualifiedName": "coin.TRANSFER",
             "orderIndex": 0, "parameters": params, "chainId": "0",
-            "block": {"hash": "B100", "height": 100}, "requestKey": rk}})
+            "block": {"hash": blk, "height": 100}, "requestKey": rk}})
     };
-    let e1 = ev("e1", json!(r#"["s","r",1.5]"#));
+    let e1 = ev(&k1, json!(r#"["s","r",1.5]"#));
     for (e5, explained) in [
-        (ev("e5", json!(r#"["s","r",1.5]"#)), true),
-        (ev("e5", Value::Null), false),
+        (ev(&k5, json!(r#"["s","r",1.5]"#)), true),
+        (ev(&k5, Value::Null), false),
     ] {
         let mut a = h7_page("events", false, vec![e1.clone(), e5.clone()]);
         let mut b = h7_page("events", false, vec![e1.clone()]);

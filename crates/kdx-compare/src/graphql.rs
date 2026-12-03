@@ -4535,6 +4535,17 @@ pub(crate) async fn replay_one_tagged(
         };
         out.push((format!("{a}/{b}"), o));
     }
+    // Every non-match record in full, to the day's diff log as the REST replay writes its
+    // pairs' (`Ctx::process_tagged`): the window referee's reason, which the hourly report
+    // trims, stays checkable afterwards. The log's own caps bound each line
+    // ([`crate::report::DiffRecord::bounded`]).
+    for (_, o) in &out {
+        if let Some(rec) = o.record.as_ref().filter(|_| o.class != "match") {
+            if let Err(e) = ctx.log.append(rec) {
+                tracing::warn!(error = %e, "diff log append");
+            }
+        }
+    }
     if out.is_empty() {
         let why = if op.kind == OpKind::Tip {
             "tip-only"

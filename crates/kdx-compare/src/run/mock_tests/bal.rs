@@ -18,13 +18,29 @@ fn num(t: &str) -> Value {
 /// `fungibleAccount`) answers the next of `again` (the last one repeats). Every query is
 /// logged.
 async fn ours(tip: u64, again: &[&str], log: Arc<Mutex<Vec<String>>>) -> String {
+    ours_at(tip, &[], again, log).await
+}
+
+/// [`ours`] whose tip read also lists ours' newest block per chain: `(chain, height)`.
+async fn ours_at(
+    tip: u64,
+    chain_tips: &[(u8, u64)],
+    again: &[&str],
+    log: Arc<Mutex<Vec<String>>>,
+) -> String {
+    let chain_tips = chain_tips.to_vec();
     let again: Vec<String> = again.iter().map(|s| s.to_string()).collect();
     let next = Arc::new(Mutex::new(0usize));
     ours_fn_server(move |req: &Value| {
         let q = req["query"].as_str().unwrap_or_default().to_string();
         log.lock().unwrap().push(q.clone());
         if q.contains("lastBlockHeight") {
-            return json!({"data": {"lastBlockHeight": tip}});
+            let edges: Vec<Value> = chain_tips
+                .iter()
+                .map(|(c, h)| json!({"node": {"chainId": c.to_string(), "height": h}}))
+                .collect();
+            return json!({"data": {"lastBlockHeight": tip,
+                "blocksFromDepth": {"edges": edges}}});
         }
         let mut k = next.lock().unwrap();
         let v = num(&again[(*k).min(again.len() - 1)]);
@@ -558,7 +574,7 @@ async fn total_balance_no_row_on_a_chain_behind_ours_refuses() {
     .await;
     let why = refused(&d, T);
     assert!(
-        why.contains("chain 7 has no coin row") && why.contains("was 99, below ours' tip 100"),
+        why.contains("chain 7 has no coin row") && why.contains("was 99, below ours' 100 there"),
         "{why}"
     );
 }
@@ -584,7 +600,7 @@ async fn total_balance_a_row_read_behind_ours_refuses() {
     .await;
     let why = refused(&d, T);
     assert!(
-        why.contains("the node is behind: chain 0 read at height 100, ours' tip at 101"),
+        why.contains("the node is behind: chain 0 read at height 100, ours at 101 there"),
         "{why}"
     );
 }
@@ -736,4 +752,43 @@ async fn a_row_is_placed_from_the_document_only() {
     let (d, _, _) = settle_op(node_with(&[(3, b)]), &url, ans(b), ans(stock), None, |_| {}).await;
     let why = refused(&d, "/data/alias/balance");
     assert!(why.contains("document is not known"), "{why}");
+}
+
+/// Ours' tip (101) is another chain's: ours' chain 3 sits at 100, one height lower on the
+/// braid, as the node's read there. The node is not behind on chain 3: accepted. RED (refused,
+/// "the node is behind") with the read compared with ours' highest chain again.
+#[tokio::test]
+async fn a_chain_lower_on_the_braid_is_not_behind() {
+    let (node_b, stock) = ("250.123456789012", "250.12345678901206");
+    let url = ours_at(101, &[(3, 100), (4, 101)], &[node_b], Arc::default()).await;
+    let d = settle(
+        node_with(&[(3, node_b)]),
+        &url,
+        chain_answer(node_b),
+        chain_answer(stock),
+        |_| {},
+    )
+    .await;
+    let ev = accepted(&d);
+    assert_eq!(ev["ours_tip"], 101);
+}
+
+/// Ours at 101 on chain 3 itself, the node's read there at 100: the node is really behind,
+/// refused on both reads; a chain ours' tip read does not list takes ours' highest tip.
+#[tokio::test]
+async fn a_node_behind_ours_on_that_chain_still_refuses() {
+    let b = "250.123456789012";
+    for tips in [vec![(3u8, 101u64)], vec![(4, 100)]] {
+        let url = ours_at(101, &tips, &[b], Arc::default()).await;
+        let d = settle(
+            node_with(&[(3, b)]),
+            &url,
+            chain_answer(b),
+            chain_answer("250.12345678901206"),
+            |_| {},
+        )
+        .await;
+        let why = refused(&d, P);
+        assert!(why.contains("the node is behind"), "{tips:?}: {why}");
+    }
 }

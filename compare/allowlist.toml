@@ -205,7 +205,8 @@ condition = "any"
 reason = "For failed txs chainweb-data kept the Pact error as produced at execution time, with a callStack; the node serves the stored output without callStack."
 status = "ACCEPTED"
 ruling = "No ruling found: an early live-run finding (chainweb-data against the node oracle); accepted after a sampled review."
-owner_note = "ACCEPTED after a sampled review: the sampled hits are explained by the rule and nothing more (examples #169, #191, #192)."
+not_on_bound_node = true
+owner_note = "ACCEPTED after a sampled review: the sampled hits are explained by the rule and nothing more (examples #169, #191, #192). 2026-12-04: narrowed; not applied to ours against the bound node payload on /txs/tx and /txs/txs, because the node side there is now the full Merkle-bound payload output, not the cut-down rendering this entry explains."
 
 [[entry]]
 id = "failed-tx-error-info"
@@ -215,7 +216,8 @@ condition = "changed"
 reason = "For failed txs chainweb-data's error info has the source position at execution time (\"<interactive>:0:11937\"); the node serves \"<toplevel>:0\"."
 status = "ACCEPTED"
 ruling = "No ruling found: an early live-run finding, as failed-tx-callstack; accepted after a sampled review."
-owner_note = "ACCEPTED after a sampled review: the sampled hits are explained by the rule and nothing more (examples #169, #191, #192)."
+not_on_bound_node = true
+owner_note = "ACCEPTED after a sampled review: the sampled hits are explained by the rule and nothing more (examples #169, #191, #192). 2026-12-04: narrowed; not applied to ours against the bound node payload on /txs/tx and /txs/txs, because the node side there is now the full Merkle-bound payload output, not the cut-down rendering this entry explains."
 
 # --- Harness tolerances reported as visible hits ---
 

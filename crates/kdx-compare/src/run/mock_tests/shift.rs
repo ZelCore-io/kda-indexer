@@ -12,9 +12,15 @@ const H: u64 = 7_000_000;
 /// Every block's header `creationTime` (microseconds): 2024-01-01T00:00:00.5Z.
 const CT_US: u64 = 1_704_067_200_500_000;
 
+/// The request key of tag `t` (one letter): a 32-byte hash (a payload read decodes it) whose
+/// first character is `t`, so the keys sort as their tags do.
+fn rkey(t: &str) -> String {
+    format!("{t}{}", &fullrow::key(t)[1..])
+}
+
 /// A `/txs/events` row of `m.DISPATCH-ID` at `H + dh`, chain 0.
 fn ev(rk: &str, dh: u64, block: &str) -> Value {
-    json!({"requestKey": rk, "idx": 0, "chain": 0, "height": H + dh, "blockHash": block,
+    json!({"requestKey": rkey(rk), "idx": 0, "chain": 0, "height": H + dh, "blockHash": fullrow::key(block),
         "name": "m.DISPATCH-ID", "params": [rk], "blockTime": "2024-01-01T00:00:00.5Z",
         "moduleHash": "mh"})
 }
@@ -66,19 +72,19 @@ fn node(polled: &[&str]) -> NodeMock {
         ..NodeMock::default()
     };
     for (dh, b) in [(10, "B10"), (9, "B9"), (8, "B8"), (7, "B7"), (6, "B6")] {
-        n.canon.insert((0, H + dh), b.into());
+        n.canon.insert((0, H + dh), fullrow::key(b));
         n.headers.insert(
             (0, H + dh),
-            vec![json!({"height": H + dh, "hash": b, "chainId": 0, "creationTime": CT_US})],
+            vec![json!({"height": H + dh, "hash": fullrow::key(b), "chainId": 0, "creationTime": CT_US})],
         );
     }
     for rk in polled {
         let r = ev(rk, 7, "B7");
         n.polls.insert(
-            rk.to_string(),
+            rkey(rk),
             (
                 0,
-                json!({"reqKey": rk, "metaData": {"blockHash": "B7", "blockHeight": H + 7},
+                json!({"reqKey": rkey(rk), "metaData": {"blockHash": fullrow::key("B7"), "blockHeight": H + 7},
                     "events": [{"name": "DISPATCH-ID", "module": {"name": "m", "namespace": null},
                         "moduleHash": "mh", "params": r["params"]}]}),
             ),
@@ -142,6 +148,8 @@ async fn run_node(
 ) -> (String, Vec<String>, Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
+    let mut n = n;
+    fullrow::commit_polls(&mut n, &HashMap::new(), json!([]));
     let nu = node_server(n).await;
     let au = ours_server(ours).await;
     let bu = stock_server(stock, log.clone()).await;
@@ -266,7 +274,7 @@ async fn shift_an_ours_only_row_with_a_wrong_module_hash_stays_a_diff() {
 /// The node with h's `/poll` event field `field` set to `value`.
 fn node_with_h(field: &str, value: Value) -> NodeMock {
     let mut n = node(&["h"]);
-    n.polls.get_mut("h").unwrap().1["events"][0][field] = value;
+    n.polls.get_mut(&rkey("h")).unwrap().1["events"][0][field] = value;
     n
 }
 
@@ -482,7 +490,7 @@ async fn gap_a_row_at_another_idx_stays_a_diff() {
     // The tx has h's event at idx 0 and another at idx 1; ours lists h's name and params at
     // idx 1 (any event of the tx used to pass).
     let mut n = node(&["h"]);
-    let evs = &mut n.polls.get_mut("h").unwrap().1["events"];
+    let evs = &mut n.polls.get_mut(&rkey("h")).unwrap().1["events"];
     let mut other = evs[0].clone();
     other["name"] = json!("OTHER");
     evs.as_array_mut().unwrap().push(other);
@@ -517,7 +525,7 @@ async fn gap_a_wrong_height_stays_a_diff() {
 async fn gap_a_block_that_is_not_canonical_stays_a_diff() {
     // /poll names X7 at +7, as ours does, but the node's canonical header there is B7.
     let mut n = node(&["h"]);
-    n.polls.get_mut("h").unwrap().1["metaData"]["blockHash"] = json!("X7");
+    n.polls.get_mut(&rkey("h")).unwrap().1["metaData"]["blockHash"] = json!("X7");
     assert_gap_refused(gap_ours(|h| h["blockHash"] = json!("X7")), n, "X7").await;
 }
 
@@ -601,11 +609,61 @@ async fn gap_unread_filters_refuse_the_row() {
         assert!(!fired(&paths), "{q}: {ids:?} {paths:?}");
         assert_eq!(class, "diff", "{q}: {ids:?} {paths:?}");
     }
-    for q in ["search=DISPATCH", "param=h", "blockhash=B7"] {
+    let b7 = format!("blockhash={}", fullrow::key("B7"));
+    for q in ["search=DISPATCH", "param=h", b7.as_str()] {
         let path = format!("/txs/events?name=DISPATCH-ID&{q}&limit=4");
         let (class, ids, paths, _) =
             run_node(gap_ours(|_| {}), node(&["h"]), &path, gap_stock()).await;
         assert_eq!(class, "allowlisted", "{q}: {ids:?} {paths:?}");
         assert!(fired(&paths), "{q}: {ids:?} {paths:?}");
     }
+}
+
+/// A module reference as a param: `/poll` re-renders it with its `refSpec` sorted, while the
+/// block payload output keeps the order the node committed (seen live on a SWAP event).
+fn modref(spec: [&str; 2]) -> Value {
+    json!({"refSpec": [{"name": spec[0], "namespace": null}, {"name": spec[1], "namespace": null}],
+        "refName": {"name": "tok", "namespace": "ns"}})
+}
+
+/// The node with h's event param a module reference: `/poll` gives `poll_spec`, the block
+/// payload output `payload_spec`.
+fn node_with_modref(poll_spec: [&str; 2], payload_spec: [&str; 2]) -> NodeMock {
+    let mut n = node(&["h"]);
+    let k = rkey("h");
+    let mut committed = n.polls[&k].1["events"].clone();
+    committed[0]["params"] = json!(["h", modref(payload_spec)]);
+    n.polls.get_mut(&k).unwrap().1["events"][0]["params"] = json!(["h", modref(poll_spec)]);
+    fullrow::commit_polls(&mut n, &HashMap::from([(k, committed)]), json!([]));
+    n
+}
+
+/// Ours equal to the block payload output, `/poll` sorting the modref's `refSpec`: the row is
+/// the node's (this referee compares the `refSpec` as a set, as the compare normalizes ours'
+/// row). A param that is not the payload output's stays a diff, also where it is `/poll`'s:
+/// RED (settled) with the event proven on `/poll` again.
+#[tokio::test]
+async fn gap_events_are_proven_on_the_payload_output_not_poll() {
+    let committed = ["fungible-xchain-v1", "fungible-v2"];
+    let sorted = ["fungible-v2", "fungible-xchain-v1"];
+    let ours = |spec: [&str; 2]| gap_ours(|h| h["params"] = json!(["h", modref(spec)]));
+    assert_gap_settled(
+        ours(committed),
+        node_with_modref(sorted, committed),
+        "ours = payload, /poll sorted",
+    )
+    .await;
+    let other = ["fungible-xchain-v1", "fungible-v3"];
+    assert_gap_refused(
+        ours(other),
+        node_with_modref(other, committed),
+        "ours = /poll, not the payload",
+    )
+    .await;
+    assert_gap_refused(
+        ours(other),
+        node_with_modref(committed, committed),
+        "a real diff",
+    )
+    .await;
 }

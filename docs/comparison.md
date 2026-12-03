@@ -565,12 +565,16 @@ wrong. Each entry names the function and the read in `node_read`:
     must meet every filter of the request: the account as sender or receiver, `token`
     (default `coin`), `chain`, and `minheight` / `maxheight`; any other parameter refuses;
   - a `/v1/txs` row (`kdatxs-missing-node`, `kdatxs-gap`): every field of the `TxDetail`,
-    strictly: `blockHash`, `height`, `success`, `result`, `gas`, `logs`, `txid`,
-    `continuation` and `events` (qualified name and exact params) from `/poll`; `blockTime`
-    from the canonical header at its chain and height; `code`, `data`, `nonce`, `sender`,
-    `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers` and `sigs` from the signed
-    command in that block's `payloadWithOutputs` (it must hash to the request key), and
-    `metadata` from the payload's output. The tx must carry a `<namespace>.TRANSFER` or
+    strictly: `blockHash`, `height`, `gas`, `logs`, `txid` and `continuation` from `/poll`;
+    `blockTime` from the canonical header at its chain and height; `code`, `data`, `nonce`,
+    `sender`, `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers` and `sigs` from the
+    signed command in that block's `payloadWithOutputs` (it must hash to the request key),
+    and `success`, `result`, `events` (qualified name and exact params) and `metadata` from
+    the payload's output, its bytes recomputed up to the header's `payloadHash`. `/poll` does
+    not prove `result` or `events`: for older txs it re-renders the result lossily, and it
+    re-renders module-reference params (a modref's `refSpec` comes back sorted, where the
+    payload output keeps the committed order). A payload output that does not read leaves
+    the row unproven (`node-unprovable` on the node pair), never a match. The tx must carry a `<namespace>.TRANSFER` or
     `coin.TRANSFER` naming the account. A continuation refuses (its `initialCode` and
     `previousSteps` come from the defpact's other transactions, which no read proves), as
     does a field missing or not in `TxDetail`, and a fractional or text `creationTime`,
@@ -581,8 +585,9 @@ wrong. Each entry names the function and the read in `node_read`:
     `\` that the node's code holds (case-sensitive), `minheight` / `maxheight`, paging. A
     `pactid` query, a `+` in the query, a row with `initialCode` or `previousSteps`, and any
     other parameter refuse;
-  - an event row (`cwd-events-missing-node`, `cwd-offset-shift`): the event at its `idx` on
-    `/poll`, its module hash and the canonical header's time. The query must select it:
+  - an event row (`cwd-events-missing-node`, `cwd-offset-shift`): `/poll` places it in its
+    block; the event at its `idx` in that canonical block's payload output (never `/poll`'s
+    re-rendering of the params), its module hash and the canonical header's time. The query must select it:
     `requestkey`, `chain`, `modulename` and `blockhash` exactly, the height bounds, `name` a
     term without `%`, `_` or `\` that the name holds, `param` a term of letters, digits,
     `:`, `.` and `-` that a string param holds, `search` either of those. Any other
@@ -611,7 +616,10 @@ wrong. Each entry names the function and the read in `node_read`:
   ruling of 2026-11-19, with the node as the reference; the harness does not read the node per
   record for these (`failed-tx-callstack`, `failed-tx-error-info`). Only a `callStack` stock has
   and ours lacks, and an `info` where ours answers the node's `<toplevel>:0`, are accepted;
-  ours having a `callStack`, or any other `info` of ours, is reported;
+  ours having a `callStack`, or any other `info` of ours, is reported. Narrowed on
+  2026-12-04 (`not_on_bound_node`): neither entry applies to ours against the node on
+  `/txs/tx` and `/txs/txs` when the node side is the bound payload output, which holds the
+  full failure, so a cut-down failure from ours is a diff there;
 - stale supply: stock's `networkInfo.coinsInCirculation` is lower while the node's tip is above
   stock's own `lastBlockHeight` (suite rule `networkInfo-coins-stale`).
 
@@ -691,6 +699,23 @@ node is down or errors: not compared) and `node-unprovable` (cannot be proven, o
 budget is spent: not compared). A row the query provably does not select, or one that breaks
 ours' contract, is `node-diff`; a row whose selection cannot be told here is never counted
 as proven.
+
+- **`/txs/tx` and `/txs/txs`.** The same pair compares the request key's row against the
+  node's projection: `/poll` places it, the canonical header gives the block fields, the
+  signed command in that block's `payloadWithOutputs` the command fields, and `result`,
+  `events`, `continuation`, `gas`, `logs` and `txid` come from the payload's output, its
+  bytes recomputed up to the header's `payloadHash`. `/poll` serves them only when that
+  output does not read or does not hash to the header. Ours' events and continuation are
+  compared exactly there, a module reference's `refSpec` order included, and the allowlist
+  entries marked `not_on_bound_node` (`failed-tx-callstack`, `failed-tx-error-info`) do not
+  apply. When these fields are `/poll`'s, a difference only its re-rendering can make is
+  `node-unprovable`, never a match and never a diff: a failure's `callStack` or `info`, a
+  `refInfo` missing on the node side, or a `refSpec` order in the events or the
+  continuation. Any other difference, inside `result` too, stays a diff. Every other pair
+  compares a `refSpec` as a set (`normalize`):
+  the stock pairs (chainweb-data, kda-txs and stock against the node), whose order is a
+  stock-compat matter, and the referees whose other side is `/poll` or a stock row (offset
+  shift, events gap, orphan pair, the kda-txs tie-break).
 
 - **Read budget.** `node_rows_reads_per_hour` (compare config, default 3,000) bounds the
   node reads of the REST row checks only: `kda-compare run` refills it each hour, and one
