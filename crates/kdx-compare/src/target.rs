@@ -123,6 +123,16 @@ fn kept_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
     headers
 }
 
+/// How long an idle pooled connection may be reused. Servers close idle keep-alive
+/// connections on their own clock (chainweb-data's Warp; the stock GraphQL indexer, a Node
+/// backend with a default `keepAliveTimeout` of 5 s behind an HAProxy). A request sent on a
+/// connection the far side is closing at that moment fails with "connection closed before message
+/// completed", and a POST is not retried. With a 5 s pool limit, a golden capture sending one
+/// request every 5 s (`--rps-oracle 0.2`) failed this way twice, each time on the request after
+/// exactly 5 s idle, and stock's HAProxy logged neither request. Which hop closed the connection
+/// is not proven; 2 s keeps every reuse well inside any 5 s idle limit on the path.
+pub(crate) const POOL_IDLE: Duration = Duration::from_secs(2);
+
 /// The HTTP client options of one target.
 #[derive(Debug, Clone)]
 pub struct ClientOpts {
@@ -139,8 +149,7 @@ impl ClientOpts {
         reqwest::Client::builder()
             .user_agent(kdx_node::USER_AGENT)
             .timeout(self.timeout)
-            // chainweb-data (Warp) closes idle keep-alive connections; do not reuse old ones.
-            .pool_idle_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(POOL_IDLE)
             .danger_accept_invalid_certs(self.insecure_tls)
             .local_address(self.source_addr)
     }
@@ -609,5 +618,19 @@ max_height = 6000000
         let body = serde_json::json!({"query": "{ x }"});
         assert_eq!(t.post_json(&body).await.unwrap().status, 200);
         assert_eq!(peers.recv().await.unwrap().to_string(), "127.0.0.2");
+    }
+}
+
+#[cfg(test)]
+mod pool_idle_tests {
+    use super::POOL_IDLE;
+    use std::time::Duration;
+
+    /// Node's default `keepAliveTimeout` (the stock GraphQL backend) is 5 s; reuse must end well
+    /// before it, or a request lands on a connection the server is closing.
+    #[test]
+    fn pool_idle_is_well_inside_a_five_second_server_keep_alive() {
+        assert!(POOL_IDLE <= Duration::from_secs(3));
+        assert!(POOL_IDLE > Duration::ZERO);
     }
 }
