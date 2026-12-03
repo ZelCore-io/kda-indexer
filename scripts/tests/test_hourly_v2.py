@@ -82,8 +82,12 @@ class Hour:
     """One hour of `n` distinct /txs/tx requests replayed through a fake kda-compare:
     `answer(i, again)` gives the pairs of item i (`again`: the re-check)."""
 
-    def __init__(self, n, answer, compare=COMPARE, dry=False, drop=()):
+    def __init__(self, n, answer, compare=COMPARE, dry=False, drop=(), probe=None, cfg=None, extra=()):
         self.n, self.answer, self.compare, self.dry, self.drop = n, answer, compare, dry, set(drop)
+        self.extra = list(extra)  # more request log lines
+        # `probe(cmd)`: the stdout of a `probe-batch` run; default 20 clean blocks.
+        self.probe, self.cfg = probe or good_probes, cfg or {}
+        self.probe_cmds = []
 
     def __enter__(self):
         self.d = tempfile.TemporaryDirectory()
@@ -92,6 +96,8 @@ class Hour:
         with open(log, "w") as f:
             for i in range(self.n):
                 f.write(json.dumps(rest("/txs/tx?requestkey=k%05d" % i, "/txs/tx")) + "\n")
+            for e in self.extra:
+                f.write(json.dumps(e) + "\n")
         os.utime(log, (T0 / 1000 + 60, T0 / 1000 + 60))
         conf = os.path.join(d, "compare.toml")
         if self.compare is not None:
@@ -100,6 +106,9 @@ class Hour:
         self.calls = []
 
         def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
+            if "probe-batch" in cmd:
+                self.probe_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, self.probe(cmd), "")
             again = bool(self.calls)
             self.calls.append(1)
             out = ""
@@ -120,6 +129,7 @@ class Hour:
             p.start()
         cfg = dict(H.DEFAULTS, log=log, compare_bin="fake", compare_config=conf, out_dir=d,
                    recheck_delay_s=0)
+        cfg.update(self.cfg)
         self.rep = H.run(cfg, "2026-11-27T12", T0, T0 + 3_600_000, self.dry)
         return self.rep
 
@@ -127,6 +137,32 @@ class Hour:
         for p in self.patches:
             p.stop()
         self.d.cleanup()
+
+
+def probe_stats(pair, cl, queries=5, asked=None, **extra):
+    """A probe outcome's stats: a node-diff names its differing query `/q/<pair>`."""
+    st = {"queries": queries, "differed": ["/q/" + pair] if cl in ("node-diff", "a-error") else []}
+    if asked is not None:
+        st["asked"] = asked
+    st.update(extra)
+    return st
+
+
+def probe_line(c, h, *pairs, queries=5, skip=None, block=None, stats=None):
+    return {"id": "probe:%d:%d" % (c, h), "family": "probe", "chain": c, "height": h,
+            "block": block or "B%d" % h, "skip": skip,
+            "outcomes": [{"pair": p, "class": cl, "allowlist": [],
+                          "probe": (stats or {}).get(p) or probe_stats(p, cl, queries)} for p, cl in pairs]}
+
+
+def rechecks_of(cmd):
+    """The --recheck plans of a probe-batch command."""
+    return [json.loads(cmd[i + 1]) for i, x in enumerate(cmd) if x == "--recheck"]
+
+
+def good_probes(cmd, n=20):
+    return "".join(json.dumps(probe_line(i % 20, 1000 + i, ("compat/node", "match"), ("gql/nl", "match")))
+                   + "\n" for i in range(n))
 
 
 def all_good(*extra):
@@ -230,7 +266,9 @@ class StockVsNodeNeverCountsTowardOurs(unittest.TestCase):
 
     def test_stock_vs_node_and_stock_vs_native(self):
         for pair in ("cwd/node", "cwd/native", "oracle/nl", "kt/bal"):
-            with Hour(300, lambda i, again, pair=pair: tagged(i, (pair, "match"))) as rep:
+            probe = (lambda cmd, pair=pair: "".join(json.dumps(probe_line(i % 20, 1000 + i, (pair, "match"))) + "\n"
+                                                    for i in range(20)))
+            with Hour(300, lambda i, again, pair=pair: tagged(i, (pair, "match")), probe=probe) as rep:
                 self.assertNotEqual(rep["v2"]["status"], "PASS", (pair, rep["v2"]))
                 fam = rep["v2"]["families"]
                 self.assertEqual((fam["node"]["compared"], fam["internal"]["compared"]), (0, 0), pair)
@@ -282,7 +320,9 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["v2"]["classes"], {"equal": 250})
             self.assertEqual(rep["v2"]["families"]["differential"]["compared"], 250)
             self.assertEqual(rep["v2"]["families"]["node"]["compared"], 250)
-            self.assertEqual(rep["v2"]["families"]["probe"], {"implemented": False})
+            pf = rep["v2"]["families"]["probe"]
+            self.assertEqual((pf["implemented"], pf["attempted"], pf["compared"], pf["queries"]), (True, 20, 20, 200))
+            self.assertEqual(rep["v2"]["families"]["golden"], {"implemented": False})
             self.assertIn("v2=PASS unexplained=0", H.summary_text(rep))
 
     def test_each_referee_or_replica_difference_fails(self):
@@ -897,3 +937,220 @@ class V2FileAndComparison(unittest.TestCase):
                 self.assertEqual(json.load(f)["v1_v2"]["differ"], 1)
             self.assertIn("v1/v2 last 2 hour(s): agree 0, differ 1, no v2 1", out.getvalue())
             self.assertIn("2026-11-27T12  v1 PASS  v2 INCONCLUSIVE", out.getvalue())
+
+
+def probes_of(classes, queries=5, pair="compat/node"):
+    """A probe-batch fake: block i has class classes(i, again); `again` when --block is given."""
+    def run(cmd):
+        if "--recheck" in cmd:
+            out = ""
+            for plan in rechecks_of(cmd):
+                cl = classes(plan["height"] - 1000, True)
+                out += json.dumps(probe_line(plan["chain"], plan["height"], *[(p, cl) for p in plan["pairs"]],
+                                             stats={p: probe_stats(p, cl, queries, asked=k)
+                                                    for p, k in plan["pairs"].items()})) + "\n"
+            return out
+        return "".join(json.dumps(probe_line(i % 20, 1000 + i, (pair, classes(i, False)), queries=queries)) + "\n"
+                       for i in range(20))
+    return run
+
+
+class Probes(unittest.TestCase):
+    """T7: the node-forward probe family in v2."""
+
+    def test_probe_diff_fails_v2_and_is_rechecked_by_block(self):
+        h = Hour(250, all_good(), probe=probes_of(lambda i, again: "node-diff" if i == 3 else "match"))
+        with h as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
+            self.assertIn("unexplained", codes(rep))
+            pf = rep["v2"]["families"]["probe"]
+            self.assertEqual((pf["classes"].get("unexplained"), pf["compared"]), (1, 20))
+            self.assertEqual(rep["v2"]["classes"], {"equal": 250}, "probe blocks are not sampled items")
+            self.assertEqual(len(h.probe_cmds), 2)
+            self.assertEqual(rechecks_of(h.probe_cmds[1]),
+                             [{"chain": 3, "height": 1003, "block": "B1003", "pairs": {"compat/node": ["/q/compat/node"]}}])
+            self.assertEqual(rep["v2"]["probe_examples"][0]["id"], "probe:3:1003")
+            self.assertIn("v2 probes: 20 of 20 block(s) compared", H.summary_text(rep))
+            self.assertIn("probe unexplained probe:3:1003", H.summary_text(rep))
+        self.assertEqual(rep["status"], "PASS", "v1 does not read the probes")
+
+    def test_probe_diff_that_clears_on_the_recheck_is_timing(self):
+        with Hour(250, all_good(), probe=probes_of(lambda i, again: "node-diff" if i == 3 and not again
+                                                   else "match")) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["v2"]["families"]["probe"]["classes"], {"equal": 19, "timing": 1})
+
+    def test_ours_error_fails(self):
+        with Hour(250, all_good(), probe=probes_of(lambda i, again: "a-error" if i == 0 else "match")) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("ours-error", codes(rep))
+
+    def test_node_unreachable_or_unprovable_is_not_compared(self):
+        for c in ("node-unreachable", "node-unprovable"):
+            with Hour(250, all_good(), probe=probes_of(lambda i, again, c=c: c if i < 6 else "match")) as rep:
+                pf = rep["v2"]["families"]["probe"]
+                self.assertEqual((pf["attempted"], pf["compared"], pf["not_compared"]), (20, 14, 6), c)
+                self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", c)
+                self.assertEqual(codes(rep), {"floor-probe"}, c)
+            with Hour(250, all_good(), probe=probes_of(lambda i, again, c=c: c if i < 5 else "match")) as rep:
+                self.assertEqual(rep["v2"]["status"], "PASS", (c, rep["v2"]["reasons"]))
+
+    def test_only_pairs_whose_a_is_ours_count(self):
+        for pair in ("cwd/node", "compat/cwd", "nosuch/node"):
+            with Hour(250, all_good(), probe=probes_of(lambda i, again: "match", pair=pair)) as rep:
+                pf = rep["v2"]["families"]["probe"]
+                self.assertEqual((pf["attempted"], pf["compared"]), (0, 0), pair)
+                self.assertIn("floor-probe", codes(rep), pair)
+
+    def test_query_floor(self):
+        with Hour(250, all_good(), probe=probes_of(lambda i, again: "match", queries=2)) as rep:
+            self.assertEqual(rep["v2"]["families"]["probe"]["queries"], 40)
+            self.assertIn("floor-probe", codes(rep))
+        with Hour(250, all_good(), probe=probes_of(lambda i, again: "match", queries=3)) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+
+    def test_skips_and_errors_are_reported(self):
+        def run(cmd):
+            out = good_probes(cmd, 14)
+            out += json.dumps(probe_line(1, 5, skip="budget")) + "\n"
+            return out
+        with Hour(250, all_good(), probe=run) as rep:
+            pf = rep["v2"]["families"]["probe"]
+            self.assertEqual((pf["compared"], pf["skipped"]), (14, {"budget": 1}))
+            self.assertIn("floor-probe", codes(rep))
+
+    def test_probes_off_never_pass(self):
+        h = Hour(250, all_good(), cfg={"probe_blocks": 0})
+        with h as rep:
+            self.assertEqual(h.probe_cmds, [])
+            self.assertIn("floor-probe", codes(rep))
+            self.assertIn("probes off", " ".join(rep["v2"]["reasons"]))
+
+    def test_command_seed_and_budget(self):
+        h = Hour(250, all_good(), cfg={"probe_blocks": 25, "probe_max_node_reads": 70, "probe_max_queries": 300})
+        with h as rep:
+            cmd = h.probe_cmds[0]
+            self.assertEqual(cmd[3], "probe-batch")
+            arg = {cmd[i]: cmd[i + 1] for i in range(4, len(cmd) - 1, 2)}
+            self.assertEqual((arg["--blocks"], arg["--max-node-reads"], arg["--max-queries"]), ("25", "70", "300"))
+            self.assertEqual(arg["--seed"], str(H.probe_seed("2026-11-27T12")))
+        self.assertNotEqual(H.probe_seed("2026-11-27T12"), H.probe_seed("2026-11-27T13"))
+        self.assertEqual(rep["v2"]["status"], "PASS")
+
+    def test_dry_run_runs_no_probe(self):
+        h = Hour(250, all_good(), dry=True)
+        with h as rep:
+            self.assertEqual(h.probe_cmds, [])
+            self.assertEqual(rep["v2"]["families"]["probe"], {"implemented": True, "dry_run": True})
+
+
+class ProbeFixRound1(unittest.TestCase):
+    """PR #120 fix round 1: re-checks ask exactly what differed, incomplete blocks are not
+    compared, and probe traffic stays out of v1's 5xx."""
+
+    def recheck_hour(self, again_outcomes, block="B1003"):
+        """Block 3 differs on compat/node (gql/nl matches); the re-check answers
+        `again_outcomes` [(pair, class, stats)] for block `block`."""
+        cmds = []
+
+        def run(cmd):
+            cmds.append(cmd)
+            if "--recheck" in cmd:
+                line = probe_line(3, 1003, *[(p, c) for p, c, _ in again_outcomes], block=block,
+                                  stats={p: st for p, _, st in again_outcomes})
+                return json.dumps(line) + "\n"
+            return "".join(json.dumps(probe_line(i % 20, 1000 + i, ("compat/node", "node-diff" if i == 3 else "match"),
+                                                 ("gql/nl", "match"))) + "\n" for i in range(20))
+        h = Hour(250, all_good(), probe=run)
+        with h as rep:
+            return rep, cmds
+
+    def test_recheck_asks_exactly_the_differing_queries(self):
+        ok = probe_stats("compat/node", "match", asked=["/q/compat/node"])
+        rep, cmds = self.recheck_hour([("compat/node", "match", ok)])
+        self.assertEqual(rechecks_of(cmds[1]), [{"chain": 3, "height": 1003, "block": "B1003",
+                                                 "pairs": {"compat/node": ["/q/compat/node"]}}])
+        self.assertNotIn("--blocks", cmds[1][cmds[1].index("--recheck"):])
+        self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+        self.assertEqual(rep["v2"]["families"]["probe"]["classes"].get("timing"), 1)
+
+    def test_another_pair_matching_never_clears(self):
+        refused = probe_stats("compat/node", "node-unprovable", asked=["/q/compat/node"], refused=1)
+        good = probe_stats("gql/nl", "match")
+        rep, _ = self.recheck_hour([("compat/node", "node-unprovable", refused), ("gql/nl", "match", good)])
+        self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
+        self.assertEqual(rep["v2"]["families"]["probe"]["classes"].get("unexplained"), 1)
+        # The differing pair gone from the re-check, another pair matching: no clear either.
+        rep, _ = self.recheck_hour([("gql/nl", "match", good)])
+        self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
+
+    def test_recheck_that_did_not_ask_the_same_queries_or_block_never_clears(self):
+        cases = [
+            probe_stats("compat/node", "match", asked=[]),                      # asked nothing
+            probe_stats("compat/node", "match", asked=["/q/other"]),            # asked another query
+            probe_stats("compat/node", "match", asked=["/q/compat/node"], partial=1),
+            probe_stats("compat/node", "match", asked=["/q/compat/node"], shed=1),
+            probe_stats("compat/node", "match", asked=["/q/compat/node"], unasked=1),
+            probe_stats("compat/node", "match", asked=["/q/compat/node"], budget=True),
+            probe_stats("compat/node", "match"),                                # no `asked`
+        ]
+        for st in cases:
+            rep, _ = self.recheck_hour([("compat/node", "match", st)])
+            self.assertEqual(rep["v2"]["status"], "FAIL", (st, rep["v2"]["reasons"]))
+        ok = probe_stats("compat/node", "match", asked=["/q/compat/node"])
+        rep, _ = self.recheck_hour([("compat/node", "match", ok)], block="another")
+        self.assertEqual(rep["v2"]["status"], "FAIL", "the node's block changed")
+
+    def test_diff_without_query_keys_is_not_rechecked(self):
+        def run(cmd):
+            self.assertNotIn("--recheck", cmd)
+            line = probe_line(3, 1003, ("compat/node", "node-diff"), stats={"compat/node": {"queries": 5}})
+            return good_probes(cmd, 19) + json.dumps(line) + "\n"
+        with Hour(250, all_good(), probe=run) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+
+    def test_incomplete_blocks_are_not_compared_nor_in_the_floor(self):
+        for k, v in (("refused", 1), ("shed", 1), ("partial", 1), ("capped", 3), ("unasked", 1), ("budget", True)):
+            def run(cmd, k=k, v=v):
+                out = good_probes(cmd, 14)
+                for i in range(6):
+                    out += json.dumps(probe_line(i, 2000 + i, ("compat/node", "match"),
+                                                 stats={"compat/node": probe_stats("compat/node", "match", **{k: v})})) + "\n"
+                return out
+            with Hour(250, all_good(), probe=run) as rep:
+                pf = rep["v2"]["families"]["probe"]
+                self.assertEqual((pf["attempted"], pf["compared"], pf["incomplete"], pf["not_compared"]),
+                                 (20, 14, 6, 6), k)
+                self.assertEqual(codes(rep), {"floor-probe"}, k)
+                self.assertIn("incomplete 6", " ".join(rep["v2"]["reasons"]), k)
+        # A diff in an incomplete block still FAILs.
+        def run(cmd):
+            line = probe_line(3, 1003, ("compat/node", "node-diff"),
+                              stats={"compat/node": probe_stats("compat/node", "node-diff", refused=1)})
+            return good_probes(cmd, 19) + json.dumps(line) + "\n"
+        with Hour(250, all_good(), probe=run) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+
+    def test_local_probe_5xx_never_reach_v1(self):
+        # The probe's heavy-pool 503s as the request log writes them.
+        shed = [dict(rest("/txs/tx?requestkey=k%05d" % (9000 + j), "/txs/tx"), status=503) for j in range(20)]
+        with Hour(250, all_good(), extra=[dict(e, local=True) for e in shed]) as rep:
+            self.assertEqual(rep["skipped_local"], 20)
+            self.assertFalse(any("answers 5xx" in r for r in rep["reasons"]), rep["reasons"])
+            self.assertEqual(rep["status"], "PASS", rep["reasons"])
+        # Logged as client traffic (no `internal_clients` entry for the probing host), they would.
+        with Hour(250, all_good(), extra=shed) as rep:
+            self.assertTrue(any("answers 5xx" in r for r in rep["reasons"]), rep["reasons"])
+
+    def test_no_compare_config_says_why(self):
+        with Hour(250, all_good(), compare=None, cfg={"compare_config": None}) as rep:
+            self.assertIn("no compare_config", (rep["v2"]["families"]["probe"].get("error") or ""))
+
+    def test_lag_note_on_examples(self):
+        # Block 0 (chain 0, height 1000) differs; ours' chain 0 is at 10 in GOOD_FOLLOW: lag, still a FAIL.
+        with Hour(250, all_good(), probe=probes_of(lambda i, again: "node-diff" if i in (0, 3) else "match")) as rep:
+            ex = {e["id"]: e for e in rep["v2"]["probe_examples"]}
+            self.assertEqual(ex["probe:0:1000"].get("lag"), "ours' chain 0 tip 10 is below height 1000")
+            self.assertNotIn("lag", ex["probe:3:1003"], "no follow row for chain 3")
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("(ours' chain 0 tip 10 is below height 1000)", H.summary_text(rep))

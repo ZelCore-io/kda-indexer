@@ -4476,6 +4476,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 mod compose;
 mod node_rows;
 mod offset_shift;
+pub(crate) use offset_shift::block_time_is;
 mod orphan_blocks;
 mod orphan_rows;
 pub(crate) mod replica_referee;

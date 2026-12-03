@@ -19,6 +19,7 @@ pub mod leak;
 pub mod metrics;
 pub mod normalize;
 pub mod oracle;
+pub mod probe;
 pub mod referee;
 pub mod report;
 pub mod rewards;

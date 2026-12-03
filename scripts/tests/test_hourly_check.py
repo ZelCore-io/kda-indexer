@@ -336,6 +336,8 @@ class Recheck(unittest.TestCase):
         calls = []
 
         def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
+            if "probe-batch" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             calls.append(1)
             again = len(calls) > 1
             out = ""

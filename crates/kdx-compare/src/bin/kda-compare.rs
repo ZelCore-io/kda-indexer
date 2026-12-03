@@ -61,6 +61,41 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         concurrency: usize,
     },
+    /// Node-forward completeness probes (E1): canonical blocks drawn below the tip margin, each
+    /// read from the node and asked of ours on every `[<ours>, "node"]` pair (REST events and
+    /// transfer accounts with `minheight=maxheight=h`, GraphQL `block(hash)` transactions and
+    /// events). Ours must list exactly the node's rows. One verdict line per block (family
+    /// `probe`, `replay-batch`'s outcome shape). See `kdx_compare::probe`.
+    ProbeBatch {
+        /// Blocks to probe.
+        #[arg(long, default_value_t = kdx_compare::probe::DEFAULT_BLOCKS)]
+        blocks: usize,
+        /// Seed of the block sampler (the hourly check derives it from the hour).
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Node reads for the whole run at most (two per block).
+        #[arg(long, default_value_t = kdx_compare::probe::DEFAULT_NODE_READS)]
+        max_node_reads: usize,
+        /// Queries to ours for the whole run at most, every pair together.
+        #[arg(long, default_value_t = kdx_compare::probe::DEFAULT_QUERIES)]
+        max_queries: usize,
+        /// Probe this block (`<chain>:<height>`, repeatable) instead of drawing; a height within
+        /// the tip margin is skipped (`near-tip`).
+        #[arg(long = "block", value_parser = kdx_compare::probe::parse_at)]
+        at: Vec<(u8, u64)>,
+        /// Re-check one block (JSON `{"chain", "height", "block", "pairs": {"<pair>": [query
+        /// keys]}}`, repeatable): ask again exactly the queries that differed, on those pairs
+        /// only, nothing capped. Takes precedence over `--block` and drawing.
+        #[arg(long = "recheck", value_parser = kdx_compare::probe::parse_recheck)]
+        recheck: Vec<kdx_compare::probe::Recheck>,
+        /// Milliseconds between heavy REST queries (event names with a LIKE wildcard).
+        #[arg(long, default_value_t = kdx_compare::probe::HEAVY_PACE_MS)]
+        heavy_pace_ms: u64,
+        /// Milliseconds before the one retry of a query ours shed (heavy-pool 503,
+        /// search-gate 504).
+        #[arg(long, default_value_t = kdx_compare::probe::SHED_RETRY_MS)]
+        shed_retry_ms: u64,
+    },
     /// Import an HAProxy HTTP log into a replay TSV.
     ReplayImport {
         #[arg(long)]
@@ -424,6 +459,29 @@ async fn main() -> anyhow::Result<()> {
             }
             let mut out = std::io::stdout();
             kdx_compare::run::replay_batch(cfg, items, concurrency, &mut out).await
+        }
+        Cmd::ProbeBatch {
+            blocks,
+            seed,
+            max_node_reads,
+            max_queries,
+            at,
+            recheck,
+            heavy_pace_ms,
+            shed_retry_ms,
+        } => {
+            let opts = kdx_compare::probe::ProbeOpts {
+                blocks,
+                seed,
+                max_node_reads,
+                max_queries,
+                at,
+                recheck,
+                heavy_pace_ms,
+                shed_retry_ms,
+            };
+            let mut out = std::io::stdout();
+            kdx_compare::probe::probe_batch(cfg, opts, &mut out).await
         }
         Cmd::ReplayImport { haproxy, out } => {
             let (lines, kept, distinct) = replay::import(&haproxy, &out)?;
