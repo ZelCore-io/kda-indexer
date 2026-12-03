@@ -9,9 +9,20 @@
 //! `i`-th chain of a seeded shuffle of the 20 chains, at a uniform height on that chain's graph
 //! up to `min(ours' tip, the node's lowest cut) - max(min_depth, REPLICA_TIP_MARGIN)`
 //! ([`probe_top`]): heights near the tip are never drawn, so a block still moving is not
-//! probed. An empty block (no user tx) is kept for at most a quarter of the blocks, else a
-//! height is drawn again. `--block <chain>:<height>` probes given blocks instead; one above
-//! the top is skipped (`skip: "near-tip"`).
+//! probed. A chain's genesis height (0, and the graph-change height of chains 10-19) is never
+//! drawn: ours' REST hides genesis txs. An empty block (no user tx) is probed for at most a
+//! quarter of the blocks: emptiness is decided from the node's payload before ours is asked,
+//! and an empty block past the quota is not asked at all (`skip: "empty-quota"`), so every
+//! block ours answered for is reported. `--block <chain>:<height>` probes given blocks
+//! instead; one above the top is skipped (`skip: "near-tip"`), a genesis height too
+//! (`skip: "genesis"`).
+//!
+//! **Re-check.** `--recheck <json>` (`{"chain", "height", "block", "pairs": {"<pair>":
+//! [query keys]}}`, from a first line's `probe.differed`) asks again exactly the queries that
+//! differed, on those pairs only, nothing capped or drawn: a REST query's key is its path, a
+//! GraphQL one's `block.transactions` or `block.events`. The block must still have the same
+//! hash on the node, else every pair is `node-unprovable`. A key the block no longer yields is
+//! counted as `unasked` (incomplete). The outcome lists the keys it `asked`.
 //!
 //! **Node side.** The canonical header on the cut's branch and its payload with outputs
 //! ([`crate::gen::random::fetch_block`]: two node reads, payload checked against the header).
@@ -35,12 +46,29 @@
 //! a cross-chain account that is not a string) leaves the row `unchecked`, never equal; a
 //! query whose answer did not end within [`MAX_PAGES`] pages checks only what it listed
 //! (`partial`). Classes per pair, worst first: `node-diff` (unexplained), `a-error` (ours
-//! failed: transport, 5xx, GraphQL errors), `node-unreachable` (a node read failed: not
-//! compared), `node-unprovable` (nothing provable, ours 4xx, or the budget spent: not
-//! compared), `match`.
+//! failed: transport, a 5xx other than designed load shedding, GraphQL errors),
+//! `node-unreachable` (a node read failed: not compared), `node-unprovable` (not compared:
+//! nothing provable, or the pair did not complete every planned query: ours refused one
+//! (4xx, 429), shed it (see below), an answer was `partial`, queries were `capped`, a
+//! re-check key was `unasked`, or the budget ran out), `match` (every planned query answered
+//! in full and every row equal). A diff found in an incomplete pair is still `node-diff`.
 //!
-//! **Read budget.** `--max-node-reads` (default [`DEFAULT_NODE_READS`], two per block drawn)
-//! and `--max-queries` (default [`DEFAULT_QUERIES`] to ours, all pairs together) bound one run;
+//! **Designed load shedding** is not an answer to judge: ours' heavy-pool 503 and its
+//! search-gate 504, each told by its exact body text ([`HEAVY_BUSY`], [`SEARCH_WAIT_TIMEOUT`],
+//! the texts of `kdx-api`'s `server::HEAVY_BUSY` and `search::WAIT_TIMEOUT`), counted as
+//! `shed`, after one retry [`ProbeOpts::shed_retry_ms`] later. Any other 5xx is ours failing.
+//! Heavy REST queries (an event name with a LIKE wildcard: `_`, `%`, `\`, which ours runs on
+//! the heavy pool) are paced [`ProbeOpts::heavy_pace_ms`] apart so the probe does not shed
+//! itself. GraphQL `totalCount` is not asked: completeness comes from paging every row.
+//!
+//! **Value encodings.** Amounts compare by exact decimal value whatever their encoding (a
+//! JSON number, a string, Pact's `{"decimal": ..}` or `{"int": ..}`), and event params by
+//! [`crate::diff::json_exact_eq`], where the numbers `1` and `1.0` are equal: the probe proves
+//! values and completeness, not JSON types.
+//!
+//! **Read budget.** `--max-node-reads` (default [`DEFAULT_NODE_READS`], two per block drawn,
+//! empty ones included) and `--max-queries` (default [`DEFAULT_QUERIES`] to ours, all pairs
+//! together) bound one run;
 //! each target's own rate cap and the node client's `node_max_rps` still apply. A block reached
 //! with the budget spent is skipped (`skip: "budget"`), a pair whose queries no longer fit is
 //! `node-unprovable`.
@@ -62,20 +90,35 @@ use crate::gen::{enc_query, enc_segment};
 use crate::run::{Ctx, REPLICA_TIP_MARGIN};
 use crate::target::Target;
 
-/// Blocks per run by default (the design's "about 20"; the floor is 15).
-pub const DEFAULT_BLOCKS: usize = 20;
-/// Node reads per run by default: two per block, with room for redrawn empty blocks.
-pub const DEFAULT_NODE_READS: usize = 80;
-/// Queries to ours per run by default, every pair together (the design's 100 to 300, with
-/// room for paging).
-pub const DEFAULT_QUERIES: usize = 400;
+/// Blocks per run by default: about twice the hourly floor of 15 compared blocks, so a few
+/// blocks not compared (refused, shed, partial, capped) still leave the hour well above it.
+pub const DEFAULT_BLOCKS: usize = 32;
+/// Node reads per run by default: two per block read, empty or not. Most mainnet blocks are
+/// coinbase-only and at most a quarter of the blocks may be empty, so 24 of the 32 need a user
+/// tx: at one block in five non-empty that is about 120 reads of blocks (240 node reads), with
+/// room to spare up to 200 blocks read.
+pub const DEFAULT_NODE_READS: usize = 400;
+/// Queries to ours per run by default, every pair together: about 12 per non-empty block on a
+/// REST and a GraphQL pair (event names, transfer accounts, two GraphQL lists), 4 per empty
+/// one, with room for paging and retries.
+pub const DEFAULT_QUERIES: usize = 800;
+/// Milliseconds between heavy REST queries by default.
+pub const HEAVY_PACE_MS: u64 = 250;
+/// Milliseconds before the one retry of a shed query by default (ours' `Retry-After: 1`).
+pub const SHED_RETRY_MS: u64 = 1000;
+/// ours' heavy-pool 503 body (`kdx-api` `server::HEAVY_BUSY`): designed load shedding.
+pub const HEAVY_BUSY: &str =
+    "this client already runs a heavy request and has others waiting: retry when they are done";
+/// ours' search-gate 504 body (`kdx-api` `search::WAIT_TIMEOUT`): designed load shedding.
+pub const SEARCH_WAIT_TIMEOUT: &str =
+    "request deadline exceeded while waiting for this client's earlier searches";
 /// REST queries per block and pair at most; above it a seeded subset is asked.
 pub const BLOCK_QUERIES: usize = 40;
 /// Rows per page asked of ours, and pages per query at most.
 pub const PAGE: usize = 100;
 pub const MAX_PAGES: usize = 5;
-/// Draws per wanted block at most (empty blocks are redrawn).
-const DRAWS_PER_BLOCK: usize = 3;
+/// Draws per wanted block at most (empty blocks past the quota are redrawn).
+const DRAWS_PER_BLOCK: usize = 8;
 /// Diff lines kept per outcome.
 const DIFFS_KEPT: usize = 20;
 /// Request key text of a coinbase row in ours' REST answers.
@@ -90,6 +133,62 @@ pub struct ProbeOpts {
     pub max_queries: usize,
     /// Given blocks instead of drawn ones.
     pub at: Vec<(u8, u64)>,
+    /// Re-checks instead of drawn or given blocks (module docs).
+    pub recheck: Vec<Recheck>,
+    /// Milliseconds between heavy REST queries.
+    pub heavy_pace_ms: u64,
+    /// Milliseconds before the one retry of a shed query.
+    pub shed_retry_ms: u64,
+}
+
+/// One block's re-check: the queries that differed, per pair.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recheck {
+    pub chain: u8,
+    pub height: u64,
+    /// The block hash of the first probe; `None` when it had none.
+    pub block: Option<String>,
+    pub pairs: std::collections::BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Parses a `--recheck` value (module docs).
+pub fn parse_recheck(s: &str) -> anyhow::Result<Recheck> {
+    let v: Value = serde_json::from_str(s)?;
+    let (c, h) = (
+        v.get("chain").and_then(Value::as_u64),
+        v.get("height").and_then(Value::as_u64),
+    );
+    let (Some(c), Some(h)) = (c, h) else {
+        anyhow::bail!("--recheck wants chain and height");
+    };
+    let chain = u8::try_from(c).ok().filter(|c| *c < 20);
+    let Some(chain) = chain else {
+        anyhow::bail!("--recheck chain {c} is not 0-19");
+    };
+    let mut pairs = std::collections::BTreeMap::new();
+    for (p, keys) in v
+        .get("pairs")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("--recheck wants pairs"))?
+    {
+        let keys: Option<BTreeSet<String>> = keys
+            .as_array()
+            .map(|a| a.iter().map(|k| k.as_str().map(str::to_string)).collect())
+            .unwrap_or(None);
+        match keys {
+            Some(k) if !k.is_empty() => pairs.insert(p.clone(), k),
+            _ => anyhow::bail!("--recheck pair {p} wants a list of query keys"),
+        };
+    }
+    if pairs.is_empty() {
+        anyhow::bail!("--recheck wants at least one pair");
+    }
+    Ok(Recheck {
+        chain,
+        height: h,
+        block: v.get("block").and_then(Value::as_str).map(str::to_string),
+        pairs,
+    })
 }
 
 impl Default for ProbeOpts {
@@ -100,6 +199,9 @@ impl Default for ProbeOpts {
             max_node_reads: DEFAULT_NODE_READS,
             max_queries: DEFAULT_QUERIES,
             at: Vec::new(),
+            recheck: Vec::new(),
+            heavy_pace_ms: HEAVY_PACE_MS,
+            shed_retry_ms: SHED_RETRY_MS,
         }
     }
 }
@@ -109,7 +211,19 @@ pub fn parse_at(s: &str) -> anyhow::Result<(u8, u64)> {
     let (c, h) = s
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("--block wants <chain>:<height>, got {s:?}"))?;
-    Ok((c.trim().parse()?, h.trim().parse()?))
+    let c: u8 = c.trim().parse()?;
+    if c >= 20 {
+        anyhow::bail!("--block chain {c} is not 0-19");
+    }
+    Ok((c, h.trim().parse()?))
+}
+
+/// The chain's genesis height: the start of the first graph that has it.
+fn genesis_height(ctx: &Ctx, chain: u8) -> Option<u64> {
+    ctx.graph
+        .change_heights()
+        .into_iter()
+        .find(|h| ctx.graph.chains_at(*h).contains(&chain))
 }
 
 /// The highest height probed: ours' tip and the node's lowest cut, less the larger of
@@ -353,9 +467,17 @@ pub(crate) struct Tally {
     pub partial: usize,
     pub capped: usize,
     pub refused: usize,
+    /// Queries ours shed by design (heavy-pool 503, search-gate 504).
+    pub shed: usize,
+    /// Re-check keys the block no longer yields.
+    pub unasked: usize,
     pub ours_error: usize,
     pub budget: bool,
     pub diffs: Vec<Value>,
+    /// Keys of the queries that differed or failed (what a re-check asks again).
+    pub differed: BTreeSet<String>,
+    /// On a re-check: the keys asked.
+    pub asked: Option<Vec<String>>,
 }
 
 impl Tally {
@@ -370,25 +492,33 @@ impl Tally {
         json!({"queries": self.queries, "expected": self.expected, "listed": self.listed,
             "matched": self.matched, "unchecked": self.unchecked, "missing": self.missing,
             "extra": self.extra, "wrong": self.wrong, "partial": self.partial,
-            "capped": self.capped, "refused": self.refused, "ours_error": self.ours_error,
-            "budget": self.budget})
+            "capped": self.capped, "refused": self.refused, "shed": self.shed,
+            "unasked": self.unasked, "ours_error": self.ours_error, "budget": self.budget,
+            "complete": self.complete(), "differed": self.differed, "asked": self.asked})
     }
 
-    /// The class (module docs, worst first). A pair that proved no row equal (only unchecked
-    /// rows, or none) is `match` only when it asked, the node has no row for it and ours listed
-    /// none (an empty answer the node confirms); else `node-unprovable`.
+    /// Every planned query answered in full: none refused, shed, partial, capped or unasked,
+    /// and the budget held.
+    pub(crate) fn complete(&self) -> bool {
+        self.refused == 0
+            && self.shed == 0
+            && self.partial == 0
+            && self.capped == 0
+            && self.unasked == 0
+            && !self.budget
+    }
+
+    /// The class (module docs, worst first). `match` needs every planned query complete
+    /// ([`Tally::complete`]) and a row proved equal, or, with no row proved (only unchecked
+    /// rows, or none), an asked query where the node has no row and ours listed none (an
+    /// empty answer the node confirms); else `node-unprovable`.
     pub(crate) fn class(&self) -> &'static str {
         if self.missing + self.extra + self.wrong > 0 {
             "node-diff"
         } else if self.ours_error > 0 {
             "a-error"
-        } else if self.matched > 0
-            || (self.queries > 0
-                && self.expected == 0
-                && self.listed == 0
-                && self.refused == 0
-                && self.partial == 0
-                && !self.budget)
+        } else if self.complete()
+            && (self.matched > 0 || (self.queries > 0 && self.expected == 0 && self.listed == 0))
         {
             "match"
         } else {
@@ -582,6 +712,7 @@ fn pair_rows<N>(
 ) {
     t.expected += node.len();
     t.listed += ours.len();
+    let before = t.missing + t.extra + t.wrong;
     let mut used = vec![false; ours.len()];
     let mut wrong: Vec<(usize, String)> = Vec::new();
     for n in node {
@@ -654,6 +785,9 @@ fn pair_rows<N>(
             );
         }
     }
+    if t.missing + t.extra + t.wrong > before {
+        t.differed.insert(what.to_string());
+    }
 }
 
 /// `LIKE '%pat%'` on `text`: `_` one character, `%` any run.
@@ -688,10 +822,13 @@ fn rk_idx(r: &Value) -> Option<(String, i64)> {
 // ---------------------------------------------------------------------------------------
 // Ours
 
-/// Queries to ours left this run.
+/// Queries to ours left this run, and the pacing.
 struct Budget {
     node_reads: usize,
     queries: usize,
+    heavy_pace: std::time::Duration,
+    shed_retry: std::time::Duration,
+    last_heavy: Option<tokio::time::Instant>,
 }
 
 enum Fetch {
@@ -699,13 +836,38 @@ enum Fetch {
     Rows(Vec<Value>, bool),
     /// ours refused (4xx, 429 included): not provable.
     Refused(String),
-    /// ours failed (transport, 5xx, not JSON, GraphQL errors).
+    /// ours shed the query by design (heavy-pool 503, search-gate 504): not provable.
+    Shed(String),
+    /// ours failed (transport, any other 5xx, not JSON, GraphQL errors).
     Failed(String),
     Budget,
 }
 
-/// One REST query, every page (`next`) up to [`MAX_PAGES`]. A failed read is tried once more.
-async fn rest_rows(target: &Target, path: &str, t: &mut Tally, budget: &mut Budget) -> Fetch {
+/// ours' designed load shedding (module docs): the status and its exact body text.
+pub(crate) fn is_shed(status: u16, body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    match status {
+        503 => text.trim() == HEAVY_BUSY,
+        504 => text.trim() == SEARCH_WAIT_TIMEOUT,
+        _ => false,
+    }
+}
+
+/// A heavy REST query: an event name ours reads as a LIKE pattern (`kdx-api`
+/// `compat::events::is_pattern`).
+fn is_heavy_name(name: &str) -> bool {
+    name.contains(['%', '_', '\\'])
+}
+
+/// One REST query, every page (`next`) up to [`MAX_PAGES`]. A failed read is tried once more,
+/// a shed one once more after the shed wait.
+async fn rest_rows(
+    target: &Target,
+    path: &str,
+    heavy: bool,
+    t: &mut Tally,
+    budget: &mut Budget,
+) -> Fetch {
     let mut rows = Vec::new();
     let mut next: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -714,10 +876,20 @@ async fn rest_rows(target: &Target, path: &str, t: &mut Tally, budget: &mut Budg
             None => path.to_string(),
         };
         let mut last = None;
+        let mut shed = None;
         let mut cap = None;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             if budget.queries == 0 {
                 return Fetch::Budget;
+            }
+            if attempt > 0 && shed.is_some() {
+                tokio::time::sleep(budget.shed_retry).await;
+            }
+            if heavy {
+                if let Some(at) = budget.last_heavy {
+                    tokio::time::sleep_until(at + budget.heavy_pace).await;
+                }
+                budget.last_heavy = Some(tokio::time::Instant::now());
             }
             budget.queries -= 1;
             t.queries += 1;
@@ -726,16 +898,29 @@ async fn rest_rows(target: &Target, path: &str, t: &mut Tally, budget: &mut Budg
                     cap = Some(c);
                     break;
                 }
-                // A refusal, or load shedding (429): not an answer to judge.
+                // A refusal, or the rate limiter (429): not an answer to judge.
                 Ok(c) if (400..500).contains(&c.status) => {
                     return Fetch::Refused(format!("{p}: {}", c.status));
                 }
-                Ok(c) => last = Some(format!("{p}: status {}", c.status)),
-                Err(e) => last = Some(format!("{p}: {e:#}")),
+                Ok(c) if is_shed(c.status, &c.body) => {
+                    shed = Some(format!("{p}: {} (load shedding)", c.status));
+                    last = None;
+                }
+                Ok(c) => {
+                    shed = None;
+                    last = Some(format!("{p}: status {}", c.status));
+                }
+                Err(e) => {
+                    shed = None;
+                    last = Some(format!("{p}: {e:#}"));
+                }
             }
         }
         let Some(cap) = cap else {
-            return Fetch::Failed(last.unwrap_or_default());
+            return match shed {
+                Some(w) => Fetch::Shed(w),
+                None => Fetch::Failed(last.unwrap_or_default()),
+            };
         };
         match cap.json() {
             Some(Value::Array(a)) => rows.extend(a),
@@ -749,16 +934,18 @@ async fn rest_rows(target: &Target, path: &str, t: &mut Tally, budget: &mut Budg
     Fetch::Rows(rows, false)
 }
 
+// No `totalCount`: ours may null it in place by design (COUNT_TIMEOUT, LIMIT, NOT_AVAILABLE),
+// and every page of rows proves the count anyway.
 const GQL_TXS: &str = "query ProbeTxs($h: String!, $after: String) { block(hash: $h) { \
-    transactions(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } \
+    transactions(first: 100, after: $after) { pageInfo { hasNextPage endCursor } \
     edges { node { hash } } } } }";
 const GQL_EVENTS: &str = "query ProbeEvents($h: String!, $after: String) { block(hash: $h) { \
-    events(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } \
+    events(first: 100, after: $after) { pageInfo { hasNextPage endCursor } \
     edges { node { requestKey orderIndex qualifiedName moduleName name parameters chainId \
     height } } } } }";
 
-/// One GraphQL block list (`field` of `block(hash)`), every page up to [`MAX_PAGES`]. `None`
-/// rows: ours has no such block. The last value is ours' `totalCount`.
+/// One GraphQL block list (`field` of `block(hash)`), every page up to [`MAX_PAGES`]. The
+/// flag: ours has no such block (`block` null).
 async fn gql_rows(
     target: &Target,
     query: &str,
@@ -766,17 +953,16 @@ async fn gql_rows(
     hash: &str,
     t: &mut Tally,
     budget: &mut Budget,
-) -> (Fetch, Option<i64>) {
+) -> (Fetch, bool) {
     let mut rows = Vec::new();
     let mut after: Option<String> = None;
-    let mut total = None;
     for _ in 0..MAX_PAGES {
         let body = json!({"query": query, "variables": {"h": hash, "after": after}});
         let mut last = None;
         let mut got = None;
         for _ in 0..2 {
             if budget.queries == 0 {
-                return (Fetch::Budget, total);
+                return (Fetch::Budget, false);
             }
             budget.queries -= 1;
             t.queries += 1;
@@ -785,7 +971,7 @@ async fn gql_rows(
                     Some(v) if v.get("errors").is_some_and(|e| !e.is_null()) => {
                         return (
                             Fetch::Failed(format!("{field}: errors {}", v["errors"])),
-                            total,
+                            false,
                         );
                     }
                     Some(v) => {
@@ -799,19 +985,18 @@ async fn gql_rows(
             }
         }
         let Some(v) = got else {
-            return (Fetch::Failed(last.unwrap_or_default()), total);
+            return (Fetch::Failed(last.unwrap_or_default()), false);
         };
         let block = v.pointer("/data/block");
         if block.is_some_and(Value::is_null) {
-            return (Fetch::Rows(Vec::new(), true), Some(-1));
+            return (Fetch::Rows(Vec::new(), true), true);
         }
         let Some(conn) = block.and_then(|b| b.get(field)) else {
             return (
                 Fetch::Failed(format!("{field}: no data.block.{field}")),
-                total,
+                false,
             );
         };
-        total = num(conn.get("totalCount"));
         for e in conn
             .get("edges")
             .and_then(Value::as_array)
@@ -826,13 +1011,13 @@ async fn gql_rows(
             _ if more => {
                 return (
                     Fetch::Failed(format!("{field}: more pages, no cursor")),
-                    total,
+                    false,
                 )
             }
-            _ => return (Fetch::Rows(rows, true), total),
+            _ => return (Fetch::Rows(rows, true), false),
         }
     }
-    (Fetch::Rows(rows, false), total)
+    (Fetch::Rows(rows, false), false)
 }
 
 /// Counts a fetch that brought no rows; `None` when it did.
@@ -848,8 +1033,13 @@ fn not_rows(f: Fetch, t: &mut Tally, what: &str) -> Option<(Vec<Value>, bool)> {
             t.refused += 1;
             t.diff(what, "refused", w);
         }
+        Fetch::Shed(w) => {
+            t.shed += 1;
+            t.diff(what, "shed", w);
+        }
         Fetch::Failed(w) => {
             t.ours_error += 1;
+            t.differed.insert(what.to_string());
             t.diff(what, "ours-error", w);
         }
         Fetch::Budget => t.budget = true,
@@ -857,23 +1047,44 @@ fn not_rows(f: Fetch, t: &mut Tally, what: &str) -> Option<(Vec<Value>, bool)> {
     None
 }
 
-/// The REST probe of one block.
+/// One planned REST query: an event name `(module, name)` or a transfer account
+/// `(account, token)`, with its path (the query's key).
+struct RestQuery {
+    event: bool,
+    x: String,
+    y: String,
+    path: String,
+}
+
+/// The REST probe of one block: every planned query (a seeded subset above
+/// [`BLOCK_QUERIES`]), or on a re-check (`only`) exactly the keys given, nothing capped.
 async fn probe_rest(
     target: &Target,
     nb: &NodeBlock,
     rng: &mut StdRng,
     budget: &mut Budget,
+    only: Option<&BTreeSet<String>>,
 ) -> Tally {
     let mut t = Tally::default();
     let h = nb.height;
-    let mut queries: Vec<(bool, String, String)> = Vec::new();
+    let mut queries: Vec<RestQuery> = Vec::new();
     let names: BTreeSet<(String, String)> = nb
         .events
         .iter()
         .map(|e| (e.module.clone(), e.name.clone()))
         .collect();
     for (m, n) in names {
-        queries.push((true, m, n));
+        let path = format!(
+            "/txs/events?modulename={}&name={}&minheight={h}&maxheight={h}&limit={PAGE}",
+            enc_query(&m),
+            enc_query(&n)
+        );
+        queries.push(RestQuery {
+            event: true,
+            x: m,
+            y: n,
+            path,
+        });
     }
     let accounts: BTreeSet<(String, String)> = nb
         .xfers
@@ -887,30 +1098,41 @@ async fn probe_rest(
         .filter(|(a, _)| !a.is_empty())
         .collect();
     for (a, tok) in accounts {
-        queries.push((false, a, tok));
+        let path = format!(
+            "/txs/account/{}?token={}&chain={}&minheight={h}&maxheight={h}&limit={PAGE}",
+            enc_segment(&a),
+            enc_query(&tok),
+            nb.chain
+        );
+        queries.push(RestQuery {
+            event: false,
+            x: a,
+            y: tok,
+            path,
+        });
     }
-    if queries.len() > BLOCK_QUERIES {
+    if let Some(keys) = only {
+        queries.retain(|q| keys.contains(&q.path));
+        t.unasked = keys.len() - queries.len();
+        t.asked = Some(queries.iter().map(|q| q.path.clone()).collect());
+    } else if queries.len() > BLOCK_QUERIES {
         for i in (1..queries.len()).rev() {
             queries.swap(i, rng.random_range(0..=i));
         }
         t.capped = queries.len() - BLOCK_QUERIES;
         queries.truncate(BLOCK_QUERIES);
     }
-    for (is_event, x, y) in queries {
-        if is_event {
-            let (module, name) = (x, y);
+    for q in queries {
+        let path = &q.path;
+        if q.event {
+            let (module, name) = (q.x, q.y);
             if name.contains('\\') {
                 // ours' LIKE may read a backslash as an escape: not mirrored here.
                 t.refused += 1;
                 continue;
             }
-            let path = format!(
-                "/txs/events?modulename={}&name={}&minheight={h}&maxheight={h}&limit={PAGE}",
-                enc_query(&module),
-                enc_query(&name)
-            );
-            let f = rest_rows(target, &path, &mut t, budget).await;
-            let Some((rows, complete)) = not_rows(f, &mut t, &path) else {
+            let f = rest_rows(target, path, is_heavy_name(&name), &mut t, budget).await;
+            let Some((rows, complete)) = not_rows(f, &mut t, path) else {
                 continue;
             };
             // The route has no chain filter: rows of other chains are not judged here.
@@ -929,7 +1151,7 @@ async fn probe_rest(
                 .collect();
             pair_rows(
                 &mut t,
-                &path,
+                path,
                 &node,
                 &ours,
                 |e: &NEv| (e.rest_rk.clone(), e.idx),
@@ -938,15 +1160,9 @@ async fn probe_rest(
                 complete,
             );
         } else {
-            let (account, token) = (x, y);
-            let path = format!(
-                "/txs/account/{}?token={}&chain={}&minheight={h}&maxheight={h}&limit={PAGE}",
-                enc_segment(&account),
-                enc_query(&token),
-                nb.chain
-            );
-            let f = rest_rows(target, &path, &mut t, budget).await;
-            let Some((rows, complete)) = not_rows(f, &mut t, &path) else {
+            let (account, token) = (q.x, q.y);
+            let f = rest_rows(target, path, false, &mut t, budget).await;
+            let Some((rows, complete)) = not_rows(f, &mut t, path) else {
                 continue;
             };
             let ours: Vec<&Value> = rows.iter().collect();
@@ -962,7 +1178,7 @@ async fn probe_rest(
             }
             pair_rows(
                 &mut t,
-                &path,
+                path,
                 &node,
                 &ours,
                 |x: &NXfer| (x.rk.clone(), x.idx),
@@ -975,58 +1191,68 @@ async fn probe_rest(
     t
 }
 
-/// The GraphQL probe of one block.
-async fn probe_gql(target: &Target, nb: &NodeBlock, budget: &mut Budget) -> Tally {
+const GQL_TXS_KEY: &str = "block.transactions";
+const GQL_EVENTS_KEY: &str = "block.events";
+
+/// The GraphQL probe of one block: both lists, or on a re-check (`only`) the keys given.
+async fn probe_gql(
+    target: &Target,
+    nb: &NodeBlock,
+    budget: &mut Budget,
+    only: Option<&BTreeSet<String>>,
+) -> Tally {
     let mut t = Tally::default();
-    let (f, total) = gql_rows(target, GQL_TXS, "transactions", &nb.hash, &mut t, budget).await;
-    if let Some((rows, complete)) = not_rows(f, &mut t, "block.transactions") {
-        if total == Some(-1) {
-            t.diff("block", "missing", format!("ours has no block {}", nb.hash));
-        }
-        let ours: Vec<&Value> = rows.iter().collect();
-        let node: Vec<&String> = nb.user_rks.iter().collect();
-        pair_rows(
-            &mut t,
-            "block.transactions",
-            &node,
-            &ours,
-            |rk: &String| (rk.clone(), 0),
-            |r| Some((s(r, "hash")?.to_string(), 0)),
-            |_, _| RowEq::Equal,
-            complete,
+    let wanted = |k: &str| only.is_none_or(|o| o.contains(k));
+    if let Some(keys) = only {
+        let known = [GQL_TXS_KEY, GQL_EVENTS_KEY];
+        t.unasked = keys.iter().filter(|k| !known.contains(&k.as_str())).count();
+        t.asked = Some(
+            known
+                .iter()
+                .filter(|k| keys.contains(**k))
+                .map(|k| k.to_string())
+                .collect(),
         );
-        if complete && total.is_some_and(|n| n >= 0) && total != Some(rows.len() as i64) {
-            t.wrong += 1;
-            t.diff(
-                "block.transactions.totalCount",
-                "value",
-                format!("totalCount {total:?}, {} listed", rows.len()),
+    }
+    if wanted(GQL_TXS_KEY) {
+        let (f, no_block) =
+            gql_rows(target, GQL_TXS, "transactions", &nb.hash, &mut t, budget).await;
+        if let Some((rows, complete)) = not_rows(f, &mut t, GQL_TXS_KEY) {
+            if no_block {
+                t.diff("block", "missing", format!("ours has no block {}", nb.hash));
+            }
+            let ours: Vec<&Value> = rows.iter().collect();
+            let node: Vec<&String> = nb.user_rks.iter().collect();
+            pair_rows(
+                &mut t,
+                GQL_TXS_KEY,
+                &node,
+                &ours,
+                |rk: &String| (rk.clone(), 0),
+                |r| Some((s(r, "hash")?.to_string(), 0)),
+                |_, _| RowEq::Equal,
+                complete,
             );
-        }
-        if total == Some(-1) && nb.user_rks.is_empty() && nb.events.is_empty() {
-            t.missing += 1;
+            if no_block && nb.user_rks.is_empty() && nb.events.is_empty() {
+                t.missing += 1;
+                t.differed.insert(GQL_TXS_KEY.to_string());
+            }
         }
     }
-    let (f, total) = gql_rows(target, GQL_EVENTS, "events", &nb.hash, &mut t, budget).await;
-    if let Some((rows, complete)) = not_rows(f, &mut t, "block.events") {
-        let ours: Vec<&Value> = rows.iter().collect();
-        let node: Vec<&NEv> = nb.events.iter().collect();
-        pair_rows(
-            &mut t,
-            "block.events",
-            &node,
-            &ours,
-            |e: &NEv| (e.gql_rk.clone(), e.idx),
-            |r| Some((s(r, "requestKey")?.to_string(), num(r.get("orderIndex"))?)),
-            |r, e| gql_event_eq(r, e, nb),
-            complete,
-        );
-        if complete && total.is_some_and(|n| n >= 0) && total != Some(rows.len() as i64) {
-            t.wrong += 1;
-            t.diff(
-                "block.events.totalCount",
-                "value",
-                format!("totalCount {total:?}, {} listed", rows.len()),
+    if wanted(GQL_EVENTS_KEY) {
+        let (f, _) = gql_rows(target, GQL_EVENTS, "events", &nb.hash, &mut t, budget).await;
+        if let Some((rows, complete)) = not_rows(f, &mut t, GQL_EVENTS_KEY) {
+            let ours: Vec<&Value> = rows.iter().collect();
+            let node: Vec<&NEv> = nb.events.iter().collect();
+            pair_rows(
+                &mut t,
+                GQL_EVENTS_KEY,
+                &node,
+                &ours,
+                |e: &NEv| (e.gql_rk.clone(), e.idx),
+                |r| Some((s(r, "requestKey")?.to_string(), num(r.get("orderIndex"))?)),
+                |r, e| gql_event_eq(r, e, nb),
+                complete,
             );
         }
     }
@@ -1060,55 +1286,93 @@ fn outcome(pair: &str, a: &str, class: &str, t: Option<&Tally>, note: Option<Str
     o
 }
 
-/// Probes one block on every pair; `None` when the node read is skipped (budget).
-async fn probe_block(
+fn all_pairs(pairs: &[(String, String, bool)], class: &str, note: &str) -> Vec<Value> {
+    pairs
+        .iter()
+        .map(|(l, a, _)| outcome(l, a, class, None, Some(note.to_string())))
+        .collect()
+}
+
+/// Reads one block from the node (two node reads). `Err`: the line to emit instead (budget,
+/// node failure, a payload the probe cannot read); ours is never asked for it.
+async fn read_block(
     ctx: &Ctx,
     pairs: &[(String, String, bool)],
     at: (u8, u64),
-    rng: &mut StdRng,
     budget: &mut Budget,
-) -> (Value, bool) {
+) -> Result<NodeBlock, Value> {
     let id = format!("probe:{}:{}", at.0, at.1);
     if budget.node_reads < 2 {
-        return (line(&id, None, at, Some("budget"), vec![]), false);
+        return Err(line(&id, None, at, Some("budget"), vec![]));
     }
     budget.node_reads -= 2;
-    let all = |class: &str, note: String| -> Vec<Value> {
-        pairs
-            .iter()
-            .map(|(l, a, _)| outcome(l, a, class, None, Some(note.clone())))
-            .collect()
-    };
     let fetched = crate::gen::random::fetch_block(&ctx.node, &ctx.tips, at.0, at.1).await;
     let (header, b) = match fetched {
         Ok(Some(x)) => x,
         Ok(None) => {
             let n = format!("the node has no canonical block at {}/{}", at.0, at.1);
-            return (line(&id, None, at, None, all("node-unreachable", n)), false);
+            return Err(line(
+                &id,
+                None,
+                at,
+                None,
+                all_pairs(pairs, "node-unreachable", &n),
+            ));
         }
         Err(e) => {
             let n = format!("node read: {e:#}");
-            return (line(&id, None, at, None, all("node-unreachable", n)), false);
+            return Err(line(
+                &id,
+                None,
+                at,
+                None,
+                all_pairs(pairs, "node-unreachable", &n),
+            ));
         }
     };
-    let nb = match node_block(&header, &b) {
-        Ok(nb) => nb,
-        Err(w) => return (line(&id, None, at, None, all("node-unprovable", w)), false),
-    };
+    node_block(&header, &b)
+        .map_err(|w| line(&id, None, at, None, all_pairs(pairs, "node-unprovable", &w)))
+}
+
+/// Asks ours for one block read from the node, on every pair, or on a re-check only the pairs
+/// and keys it names. Every block asked is one line.
+async fn ask_ours(
+    ctx: &Ctx,
+    pairs: &[(String, String, bool)],
+    nb: &NodeBlock,
+    rng: &mut StdRng,
+    budget: &mut Budget,
+    recheck: Option<&Recheck>,
+) -> Value {
+    let id = format!("probe:{}:{}", nb.chain, nb.height);
     let mut outs = Vec::new();
     for (label, a, gql) in pairs {
+        let only = match recheck {
+            Some(r) => match r.pairs.get(label) {
+                Some(k) => Some(k),
+                None => continue,
+            },
+            None => None,
+        };
         let Some(target) = ctx.targets.get(a) else {
             continue;
         };
         let t = if *gql {
-            probe_gql(target, &nb, budget).await
+            probe_gql(target, nb, budget, only).await
         } else {
-            probe_rest(target, &nb, rng, budget).await
+            probe_rest(target, nb, rng, budget, only).await
         };
-        outs.push(outcome(label, a, t.class(), Some(&t), None));
+        // ours' tip is read over all chains: a chain of ours behind h lists nothing for it.
+        let note = (t.missing > 0).then(|| {
+            format!(
+                "rows missing: if ours' chain {} is behind height {} (see the follow check), \
+                 this is lag, not lost rows",
+                nb.chain, nb.height
+            )
+        });
+        outs.push(outcome(label, a, t.class(), Some(&t), note));
     }
-    let empty = nb.user_rks.is_empty();
-    (line(&id, Some(&nb), at, None, outs), empty)
+    line(&id, Some(nb), (nb.chain, nb.height), None, outs)
 }
 
 /// `probe-batch`: one line per block on `out` (module docs).
@@ -1140,6 +1404,9 @@ pub(crate) async fn run_probes(
     let mut budget = Budget {
         node_reads: opts.max_node_reads,
         queries: opts.max_queries,
+        heavy_pace: std::time::Duration::from_millis(opts.heavy_pace_ms),
+        shed_retry: std::time::Duration::from_millis(opts.shed_retry_ms),
+        last_heavy: None,
     };
     let top = probe_top(ctx);
     let mut emit = |v: Value| -> anyhow::Result<()> {
@@ -1147,15 +1414,61 @@ pub(crate) async fn run_probes(
         out.flush()?;
         Ok(())
     };
-    if !opts.at.is_empty() {
-        for &(c, h) in &opts.at {
-            if h > top {
-                let id = format!("probe:{c}:{h}");
-                emit(line(&id, None, (c, h), Some("near-tip"), vec![]))?;
+    let skip_of = |c: u8, h: u64| match genesis_height(ctx, c) {
+        None => Some("no-chain"),
+        Some(g) if g == h => Some("genesis"),
+        Some(_) if h > top => Some("near-tip"),
+        Some(_) => None,
+    };
+    if !opts.recheck.is_empty() {
+        for r in &opts.recheck {
+            let at = (r.chain, r.height);
+            let id = format!("probe:{}:{}", at.0, at.1);
+            if let Some(why) = skip_of(at.0, at.1) {
+                emit(line(&id, None, at, Some(why), vec![]))?;
                 continue;
             }
-            let (v, _) = probe_block(ctx, pairs, (c, h), &mut rng, &mut budget).await;
-            emit(v)?;
+            let named: Vec<(String, String, bool)> = pairs
+                .iter()
+                .filter(|(l, _, _)| r.pairs.contains_key(l))
+                .cloned()
+                .collect();
+            let nb = match read_block(ctx, &named, at, &mut budget).await {
+                Ok(nb) => nb,
+                Err(v) => {
+                    emit(v)?;
+                    continue;
+                }
+            };
+            if r.block.as_deref() != Some(nb.hash.as_str()) {
+                let n = format!(
+                    "the node's block at {}/{} is now {}, not {:?}: not the block that differed",
+                    at.0, at.1, nb.hash, r.block
+                );
+                emit(line(
+                    &id,
+                    Some(&nb),
+                    at,
+                    None,
+                    all_pairs(&named, "node-unprovable", &n),
+                ))?;
+                continue;
+            }
+            emit(ask_ours(ctx, &named, &nb, &mut rng, &mut budget, Some(r)).await)?;
+        }
+        return Ok(());
+    }
+    if !opts.at.is_empty() {
+        for &(c, h) in &opts.at {
+            if let Some(why) = skip_of(c, h) {
+                let id = format!("probe:{c}:{h}");
+                emit(line(&id, None, (c, h), Some(why), vec![]))?;
+                continue;
+            }
+            match read_block(ctx, pairs, (c, h), &mut budget).await {
+                Ok(nb) => emit(ask_ours(ctx, pairs, &nb, &mut rng, &mut budget, None).await)?,
+                Err(v) => emit(v)?,
+            }
         }
         return Ok(());
     }
@@ -1165,35 +1478,53 @@ pub(crate) async fn run_probes(
     }
     let max_empty = opts.blocks / 4;
     let (mut kept, mut empty, mut draws) = (0usize, 0usize, 0usize);
+    // Moves to the next chain when one has no height on the graph below the top.
+    let mut skew = 0usize;
     let mut seen = BTreeSet::new();
-    while kept < opts.blocks && draws < opts.blocks * DRAWS_PER_BLOCK && budget.node_reads >= 2 {
-        let c = chains[kept % chains.len()];
+    let max_draws = opts.blocks.saturating_mul(DRAWS_PER_BLOCK);
+    while kept < opts.blocks && draws < max_draws && budget.node_reads >= 2 {
+        let c = chains[(kept + skew) % chains.len()];
         draws += 1;
         if top < 1 {
             break;
         }
-        // A height on the chain's graph (chains 10-19 start at the graph change).
+        // A height on the chain's graph (chains 10-19 start at the graph change), never the
+        // chain's genesis height.
+        let genesis = genesis_height(ctx, c);
         let mut h = None;
         for _ in 0..20 {
             let x = rng.random_range(1..=top);
-            if ctx.graph.chains_at(x).contains(&c) {
+            if ctx.graph.chains_at(x).contains(&c) && genesis.is_some_and(|g| g != x) {
                 h = Some(x);
                 break;
             }
         }
-        let Some(h) = h else { continue };
+        let Some(h) = h else {
+            skew += 1;
+            continue;
+        };
         if !seen.insert((c, h)) {
             continue;
         }
-        let (v, is_empty) = probe_block(ctx, pairs, (c, h), &mut rng, &mut budget).await;
-        if is_empty && v["block"].is_string() {
+        let nb = match read_block(ctx, pairs, (c, h), &mut budget).await {
+            Ok(nb) => nb,
+            Err(v) => {
+                kept += 1;
+                emit(v)?;
+                continue;
+            }
+        };
+        if nb.user_rks.is_empty() {
+            // Decided before ours is asked: an empty block past the quota costs no query.
             if empty >= max_empty {
+                let id = format!("probe:{c}:{h}");
+                emit(line(&id, Some(&nb), (c, h), Some("empty-quota"), vec![]))?;
                 continue;
             }
             empty += 1;
         }
         kept += 1;
-        emit(v)?;
+        emit(ask_ours(ctx, pairs, &nb, &mut rng, &mut budget, None).await)?;
     }
     Ok(())
 }

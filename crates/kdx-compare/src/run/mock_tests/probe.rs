@@ -115,6 +115,33 @@ struct Ours {
     gql_events: Vec<Value>,
     no_block: bool,
     calls: Arc<Mutex<usize>>,
+    /// Requests asked, in order: a REST path and query, or `gql <list>`.
+    log: Arc<Mutex<Vec<String>>>,
+    /// `(substring of the logged request, status, body)`: the first match answers instead.
+    faults: Arc<Mutex<Vec<(String, u16, String)>>>,
+    /// `/txs/events` always names a next page (an answer that never ends).
+    endless: bool,
+}
+
+/// The fault answer for request `what`, logging it.
+fn faulted(o: &Ours, what: String) -> Option<Response> {
+    *o.calls.lock().unwrap() += 1;
+    let hit = o
+        .faults
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _, _)| what.contains(k.as_str()))
+        .cloned();
+    o.log.lock().unwrap().push(what);
+    hit.map(|(_, st, body)| {
+        (
+            axum::http::StatusCode::from_u16(st).unwrap(),
+            [("Retry-After", "1")],
+            body,
+        )
+            .into_response()
+    })
 }
 
 /// Ours' correct answers for `b`, written out from the test's own block (not from the probe).
@@ -161,8 +188,12 @@ async fn ours_server(o: Ours) -> String {
         .route(
             "/txs/events",
             get(
-                |State(o): State<Ours>, Query(q): Query<HashMap<String, String>>| async move {
-                    *o.calls.lock().unwrap() += 1;
+                |State(o): State<Ours>,
+                 uri: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    if let Some(r) = faulted(&o, uri.to_string()) {
+                        return r;
+                    }
                     let pre = format!("{}.", q["modulename"]);
                     let rows: Vec<Value> = o
                         .events
@@ -173,7 +204,13 @@ async fn ours_server(o: Ours) -> String {
                         })
                         .cloned()
                         .collect();
-                    Json(Value::Array(rows))
+                    // Later pages list nothing new, and still name a next page.
+                    let rows = if q.contains_key("next") { Vec::new() } else { rows };
+                    if o.endless {
+                        return ([("Chainweb-Next", "more")], Json(Value::Array(rows)))
+                            .into_response();
+                    }
+                    Json(Value::Array(rows)).into_response()
                 },
             ),
         )
@@ -181,9 +218,12 @@ async fn ours_server(o: Ours) -> String {
             "/txs/account/{a}",
             get(
                 |State(o): State<Ours>,
+                 uri: Uri,
                  Path(a): Path<String>,
                  Query(q): Query<HashMap<String, String>>| async move {
-                    *o.calls.lock().unwrap() += 1;
+                    if let Some(r) = faulted(&o, uri.to_string()) {
+                        return r;
+                    }
                     let mut rows = Vec::new();
                     for r in o.xfers.iter().filter(|r| r["token"] == json!(q["token"])) {
                         for side in ["fromAccount", "toAccount"] {
@@ -192,7 +232,7 @@ async fn ours_server(o: Ours) -> String {
                             }
                         }
                     }
-                    Json(Value::Array(rows))
+                    Json(Value::Array(rows)).into_response()
                 },
             ),
         )
@@ -200,11 +240,18 @@ async fn ours_server(o: Ours) -> String {
             "/graphql",
             post(
                 |State(o): State<Ours>, Json(body): Json<Value>| async move {
-                    *o.calls.lock().unwrap() += 1;
-                    if o.no_block {
-                        return Json(json!({"data": {"block": null}}));
-                    }
                     let q = body["query"].as_str().unwrap_or("");
+                    let list = if q.contains("ProbeTxs") {
+                        "transactions"
+                    } else {
+                        "events"
+                    };
+                    if let Some(r) = faulted(&o, format!("gql {list}")) {
+                        return r;
+                    }
+                    if o.no_block {
+                        return Json(json!({"data": {"block": null}})).into_response();
+                    }
                     let (field, nodes): (&str, Vec<Value>) = if q.contains("ProbeTxs") {
                         (
                             "transactions",
@@ -214,8 +261,9 @@ async fn ours_server(o: Ours) -> String {
                         ("events", o.gql_events.clone())
                     };
                     let edges: Vec<Value> = nodes.into_iter().map(|n| json!({"node": n})).collect();
-                    Json(json!({"data": {"block": {field: {"totalCount": edges.len(),
+                    Json(json!({"data": {"block": {field: {
                     "pageInfo": {"hasNextPage": false, "endCursor": null}, "edges": edges}}}}))
+                    .into_response()
                 },
             ),
         )
@@ -254,15 +302,28 @@ kind = "kda_indexer_graphql"
 
 /// The lines of one probe run of `at` (or drawn blocks when empty).
 async fn probe(node: NodeMock, ours: Ours, at: Vec<(u8, u64)>, blocks: usize) -> Vec<Value> {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = probe_ctx(node, ours, dir.path()).await;
-    let pairs = crate::probe::probe_pairs(&ctx.cfg);
     let opts = ProbeOpts {
         blocks,
         seed: 7,
         at,
-        ..ProbeOpts::default()
+        ..test_opts()
     };
+    probe_opts(node, ours, opts).await
+}
+
+/// Default options without the pacing and shed waits.
+fn test_opts() -> ProbeOpts {
+    ProbeOpts {
+        heavy_pace_ms: 0,
+        shed_retry_ms: 0,
+        ..ProbeOpts::default()
+    }
+}
+
+async fn probe_opts(node: NodeMock, ours: Ours, opts: ProbeOpts) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = probe_ctx(node, ours, dir.path()).await;
+    let pairs = crate::probe::probe_pairs(&ctx.cfg);
     let mut out = Vec::new();
     run_probes(&ctx, &pairs, &opts, &mut out).await.unwrap();
     String::from_utf8(out)
@@ -445,4 +506,324 @@ async fn probe_skips_heights_near_the_tip() {
         assert!(l["height"].as_u64().unwrap() <= TIP - 10, "{l}");
     }
     let _ = calls;
+}
+
+// ---------------------------------------------------------------------------------------
+// Fix round 1: incomplete pairs, shedding, the empty quota, cross-chain rows, re-checks.
+
+fn fault(o: &Ours, key: &str, status: u16, body: &str) {
+    o.faults
+        .lock()
+        .unwrap()
+        .push((key.to_string(), status, body.to_string()));
+}
+
+fn stats_of(line: &Value, pair: &str) -> Value {
+    line["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["pair"] == json!(pair))
+        .map(|o| o["probe"].clone())
+        .unwrap_or_else(|| panic!("no {pair} in {line}"))
+}
+
+/// The lines of one run on block `b` (served by the node at TIP), given blocks `at` or a
+/// re-check in `opts`.
+async fn run_block(b: &Blk, ours: Ours, opts: ProbeOpts) -> Vec<Value> {
+    let mut node = NodeMock {
+        tip: TIP,
+        ..NodeMock::default()
+    };
+    install(&mut node, b);
+    probe_opts(node, ours, opts).await
+}
+
+async fn one_block(b: &Blk, ours: Ours, opts: ProbeOpts) -> Value {
+    let c = b.header["chainId"].as_u64().unwrap() as u8;
+    let h = b.header["height"].as_u64().unwrap();
+    let mut lines = run_block(
+        b,
+        ours,
+        ProbeOpts {
+            at: vec![(c, h)],
+            ..opts
+        },
+    )
+    .await;
+    assert_eq!(lines.len(), 1);
+    lines.remove(0)
+}
+
+#[tokio::test]
+async fn probe_refused_query_is_never_match() {
+    let o = ours_for(&usual());
+    fault(&o, "name=SWAP", 429, "slow down");
+    let l = one(o).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-unprovable", "{l}");
+    assert_eq!(stat(&l, "compat/node", "refused"), 1, "{l}");
+    assert!(
+        stat(&l, "compat/node", "matched") > 0,
+        "the other queries matched: {l}"
+    );
+    assert_eq!(stats_of(&l, "compat/node")["complete"], json!(false));
+    assert_eq!(class_of(&l, "gql/node"), "match", "{l}");
+}
+
+#[tokio::test]
+async fn probe_partial_answer_is_never_match() {
+    let mut o = ours_for(&usual());
+    o.endless = true;
+    let l = one(o).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-unprovable", "{l}");
+    assert!(stat(&l, "compat/node", "partial") > 0, "{l}");
+    assert_eq!(stat(&l, "compat/node", "missing"), 0, "{l}");
+    assert!(stat(&l, "compat/node", "matched") > 0, "{l}");
+}
+
+#[tokio::test]
+async fn probe_budget_spent_is_never_match() {
+    let opts = ProbeOpts {
+        max_queries: 3,
+        ..test_opts()
+    };
+    let l = one_block(&usual(), ours_for(&usual()), opts).await;
+    for p in ["compat/node", "gql/node"] {
+        assert_eq!(class_of(&l, p), "node-unprovable", "{l}");
+        assert_eq!(stats_of(&l, p)["budget"], json!(true), "{p}: {l}");
+    }
+    assert!(stat(&l, "compat/node", "matched") > 0, "{l}");
+}
+
+#[tokio::test]
+async fn probe_capped_block_is_never_match() {
+    // One tx paying 45 accounts: 47 transfer accounts and 1 event name, over the 40 asked.
+    let evs: Vec<Value> = (0..45)
+        .map(|i| ev("coin", "TRANSFER", json!(["k:s", format!("k:r{i}"), 1.0])))
+        .collect();
+    let b = block(CHAIN, HEIGHT, vec![evs]);
+    let l = one_block(&b, ours_for(&b), test_opts()).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-unprovable", "{l}");
+    assert_eq!(stat(&l, "compat/node", "capped"), 48 - 40, "{l}");
+    assert!(stat(&l, "compat/node", "matched") > 0, "{l}");
+    for k in ["missing", "extra", "wrong"] {
+        assert_eq!(stat(&l, "compat/node", k), 0, "{k}: {l}");
+    }
+    assert_eq!(class_of(&l, "gql/node"), "match", "{l}");
+}
+
+#[tokio::test]
+async fn probe_designed_shedding_is_not_compared_and_a_real_5xx_is_ours_error() {
+    use crate::probe::{HEAVY_BUSY, SEARCH_WAIT_TIMEOUT};
+    let cases: [(u16, &str, &str); 6] = [
+        (503, HEAVY_BUSY, "node-unprovable"),
+        (504, SEARCH_WAIT_TIMEOUT, "node-unprovable"),
+        (503, "too many requests in flight", "a-error"),
+        (503, "", "a-error"),
+        (504, "request deadline exceeded", "a-error"),
+        (500, "internal error", "a-error"),
+    ];
+    for (st, body, want) in cases {
+        let o = ours_for(&usual());
+        fault(&o, "name=SWAP", st, body);
+        let log = o.log.clone();
+        let l = one(o).await;
+        assert_eq!(class_of(&l, "compat/node"), want, "{st} {body:?}: {l}");
+        let shed = u64::from(want == "node-unprovable");
+        assert_eq!(stat(&l, "compat/node", "shed"), shed, "{st} {body:?}: {l}");
+        assert_eq!(stat(&l, "compat/node", "ours_error"), 1 - shed, "{st}: {l}");
+        let asked = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("name=SWAP"))
+            .count();
+        assert_eq!(asked, 2, "asked once more: {st} {body:?}");
+    }
+}
+
+#[test]
+fn shed_markers_are_ours_texts() {
+    // The probe tells designed shedding by kdx-api's own texts: they must not drift.
+    let server = include_str!("../../../../kdx-api/src/server.rs");
+    let search = include_str!("../../../../kdx-api/src/search.rs");
+    assert!(server.contains(&format!("{:?}", crate::probe::HEAVY_BUSY)));
+    assert!(search.contains(&format!("{:?}", crate::probe::SEARCH_WAIT_TIMEOUT)));
+    assert!(crate::probe::is_shed(
+        503,
+        crate::probe::HEAVY_BUSY.as_bytes()
+    ));
+    assert!(!crate::probe::is_shed(
+        504,
+        crate::probe::HEAVY_BUSY.as_bytes()
+    ));
+    assert!(!crate::probe::is_shed(503, b"internal error"));
+}
+
+#[tokio::test]
+async fn probe_empty_blocks_past_the_quota_are_not_asked() {
+    // Top 20 (node tip 30 less min_depth 10); every block on chains 0-9 is coinbase-only.
+    let mut node = NodeMock {
+        tip: 30,
+        ..NodeMock::default()
+    };
+    for c in 0..10 {
+        for h in 1..=20 {
+            install(&mut node, &block(c, h, vec![]));
+        }
+    }
+    // ours lists nothing: every block asked is a diff, and must be reported.
+    let o = Ours::default();
+    let calls = o.calls.clone();
+    let opts = ProbeOpts {
+        blocks: 8,
+        seed: 7,
+        ..test_opts()
+    };
+    let lines = probe_opts(node, o, opts).await;
+    let asked: Vec<&Value> = lines
+        .iter()
+        .filter(|l| !l["outcomes"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(asked.len(), 2, "a quarter of 8: {lines:?}");
+    for l in &asked {
+        assert_eq!(class_of(l, "compat/node"), "node-diff", "{l}");
+        assert_eq!(class_of(l, "gql/node"), "node-diff", "{l}");
+    }
+    assert!(lines.iter().any(|l| l["skip"] == json!("empty-quota")));
+    // Each block asked: REST coin TRANSFER and k:miner, GraphQL its two lists. Nothing else.
+    assert_eq!(*calls.lock().unwrap(), 4 * asked.len());
+}
+
+fn xchain_block() -> Blk {
+    block(
+        CHAIN,
+        HEIGHT,
+        vec![vec![
+            ev("coin", "TRANSFER_XCHAIN", json!(["k:a", "k:dst", 1.5, "5"])),
+            ev("coin", "TRANSFER", json!(["k:a", "", 1.5])),
+        ]],
+    )
+}
+
+#[tokio::test]
+async fn probe_compares_the_cross_chain_account() {
+    let b = xchain_block();
+    let with = |acct: &str| {
+        let mut o = ours_for(&b);
+        for r in o.xfers.iter_mut().filter(|r| r["toAccount"] == json!("")) {
+            r["crossChainAccount"] = json!(acct);
+            r["crossChainId"] = json!(5);
+        }
+        o
+    };
+    let l = one_block(&b, with("k:dst"), test_opts()).await;
+    assert_eq!(class_of(&l, "compat/node"), "match", "{l}");
+    let l = one_block(&b, with("k:other"), test_opts()).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-diff", "{l}");
+    assert_eq!(stat(&l, "compat/node", "wrong"), 1, "{l}");
+    assert!(l.to_string().contains("crossChainAccount"), "{l}");
+}
+
+#[tokio::test]
+async fn probe_recheck_asks_exactly_the_queries_that_differed() {
+    use crate::probe::Recheck;
+    let b = usual();
+    let wrong = || {
+        let mut o = ours_for(&b);
+        for r in o
+            .xfers
+            .iter_mut()
+            .filter(|r| r["toAccount"] == json!("k:c"))
+        {
+            r["amount"] = json!(0.26);
+        }
+        o
+    };
+    let first = one_block(&b, wrong(), test_opts()).await;
+    assert_eq!(class_of(&first, "compat/node"), "node-diff", "{first}");
+    assert_eq!(class_of(&first, "gql/node"), "match", "{first}");
+    let keys: std::collections::BTreeSet<String> = stats_of(&first, "compat/node")["differed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k.as_str().unwrap().to_string())
+        .collect();
+    // k:b's and k:c's account lists hold the row.
+    assert_eq!(keys.len(), 2, "{first}");
+    assert!(
+        keys.iter().all(|k| k.starts_with("/txs/account/")),
+        "{keys:?}"
+    );
+    let rc = |block: &str| Recheck {
+        chain: CHAIN,
+        height: HEIGHT,
+        block: Some(block.to_string()),
+        pairs: [("compat/node".to_string(), keys.clone())].into(),
+    };
+    let again = |o: Ours, r: Recheck| {
+        let b = &b;
+        async move {
+            let mut lines = run_block(
+                b,
+                o,
+                ProbeOpts {
+                    recheck: vec![r],
+                    ..test_opts()
+                },
+            )
+            .await;
+            assert_eq!(lines.len(), 1);
+            lines.remove(0)
+        }
+    };
+    // Fixed: only those queries, only that pair, and they match.
+    let fixed = ours_for(&b);
+    let log = fixed.log.clone();
+    let l = again(fixed, rc(&b.hash)).await;
+    assert_eq!(l["outcomes"].as_array().unwrap().len(), 1, "{l}");
+    assert_eq!(class_of(&l, "compat/node"), "match", "{l}");
+    let asked: std::collections::BTreeSet<String> = log.lock().unwrap().iter().cloned().collect();
+    assert_eq!(asked, keys);
+    assert_eq!(log.lock().unwrap().len(), 2);
+    // Still wrong: a diff.
+    assert_eq!(
+        class_of(&again(wrong(), rc(&b.hash)).await, "compat/node"),
+        "node-diff"
+    );
+    // One of them refused, the other equal: not compared, never match.
+    let half = ours_for(&b);
+    fault(&half, keys.iter().next().unwrap(), 429, "");
+    assert_eq!(
+        class_of(&again(half, rc(&b.hash)).await, "compat/node"),
+        "node-unprovable"
+    );
+    // A key the block no longer yields: not compared.
+    let mut extra = rc(&b.hash);
+    extra
+        .pairs
+        .get_mut("compat/node")
+        .unwrap()
+        .insert("/txs/account/k%3Agone?token=coin".into());
+    let l = again(ours_for(&b), extra).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-unprovable", "{l}");
+    assert_eq!(stat(&l, "compat/node", "unasked"), 1, "{l}");
+    // The node's block changed: not the block that differed.
+    let l = again(ours_for(&b), rc("another-hash")).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-unprovable", "{l}");
+}
+
+#[tokio::test]
+async fn probe_never_asks_a_genesis_height() {
+    let mut node = NodeMock {
+        tip: 900_000,
+        ..NodeMock::default()
+    };
+    let b = usual();
+    install(&mut node, &b);
+    let lines = probe(node, ours_for(&b), vec![(CHAIN, 0), (12, 852_054)], 0).await;
+    for l in &lines {
+        assert_eq!(l["skip"], json!("genesis"), "{l}");
+    }
+    assert!(crate::probe::parse_at("20:5").is_err());
 }

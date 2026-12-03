@@ -53,7 +53,10 @@ ours failing or differing on the re-check is never softened).
 
 Pass = no unexplained difference, no ours-error and no config-error, every chain's lag within
 `ready_max_lag` (now and in every logged request of the hour), no halted chain or hash
-mismatch, no restart, and no route above `max_5xx_share` of 5xx answers in the hour.
+mismatch, no restart, and no route above `max_5xx_share` of 5xx answers in the hour. The 5xx
+share reads the request log's non-`local` lines: this script's replays and probes count only
+when they reach ours as client traffic, so run it on the indexer host against loopback, or from
+a host in that indexer's `internal_clients`, straight to its listeners (operations.md).
 Inconclusive = no failure, but fewer requests compared (every class but stock-unavailable,
 not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
 is higher: stock down all hour, or the deadline hit before the answers came back; or any
@@ -112,10 +115,13 @@ DEFAULTS = {
     "min_compared": 200,
     # Node-forward probes (E1, `kda-compare probe-batch`): blocks per hour and the run's
     # read budget (node reads, queries to ours on every pair together). 0 blocks: off, and v2
-    # stays INCONCLUSIVE (floor-probe).
-    "probe_blocks": 20,
-    "probe_max_node_reads": 80,
-    "probe_max_queries": 400,
+    # stays INCONCLUSIVE (floor-probe). 32 blocks is about twice the floor of 15 compared;
+    # 400 node reads read up to 200 blocks, empty ones included (most mainnet blocks are
+    # coinbase-only and at most a quarter of the probed blocks may be); 800 queries is about
+    # 12 per non-empty block on a REST and a GraphQL pair, with room for paging and retries.
+    "probe_blocks": 32,
+    "probe_max_node_reads": 400,
+    "probe_max_queries": 800,
 }
 SIGNATURES_KEPT = 5000
 # Examples kept per report: unexplained ones, and separately the stock-unconfirmed ones (their
@@ -701,9 +707,9 @@ def probe_seed(label):
     return int(hashlib.sha256(("probe " + label).encode()).hexdigest()[:12], 16)
 
 
-def run_probes(cfg, label, deadline, at=None):
+def run_probes(cfg, label, deadline, rechecks=None):
     """Runs `kda-compare probe-batch`: {id: verdict line} and an error (None, "deadline" or
-    the failure). `at`: the given (chain, height) blocks instead of drawn ones (the re-check)."""
+    the failure). `rechecks`: re-check plans (`probe_recheck_plan`) instead of drawn blocks."""
     left = deadline - time.monotonic()
     if left <= 0:
         return {}, "deadline"
@@ -711,8 +717,8 @@ def run_probes(cfg, label, deadline, at=None):
            "--blocks", str(cfg["probe_blocks"]), "--seed", str(probe_seed(label)),
            "--max-node-reads", str(cfg["probe_max_node_reads"]),
            "--max-queries", str(cfg["probe_max_queries"])]
-    for c, h in at or ():
-        cmd += ["--block", "%d:%d" % (c, h)]
+    for plan in rechecks or ():
+        cmd += ["--recheck", json.dumps(plan, sort_keys=True)]
     try:
         p = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=left)
     except subprocess.TimeoutExpired as ex:
@@ -724,31 +730,86 @@ def run_probes(cfg, label, deadline, at=None):
     return parse_verdicts(p.stdout), None
 
 
+PROBE_INCOMPLETE = ("refused", "shed", "partial", "capped", "unasked")
+
+
+def probe_complete(o):
+    """True when a probe outcome's stats show every planned query answered in full."""
+    st = o.get("probe") or {}
+    return st.get("budget") is not True and not any(int(st.get(k) or 0) for k in PROBE_INCOMPLETE)
+
+
+def probe_recheck_plan(v, roles):
+    """The re-check of an unexplained probe line `v`: {"chain", "height", "block", "pairs":
+    {pair: [query keys]}} with exactly the queries that differed on each unexplained pair
+    (`probe.differed`), or None when a differing pair names none (it cannot be re-asked, so
+    it stays unexplained)."""
+    if not (isinstance(v.get("chain"), int) and isinstance(v.get("height"), int)
+            and isinstance(v.get("block"), str)):
+        return None
+    pairs = {}
+    for o in v.get("outcomes") or []:
+        if v2_outcome_class(o, roles) != "unexplained":
+            continue
+        keys = (o.get("probe") or {}).get("differed")
+        if not isinstance(o.get("pair"), str) or not isinstance(keys, list) or not keys \
+                or not all(isinstance(k, str) for k in keys):
+            return None
+        pairs[o["pair"]] = sorted(set(keys))
+    if not pairs:
+        return None
+    return {"chain": v["chain"], "height": v["height"], "block": v["block"], "pairs": pairs}
+
+
+def probe_recheck_clears(first, again, plan, roles):
+    """True when the re-check `again` clears the probe diff of `first`: the same block, every
+    pair that differed asked again on exactly its differing queries (`probe.asked`), each of
+    them answered in full, and every such pair equal (`recheck_clears` on `v2_views`). A pair
+    that matches elsewhere, or a differing query that is refused, shed, partial or not asked,
+    never clears."""
+    if again is None or again.get("skip") or again.get("block") != first.get("block"):
+        return False
+    for pair, keys in plan["pairs"].items():
+        now = [o for o in again.get("outcomes") or [] if o.get("pair") == pair]
+        if len(now) != 1 or not probe_complete(now[0]):
+            return False
+        if sorted((now[0].get("probe") or {}).get("asked") or []) != keys:
+            return False
+    return recheck_clears(*v2_views(first, again, roles))
+
+
 def probes(cfg, label, deadline, roles):
-    """The hour's probe lines {id: line}, each unexplained or ours-error block probed once more
-    after `recheck_delay_s` (same deadline): a block whose re-check is equal on every v2 pair
-    becomes timing (`recheck_v2_clears`), else it keeps its first class; and the error."""
+    """The hour's probe lines {id: line}, each unexplained block probed once more after
+    `recheck_delay_s` (same deadline) on exactly the queries that differed: it becomes timing
+    only when `probe_recheck_clears`, else it keeps its first class; and the error."""
     got, err = run_probes(cfg, label, deadline)
-    bad = [v for v in got.values() if v2_item_class(v, roles) in ("unexplained", "ours-error")
-           and isinstance(v.get("chain"), int) and isinstance(v.get("height"), int)]
-    if bad:
+    plans = []
+    for v in got.values():
+        if v2_item_class(v, roles) == "unexplained":
+            plan = probe_recheck_plan(v, roles)
+            if plan:
+                plans.append((v, plan))
+    if plans:
         time.sleep(max(0.0, min(cfg["recheck_delay_s"], deadline - time.monotonic())))
-        again, err2 = run_probes(cfg, label, deadline, [(v["chain"], v["height"]) for v in bad])
+        again, err2 = run_probes(cfg, label, deadline, [p for _, p in plans])
         err = err or err2
-        for v in bad:
+        for v, plan in plans:
             a = again.get(v["id"])
             if a is not None:
                 v["recheck_v2"] = v2_item_class(a, roles)
-                v["recheck_v2_clears"] = v["recheck_v2"] == "equal"
+                v["recheck_v2_clears"] = probe_recheck_clears(v, a, plan, roles)
     return got, err
 
 
 def probe_family(lines, roles, err=None):
     """The v2 `probe` family from the probe lines: blocks attempted (a pair whose A is ours
-    answered for them), compared (their v2 class is compared), queries to ours on the compared
-    blocks' node-role outcomes, per-class counts, skipped blocks by reason, and the floor."""
-    fam = {"implemented": True, "attempted": 0, "compared": 0, "not_compared": 0, "queries": 0,
-           "classes": {}, "skipped": {}, "floor_blocks": V2_PROBE_MIN_BLOCKS,
+    answered for them), compared (their v2 class is compared and every node-role outcome
+    answered every planned query in full), incomplete (no difference, but a node-role outcome
+    refused, shed, partial, capped, unasked or out of budget: not compared and not in the
+    floor), queries to ours on the compared blocks' node-role outcomes, per-class counts,
+    skipped blocks by reason, and the floor."""
+    fam = {"implemented": True, "attempted": 0, "compared": 0, "not_compared": 0, "incomplete": 0,
+           "queries": 0, "classes": {}, "skipped": {}, "floor_blocks": V2_PROBE_MIN_BLOCKS,
            "floor_queries": V2_PROBE_MIN_QUERIES, "error": err}
     items = []
     for v in lines.values():
@@ -757,11 +818,17 @@ def probe_family(lines, roles, err=None):
             continue
         ours = [o for o in v.get("outcomes") or [] if role_of(o, roles) == "node"]
         c2 = v2_final_class(v, roles)
+        incomplete = c2 not in ("unexplained", "ours-error", "config-error") and any(
+            not probe_complete(o) for o in ours)
+        if incomplete:
+            c2 = "not-compared"
         items.append((v, c2))
         fam["classes"][c2] = fam["classes"].get(c2, 0) + 1
         if not ours:
             continue
         fam["attempted"] += 1
+        if incomplete:
+            fam["incomplete"] += 1
         if c2 in V2_COMPARED:
             fam["compared"] += 1
             fam["queries"] += sum(int((o.get("probe") or {}).get("queries") or 0) for o in ours
@@ -993,9 +1060,9 @@ def v2_verdict(rep, cfg):
     p = fam.get("probe") or {}
     if p.get("implemented") and (p["compared"] < p["floor_blocks"] or p["queries"] < p["floor_queries"]):
         inc.append(("floor-probe", "probes: %d block(s) compared with %d queries to ours, floor %d blocks and "
-                    "%d queries (attempted %d, not compared %d, skipped %d%s)" % (
+                    "%d queries (attempted %d, not compared %d, incomplete %d, skipped %d%s)" % (
                         p["compared"], p["queries"], p["floor_blocks"], p["floor_queries"], p["attempted"],
-                        p["not_compared"], sum(p["skipped"].values()),
+                        p["not_compared"], p.get("incomplete", 0), sum(p["skipped"].values()),
                         "; " + p["error"] if p.get("error") else "")))
     lost = d["peer_error"] + d["peer_lagging"]
     if lost and lost >= max(1, math.ceil(V2_PEER_UNAVAILABLE_SHARE * d["attempted"])):
@@ -1177,8 +1244,10 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
     probe_lines, probe_err = {}, None
     if not dry and cfg.get("compare_config") and cfg["probe_blocks"] > 0:
         probe_lines, probe_err = probes(cfg, label, deadline, roles)
-    elif not dry:
+    elif not dry and cfg["probe_blocks"] <= 0:
         probe_err = "probes off (probe_blocks = 0)"
+    elif not dry:
+        probe_err = "probes off (no compare_config)"
     rep["coverage"] = coverage(items, rep["replay"]["per_route"], rep["replay"]["deadline_hit"])
     rep["follow"] = chain_follow(cfg)
     try:
@@ -1223,9 +1292,13 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 for o in v.get("outcomes") or []:
                     if v2_outcome_class(o, roles) in ("unexplained", "ours-error"):
                         rec = o.get("record") or {}
-                        rep["v2"]["probe_examples"].append({
-                            "id": v.get("id"), "block": v.get("block"), "pair": o.get("pair"), "class": c2,
-                            "diff": json.dumps(rec.get("diff") or rec.get("note"))[:600]})
+                        ex = {"id": v.get("id"), "block": v.get("block"), "pair": o.get("pair"), "class": c2,
+                              "diff": json.dumps(rec.get("diff") or rec.get("note"))[:600]}
+                        # ours' chain tip below the block: the diff is lag (still a FAIL).
+                        ours_h = (rep["follow"]["chains"].get(str(v.get("chain"))) or {}).get("ours")
+                        if isinstance(ours_h, int) and isinstance(v.get("height"), int) and ours_h < v["height"]:
+                            ex["lag"] = "ours' chain %s tip %d is below height %d" % (v["chain"], ours_h, v["height"])
+                        rep["v2"]["probe_examples"].append(ex)
     else:
         rep["v2"]["families"]["probe"] = {"implemented": True, "dry_run": True}
     rep["v2"]["families"]["node"]["rows"] = {
@@ -1299,14 +1372,16 @@ def summary_text(rep):
                                     for w in WINDOW_OUTCOMES if w not in ("checked", "tip"))))
         pf = (v2.get("families") or {}).get("probe") or {}
         if pf.get("implemented") and not pf.get("dry_run"):
-            out.append("v2 probes: %d of %d block(s) compared, %d queries to ours, classes %s, skipped %s%s" % (
-                pf["compared"], pf["attempted"], pf["queries"],
+            out.append("v2 probes: %d of %d block(s) compared, %d incomplete, %d queries to ours, classes %s, "
+                       "skipped %s%s" % (
+                pf["compared"], pf["attempted"], pf.get("incomplete", 0), pf["queries"],
                 " ".join("%s=%d" % (k, pf["classes"][k]) for k in V2_ORDER + ["not-run"] if pf["classes"].get(k))
                 or "-",
                 " ".join("%s=%d" % kv for kv in sorted(pf["skipped"].items())) or "-",
                 "  error: " + pf["error"] if pf.get("error") else ""))
             for e in v2.get("probe_examples", [])[:5]:
-                out.append("  probe %s %s [%s] %s :: %s" % (e["class"], e["id"], e["pair"], e["block"], e["diff"][:200]))
+                out.append("  probe %s %s [%s] %s :: %s%s" % (e["class"], e["id"], e["pair"], e["block"], e["diff"][:200],
+                                                         "  (" + e["lag"] + ")" if e.get("lag") else ""))
         out.append(v2_line(rep))
     if rep.get("v1_v2"):
         out.append(v1_v2_text(rep["v1_v2"]))

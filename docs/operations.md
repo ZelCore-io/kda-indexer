@@ -1111,7 +1111,13 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
 The hour **passes** with no `unexplained` and no `ours-error`, every chain within
 `ready_max_lag` (default 20) now and in every logged request of the hour, no halted chain or
 hash mismatch, no restart since the last run, and no route with more than `max_5xx_share`
-(0.5%, at least 2) of its answers 5xx. An hour with no failure but too few requests compared is
+(0.5%, at least 2) of its answers 5xx. The `5xx` reason counts the hour's request log lines
+that are not `local` (`served`), not the `/metrics` counters: the check's own replays and probes
+(which can draw ours' designed heavy-pool 503s) count only if they reach ours as client
+traffic. Run the hourly check on the indexer host with its compare targets on loopback, or list
+the checking host in that indexer's `api.request_log.internal_clients` and point its targets at
+the compat and GraphQL listeners directly (not through the load balancer); see "Request log".
+An hour with no failure but too few requests compared is
 **inconclusive**, not a pass: compared (every class except `stock-unavailable`,
 `not-compared` and `not-run`) below `min_compared_share` (default 0.6) of the sample or below
 `min_compared` (default 200), whichever is higher. That covers stock down all hour and a
@@ -1203,29 +1209,51 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   (`floor-probe`). The golden family is not built yet (`implemented: false`) and is not part
   of the floor. There is no acceptance path.
 - Node-forward probes (E1, `kda-compare probe-batch`, run after the replay within the same
-  deadline): `probe_blocks` canonical blocks (default 20) drawn with a seed derived from the
+  deadline): `probe_blocks` canonical blocks (default 32) drawn with a seed derived from the
   hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
-  `max(min_depth, 5)`, so nothing near the tip is probed. Each block is read from the node
-  (header on the cut's branch and payload with outputs, two reads) and asked of ours on every
-  `[<ours>, "node"]` pair: REST `/txs/events?modulename=..&name=..&minheight=h&maxheight=h`
-  per event name (rows of the block's chain) and `/txs/account/{a}?token=..&chain=c&minheight=h&maxheight=h`
-  per transfer account (at most 40 REST queries per block), GraphQL `block(hash)` with its
-  `transactions` and `events`, every page. Ours must list exactly the node's rows: a missing,
-  extra or different row (event params and Pact values compared strictly, amounts by exact
-  decimal value) is `node-diff` and FAILs v2 as `unexplained` once a re-check of that block
-  (`--block <chain>:<height>`, after `recheck_delay_s`) still differs; a block that is equal on
-  the re-check is timing. Ours failing (transport, 5xx, GraphQL errors) is `a-error`
-  (`ours-error`). `node-unreachable` and `node-unprovable` (a node read failed, a payload the
-  decoder cannot read, ours 4xx or 429, the budget spent) are not compared. A probe counts only on a
-  pair whose A is ours. Read budget per run: `probe_max_node_reads` (default 80) node reads
-  and `probe_max_queries` (default 400) queries to ours, all pairs together, on top of each
+  `max(min_depth, 5)`, so nothing near the tip is probed, and never a chain's genesis height
+  (0, and the graph-change height of chains 10-19: ours' REST hides genesis txs). Each block is
+  read from the node (header on the cut's branch and payload with outputs, two reads); an
+  empty block (no user tx) is kept for at most a quarter of the blocks, decided before ours is
+  asked, so an empty block past that quota costs no query (`skip: "empty-quota"`) and every
+  block ours answered for is reported. Ours is asked on every `[<ours>, "node"]` pair: REST
+  `/txs/events?modulename=..&name=..&minheight=h&maxheight=h` per event name (rows of the
+  block's chain) and `/txs/account/{a}?token=..&chain=c&minheight=h&maxheight=h` per transfer
+  account (at most 40 REST queries per block, a seeded subset above that), GraphQL
+  `block(hash)` with its `transactions` and `events`, every page (no `totalCount`: the pages
+  prove the count). Ours must list exactly the node's rows: a missing, extra or different row
+  (event params and Pact values compared by value, amounts by exact decimal value whatever
+  their encoding; `1` and `1.0` are equal, so this is not a JSON type check) is `node-diff`
+  and FAILs v2 as `unexplained` unless its re-check clears it. The re-check (`--recheck`, after
+  `recheck_delay_s`) asks again exactly the queries that differed (`probe.differed`), on the
+  differing pairs only, nothing capped: the block clears to timing only when it still has the
+  same hash, each of those queries was asked (`probe.asked`) and answered in full, and each
+  differing pair is now equal. Another pair matching never clears a diff. Ours failing
+  (transport, a 5xx other than designed load shedding, GraphQL errors) is `a-error`
+  (`ours-error`). A pair is `match` only when every planned query answered in full; a pair
+  where ours refused a query (4xx, 429), shed it by design (the heavy-pool 503 and the
+  search-gate 504, told by their exact body texts, after one retry 1 s later), an answer did
+  not end within 5 pages (`partial`), queries were capped, or the budget ran out is
+  `node-unprovable`. Such blocks count as `incomplete`: not compared and not in the floor.
+  `node-unreachable` (a node read failed) and `node-unprovable` (a payload the decoder cannot
+  read) are not compared either. Heavy REST queries (event names with `_`, `%` or `\`) are
+  paced 250 ms apart so the probe does not shed itself. A probe counts only on a pair whose A
+  is ours. Read budget per run: `probe_max_node_reads` (default 400) node reads and
+  `probe_max_queries` (default 800) queries to ours, all pairs together, on top of each
   target's rate cap and `node_max_rps`; a block reached with the node budget spent is skipped
-  (`skip: "budget"`). The family is `v2.families.probe` (`attempted`, `compared`,
-  `not_compared`, `queries`, `classes`, `skipped`, `error`), its failing blocks are in
-  `v2.probe_examples`, and the summary prints `v2 probes: <compared> of <attempted> block(s)
-  compared, <queries> queries to ours, ...`. Probe blocks are not sampled requests: they are
-  not in `v2.classes`, but a compared block adds to the total compared. `probe_blocks = 0`
-  turns them off, which leaves v2 INCONCLUSIVE (`floor-probe`).
+  (`skip: "budget"`). The defaults aim at about 30 compared blocks in a normal hour, twice the
+  floor of 15: most mainnet blocks are coinbase-only, so 24 of the 32 blocks need a user tx,
+  about 120 blocks read at one in five non-empty (240 node reads, up to 200 blocks within
+  budget); a non-empty block costs about 12 queries on a REST and a GraphQL pair, an empty
+  one 4. The probes reach ours like the replay: from loopback or an `internal_clients` host,
+  or their 503s raise v1's `5xx` (above). The family is `v2.families.probe` (`attempted`,
+  `compared`, `not_compared`, `incomplete`, `queries`, `classes`, `skipped`, `error`), its
+  failing blocks are in `v2.probe_examples` (with `lag` when ours' chain tip from the follow
+  check is below the block: the diff is lag, still a FAIL), and the summary prints `v2 probes:
+  <compared> of <attempted> block(s) compared, <incomplete> incomplete, <queries> queries to
+  ours, ...`. Probe blocks are not sampled requests: they are not in `v2.classes`, but a
+  compared block adds to the total compared. `probe_blocks = 0`, or no `compare_config`, turns
+  them off, which leaves v2 INCONCLUSIVE (`floor-probe`, with the reason).
 
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
