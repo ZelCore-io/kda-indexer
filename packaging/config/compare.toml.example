@@ -74,6 +74,16 @@ kind = "chainweb_data"
 # rate_rps = 1.0            # at most 1.0 whatever is set
 # insecure_tls = false      # true only for a self-signed internal endpoint
 #
+# When the oracle VM is gone: delete the ["gql", "oracle"] pair and [targets.oracle] from every
+# config first (a configured but unreachable oracle makes every GraphQL item an error or a 30 s
+# timeout), then run `kda-compare check-config`. In `run` mode keep ["gql", "node"] and
+# ["gql", "native"]. The hourly `replay-batch` config is different: replay sends each GraphQL item
+# to B as a GraphQL server, so it must not carry ["gql", "node"] or ["gql", "native"]; with the
+# oracle pair removed it has no GraphQL pair at all, GraphQL items are not compared, and the hourly
+# check reports the graphql family as sampled but not compared until a node or replica check
+# covers GraphQL in replay (packaging/config/hourly-check.toml.example has that hourly config):
+# pairs = [["compat", "cwd"], ["compat", "kdatxs"], ["compat", "node"]]   # hourly replay only
+#
 # [graphql]
 # ops_dir = "/var/lib/kda-indexer/compare-mainnet01/ops"   # captured client operations, never committed
 # own_ops_dir = "/usr/share/kda-indexer/compare/graphql"   # our own operations (written from the schema)

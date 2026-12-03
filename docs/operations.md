@@ -760,6 +760,42 @@ was not seen in an earlier hour, and the reasons for a fail), and the full repor
 the drain level and the newest 5,000 differences seen to the next run. The report holds
 request paths and GraphQL variables: both files are written mode 0640; keep them on the host.
 
+### Coverage by family
+
+The report and the summary count the sample by family: `compat` (the chainweb-data compatible
+REST routes) and `graphql`. `coverage` in `hourly-<hour>.json` holds, per family, `sampled`,
+`compared` (the classes above that count as compared), `not_compared` (the stock side failed,
+or there was nothing to compare) and `not_run` (no answer before the deadline), plus the
+totals and `deadline_hit` (also `replay.deadline_hit`, now always present). The inconclusive
+reason ends with `by family: compat 95/95 compared, graphql 0/60 compared`
+(compared/sampled). The verdict itself is unchanged: PASS, FAIL or INCONCLUSIVE with the same
+floor. An example compare config for the time after the GraphQL oracle is removed is at the end
+of `hourly-check.toml.example`.
+
+### The hourly wrapper
+
+`kdx-hourly-wrap` (installed as `/usr/share/kda-indexer/compare/kdx-hourly-wrap`; the timer runs
+`/usr/local/sbin/kdx-hourly-wrap`, which must be a symlink to it, never a copy: a copy keeps the old
+wrapper after the next upgrade:
+`ln -sfn /usr/share/kda-indexer/compare/kdx-hourly-wrap /usr/local/sbin/kdx-hourly-wrap`) runs `hourly_check.py` with the same arguments and appends
+one line per run to `<out_dir>/hourly-verdicts.log`:
+`<UTC time> rc=<exit code of the check> <PASS|FAIL|NOT-RUN|INCONCLUSIVE> <note>`. Exit codes 0, 1
+and 2 pass through. Exit 3 becomes 0 and the line ends with `ACCEPTED (owner ruling 2026-11-28:
+coverage floor only)` only when all of these hold:
+
+- the one reason is the coverage floor, and nothing else is wrong: no `unexplained` or
+  `ours-error`, every chain followed with a matching hash and not halted, no follow-check error,
+  no restart;
+- the deadline was not hit and `not_run` is 0;
+- every family with sampled requests compared at least one of them, and something was compared.
+
+Otherwise the exit stays 3 and the line ends with `INCONCLUSIVE NOT-ACCEPTED (<reasons>)`, for
+example `graphql sampled 60 compared 0`, `deadline hit`, `not_run 12` or `nothing compared`
+(a report without the `coverage` block is not accepted either). A floor failure for another
+reason ends with `INCONCLUSIVE kept: not only the coverage floor`. So a quiet hour is accepted
+only when every kind of traffic was checked: a GraphQL family with no pair (after the oracle is
+removed) shows up as NOT-ACCEPTED, never as a pass.
+
 ## Golden capture
 
 While the stock services still run, `kda-compare golden capture` records their answers to
