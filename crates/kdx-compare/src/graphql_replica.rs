@@ -41,9 +41,11 @@
 //!
 //! Who of the two is wrong: a `replica-diff` (a difference at one stable tip) goes to the node
 //! referee (`run::replica_referee`), which names the host the node shows wrong
-//! (`host-divergence:a` or `host-divergence:peer`) or says it cannot (`node-undecided`); the
-//! class `replica-diff` itself is then no longer returned. A balance-bearing operation is not
-//! compared while the peer lags the node (`peer-lagging`).
+//! (`host-divergence:a` or `host-divergence:peer`) or says it cannot (`node-undecided`), so a
+//! difference at one stable tip is no longer returned as `replica-diff`. `replica-diff` is
+//! still returned, not refereed and unexplained, when the peer answers a page fault that ours
+//! did not. A balance-bearing operation is not compared while the peer lags the node
+//! (`peer-lagging`).
 
 use std::time::Duration;
 

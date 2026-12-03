@@ -755,7 +755,7 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `legacy-equal` | kda-compare's `legacy-cmd` against the node with an empty difference list: an old tx whose cmd the node serves re-encoded (it does not hash to the request key), every compared field equal. A `legacy-cmd` with any difference stays `unexplained` | no |
    | `allowlisted` (a) | a documented difference ([comparison.md](comparison.md)) | no |
    | `known-gap` (d) | a known gap the allowlist names | no |
-   | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check finds `equal` or `allowlisted` | no |
+   | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
    | `ours-error` | kda-indexer failed | yes |

@@ -182,6 +182,41 @@ async fn t3_gql_the_node_cannot_decide() {
     assert!(note(&o).contains("lags the node"), "{}", note(&o));
 }
 
+const SIGS_DOC: &str = "query Q($accountName: String!) { transactions(accountName: \
+    $accountName) { edges { cursor node { id hash sigs { sig } cmd { meta { chainId \
+    creationTime } } result { ... on TransactionResult { height block { hash chainId } } } } } \
+    pageInfo { hasNextPage } } }";
+
+/// A row selecting a field the harness cannot check against the node (`sigs`, `result.logs`)
+/// is a typed `Rejection::Unchecked` in `decide`, not a refutation: with ours' rows proven,
+/// the peer's otherwise canonical rows carrying it leave the node undecided. A host is never
+/// named on a field the node did not check.
+#[tokio::test]
+async fn t3_gql_an_unchecked_field_is_not_a_refutation() {
+    for (field, value) in [("sigs", json!([{"sig": "s"}])), ("logs", json!("L"))] {
+        let peer = Side::new(&[200], move |_| {
+            let mut edges: Vec<Value> = GOOD
+                .iter()
+                .map(|(rk, h)| h7_tx(rk, *h, &format!("B{h}"), CT))
+                .collect();
+            if field == "sigs" {
+                edges[1]["node"]["sigs"] = value.clone();
+            } else {
+                edges[1]["node"]["result"]["logs"] = value.clone();
+            }
+            Some(json!({"data": {"transactions": {"edges": edges,
+                "pageInfo": {"hasNextPage": true}}}}))
+        });
+        let o = gql_case(rows_node(200), txs_side(200, GOOD), peer, SIGS_DOC).await;
+        assert_eq!(o.class, NODE_UNDECIDED, "{field}: {}", note(&o));
+        assert!(
+            note(&o).contains("unchecked field"),
+            "{field}: {}",
+            note(&o)
+        );
+    }
+}
+
 const BALANCE_DOC: &str = "query Q($accountName: String!) { fungibleAccount(accountName: \
     $accountName) { totalBalance } }";
 
@@ -248,6 +283,21 @@ async fn rest_case_on(
     a: Option<Value>,
     b: Option<Value>,
 ) -> Outcome {
+    let mut o = rest_cases(t, node_tip, holds, a, b, None, 1).await;
+    o.remove(0)
+}
+
+/// [`rest_case_on`] `times` over on one run whose REST referee cap is `cap` (`None`: the
+/// default).
+async fn rest_cases(
+    t: &NodeTx,
+    node_tip: u64,
+    holds: bool,
+    a: Option<Value>,
+    b: Option<Value>,
+    cap: Option<usize>,
+    times: usize,
+) -> Vec<Outcome> {
     let dir = tempfile::tempdir().unwrap();
     let mut node = canon_node(&[0], t.height - 10..t.height + 10);
     node.tip = node_tip;
@@ -261,12 +311,39 @@ async fn rest_case_on(
         compat_side(host_tip, b).await,
     );
     let ctx = urls_pair_setup(&nu, &au, &bu, dir.path(), "kda_indexer_compat", 0).await;
+    if let Some(n) = cap {
+        ctx.rest_referee_checks
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
     ctx.refresh_tips().await.unwrap();
     let path = format!("/txs/tx?requestkey={}", t.rk);
     let req = Request::new(path.clone(), Origin::Replay, crate::run::poll_oracle(&path));
-    let mut o = ctx.process(&req).await;
-    assert_eq!(o.len(), 1);
-    o.remove(0)
+    let mut out = Vec::new();
+    for _ in 0..times {
+        let mut o = ctx.process(&req).await;
+        assert_eq!(o.len(), 1);
+        out.push(o.remove(0));
+    }
+    out
+}
+
+/// The REST referee's run cap: past it a difference the node would settle stays
+/// `node-undecided` (unexplained); the cap is taken before the referee's first read.
+#[tokio::test]
+async fn t3_rest_the_run_cap_leaves_differences_undecided() {
+    assert_eq!(crate::run::replica_referee::REST_REFEREE_RUN_CHECKS, 200);
+    let t = rest_tx();
+    let top = t.height + 5;
+    let bad = || Some(with(&t, "gas", json!(6)));
+    let o = rest_cases(&t, top, true, Some(t.v1_row()), bad(), Some(1), 3).await;
+    assert_eq!(o[0].class, HOST_DIVERGENCE_PEER, "{}", note(&o[0]));
+    for x in &o[1..] {
+        assert_eq!(x.class, NODE_UNDECIDED, "{}", note(x));
+        assert_eq!(x.record.as_ref().unwrap().class, NODE_UNDECIDED);
+        assert!(note(x).contains("run cap"), "{}", note(x));
+    }
+    let o = rest_cases(&t, top, true, Some(t.v1_row()), bad(), Some(0), 1).await;
+    assert_eq!(o[0].class, NODE_UNDECIDED, "{}", note(&o[0]));
 }
 
 fn rest_tx() -> NodeTx {

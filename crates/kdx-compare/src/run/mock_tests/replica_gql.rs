@@ -216,7 +216,11 @@ async fn t2_a_tip_moving_difference_rechecks_and_settles() {
         note.starts_with("settled: round 1") && note.contains("first: round 0"),
         "{note}"
     );
-    let line = crate::run::batch_line("i", None, &out);
+    let tagged: Vec<(String, crate::run::Outcome)> = out
+        .iter()
+        .map(|o| ("gql/peer".to_string(), o.clone()))
+        .collect();
+    let line = crate::run::batch_line("i", None, &tagged);
     assert_eq!(line["outcomes"][0]["class"], REPLICA_SETTLED);
     assert!(
         line["outcomes"][0]["record"]["diff"][0].is_object(),

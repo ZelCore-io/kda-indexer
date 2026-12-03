@@ -12,7 +12,8 @@ the indexer's native and admin listeners, and the node.
 Steps:
   1. Read the hour's lines from the log and its rotations (`<log>`, `<log>.1`, ...); a file
      last written before the hour began is not opened. Lines with `"local": true` (a loopback
-     client, or a peer in the node's `internal_clients`: replays of this script or its peers) are skipped and counted as `skipped_local`.
+     client, or a peer in the node's `internal_clients`: replays of this script or its peers)
+     are skipped and counted as `skipped_local`.
   2. Sample: one request of every distinct query shape (route, query-parameter names; for
      GraphQL the operation's document and variable names), then up to `per_route` per route,
      at most `budget` in all. Identical requests are replayed once. Only GET/HEAD compat
@@ -21,7 +22,8 @@ Steps:
   3. Replay the sample through `kda-compare replay-batch`: every configured pair (ours against
      chainweb-data, kda-txs, the GraphQL indexer and the node), with the harness's normalisers,
      allowlist, node oracles (tx existence by /poll, block hashes, balances) and its per-target
-     rate caps. A request that differs is asked again once after `recheck_delay_s`. The whole
+     rate caps. A request that differs is asked again once after `recheck_delay_s`; the
+     re-check clears it only when every pair that differed now compares equal. The whole
      run, re-check included, has one deadline (`deadline_minutes`), and one run at a time
      holds `<out_dir>/hourly.lock`, so the stock rate caps hold across the run.
   4. Chain follow: our tip per chain (native `/status`) against the node's cut (height, lag, and
@@ -31,25 +33,28 @@ Steps:
      pass, 1 = fail, 2 = the check itself could not run (or another run holds the lock:
      "busy"), 3 = inconclusive (too few requests compared; not a pass).
 
-Classes (the triage classes of the 24-hour traffic replay): equal; legacy-equal (kda-compare's legacy-cmd with no
-difference: the node re-encoded an old tx's cmd, every compared field agrees); (a) allowlisted (a documented, accepted difference);
-(d) known-gap; (c) timing: a tip race or a balance row read while the drain had it stale
-(the harness's skew/reorg rules), or a difference the re-check finds equal or allowlisted
-(a re-check that answers ours-error counts as ours-error; any other re-check keeps the
-difference unexplained); stock-unavailable
-(the stock side failed, or answered a server fault where ours answered well: not counted
-against us and not compared); ours-error; config-error (a replica peer that cannot be told
-apart from ours: FAIL); unexplained (open, the (b) candidates; a replica difference the
-node referee names, host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the request was served (up to an hour later), so it
-judges the answer for the same request now, not the bytes served; tip-dependent answers move in
-between, which is what the timing class and the re-check absorb.
+Classes (the triage classes of the 24-hour traffic replay): equal; legacy-equal (kda-compare's
+legacy-cmd with no difference: the node re-encoded an old tx's cmd, every compared field
+agrees); (a) allowlisted (a documented, accepted difference); (d) known-gap; (c) timing: a tip
+race or a balance row read while the drain had it stale (the harness's skew/reorg rules), or a
+difference the re-check clears (every pair that differed now equal or allowlisted, and the
+item equal or allowlisted overall); a re-check that answers ours-error counts as ours-error,
+and any other re-check (the differing pair failed, lagged or was not compared, or it still
+differs) keeps the difference unexplained; stock-unavailable (the stock side failed, or
+answered a server fault where ours answered well: not counted against us and not compared);
+ours-error; config-error (a replica peer that cannot be told apart from ours: FAIL);
+unexplained (open, the (b) candidates; a replica difference the node referee names,
+host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the
+request was served (up to an hour later), so it judges the answer for the same request now,
+not the bytes served; tip-dependent answers move in between, which is what the timing class
+and the re-check absorb.
 
-Pass = no unexplained difference, no ours-error and no config-error, every chain's lag within `ready_max_lag`
-(now and in every logged request of the hour), no halted chain or hash mismatch, no restart,
-and no route above `max_5xx_share` of 5xx answers in the hour. Inconclusive = no failure, but
-fewer requests compared (every class but stock-unavailable, not-compared and not-run) than
-`min_compared_share` of the sample or `min_compared`, whichever is higher: stock down all
-hour, or the deadline hit before the answers came back.
+Pass = no unexplained difference, no ours-error and no config-error, every chain's lag within
+`ready_max_lag` (now and in every logged request of the hour), no halted chain or hash
+mismatch, no restart, and no route above `max_5xx_share` of 5xx answers in the hour.
+Inconclusive = no failure, but fewer requests compared (every class but stock-unavailable,
+not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
+is higher: stock down all hour, or the deadline hit before the answers came back.
 """
 
 import argparse
@@ -108,7 +113,10 @@ TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew"}
 STOCK = {"b-error", "oracle-fault"}
 # The replica pairs (ours against a peer host of our build). `peer-error` (the peer did not
 # answer) and `peer-lagging` (a balance-bearing operation refused because the peer lagged the
-# node by more than `ready_max_lag`) are a coverage loss, not a wrong answer: not compared.
+# node by more than 20 blocks, kda-compare's fixed lag tolerance, not this script's
+# `ready_max_lag`) are a coverage loss, not a wrong answer: not compared. Nothing alerts on the
+# `peer-lagging` share yet; that, and gates on dirty rows, the drain and not ready, come with
+# the T5 coverage floor.
 # `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
 # or the peer is ours reached by another address) are config errors: they FAIL the hour.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
@@ -133,7 +141,8 @@ LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b
 # Classes of an item whose answers were compared (a difference was compared too).
 COMPARED = ("equal", "legacy-equal", "allowlisted", "known-gap", "timing", "unexplained",
             "ours-error")
-# A re-check that answers one of these turns a difference into (c) timing.
+# A re-check turns a difference into (c) timing only when the item is one of these overall
+# and every pair that differed is one of these on its own (`recheck_clears`).
 RECHECK_CLEARS = ("equal", "allowlisted")
 EXIT = {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}
 
@@ -333,39 +342,66 @@ def sample(entries, budget, per_route, seed):
     return chosen, routes, skipped
 
 
+def outcome_class(o):
+    """The hourly class of one pair's outcome in a `replay-batch` verdict line."""
+    c = o.get("class")
+    if c in CONFIG:
+        return "config-error"
+    if c in REFEREE or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
+        return "unexplained"
+    if c in EQUAL:
+        return "equal"
+    if c in ALLOWED:
+        return "allowlisted"
+    if c in GAP:
+        return "known-gap"
+    if c in TIMING:
+        return "timing"
+    if c in STOCK:
+        return "stock-unavailable"
+    if c in NOT_COMPARED:
+        return "not-compared"
+    if c in OURS:
+        return "ours-error"
+    if c in LEGACY and no_difference(o):
+        return "legacy-equal"
+    return "unexplained"
+
+
 def item_class(line):
     """The hourly class of one `replay-batch` verdict line."""
     if line.get("skip"):
         return "not-compared"
-    classes = set()
-    for o in line.get("outcomes") or []:
-        c = o.get("class")
-        if c in CONFIG:
-            classes.add("config-error")
-        elif c in REFEREE or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
-            classes.add("unexplained")
-        elif c in EQUAL:
-            classes.add("equal")
-        elif c in ALLOWED:
-            classes.add("allowlisted")
-        elif c in GAP:
-            classes.add("known-gap")
-        elif c in TIMING:
-            classes.add("timing")
-        elif c in STOCK:
-            classes.add("stock-unavailable")
-        elif c in NOT_COMPARED:
-            classes.add("not-compared")
-        elif c in OURS:
-            classes.add("ours-error")
-        elif c in LEGACY and no_difference(o):
-            classes.add("legacy-equal")
-        else:
-            classes.add("unexplained")
+    classes = {outcome_class(o) for o in line.get("outcomes") or []}
     for c in ORDER:
         if c in classes:
             return c
     return "not-compared"
+
+
+def recheck_clears(first, again):
+    """True when the re-check `again` of an item whose first line `first` was unexplained
+    clears it to (c) timing: the item is equal or allowlisted overall, and every pair that
+    differed the first time is now equal or allowlisted on its own. A differing pair that now
+    fails, lags or is not compared (`peer-error`, `peer-lagging`, `b-error`, ...) never clears:
+    its difference was not compared again. Pairs are told apart by each outcome's `pair`
+    (`a/b`); without it on every outcome, every outcome of the re-check must clear."""
+    if again.get("skip") or item_class(again) not in RECHECK_CLEARS:
+        return False
+    old = first.get("outcomes") or []
+    new = again.get("outcomes") or []
+    if not new:
+        return False
+    if not all(isinstance(o.get("pair"), str) for o in old + new):
+        return all(outcome_class(o) in RECHECK_CLEARS for o in new)
+    differed = {o["pair"] for o in old if outcome_class(o) == "unexplained"}
+    if not differed:
+        return False
+    for pair in differed:
+        now = [outcome_class(o) for o in new if o["pair"] == pair]
+        if not now or any(c not in RECHECK_CLEARS for c in now):
+            return False
+    return True
 
 
 def no_difference(outcome):
@@ -652,14 +688,15 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             for it in diffs:
                 v = again.get(it["id"])
                 if v is not None:
-                    got[it["id"]] = dict(got[it["id"]], recheck=item_class(v))
+                    got[it["id"]] = dict(got[it["id"]], recheck=item_class(v),
+                                         recheck_clears=recheck_clears(got[it["id"]], v))
         cls = collections.Counter()
         per = collections.defaultdict(collections.Counter)
         for it in items:
             v = got.get(it["id"])
             c = "not-run" if v is None else item_class(v)
             r = v.get("recheck") if v is not None else None
-            if r in RECHECK_CLEARS:
+            if v is not None and v.get("recheck_clears") is True:
                 c = "timing"
             elif r == "ours-error":
                 c = "ours-error"

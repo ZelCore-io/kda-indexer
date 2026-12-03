@@ -32,7 +32,7 @@ use crate::gen::{OracleRef, Request, CHAIN_FROM_A};
 use crate::graphql::{Answer, GqlOp};
 use crate::graphql_replica::{PairTips, MAX_TIP_SKEW};
 use crate::graphql_window::{
-    decide, payload_members, prepare_in, root_selection, Filter, Reads, Window,
+    decide, payload_members, prepare_in, root_selection, Filter, Reads, Rejection, Window,
 };
 use crate::normalize::{normalize, RouteKind};
 use crate::oracle::CMD_FIELDS;
@@ -46,6 +46,13 @@ pub const HOST_DIVERGENCE_A: &str = "host-divergence:a";
 pub const NODE_UNDECIDED: &str = "node-undecided";
 /// A balance-bearing operation not compared: the peer lags the node (not compared).
 pub const PEER_LAGGING: &str = "peer-lagging";
+
+/// REST replica differences the node referee checks in one run at most. Each check costs at
+/// most seven node reads (the cut, then `/poll`, the header and the payload for each side)
+/// and four reads of the two hosts, so a peer that differs on every request cannot multiply
+/// the node's load. As the GraphQL side's [`crate::graphql_window::NODE_READS`] bounds one
+/// compare, this bounds the run. Past it a difference stays [`NODE_UNDECIDED`] (unexplained).
+pub const REST_REFEREE_RUN_CHECKS: usize = 200;
 
 /// The referee's classes: each is a difference left unexplained, as `diff` is.
 pub const REFEREE_CLASSES: [&str; 3] = [HOST_DIVERGENCE_A, HOST_DIVERGENCE_PEER, NODE_UNDECIDED];
@@ -254,6 +261,17 @@ impl Ctx {
         Ok(())
     }
 
+    /// Takes one check from the REST referee's run cap; false once it is spent.
+    fn take_rest_referee_check(&self) -> bool {
+        self.rest_referee_checks
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+    }
+
     /// A REST replica pair's `diff` refereed by the node: the outcome's class becomes
     /// [`HOST_DIVERGENCE_A`], [`HOST_DIVERGENCE_PEER`] or [`NODE_UNDECIDED`], with the
     /// reason on the record's note.
@@ -264,9 +282,16 @@ impl Ctx {
         tb: &Target,
         mut o: Outcome,
     ) -> Outcome {
-        let (class, why) = match self.rest_proofs(req, ta, tb).await {
-            Ok((a, b)) => verdict(&a, &b, false, false),
-            Err(w) => (NODE_UNDECIDED, w),
+        let (class, why) = if !self.take_rest_referee_check() {
+            (
+                NODE_UNDECIDED,
+                format!("the REST referee's run cap ({REST_REFEREE_RUN_CHECKS} checks) is reached"),
+            )
+        } else {
+            match self.rest_proofs(req, ta, tb).await {
+                Ok((a, b)) => verdict(&a, &b, false, false),
+                Err(w) => (NODE_UNDECIDED, w),
+            }
         };
         o.class = class.to_string();
         if let Some(r) = o.record.as_mut() {
@@ -410,7 +435,14 @@ impl Ctx {
         let pb = self
             .rows_on_node(tb, op, vars, &field, &ka, &eb, &mut st)
             .await;
-        Ok(verdict(&pa, &pb, !a_only.is_empty(), !b_only.is_empty()))
+        // Row-level proof: each listed row is the node's, but not that the list is complete,
+        // in order or within its `first:`/`last:` limit. So it may only name a host (an
+        // unexplained class, as `verdict` returns nothing else) and never clear the item.
+        let (class, why) = verdict(&pa, &pb, !a_only.is_empty(), !b_only.is_empty());
+        Ok((
+            class,
+            format!("{why} (each listed row checked on the node; the list's completeness is not proven)"),
+        ))
     }
 
     /// One side's rows, each proven on the node as the window referee proves an ours-only
@@ -457,11 +489,12 @@ impl Ctx {
         };
         let d = decide(&prep, &va, &[], &w);
         // A row the harness cannot check field by field is not a refutation.
-        let (unchecked, refuted): (Vec<_>, Vec<_>) = d
-            .rejected
-            .iter()
-            .map(|x| x.2.clone())
-            .partition(|w| w.contains("unchecked field"));
+        let (unchecked, refuted): (Vec<_>, Vec<_>) =
+            d.rejected.iter().partition(|x| x.3 == Rejection::Unchecked);
+        let why = |xs: Vec<&(Option<Value>, Option<Value>, String, Rejection)>| {
+            xs.into_iter().map(|x| x.2.clone()).collect::<Vec<_>>()
+        };
+        let (unchecked, refuted) = (why(unchecked), why(refuted));
         let mut open = d.undecided.clone();
         open.extend(unchecked);
         if !open.is_empty() {
@@ -479,6 +512,11 @@ impl Ctx {
     /// `Some(PEER_LAGGING reason)` when `op` is balance-bearing and the peer at `peer_tip`
     /// lags the node. A node that cannot be read gates nothing (a difference then stays
     /// [`NODE_UNDECIDED`]).
+    ///
+    /// Lag only, for now: [`PEER_LAGGING`] is a coverage loss (not compared), not a wrong
+    /// answer, and nothing alerts on it yet. The design's other gates (dirty balance rows,
+    /// the drain, not ready in `/metrics`) and an alert on the `peer-lagging` share come with
+    /// the T5 coverage floor (docs/comparison.md, "Replica pairs").
     pub(crate) async fn peer_lag_gate(&self, op: &GqlOp, peer_tip: Option<u64>) -> Option<String> {
         if !op.roots.iter().any(|r| BALANCE_ROOTS.contains(&r.as_str())) {
             return None;
@@ -537,6 +575,27 @@ mod tests {
         assert_eq!(verdict(&p, &u, true, true).0, NODE_UNDECIDED);
         assert_eq!(verdict(&u, &r, true, true).0, NODE_UNDECIDED);
         assert_eq!(verdict(&r, &u, true, false).0, NODE_UNDECIDED);
+    }
+
+    /// Whatever the proofs, the verdict is a referee class: unexplained. The node referee
+    /// can name a host, never clear a difference (row-level proof does not prove a list
+    /// complete).
+    #[test]
+    fn verdict_never_clears() {
+        let proofs = [
+            Proof::Proven,
+            Proof::Refuted("x".into()),
+            Proof::Undecided("y".into()),
+        ];
+        for a in &proofs {
+            for b in &proofs {
+                for (ao, bo) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let c = verdict(a, b, ao, bo).0;
+                    assert!(REFEREE_CLASSES.contains(&c), "{c}");
+                    assert!(unexplained_class(c), "{c}");
+                }
+            }
+        }
     }
 
     #[test]

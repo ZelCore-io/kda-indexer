@@ -872,6 +872,25 @@ mod tests {
         w
     }
 
+    /// The node referee's classes (`host-divergence:a`, `host-divergence:peer`,
+    /// `node-undecided`) are compared and unexplained in the run summary, like `diff`.
+    #[test]
+    fn referee_classes_are_compared_and_unexplained() {
+        let w = window(&[(
+            "graphql|a|peer",
+            &[
+                ("host-divergence:a", 1),
+                ("host-divergence:peer", 1),
+                ("node-undecided", 1),
+            ],
+        )]);
+        let r = &rows(&w)[0];
+        assert_eq!((r.compared, r.unexplained), (3, 3));
+        let w = window(&[("graphql|a|peer", &[("node-undecided", 2), ("match", 5)])]);
+        let r = &rows(&w)[0];
+        assert_eq!((r.compared, r.unexplained), (7, 2));
+    }
+
     #[test]
     fn gate_needs_minimums_and_no_diffs() {
         let mut pairs: Vec<(String, Vec<(&str, u64)>)> = MUST

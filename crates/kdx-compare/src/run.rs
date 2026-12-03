@@ -712,6 +712,9 @@ pub struct Ctx {
     /// Node reads the stock orphan-block classes may still start this run
     /// ([`orphan_blocks::ORPHAN_CLASS_RUN_READS`]).
     orph_reads: std::sync::atomic::AtomicUsize,
+    /// REST replica differences the node referee may still check this run
+    /// ([`replica_referee::REST_REFEREE_RUN_CHECKS`]).
+    pub(crate) rest_referee_checks: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
     /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
@@ -787,6 +790,9 @@ impl Ctx {
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
+            rest_referee_checks: std::sync::atomic::AtomicUsize::new(
+                replica_referee::REST_REFEREE_RUN_CHECKS,
+            ),
             replica_refused: Mutex::default(),
             cfg,
         };
@@ -896,6 +902,16 @@ impl Ctx {
 
     /// Sends `req` through every pair; returns one outcome per pair.
     pub async fn process(&self, req: &Request) -> Vec<Outcome> {
+        self.process_tagged(req)
+            .await
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect()
+    }
+
+    /// [`Ctx::process`] with each outcome's pair (`a/b`), which `replay-batch` prints so the
+    /// hourly re-check can tell which pair a re-checked answer belongs to.
+    pub async fn process_tagged(&self, req: &Request) -> Vec<(String, Outcome)> {
         self.wait_backoff().await;
         let mut out = Vec::new();
         for (a, b) in &self.cfg.pairs {
@@ -972,7 +988,7 @@ impl Ctx {
                     tracing::warn!(error = %e, "diff log append");
                 }
             }
-            out.push(o);
+            out.push((format!("{a}/{b}"), o));
         }
         out
     }
@@ -4137,14 +4153,15 @@ pub struct BatchItem {
     pub operation_name: Option<String>,
 }
 
-/// The verdict line `replay-batch` prints for one item: the outcomes of every pair (class,
-/// allowlist ids, and the diff record of a non-matching one), or `skip` with the reason the
-/// item was not compared.
-pub fn batch_line(id: &str, skip: Option<&str>, out: &[Outcome]) -> Value {
+/// The verdict line `replay-batch` prints for one item: the outcomes of every pair (the pair
+/// `a/b`, class, allowlist ids, and the diff record of a non-matching one), or `skip` with the
+/// reason the item was not compared. The hourly check clears a re-checked difference only
+/// when the pair that differed now compares equal, so it needs the pair of every outcome.
+pub fn batch_line(id: &str, skip: Option<&str>, out: &[(String, Outcome)]) -> Value {
     let outcomes: Vec<Value> = out
         .iter()
-        .map(|o| {
-            let mut v = json!({ "class": o.class, "allowlist": o.allowlist_ids });
+        .map(|(pair, o)| {
+            let mut v = json!({ "pair": pair, "class": o.class, "allowlist": o.allowlist_ids });
             if let Some(r) = o.record.as_ref().filter(|_| o.class != "match") {
                 v["record"] = serde_json::to_value(r).unwrap_or(Value::Null);
             }
@@ -4174,10 +4191,10 @@ pub async fn replay_batch(
                     crate::gen::Origin::Seed,
                     poll_oracle(path),
                 );
-                let o = ctx.process(&req).await;
+                let o = ctx.process_tagged(&req).await;
                 batch_line(&it.id, None, &o)
             } else if let Some(q) = it.query.as_deref() {
-                let (skip, o) = crate::graphql::replay_one(
+                let (skip, o) = crate::graphql::replay_one_tagged(
                     ctx,
                     q,
                     it.operation_name.as_deref(),
@@ -4372,20 +4389,28 @@ mod tests {
         ));
         assert!(poll_oracle("/txs/recent").is_none());
         let out = [
-            Outcome {
-                class: "allowlisted".into(),
-                record: None,
-                allowlist_ids: vec!["stats-estimate".into()],
-            },
-            Outcome {
-                class: "match".into(),
-                record: None,
-                allowlist_ids: Vec::new(),
-            },
+            (
+                "compat/cwd".to_string(),
+                Outcome {
+                    class: "allowlisted".into(),
+                    record: None,
+                    allowlist_ids: vec!["stats-estimate".into()],
+                },
+            ),
+            (
+                "compat/node".to_string(),
+                Outcome {
+                    class: "match".into(),
+                    record: None,
+                    allowlist_ids: Vec::new(),
+                },
+            ),
         ];
         let v = batch_line("7", None, &out);
         assert_eq!(v["id"], "7");
         assert!(v["skip"].is_null());
+        assert_eq!(v["outcomes"][0]["pair"], "compat/cwd");
+        assert_eq!(v["outcomes"][1]["pair"], "compat/node");
         assert_eq!(v["outcomes"][0]["allowlist"][0], "stats-estimate");
         assert_eq!(v["outcomes"][1]["class"], "match");
         assert!(v["outcomes"][1].get("record").is_none());
