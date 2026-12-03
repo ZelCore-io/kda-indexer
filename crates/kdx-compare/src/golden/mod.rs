@@ -4,4 +4,5 @@
 //! against ours after the stock services are gone. See docs/operations.md "Golden capture".
 
 pub mod capture;
+pub mod prune;
 pub mod select;

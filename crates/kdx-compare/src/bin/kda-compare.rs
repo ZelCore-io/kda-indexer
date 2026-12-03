@@ -26,6 +26,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Parsed once at start-up: the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Run continuously.
@@ -159,15 +161,17 @@ enum Cmd {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum GoldenCmd {
-    /// Replay immutable requests (pinned by request key, block hash, or an upper height bound
-    /// at least `--confirmations` below the tip, plus edge and error shapes) against ours and
-    /// stock (chainweb-data for REST, the stock GraphQL indexer for GraphQL) and store the raw
-    /// answers in `--out` (plan.jsonl, families/<family>.jsonl, immature.jsonl,
-    /// manifest.json, retry.jsonl). Running it again on the same `--out` resumes and asks again
-    /// for items whose answer was an error, a timeout, 429 or 5xx. docs/operations.md
-    /// "Golden capture".
+    /// Replay immutable requests on the stock allowlist (REST `/txs/tx` and `/txs/txs` by one
+    /// request key; GraphQL `transaction` by request key, `block` by hash, short
+    /// `blocksFromHeight` ranges; plus edge shapes) against ours and stock (chainweb-data for
+    /// REST, the stock GraphQL indexer for GraphQL) and store the raw answers in `--out`
+    /// (plan.jsonl, families/<family>.jsonl, immature.jsonl, manifest.json, retry.jsonl). The
+    /// first stock timeout or 502/503/504 stops the run. Running it again on the same `--out`
+    /// resumes and asks again for items whose answer was an error, 429 or a 5xx other than
+    /// 502/504; a stock timeout is never asked again. docs/operations.md "Golden capture".
     Capture {
         /// Output directory (private data; keep it outside the repository).
         #[arg(long)]
@@ -198,6 +202,13 @@ enum GoldenCmd {
         /// at most.
         #[arg(long, default_value_t = 300)]
         per_shape: usize,
+        /// Most heights (`endHeight - startHeight + 1`, 1 to 20) a GraphQL `blocksFromHeight`
+        /// may ask stock for; a wider one is left out.
+        #[arg(long, default_value_t = kdx_compare::golden::select::DEFAULT_MAX_WINDOW)]
+        max_window: u64,
+        /// The same for the built-in edge shapes.
+        #[arg(long, default_value_t = kdx_compare::golden::select::DEFAULT_EDGE_WINDOW)]
+        edge_window: u64,
         /// Requests per second to ours (each of compat and GraphQL).
         #[arg(long, default_value_t = 5.0)]
         rps_ours: f64,
@@ -215,7 +226,8 @@ enum GoldenCmd {
         /// transport error, a timeout, status 429 or 5xx). A rerun resumes.
         #[arg(long, default_value_t = 10)]
         max_consecutive_failures: u32,
-        /// Write the plan and the manifest, send nothing but the tip reads.
+        /// Write the plan and the manifest, print the selected and excluded counts per family
+        /// with the reasons, and send nothing but the tip reads.
         #[arg(long)]
         plan_only: bool,
         /// Ours' `/metrics` URL, for the build sha (`kdx_build_info`).
@@ -230,6 +242,24 @@ enum GoldenCmd {
         gql_ours: Option<String>,
         #[arg(long)]
         gql_stock: Option<String>,
+    },
+    /// Drop the planned items that are not on the stock allowlist, or whose stock side timed
+    /// out on an earlier run, from `plan.jsonl` and `retry.jsonl` of an existing `--out`, so
+    /// it can be resumed. Captured records stay; dropped plan lines go to `pruned.jsonl`.
+    /// Sends nothing; needs no config. Not while a capture runs in the directory.
+    Prune {
+        /// The capture's output directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Use the same value as the capture's `--max-window`.
+        #[arg(long, default_value_t = kdx_compare::golden::select::DEFAULT_MAX_WINDOW)]
+        max_window: u64,
+        /// Use the same value as the capture's `--edge-window`.
+        #[arg(long, default_value_t = kdx_compare::golden::select::DEFAULT_EDGE_WINDOW)]
+        edge_window: u64,
+        /// Print what would be dropped, change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -268,6 +298,37 @@ async fn main() -> anyhow::Result<()> {
                 println!("{t}");
                 std::process::exit(1);
             }
+        }
+        return Ok(());
+    }
+    if let Cmd::Golden {
+        cmd:
+            GoldenCmd::Prune {
+                out,
+                max_window,
+                edge_window,
+                dry_run,
+            },
+    } = &cli.cmd
+    {
+        let rep = kdx_compare::golden::prune::prune(&kdx_compare::golden::prune::PruneOpts {
+            out: out.clone(),
+            max_window: *max_window,
+            edge_window: *edge_window,
+            dry_run: *dry_run,
+        })?;
+        println!(
+            "{}plan {} -> {} ({} dropped, {} captured kept), retry {} -> {}",
+            if *dry_run { "dry run: " } else { "" },
+            rep.plan_before,
+            rep.plan_after,
+            rep.dropped_total(),
+            rep.captured_kept,
+            rep.retry_before,
+            rep.retry_after
+        );
+        for (why, n) in &rep.dropped {
+            println!("  {n:>8}  {why}");
         }
         return Ok(());
     }
@@ -384,6 +445,8 @@ async fn main() -> anyhow::Result<()> {
                     bound_height,
                     max_items,
                     per_shape,
+                    max_window,
+                    edge_window,
                     rps_ours,
                     rps_oracle,
                     rps_cwd,
@@ -407,6 +470,8 @@ async fn main() -> anyhow::Result<()> {
                 bound_height,
                 max_items,
                 per_shape,
+                max_window,
+                edge_window,
                 rps_ours,
                 rps_oracle,
                 rps_cwd,
@@ -421,6 +486,10 @@ async fn main() -> anyhow::Result<()> {
             };
             kdx_compare::golden::capture::run(&cfg, o).await
         }
+        // Handled above, before the config.
+        Cmd::Golden {
+            cmd: GoldenCmd::Prune { .. },
+        } => Ok(()),
         Cmd::Gen {
             count,
             print,

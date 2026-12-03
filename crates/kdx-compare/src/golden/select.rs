@@ -1,31 +1,23 @@
-//! Golden capture, selection half: where the requests come from, which of them have an answer
-//! that cannot change any more (the immutability filter), dedup by normalised request, and the
-//! stratified pick. Nothing here does I/O on the network.
+//! Golden capture, selection half: where the requests come from, which of them may be sent to
+//! stock (the stock allowlist) and have an answer that cannot change any more, dedup by
+//! normalised request, and the stratified pick. Nothing here does I/O on the network.
 //!
-//! A request qualifies when every row its answer can hold is pinned to finalised chain data:
+//! Stock (chainweb-data and the stock GraphQL indexer) runs some list and search queries as
+//! unbounded table scans that keep running after the client gives up, so only shapes it answers
+//! from an index are ever planned (an allowlist, docs/operations.md "Golden capture"):
 //!
-//! - by request key (`/txs/tx`, `/txs/txs`, `/txs/events?requestkey=`, GraphQL `transaction`,
-//!   and `transactions`, `transfers` or `events` with `requestKey`),
-//! - by block hash (`/txs/events?blockhash=`, GraphQL `block`, and `transactions`, `transfers`
-//!   or `events` with `blockHash`),
-//! - by an upper height bound at or below the capture bound (tip less the confirmations):
-//!   REST `maxheight` on `/txs/account`, `/txs/events` and `/txs/search?search=`, a
-//!   chainweb-data `next` token whose position is at or below the bound, GraphQL `maxHeight`
-//!   on `transactions` and `events`, `endHeight` on `blocksFromHeight`. A list of these routes
-//!   without an upper bound is rewritten with one (`maxheight=<bound>`), so it asks for the
-//!   account's (or event's) history up to a fixed height; the original is kept in the record.
-//! - error shapes whose error cannot change: `/txs/tx` with no request key, `/txs/search` with
-//!   neither or both of `search` and `pactid`, an unparsable `maxheight`.
+//! - REST `/txs/tx?requestkey=K` and `/txs/txs?requestkey=K`: exactly one parameter, K one
+//!   well-formed request key ([`well_formed_key`]).
+//! - GraphQL, one root field per document: `transaction(requestKey: K)`, `block(hash: H)`, and
+//!   `blocksFromHeight(startHeight, endHeight, chainIds[, first])` with both heights at least
+//!   1, the end at or below the capture bound, at most `Bound::window` heights (never above
+//!   [`MAX_HEIGHT_SPAN`]) and an explicit list of chain ids. The selection under the root may
+//!   only use the fields of `child`: columns of the row read and objects read by key or hash,
+//!   no list or connection, no argument.
 //!
-//! Left out: tip-relative routes (`/txs/recent`, `/stats`, `/coins`, balances, `/v1/txs`), GraphQL
-//! roots that read state now or relative to the tip (`lastBlockHeight`, `networkInfo`,
-//! `blocksFromDepth`, `completedBlockHeights`, accounts and balances, `pactQuery`,
-//! `gasLimitEstimate`, `transactionsByPublicKey`, `node`/`nodes`, ...), `transfers` by account
-//! (stock has no height bound on it), a bound above the capture bound, `minimumDepth` above the
-//! confirmations, `/txs/search?pactid=` (a pact can still continue), and any selection of a
-//! field that reads state now (`balance`, `totalBalance`, `chainAccounts`,
-//! `nonFungibleTokenBalances`, `minerAccount` beyond its name). `crossChainTransfer` is kept
-//! with a caveat: a late continuation can still fill it in.
+//! Everything else is left out with its reason (`<family>: <why>`): events, transfers,
+//! transactions lists, searches, account histories, cursors, `minimumDepth`, empty or malformed
+//! keys, zero or inverted heights, repeated parameters or arguments, several root fields.
 //!
 //! A request pinned by key or hash can still name a tx or block newer than the bound; the
 //! capture checks the heights in ours' answer before it asks stock (`capture.rs`).
@@ -194,18 +186,78 @@ pub struct Bound {
     /// Highest height an answer may hold: the lowest tip read less `confirmations`.
     pub height: u64,
     pub confirmations: u64,
+    /// Most heights (`endHeight - startHeight + 1`) a `blocksFromHeight` may cover, 1 to
+    /// [`MAX_HEIGHT_SPAN`].
+    pub window: u64,
+    /// The same for the built-in edge shapes.
+    pub edge_window: u64,
 }
 
-/// The immutability filter: the pinned request (maybe rewritten with a bound) or the reason it
-/// is left out.
+/// The most heights a `blocksFromHeight` sent to stock may ever cover.
+pub const MAX_HEIGHT_SPAN: u64 = 20;
+/// Default of `--max-window`.
+pub const DEFAULT_MAX_WINDOW: u64 = MAX_HEIGHT_SPAN;
+/// Default of `--edge-window`.
+pub const DEFAULT_EDGE_WINDOW: u64 = 1;
+/// Most entries of `chainIds` (and of `first`) on a `blocksFromHeight` sent to stock.
+const MAX_CHAIN_IDS: usize = 20;
+const MAX_FIRST: u64 = 100;
+/// The words every "not on the allowlist" reason carries.
+pub const NOT_ALLOWED: &str = "not on the stock allowlist";
+
+impl Bound {
+    pub fn new(height: u64, confirmations: u64) -> Bound {
+        Bound {
+            height,
+            confirmations,
+            window: DEFAULT_MAX_WINDOW,
+            edge_window: DEFAULT_EDGE_WINDOW,
+        }
+    }
+
+    /// The bound a candidate of `source` is judged by (edges get their own, narrower window).
+    pub fn for_source(self, source: &str) -> Bound {
+        if source == "edge" {
+            Bound {
+                window: self.edge_window,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Both windows within 1 to [`MAX_HEIGHT_SPAN`].
+    pub fn check_windows(max_window: u64, edge_window: u64) -> anyhow::Result<()> {
+        for (n, w) in [("max-window", max_window), ("edge-window", edge_window)] {
+            anyhow::ensure!(
+                (1..=MAX_HEIGHT_SPAN).contains(&w),
+                "{n} must be 1 to {MAX_HEIGHT_SPAN} heights (got {w})"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A request key or block hash as stock stores it: 43 base64url characters (32 bytes, no
+/// padding). Anything else (empty, a guess, an encoded or padded form) is not a lookup stock is
+/// known to answer from an index.
+pub fn well_formed_key(s: &str) -> bool {
+    s.len() == 43
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// The stock allowlist and the immutability filter: the request as it may be sent to stock, or
+/// the reason it is left out (`<family>: <why>`). Nothing is rewritten.
 pub fn classify(req: &Req, b: Bound) -> Result<Pinned, String> {
     match req {
-        Req::Rest { path } => classify_rest(path, b),
+        Req::Rest { path } => classify_rest(path),
         Req::Gql {
             query,
             variables,
             operation_name,
-        } => classify_gql(query, variables, operation_name.as_deref(), b, true),
+        } => classify_gql(query, variables, operation_name.as_deref(), b),
     }
 }
 
@@ -213,89 +265,44 @@ pub fn classify(req: &Req, b: Bound) -> Result<Pinned, String> {
 // REST
 // ---------------------------------------------------------------------------------------------
 
-fn classify_rest(path: &str, b: Bound) -> Result<Pinned, String> {
+/// `/txs/tx?requestkey=K` and `/txs/txs?requestkey=K`, K one well-formed request key, written
+/// as is: no other parameter, no repeat, no percent-encoding. chainweb-data answers them from
+/// its request-key index.
+fn classify_rest(path: &str) -> Result<Pinned, String> {
     if !is_clean_path(path) {
         return Err("rest: not a clean path".into());
     }
     let route = RouteKind::from_path(path);
     let family = format!("rest-{}", route.as_str());
-    let q = path.split_once('?').map_or("", |x| x.1);
-    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes())
-        .into_owned()
-        .collect();
-    let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let has = |k: &str| get(k).is_some_and(|v| !v.is_empty());
-    let done = |req: Req, rewritten: bool, pins: &[&str]| {
-        let shape = rest_shape(&req, &family);
-        Ok(Pinned {
-            req,
-            rewritten,
-            family: family.clone(),
-            shape,
-            pins: pins.iter().map(|s| s.to_string()).collect(),
-            caveats: Vec::new(),
-        })
-    };
-    match route {
-        RouteKind::Tx | RouteKind::Txs => {
-            if has("requestkey") {
-                done(Req::rest(path), false, &["requestkey"])
-            } else {
-                done(Req::rest(path), false, &["error-shape"])
-            }
-        }
-        RouteKind::Events if has("requestkey") || has("blockhash") => {
-            let pin = if has("requestkey") {
-                "requestkey"
-            } else {
-                "blockhash"
-            };
-            done(Req::rest(path), false, &[pin])
-        }
-        RouteKind::Search if has("search") == has("pactid") => {
-            // Neither or both: an error that cannot change.
-            done(Req::rest(path), false, &["error-shape"])
-        }
-        RouteKind::Search if has("pactid") => {
-            Err("rest-search: pactid (a pact can still continue)".into())
-        }
-        RouteKind::Account | RouteKind::Events | RouteKind::Search => {
-            match get("maxheight").filter(|v| !v.is_empty()) {
-                Some(v) => match v.parse::<u64>() {
-                    Ok(m) if m <= b.height => done(Req::rest(path), false, &["maxheight"]),
-                    Ok(_) => Err(format!("{family}: maxheight above the bound")),
-                    Err(_) => done(Req::rest(path), false, &["error-shape"]),
-                },
-                None => {
-                    if let Some(h) = get("next").and_then(cwd_next_height) {
-                        if h <= b.height {
-                            return done(Req::rest(path), false, &["next"]);
-                        }
-                    }
-                    // An empty `maxheight=` is replaced, not repeated.
-                    let (base, query) = path.split_once('?').unwrap_or((path, ""));
-                    let kept: Vec<&str> = query
-                        .split('&')
-                        .filter(|s| !s.is_empty() && *s != "maxheight" && *s != "maxheight=")
-                        .collect();
-                    let sep = if kept.is_empty() { '?' } else { '&' };
-                    let new = if kept.is_empty() {
-                        format!("{base}{sep}maxheight={}", b.height)
-                    } else {
-                        format!("{base}?{}{sep}maxheight={}", kept.join("&"), b.height)
-                    };
-                    let mut p = done(Req::rest(&new), true, &["maxheight+"])?;
-                    // chainweb-data's account list without `minheight` is a moving recent window
-                    // (docs/api.md): its answer is a stable reference only where ours equals it.
-                    if route == RouteKind::Account && !has("minheight") {
-                        p.caveats.push("cwd-no-minheight".into());
-                    }
-                    Ok(p)
-                }
-            }
-        }
-        _ => Err(format!("{family}: tip-relative route")),
+    let (base, q) = path.split_once('?').unwrap_or((path, ""));
+    if !matches!(base, "/txs/tx" | "/txs/txs") {
+        return Err(format!("{family}: route {NOT_ALLOWED}"));
     }
+    let Some(key) = q.strip_prefix("requestkey=") else {
+        return Err(format!(
+            "{family}: needs one requestkey parameter and nothing else"
+        ));
+    };
+    if key.contains(['&', ';', '=']) {
+        return Err(format!(
+            "{family}: needs one requestkey parameter and nothing else"
+        ));
+    }
+    if !well_formed_key(key) {
+        return Err(format!(
+            "{family}: requestkey not a well-formed request key"
+        ));
+    }
+    let req = Req::rest(path);
+    let shape = rest_shape(&req, &family);
+    Ok(Pinned {
+        req,
+        rewritten: false,
+        family,
+        shape,
+        pins: vec!["requestkey".into()],
+        caveats: Vec::new(),
+    })
 }
 
 fn rest_shape(req: &Req, family: &str) -> String {
@@ -311,49 +318,83 @@ fn rest_shape(req: &Req, family: &str) -> String {
     format!("{family}?{}", keys.join(","))
 }
 
-/// The height of a chainweb-data `next` token (standard base64 without padding of Haskell
-/// `show` text, `((height, ...), offset)`; docs/api.md "next tokens from chainweb-data").
-pub fn cwd_next_height(token: &str) -> Option<u64> {
-    use base64::Engine;
-    // A `+` sent unescaped in a query reads back as a space.
-    let t = token.replace(' ', "+");
-    let t = t.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(t)
-        .ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let rest = text.strip_prefix("((")?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || !rest[digits.len()..].starts_with(',') {
-        return None;
-    }
-    digits.parse().ok()
-}
-
 // ---------------------------------------------------------------------------------------------
 // GraphQL
 // ---------------------------------------------------------------------------------------------
 
-/// Fields whose value is read now, wherever they are selected.
-const MUTABLE_FIELDS: &[&str] = &[
-    "balance",
-    "totalBalance",
-    "chainAccounts",
-    "nonFungibleTokenBalances",
-];
-/// `minerAccount` children that do not change.
-const MINER_STABLE: &[&str] = &["accountName", "chainId", "fungibleName", "__typename"];
-/// Fields kept with a caveat.
-const CAVEAT_FIELDS: &[&str] = &["crossChainTransfer"];
+/// The object types reachable under an allowlisted root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ty {
+    Transaction,
+    Command,
+    Meta,
+    Payload,
+    Sig,
+    TxResult,
+    Block,
+    BlockConnection,
+    BlockEdge,
+    PageInfo,
+}
 
+/// The fields stock may be asked for under an allowlisted root: `Some(None)` a leaf (a column
+/// of the row already read), `Some(Some(t))` an object read by primary key or hash, `None` not
+/// allowed. No list or connection is reachable (a block's `transactions` or `events`, a result's
+/// `events` or `transfers`, `signers`, `crossChainTransfer`, `eventCount`), nor any field read
+/// now (`balance`, accounts), nor a field stock resolves with a call to its node per block
+/// (`minerAccount`, a Pact `/local`; `powHash`, an HTTP fetch without a timeout).
+fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
+    use Ty::*;
+    if field == "__typename" {
+        return Some(None);
+    }
+    Some(match (ty, field) {
+        (Transaction, "hash" | "id") => None,
+        (Transaction, "cmd") => Some(Command),
+        (Transaction, "result") => Some(TxResult),
+        (Transaction, "sigs") => Some(Sig),
+        (Command, "networkId" | "nonce") => None,
+        (Command, "meta") => Some(Meta),
+        (Command, "payload") => Some(Payload),
+        (Meta, "chainId" | "creationTime" | "gasLimit" | "gasPrice" | "sender" | "ttl") => None,
+        (Payload, "code" | "data" | "pactId" | "proof" | "rollback" | "step") => None,
+        (Sig, "sig") => None,
+        (
+            TxResult,
+            "badResult" | "goodResult" | "gas" | "height" | "logs" | "continuation"
+            | "transactionId" | "status",
+        ) => None,
+        (TxResult, "block") => Some(Block),
+        (
+            Block,
+            "hash" | "id" | "height" | "chainId" | "creationTime" | "difficulty" | "epoch"
+            | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase",
+        ) => None,
+        (Block, "parent") => Some(Block),
+        (BlockConnection, "edges") => Some(BlockEdge),
+        (BlockConnection, "pageInfo") => Some(PageInfo),
+        (BlockEdge, "cursor") => None,
+        (BlockEdge, "node") => Some(Block),
+        (PageInfo, "hasNextPage" | "hasPreviousPage" | "startCursor" | "endCursor") => None,
+        _ => return None,
+    })
+}
+
+/// A GraphQL document stock may be sent: one query operation with exactly one root field,
+/// `transaction(requestKey:)`, `block(hash:)` or a short `blocksFromHeight`, its arguments
+/// resolved through variables and defaults, and a selection that stays on [`child`]. Aliases do
+/// not matter (the field name is read) and fragments are followed.
 fn classify_gql(
     query: &str,
     variables: &Map<String, Value>,
     operation_name: Option<&str>,
     b: Bound,
-    may_rewrite: bool,
 ) -> Result<Pinned, String> {
     use async_graphql_parser::types::{DocumentOperations, OperationType, Selection};
+    // Stock skips its own complexity check for this operation name.
+    if operation_name == Some("IntrospectionQuery") {
+        return Err("gql: operationName IntrospectionQuery".into());
+    }
     let doc = async_graphql_parser::parse_query(query).map_err(|_| "gql: not parsed")?;
     if doc
         .operations
@@ -412,158 +453,104 @@ fn classify_gql(
     let mut root_names: Vec<String> = roots.iter().map(|f| f.node.name.node.to_string()).collect();
     root_names.sort();
     root_names.dedup();
-    if root_names.iter().all(|n| n == "__typename") {
-        return Err("gql: introspection only".into());
-    }
     let family = format!("gql-{}", root_names.join("+"));
-
-    // Fields that read state now, anywhere in the selection.
-    let mut caveats = Vec::new();
-    for f in &roots {
-        scan_fields(&f.node.selection_set.node, &doc, None, 0, &mut caveats)?;
+    if roots.len() != 1 {
+        return Err(format!("{family}: more than one root field"));
     }
-
-    let arg = |f: &async_graphql_parser::Positioned<async_graphql_parser::types::Field>,
-               name: &str|
-     -> ArgVal {
-        let Some((_, v)) = f
+    let f = roots[0];
+    let name = f.node.name.node.as_str();
+    let allowed: &[&str] = match name {
+        "transaction" => &["requestKey"],
+        "block" => &["hash"],
+        "blocksFromHeight" => &["startHeight", "endHeight", "chainIds", "first"],
+        _ => return Err(format!("{family}: root {NOT_ALLOWED}")),
+    };
+    let mut args: HashMap<&str, Value> = HashMap::new();
+    for (n, v) in &f.node.arguments {
+        let n = n.node.as_str();
+        if !allowed.contains(&n) {
+            return Err(format!("{family}: argument {n} {NOT_ALLOWED}"));
+        }
+        // Variables resolved from the request, then from the defaults; unset is null.
+        let resolved = v
             .node
-            .arguments
-            .iter()
-            .find(|(n, _)| n.node.as_str() == name)
-        else {
-            return ArgVal::Absent;
-        };
-        match v.node.clone().into_const() {
-            Some(c) => match c.into_json() {
-                Ok(Value::Null) | Err(_) => ArgVal::Null,
-                Ok(j) => ArgVal::Val(j),
-            },
-            None => {
-                let text = v.node.to_string();
-                match text.strip_prefix('$') {
-                    Some(var) => match variables.get(var).or_else(|| defaults.get(var)) {
-                        Some(Value::Null) | None => ArgVal::UnsetVar(var.to_string()),
-                        Some(j) => ArgVal::Val(j.clone()),
-                    },
-                    None => ArgVal::Null,
-                }
-            }
+            .clone()
+            .into_const_with(|var| {
+                let j = variables
+                    .get(var.as_str())
+                    .or_else(|| defaults.get(var.as_str()))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                serde_json::from_value(j).map_err(|_| ())
+            })
+            .ok()
+            .and_then(|c| c.into_json().ok())
+            .ok_or_else(|| format!("{family}: argument {n} not readable"))?;
+        if args.insert(n, resolved).is_some() {
+            return Err(format!("{family}: argument {n} given twice"));
+        }
+    }
+    let key = |a: &str| -> Result<(), String> {
+        match args.get(a) {
+            Some(Value::String(s)) if well_formed_key(s) => Ok(()),
+            _ => Err(format!("{family}: {a} not a well-formed key")),
         }
     };
-
-    let mut pins = Vec::new();
-    // (root field, argument to add, how) for an unbounded list we may bound.
-    let mut fixes: Vec<(usize, &'static str, ArgVal)> = Vec::new();
-    for (i, f) in roots.iter().enumerate() {
-        let name = f.node.name.node.as_str();
-        if name == "__typename" {
-            continue;
+    let height = |a: &str| -> Result<u64, String> {
+        match args.get(a).and_then(Value::as_u64) {
+            Some(h) if h >= 1 => Ok(h),
+            _ => Err(format!("{family}: {a} missing, zero or not a height")),
         }
-        if let ArgVal::Val(d) = arg(f, "minimumDepth") {
-            if as_u64(&d).is_none_or(|d| d > b.confirmations) {
-                return Err(format!("{family}: minimumDepth above the confirmations"));
-            }
+    };
+    let (ty, pins): (Ty, &[&str]) = match name {
+        "transaction" => {
+            key("requestKey")?;
+            (Ty::Transaction, &["requestKey"])
         }
-        if !matches!(
-            arg(f, "after"),
-            ArgVal::Absent | ArgVal::Null | ArgVal::UnsetVar(_)
-        ) || !matches!(
-            arg(f, "before"),
-            ArgVal::Absent | ArgVal::Null | ArgVal::UnsetVar(_)
-        ) {
-            push_unique(&mut caveats, "cursor");
+        "block" => {
+            key("hash")?;
+            (Ty::Block, &["hash"])
         }
-        let keyed = |k: &str| matches!(arg(f, k), ArgVal::Val(_));
-        match name {
-            "transaction" if keyed("requestKey") => pins.push("requestKey".to_string()),
-            "block" if keyed("hash") => pins.push("hash".to_string()),
-            "transactions" | "transfers" | "events" if keyed("requestKey") => {
-                pins.push("requestKey".to_string())
+        _ => {
+            let (lo, hi) = (height("startHeight")?, height("endHeight")?);
+            if hi < lo {
+                return Err(format!("{family}: endHeight below startHeight"));
             }
-            "transactions" | "transfers" | "events" if keyed("blockHash") => {
-                pins.push("blockHash".to_string())
+            if hi > b.height {
+                return Err(format!("{family}: endHeight above the bound"));
             }
-            "transactions" | "events" | "blocksFromHeight" => {
-                let bound_arg = if name == "blocksFromHeight" {
-                    "endHeight"
-                } else {
-                    "maxHeight"
-                };
-                match arg(f, bound_arg) {
-                    ArgVal::Val(v) => match as_u64(&v) {
-                        Some(m) if m <= b.height => pins.push(bound_arg.to_string()),
-                        Some(_) => return Err(format!("{family}: {bound_arg} above the bound")),
-                        None => return Err(format!("{family}: {bound_arg} not a height")),
-                    },
-                    other => {
-                        if !may_rewrite {
-                            return Err(format!("{family}: no {bound_arg}"));
-                        }
-                        fixes.push((i, bound_arg, other));
-                    }
+            let most = b.window.min(MAX_HEIGHT_SPAN);
+            if hi - lo + 1 > most {
+                return Err(format!("{family}: more than {most} heights"));
+            }
+            let chains_ok = match args.get("chainIds") {
+                Some(Value::Array(a)) => {
+                    let ids: HashSet<&str> = a.iter().filter_map(Value::as_str).collect();
+                    !a.is_empty()
+                        && a.len() <= MAX_CHAIN_IDS
+                        && ids.len() == a.len()
+                        && ids.iter().all(|c| {
+                            (1..=2).contains(&c.len()) && c.bytes().all(|d| d.is_ascii_digit())
+                        })
+                }
+                _ => false,
+            };
+            if !chains_ok {
+                return Err(format!(
+                    "{family}: chainIds not an explicit list of chain ids"
+                ));
+            }
+            if let Some(v) = args.get("first") {
+                if v.as_u64().is_none_or(|n| n == 0 || n > MAX_FIRST) {
+                    return Err(format!("{family}: first not 1 to {MAX_FIRST}"));
                 }
             }
-            "transfers" => return Err(format!("{family}: transfers without key or hash")),
-            "transaction" | "block" => return Err(format!("{family}: no key")),
-            _ => return Err(format!("{family}: tip-relative or state root")),
+            (Ty::BlockConnection, &["startHeight", "endHeight"])
         }
-    }
-
-    if !fixes.is_empty() {
-        let mut new_query = query.to_string();
-        let mut new_vars = variables.clone();
-        // Insert from the end so earlier offsets stay valid.
-        let mut inserts: Vec<(usize, String)> = Vec::new();
-        for (i, bound_arg, how) in fixes {
-            match how {
-                ArgVal::UnsetVar(var) => {
-                    new_vars.insert(var, json!(b.height));
-                }
-                ArgVal::Absent => {
-                    let f = roots[i];
-                    let start = byte_offset(query, f.node.name.pos)
-                        .ok_or("gql: field position out of range")?;
-                    let after_name = start + f.node.name.node.len();
-                    let rest = &query[after_name..];
-                    let skip =
-                        rest.len() - rest.trim_start_matches([' ', '\t', '\r', '\n', ',']).len();
-                    if rest[skip..].starts_with('(') {
-                        inserts.push((
-                            after_name + skip + 1,
-                            format!("{bound_arg}: {}, ", b.height),
-                        ));
-                    } else {
-                        inserts.push((after_name, format!("({bound_arg}: {})", b.height)));
-                    }
-                }
-                _ => return Err(format!("{family}: {bound_arg} is null")),
-            }
-        }
-        inserts.sort_by_key(|x| std::cmp::Reverse(x.0));
-        for (at, text) in inserts {
-            new_query.insert_str(at, &text);
-        }
-        let mut p = classify_gql(&new_query, &new_vars, operation_name, b, false)?;
-        p.rewritten = true;
-        p.pins = p
-            .pins
-            .into_iter()
-            .map(|x| {
-                if x == "maxHeight" || x == "endHeight" {
-                    format!("{x}+")
-                } else {
-                    x
-                }
-            })
-            .collect();
-        p.req = Req::Gql {
-            query: new_query,
-            variables: new_vars,
-            operation_name: operation_name.map(str::to_string),
-        };
-        return Ok(p);
-    }
+    };
+    let mut budget = Budget::default();
+    check_selection(&f.node.selection_set.node, &doc, ty, 0, &mut budget)
+        .map_err(|e| format!("{family}: {e}"))?;
 
     let mut var_names: Vec<&str> = variables
         .iter()
@@ -577,8 +564,6 @@ fn classify_gql(
         operation_name.unwrap_or(""),
         var_names.join(",")
     );
-    pins.sort();
-    pins.dedup();
     Ok(Pinned {
         req: Req::Gql {
             query: query.to_string(),
@@ -588,64 +573,89 @@ fn classify_gql(
         rewritten: false,
         family,
         shape,
-        pins,
-        caveats,
+        pins: pins.iter().map(|s| s.to_string()).collect(),
+        caveats: Vec::new(),
     })
 }
 
-#[derive(Debug, Clone)]
-enum ArgVal {
-    Absent,
-    Null,
-    /// A variable with no value (or null) and no default.
-    UnsetVar(String),
-    Val(Value),
+/// The most fields one document may select, counted after fragments are expanded.
+const MAX_SELECTED_FIELDS: usize = 64;
+/// The most selection items (fields, inline fragments, spreads) one document may visit: a
+/// fragment that spreads others twice over would otherwise be walked exponentially often.
+const MAX_SELECTION_ITEMS: usize = 256;
+
+/// What a selection walk has used so far.
+#[derive(Default)]
+struct Budget {
+    fields: usize,
+    items: usize,
 }
 
-fn as_u64(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
-}
-
-fn push_unique(v: &mut Vec<String>, s: &str) {
-    if !v.iter().any(|x| x == s) {
-        v.push(s.to_string());
-    }
-}
-
-/// Walks a selection set: an error for a field that reads state now, a caveat for one that can
-/// still be filled in.
-fn scan_fields(
+/// Walks a selection under type `ty`: every field must be on [`child`] and take no argument.
+/// Under one parent (fragments expanded into it) a response key or a field name may appear
+/// once, and the document as a whole selects at most [`MAX_SELECTED_FIELDS`] fields.
+fn check_selection(
     set: &async_graphql_parser::types::SelectionSet,
     doc: &async_graphql_parser::types::ExecutableDocument,
-    parent: Option<&str>,
+    ty: Ty,
     depth: usize,
-    caveats: &mut Vec<String>,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    walk_selection(set, doc, ty, depth, budget, &mut seen)
+}
+
+fn walk_selection(
+    set: &async_graphql_parser::types::SelectionSet,
+    doc: &async_graphql_parser::types::ExecutableDocument,
+    ty: Ty,
+    depth: usize,
+    budget: &mut Budget,
+    seen: &mut HashSet<String>,
 ) -> Result<(), String> {
     use async_graphql_parser::types::Selection;
     if depth > 32 {
-        return Err("gql: selection too deep".into());
+        return Err("selection too deep".into());
     }
     for s in &set.items {
+        budget.items += 1;
+        if budget.items > MAX_SELECTION_ITEMS {
+            return Err(format!(
+                "selection has more than {MAX_SELECTION_ITEMS} items"
+            ));
+        }
         match &s.node {
             Selection::Field(f) => {
                 let n = f.node.name.node.as_str();
-                if MUTABLE_FIELDS.contains(&n) {
-                    return Err(format!("gql: selects {n} (read now)"));
+                let Some(next) = child(ty, n) else {
+                    return Err(format!("selects {ty:?}.{n} ({NOT_ALLOWED})"));
+                };
+                if !f.node.arguments.is_empty() {
+                    return Err(format!("selects {ty:?}.{n} with arguments"));
                 }
-                if parent == Some("minerAccount") && !MINER_STABLE.contains(&n) {
-                    return Err(format!("gql: selects minerAccount.{n} (read now)"));
+                budget.fields += 1;
+                if budget.fields > MAX_SELECTED_FIELDS {
+                    return Err(format!("selects more than {MAX_SELECTED_FIELDS} fields"));
                 }
-                if CAVEAT_FIELDS.contains(&n) {
-                    push_unique(caveats, n);
+                let key = f.node.response_key().node.as_str();
+                if !seen.insert(format!("key:{key}")) {
+                    return Err(format!("selects response key {key} twice under {ty:?}"));
                 }
-                scan_fields(&f.node.selection_set.node, doc, Some(n), depth + 1, caveats)?;
+                if !seen.insert(format!("field:{n}")) {
+                    return Err(format!("selects {ty:?}.{n} twice (aliases)"));
+                }
+                match next {
+                    Some(t) => {
+                        check_selection(&f.node.selection_set.node, doc, t, depth + 1, budget)?
+                    }
+                    None if !f.node.selection_set.node.items.is_empty() => {
+                        return Err(format!("selects {ty:?}.{n} with a selection"));
+                    }
+                    None => {}
+                }
             }
             Selection::InlineFragment(i) => {
-                scan_fields(&i.node.selection_set.node, doc, parent, depth + 1, caveats)?
+                walk_selection(&i.node.selection_set.node, doc, ty, depth + 1, budget, seen)?
             }
             Selection::FragmentSpread(fs) => {
                 let n = fs.node.fragment_name.node.as_str();
@@ -653,34 +663,19 @@ fn scan_fields(
                     .fragments
                     .iter()
                     .find(|(k, _)| k.as_str() == n)
-                    .ok_or("gql: unknown fragment")?;
-                scan_fields(
+                    .ok_or("unknown fragment")?;
+                walk_selection(
                     &fd.1.node.selection_set.node,
                     doc,
-                    parent,
+                    ty,
                     depth + 1,
-                    caveats,
+                    budget,
+                    seen,
                 )?;
             }
         }
     }
     Ok(())
-}
-
-/// Byte offset of a parser position (one-based line and character column).
-fn byte_offset(text: &str, pos: async_graphql_parser::Pos) -> Option<usize> {
-    let mut off = 0;
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        if i + 1 == pos.line {
-            let col = line
-                .char_indices()
-                .nth(pos.column.checked_sub(1)?)
-                .map(|(b, _)| b)?;
-            return Some(off + col);
-        }
-        off += line.len();
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -880,11 +875,11 @@ pub fn read_corpus(path: &Path, skips: &mut Skips) -> anyhow::Result<Vec<Candida
 /// GraphQL document for a request-key seed.
 const SEED_TX: &str = "query GoldenTx($requestKey: String!) { transaction(requestKey: $requestKey) { hash cmd { meta { chainId creationTime sender } } result { ... on TransactionResult { height badResult goodResult gas block { hash height chainId } } } } }";
 /// GraphQL document for a height seed (one chain, one height).
-const SEED_BLOCKS: &str = "query GoldenBlocks($startHeight: Int!, $endHeight: Int, $chainIds: [String!]) { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds) { edges { node { hash height chainId creationTime payloadHash transactions { totalCount } } } } }";
+const SEED_BLOCKS: &str = "query GoldenBlocks($startHeight: Int!, $endHeight: Int, $chainIds: [String!]) { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds) { edges { node { hash height chainId creationTime payloadHash } } } }";
 
 /// Candidates from the edge seeds file (`compare/seeds/<network>.toml`): request keys on
-/// `/txs/tx`, `/txs/txs` and GraphQL `transaction`; heights as one-height `blocksFromHeight`;
-/// accounts on `/txs/account` (bounded by the filter). Pact ids are left out (not pinned).
+/// `/txs/tx`, `/txs/txs` and GraphQL `transaction`; heights as one-height `blocksFromHeight`.
+/// Accounts and pact ids are left out (not on the stock allowlist).
 pub fn read_seeds(path: &Path) -> anyhow::Result<Vec<Candidate>> {
     let g = crate::gen::seeds::SeedGen::load(path)?;
     let mut out = Vec::new();
@@ -919,91 +914,32 @@ pub fn read_seeds(path: &Path) -> anyhow::Result<Vec<Candidate>> {
                     json!({ "startHeight": h, "endHeight": h, "chainIds": chains }),
                 )));
             }
-            crate::gen::seeds::SeedKind::Account => {
-                let a: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
-                out.push(c(Req::rest(&format!("/txs/account/{a}?limit=50"))));
-                if let Some(t) = &s.token {
-                    out.push(c(Req::rest(&format!(
-                        "/txs/account/{a}?token={}&limit=50",
-                        enc(t)
-                    ))));
-                }
-            }
-            crate::gen::seeds::SeedKind::PactId => {}
+            crate::gen::seeds::SeedKind::Account | crate::gen::seeds::SeedKind::PactId => {}
         }
     }
     Ok(out)
 }
 
-/// Built-in edge and error shapes: bad and unknown keys, a missing account, empty windows,
-/// limits at and past the cap, missing parameters. `{H}` is the bound height.
+/// Built-in edge shapes: allowlisted lookups with well-formed inputs stock has no row for (an
+/// unknown request key or block hash, a chain id that does not exist), each answered from an
+/// index. `{H}` is the bound height. Error shapes that only test a parser (no key, a malformed
+/// key or hash) and every list, search or account shape are not here: they are not on the
+/// stock allowlist.
 const EDGE_REST: &[&str] = &[
-    "/txs/tx",
-    "/txs/tx?requestkey=",
-    "/txs/tx?requestkey=not-a-request-key",
     "/txs/tx?requestkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "/txs/txs?requestkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    "/txs/txs?requestkey=not-a-request-key",
-    "/txs/events?requestkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    "/txs/events?blockhash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?maxheight={H}",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?minheight={H}&maxheight={H}&limit=1",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?maxheight=notanumber",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?maxheight={H}&limit=0",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?maxheight={H}&offset=10001",
-    "/txs/events?modulename=coin&name=TRANSFER&minheight={H}&maxheight={H}&limit=1",
-    "/txs/events?modulename=coin&name=TRANSFER&minheight={H}&maxheight={H}&limit=0",
-    "/txs/events?modulename=no-such-module&minheight={H}&maxheight={H}",
-    "/txs/search",
-    "/txs/search?search=coin&pactid=x",
-    "/txs/search?search=ab&maxheight={H}",
-    "/txs/search?search=coin.transfer&minheight={H}&maxheight={H}&limit=250",
-    "/txs/search?search=coin.transfer&minheight={H}&maxheight={H}&limit=251",
-    "/txs/account/k:0000000000000000000000000000000000000000000000000000000000000000?maxheight={H}&next=bm90LWEtdG9rZW4",
 ];
 const EDGE_GQL: &[(&str, &str)] = &[
-    (
-        "query GoldenEdgeTx($requestKey: String!) { transaction(requestKey: $requestKey) { hash } }",
-        r#"{"requestKey":"not-a-request-key"}"#,
-    ),
     (
         "query GoldenEdgeTx($requestKey: String!) { transaction(requestKey: $requestKey) { hash } }",
         r#"{"requestKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
     ),
     (
         "query GoldenEdgeBlock($hash: String!) { block(hash: $hash) { hash height } }",
-        r#"{"hash":"not-a-hash"}"#,
-    ),
-    (
-        "query GoldenEdgeTxs($requestKey: String) { transactions(requestKey: $requestKey) { totalCount edges { node { hash } } } }",
-        r#"{"requestKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
-    ),
-    (
-        "query GoldenEdgeEvents($blockHash: String) { events(qualifiedEventName: \"coin.TRANSFER\", blockHash: $blockHash) { totalCount edges { node { requestKey } } } }",
-        r#"{"blockHash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
-    ),
-    (
-        "query GoldenEdgeAcct($a: String) { transactions(accountName: $a, maxHeight: {H}) { totalCount edges { node { hash } } } }",
-        r#"{"a":"k:0000000000000000000000000000000000000000000000000000000000000000"}"#,
-    ),
-    (
-        "query GoldenEdgeFirst { transactions(accountName: \"k:0000000000000000000000000000000000000000000000000000000000000000\", maxHeight: {H}, first: 0) { totalCount } }",
-        "{}",
-    ),
-    (
-        "query GoldenEdgeFirstCap { transactions(accountName: \"k:0000000000000000000000000000000000000000000000000000000000000000\", maxHeight: {H}, first: 1001) { totalCount } }",
-        "{}",
-    ),
-    (
-        "query GoldenEdgeEmptyHeights { blocksFromHeight(startHeight: {H}, endHeight: 0, chainIds: [\"0\"]) { edges { node { hash } } } }",
-        "{}",
+        r#"{"hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
     ),
     (
         "query GoldenEdgeBadChain { blocksFromHeight(startHeight: {H}, endHeight: {H}, chainIds: [\"20\"]) { edges { node { hash } } } }",
-        "{}",
-    ),
-    (
-        "query GoldenEdgeMinHeightAboveMax { events(qualifiedEventName: \"coin.TRANSFER\", minHeight: {H}, maxHeight: 1) { totalCount } }",
         "{}",
     ),
 ];
@@ -1032,6 +968,12 @@ pub fn edges(h: u64) -> Vec<Candidate> {
     out
 }
 
+/// Why a planned item must not be sent to stock under the current allowlist (`None`: it may).
+/// The stored request is judged as it is.
+pub fn unsafe_for_stock(it: &Item, b: Bound) -> Option<String> {
+    classify(&it.request, b.for_source(&it.source)).err()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Filter, dedup, stratified pick
 // ---------------------------------------------------------------------------------------------
@@ -1047,6 +989,40 @@ pub struct FilterStats {
     pub excluded: BTreeMap<String, u64>,
     /// Up to three example requests per reason (for review; the data dir is private).
     pub excluded_examples: BTreeMap<String, Vec<Req>>,
+    /// Per family: candidates on the allowlist, and the ones left out by reason.
+    pub per_family: BTreeMap<String, FamilyStats>,
+}
+
+/// One family's share of [`FilterStats`] (`selected` is filled in after the stratified pick).
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct FamilyStats {
+    pub allowlisted: u64,
+    pub selected: u64,
+    pub excluded: BTreeMap<String, u64>,
+}
+
+/// The family of an exclusion reason (`<family>: <why>`).
+pub fn reason_family(why: &str) -> &str {
+    why.split_once(": ").map_or(why, |x| x.0)
+}
+
+impl FilterStats {
+    /// Per family: selected, allowlisted, excluded and the reasons, one family per block (the
+    /// `--plan-only` printout).
+    pub fn per_family_text(&self) -> String {
+        let mut out = String::new();
+        for (fam, s) in &self.per_family {
+            let ex: u64 = s.excluded.values().sum();
+            out += &format!(
+                "{fam}: selected {}, allowlisted {}, excluded {ex}\n",
+                s.selected, s.allowlisted
+            );
+            for (why, n) in &s.excluded {
+                out += &format!("    excluded {n}: {why}\n");
+            }
+        }
+        out
+    }
 }
 
 /// Runs the filter over the candidates and merges duplicates (by normalised request, after any
@@ -1056,9 +1032,14 @@ pub fn filter(cands: Vec<Candidate>, b: Bound, stats: &mut FilterStats) -> Vec<I
     let mut out: Vec<Item> = Vec::new();
     for c in cands {
         stats.candidates += 1;
-        match classify(&c.req, b) {
+        match classify(&c.req, b.for_source(c.source)) {
             Ok(p) => {
                 stats.pinned += 1;
+                stats
+                    .per_family
+                    .entry(p.family.clone())
+                    .or_default()
+                    .allowlisted += 1;
                 if p.rewritten {
                     stats.rewritten += 1;
                 }
@@ -1084,6 +1065,13 @@ pub fn filter(cands: Vec<Candidate>, b: Bound, stats: &mut FilterStats) -> Vec<I
                 });
             }
             Err(why) => {
+                *stats
+                    .per_family
+                    .entry(reason_family(&why).to_string())
+                    .or_default()
+                    .excluded
+                    .entry(why.clone())
+                    .or_default() += 1;
                 *stats.excluded.entry(why.clone()).or_default() += 1;
                 let ex = stats.excluded_examples.entry(why).or_default();
                 if ex.len() < 3 {
@@ -1145,5 +1133,7 @@ pub fn stratify(items: Vec<Item>, max_items: usize, per_shape: usize) -> Vec<Ite
     out
 }
 
+#[cfg(test)]
+mod stock_tests;
 #[cfg(test)]
 mod tests;
