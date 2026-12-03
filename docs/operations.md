@@ -1210,9 +1210,13 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   outcomes whose A is ours (`floor-golden`; compared entries top up the total). There is no
   acceptance path.
 - Golden replay (D, `kda-compare golden replay`, after the probes within the same deadline):
-  `golden_slice` entries (default 100) of the corpus in `golden_dir` (no default: unset, the
-  family is off and v2 is INCONCLUSIVE), slot = the hour since the epoch, so the slices walk
-  the whole corpus. A changed answer (`golden-diff`, `shape-diff`) is unexplained and FAILs
+  `golden_slice` entries (default 100; an integer below the floor of 50 is refused at config
+  load) of the corpus in `golden_dir` (no default: unset, the family is off and v2 is
+  INCONCLUSIVE), slot = the hour since the epoch, so the slices walk the whole corpus. Only
+  ours' local targets are replayed: the A sides of the compare config's `[<ours>, "node"]`
+  pairs, passed by name (`--rest-ours`, `--gql-ours`); with no such pair, or two for one API,
+  nothing is replayed. A replay that does not run (that case, a nonzero exit, a missing
+  binary) is INCONCLUSIVE with its own code, `golden-replay-error`, and the reason. A changed answer (`golden-diff`, `shape-diff`) is unexplained and FAILs
   v2; a corpus or golden-update manifest error (`golden-config`) is a config error and FAILs
   v2; ours' designed load shedding (`golden-shed`) is not compared. v1 does not read the
   golden family. Building and updating the corpus: docs/comparison.md, "Golden corpus".
@@ -1267,7 +1271,8 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
-`floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`. The v2 part of the summary ends with one line
+`floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`, `floor-golden`,
+`golden-replay-error`. The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.

@@ -111,7 +111,8 @@ class Hour:
         def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
             if "golden" in cmd:
                 self.golden_cmds.append(cmd)
-                return subprocess.CompletedProcess(cmd, 0, self.golden(cmd), "")
+                r = self.golden(cmd)
+                return r if isinstance(r, subprocess.CompletedProcess) else subprocess.CompletedProcess(cmd, 0, r, "")
             if "probe-batch" in cmd:
                 self.probe_cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, self.probe(cmd), "")
@@ -1274,6 +1275,71 @@ class Golden(unittest.TestCase):
                 self.assertEqual((gf["attempted"], gf["compared"]), (0, 0), pair)
                 self.assertNotEqual(rep["v2"]["status"], "PASS", pair)
                 self.assertTrue({"floor-golden", "unattributed"} <= codes(rep), (pair, codes(rep)))
+
+    def test_the_local_ours_targets_are_named_never_a_peer(self):
+        # M2: `peer` and `gpeer` share ours' kinds; only the A of the `[<ours>, "node"]` pair
+        # is replayed, named explicitly.
+        h = self.run_golden(None)
+        with h as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+        cmd = h.golden_cmds[0]
+        self.assertEqual(cmd[cmd.index("--rest-ours") + 1], "compat")
+        self.assertNotIn("--gql-ours", cmd, "gql has no [gql, \"node\"] pair here")
+        self.assertNotIn("peer", cmd)
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "c.toml")
+            with open(conf, "w") as f:
+                f.write(COMPARE.replace('["gql", "nl"]', '["gql", "node"]'))
+            self.assertEqual(H.golden_ours(conf), ({"--rest-ours": "compat", "--gql-ours": "gql"}, None))
+            # Two ours targets with a node pair for one API: refused, not picked by name.
+            with open(conf, "w") as f:
+                f.write(COMPARE.replace('["cwd", "node"]', '["peer", "node"]'))
+            ours, why = H.golden_ours(conf)
+            self.assertIsNone(ours)
+            self.assertIn("several ours targets", why)
+
+    def test_no_or_ambiguous_ours_target_runs_nothing_and_says_why(self):
+        for compare in (COMPARE.replace('["compat", "node"]', '["compat", "kt"]'),
+                        COMPARE.replace('["cwd", "node"]', '["peer", "node"]')):
+            h = Hour(250, all_good(), compare=compare)
+            with h as rep:
+                self.assertEqual(h.golden_cmds, [])
+                self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+                self.assertIn("golden-replay-error", codes(rep))
+
+    def test_a_replay_that_fails_to_run_is_inconclusive_with_a_named_reason(self):
+        # L4: a nonzero exit with no lines (a missing target, an unreadable config).
+        fail = lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "Error: no target compat in the config")  # noqa: E731
+        with self.run_golden(fail) as rep:
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+            self.assertEqual(codes(rep), {"golden-replay-error", "floor-golden"})
+            r = [x for x in rep["v2"]["reasons"] if x.startswith("golden-replay-error")]
+            self.assertTrue(r and "no target compat" in r[0], rep["v2"]["reasons"])
+            self.assertTrue(rep["v2"]["families"]["golden"]["failed"])
+        # A nonzero exit after a diff still FAILs on the diff.
+        lines = [golden_line(0, "golden-diff", golden_sha256="a" * 64, new_sha256="b" * 64)]
+        crash = lambda cmd: subprocess.CompletedProcess(cmd, 101, golden_out(*lines), "panic")  # noqa: E731
+        with self.run_golden(crash) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("unexplained", codes(rep))
+        # Off (no golden_dir) is not a failure to run.
+        with Hour(250, all_good(), cfg={"golden_dir": None}) as rep:
+            self.assertNotIn("golden-replay-error", codes(rep))
+
+    def test_golden_slice_below_the_floor_is_refused_at_config_load(self):
+        # L3
+        for bad in (49, 0, -1, "100", 100.0, True, None):
+            self.assertTrue(H.config_errors(dict(H.DEFAULTS, golden_slice=bad)), bad)
+        self.assertEqual(H.config_errors(dict(H.DEFAULTS, golden_slice=50)), [])
+        self.assertEqual(H.config_errors(dict(H.DEFAULTS)), [])
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "h.toml")
+            with open(conf, "w") as f:
+                f.write('log = "x"\ncompare_config = "y"\nout_dir = "%s"\ngolden_slice = 10\n' % d)
+            err = io.StringIO()
+            with mock.patch.object(H.sys, "stderr", err):
+                self.assertEqual(H.main(["--config", conf]), 2)
+            self.assertIn("golden_slice", err.getvalue())
 
     def test_dry_run_runs_no_golden(self):
         h = Hour(250, all_good(), dry=True)

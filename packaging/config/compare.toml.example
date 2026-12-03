@@ -16,6 +16,10 @@ seeds = "/usr/share/kda-indexer/compare/seeds/mainnet01.toml"
 out_dir = "/var/lib/kda-indexer/compare-mainnet01/out"
 metrics_bind = "127.0.0.1:31368"   # 31369 is the indexer's admin port
 max_body_bytes = 8388608   # per target response, after decompression
+# The golden corpus this host replays (docs/comparison.md "Golden corpus"), pinned: the sha256
+# of its manifest.json, as `kda-compare golden classify` / `golden update` print it. Required
+# by `golden replay`: unset or different = a config FAIL (golden-config) every hour.
+# golden_manifest_sha256 = "<64 lowercase hex>"
 # (A, B): B is a target name or "node" (the node oracle). A pair compares only the requests
 # both sides serve: chainweb_data serves every compat route but /v1/txs, kda_txs and
 # kda_txs_via_cwd only /v1/txs, kda_indexer_compat all of them.

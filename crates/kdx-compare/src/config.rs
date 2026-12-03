@@ -68,6 +68,12 @@ pub struct CompareConfig {
     /// seconds, on top of the random draws (a 2% share of them). Unset = random draws only.
     #[serde(default)]
     pub coins_every_secs: Option<u64>,
+    /// The golden corpus this host replays, pinned: the sha256 (64 lowercase hex) of its
+    /// `manifest.json` (`kda-compare golden classify` and `golden update` print it).
+    /// `golden replay` treats a corpus whose manifest hashes otherwise, or an unset pin, as a
+    /// corpus error (`golden-config`, a config FAIL). docs/comparison.md "Golden corpus".
+    #[serde(default)]
+    pub golden_manifest_sha256: Option<String>,
 }
 
 /// `[graphql]`: where the operation documents come from.
@@ -449,6 +455,11 @@ impl CompareConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.rate_rps.is_finite() || self.rate_rps <= 0.0 {
             bail!("rate_rps must be > 0");
+        }
+        if let Some(p) = &self.golden_manifest_sha256 {
+            if p.len() != 64 || !p.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+                bail!("golden_manifest_sha256 must be 64 lowercase hex characters");
+            }
         }
         for (a, b) in &self.pairs {
             if !self.targets.contains_key(a) {

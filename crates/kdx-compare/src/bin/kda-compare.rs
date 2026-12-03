@@ -307,10 +307,11 @@ enum GoldenCmd {
         /// The corpus directory to write (private data; keep it outside the repository).
         #[arg(long)]
         out: PathBuf,
-        /// ours' compat target (default: the first `kda_indexer_compat`).
+        /// ours' compat target (default: the only `kda_indexer_compat`; refused when there
+        /// are several). Naming only one of --rest-ours / --gql-ours leaves the other API out.
         #[arg(long)]
         rest_ours: Option<String>,
-        /// ours' GraphQL target (default: the first `kda_indexer_graphql`).
+        /// ours' GraphQL target (default: the only `kda_indexer_graphql`).
         #[arg(long)]
         gql_ours: Option<String>,
         /// Requests per second to ours.
@@ -334,6 +335,30 @@ enum GoldenCmd {
         /// golden-update manifest entry to apply.
         #[arg(long)]
         ours_metrics: Option<String>,
+        #[arg(long)]
+        rest_ours: Option<String>,
+        #[arg(long)]
+        gql_ours: Option<String>,
+        /// Requests per second to ours.
+        #[arg(long, default_value_t = 5.0)]
+        rps_ours: f64,
+    },
+    /// Carry the deployed build's golden-update manifest into a corpus: each entry the
+    /// manifest replaces is re-read from ours and kept with the new answer only when it is the
+    /// manifest's new hash, still immutable and verified by the config's node pairs (no stock);
+    /// otherwise it is dropped with its reason. Writes a new corpus directory `--out`
+    /// atomically and prints its manifest sha256 (the new `golden_manifest_sha256`).
+    /// docs/comparison.md "Golden corpus".
+    Update {
+        /// The corpus in use (must verify and match the config's golden_manifest_sha256).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// The new corpus directory; must not exist.
+        #[arg(long)]
+        out: PathBuf,
+        /// ours' `/metrics` URL: ours must run this kda-compare's clean build.
+        #[arg(long)]
+        ours_metrics: String,
         #[arg(long)]
         rest_ours: Option<String>,
         #[arg(long)]
@@ -638,6 +663,29 @@ async fn main() -> anyhow::Result<()> {
             };
             let mut out = std::io::stdout();
             kdx_compare::golden::corpus::replay(&cfg, &o, &mut out).await
+        }
+        Cmd::Golden {
+            cmd:
+                GoldenCmd::Update {
+                    corpus,
+                    out,
+                    ours_metrics,
+                    rest_ours,
+                    gql_ours,
+                    rps_ours,
+                },
+        } => {
+            let o = kdx_compare::golden::corpus::UpdateOpts {
+                corpus,
+                out,
+                ours_metrics,
+                rest: rest_ours,
+                gql: gql_ours,
+                rps: rps_ours,
+            };
+            let rep = kdx_compare::golden::corpus::update(cfg, &o).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(())
         }
         Cmd::Gen {
             count,

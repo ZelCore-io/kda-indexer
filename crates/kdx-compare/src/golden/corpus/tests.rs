@@ -411,6 +411,8 @@ async fn replay_reports_a_golden_diff_and_a_corpus_error() {
         gql: None,
         rps: 100.0,
     };
+    let mut cfg = cfg;
+    cfg.golden_manifest_sha256 = Some(load_corpus(dir.path()).unwrap().manifest_sha256);
     let mut out = Vec::new();
     replay(&cfg, &o, &mut out).await.unwrap();
     let lines: Vec<Value> = String::from_utf8(out)
@@ -483,4 +485,415 @@ async fn classify_writes_a_corpus_from_a_capture() {
     assert_eq!(c.entries.len(), 1);
     assert_eq!(c.entries[0].kind, "edge");
     assert_eq!(c.shapes["compat:tx|requestkey"].statuses.len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 1 (PR #122 review): H1, M1, M2, M3, L1, L2
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn h1_a_superseded_answer_is_a_golden_diff_when_the_build_carries_the_update() {
+    let e = accept(&rec(1)).unwrap();
+    let shapes = learn_shapes(&[rec(1)]);
+    let u = Updates(vec![Update {
+        id: e.id.clone(),
+        old_sha256: e.sha256.clone(),
+        new_sha256: sha('b'),
+        reason: "synthetic fix".into(),
+        pr: 87,
+    }]);
+    // Ours runs the build whose manifest replaces the answer, and gives the old one back: a
+    // revert of the reviewed change.
+    let j = judge(&e, &live(&e.answer), &u, &Ok(()), &shapes);
+    assert_eq!(j.class, "golden-diff");
+    let note = j.note.unwrap();
+    assert!(note.contains("superseded answer returned (pr87)"), "{note}");
+    assert_eq!(j.new_sha256.as_deref(), Some(e.sha256.as_str()));
+    // Another build (the update not deployed): the old answer is still right.
+    let other: Result<(), String> = Err("other build".into());
+    assert_eq!(
+        judge(&e, &live(&e.answer), &u, &other, &shapes).class,
+        "match"
+    );
+    // An update of another entry, or of another old answer, does not touch this one.
+    let mut u2 = u.clone();
+    u2.0[0].id = "id9999".into();
+    assert_eq!(
+        judge(&e, &live(&e.answer), &u2, &Ok(()), &shapes).class,
+        "match"
+    );
+    let mut u3 = u.clone();
+    u3.0[0].old_sha256 = sha('c');
+    assert_eq!(
+        judge(&e, &live(&e.answer), &u3, &Ok(()), &shapes).class,
+        "match"
+    );
+}
+
+/// A capture record of a GraphQL `transaction(requestKey)` with `sel` under its result.
+fn gql_rec(n: u32, sel: &str, result: Value) -> Value {
+    let q = format!(
+        "{{ transaction(requestKey: \"{}\") {{ result {{ ... on TransactionResult {{ {sel} }} }} }} }}",
+        key(n)
+    );
+    let body = json!({"data": {"transaction": {"result": result}}});
+    let mut r = rec(n);
+    r["family"] = json!("gql:transaction");
+    r["shape"] = json!("gql:transaction|synthetic");
+    r["request"] = json!({"query": q, "variables": {}});
+    r["pins"] = json!(["requestKey"]);
+    r["ours"] = side(200, &body, Some(100));
+    r["stock"] = side(200, &body, Some(100));
+    r
+}
+
+#[test]
+fn m1_a_cross_chain_transfer_is_rejected_through_select() {
+    // The same transaction without the field passes every rule: the control.
+    let plain = gql_rec(
+        3,
+        "transfers(first: 5) { edges { node { amount requestKey } } }",
+        json!({"transfers": {"edges": [{"node": {"amount": 1, "requestKey": key(3)}}]}}),
+    );
+    assert!(accept(&plain).is_ok(), "{:?}", accept(&plain).err());
+    // An initiation captured before its continuation: `crossChainTransfer: null`. No caveat is
+    // set on the record; select's own classification sets it.
+    let pending = gql_rec(
+        4,
+        "transfers(first: 5) { edges { node { amount requestKey crossChainTransfer { requestKey } } } }",
+        json!({"transfers": {"edges": [{"node": {"amount": 1, "requestKey": key(4), "crossChainTransfer": null}}]}}),
+    );
+    assert!(pending.get("caveats").is_none());
+    let why = assess(&pending).unwrap_err();
+    assert_eq!(why, "caveat: crossChainTransfer");
+    assert_eq!(reason_code(&why), "caveat");
+    // A completed one cannot be told apart reliably either: also rejected.
+    let done = gql_rec(
+        5,
+        "transfers(first: 5) { edges { node { amount ccx: crossChainTransfer { requestKey } } } }",
+        json!({"transfers": {"edges": [{"node": {"amount": 1, "ccx": {"requestKey": key(6)}}}]}}),
+    );
+    assert_eq!(assess(&done).unwrap_err(), "caveat: crossChainTransfer");
+    // select sets the caveat on the planned item itself.
+    let Req::Gql { query, .. } = serde_json::from_value::<Req>(pending["request"].clone()).unwrap()
+    else {
+        panic!("not GraphQL")
+    };
+    assert_eq!(
+        select::gql_caveats(&query),
+        vec!["crossChainTransfer".to_string()]
+    );
+}
+
+fn two_compat_cfg(a: &str, b: &str) -> CompareConfig {
+    let mut cfg = cfg_for(a);
+    let extra: CompareConfig = toml::from_str(&format!(
+        "network = \"mainnet01\"\n[node]\nurl = \"http://127.0.0.1:9\"\n[targets.a-peer]\nurl = \"{b}\"\nkind = \"kda_indexer_compat\"\n"
+    ))
+    .unwrap();
+    cfg.targets.extend(extra.targets);
+    cfg
+}
+
+#[test]
+fn m2_ours_is_never_guessed_among_several_targets() {
+    let cfg = two_compat_cfg("http://127.0.0.1:1", "http://127.0.0.1:2");
+    // `a-peer` sorts before `compat`: without a name, the pick is refused, not the first.
+    let err = Ours::new(&cfg, None, None, 1.0).err().unwrap().to_string();
+    assert!(err.contains("name ours' target explicitly"), "{err}");
+    let o = Ours::new(&cfg, Some("compat"), None, 1.0).unwrap();
+    assert_eq!(o.rest.as_ref().unwrap().name, "compat");
+    // Naming one API leaves the other out rather than guessing it, even when the config has
+    // exactly one target of that kind (here a peer).
+    assert!(o.gql.is_none());
+    let mut with_gpeer = cfg.clone();
+    let g: CompareConfig = toml::from_str(
+        "network = \"mainnet01\"\n[node]\nurl = \"http://127.0.0.1:9\"\n[targets.gpeer]\nurl = \"http://127.0.0.1:3\"\nkind = \"kda_indexer_graphql\"\n",
+    )
+    .unwrap();
+    with_gpeer.targets.extend(g.targets);
+    let o = Ours::new(&with_gpeer, Some("compat"), None, 1.0).unwrap();
+    assert!(o.gql.is_none(), "the GraphQL peer was picked as ours");
+    // A single target of the kind is still the default.
+    let one = cfg_for("http://127.0.0.1:1");
+    assert_eq!(
+        Ours::new(&one, None, None, 1.0).unwrap().rest.unwrap().name,
+        "compat"
+    );
+}
+
+#[tokio::test]
+async fn m2_replay_asks_only_the_named_target() {
+    let local = Arc::new(Mutex::new(Vec::new()));
+    let peer = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = two_compat_cfg(
+        &compat_mock(local.clone()).await,
+        &compat_mock(peer.clone()).await,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_corpus(dir.path(), &corpus_of(2), &learn_shapes(&[rec(0)])).unwrap();
+    cfg.golden_manifest_sha256 = Some(load_corpus(dir.path()).unwrap().manifest_sha256);
+    let o = ReplayOpts {
+        corpus: dir.path().to_path_buf(),
+        slice: 2,
+        slot: 0,
+        ours_metrics: None,
+        rest: Some("compat".into()),
+        gql: None,
+        rps: 100.0,
+    };
+    let mut out = Vec::new();
+    replay(&cfg, &o, &mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("\"compat/golden\""), "{text}");
+    assert!(!text.contains("a-peer"), "{text}");
+    assert_eq!(local.lock().unwrap().len(), 2);
+    assert_eq!(peer.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn l1_the_corpus_must_match_the_configs_pin() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = cfg_for(&compat_mock(calls.clone()).await);
+    let dir = tempfile::tempdir().unwrap();
+    write_corpus(dir.path(), &corpus_of(2), &learn_shapes(&[rec(0)])).unwrap();
+    let real = load_corpus(dir.path()).unwrap().manifest_sha256;
+    assert_eq!(
+        real,
+        hex::encode(Sha256::digest(
+            std::fs::read(dir.path().join("manifest.json")).unwrap()
+        ))
+    );
+    let o = ReplayOpts {
+        corpus: dir.path().to_path_buf(),
+        slice: 2,
+        slot: 0,
+        ours_metrics: None,
+        rest: None,
+        gql: None,
+        rps: 100.0,
+    };
+    // A consistent corpus that is not the pinned one, or no pin at all: a config error,
+    // nothing asked.
+    for pin in [Some(sha('a')), None] {
+        cfg.golden_manifest_sha256 = pin.clone();
+        let mut out = Vec::new();
+        replay(&cfg, &o, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.contains("golden-config") && text.contains("golden_manifest_sha256"),
+            "{text}"
+        );
+    }
+    assert_eq!(calls.lock().unwrap().len(), 0);
+    cfg.golden_manifest_sha256 = Some(real.clone());
+    let mut out = Vec::new();
+    replay(&cfg, &o, &mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("golden-config"), "{text}");
+    assert!(
+        text.contains(&real),
+        "the build summary names the manifest sha: {text}"
+    );
+    // The config rejects a malformed pin at load.
+    cfg.golden_manifest_sha256 = Some("ABC".into());
+    assert!(cfg.validate().is_err());
+    cfg.golden_manifest_sha256 = Some(real);
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn l2_corpus_loads_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    write_corpus(dir.path(), &corpus_of(3), &learn_shapes(&[rec(0)])).unwrap();
+    assert!(load_corpus_with(dir.path(), LIMITS).is_ok());
+    let corpus_len = std::fs::metadata(dir.path().join("corpus.jsonl"))
+        .unwrap()
+        .len();
+    let small = Limits {
+        corpus_bytes: corpus_len - 1,
+        ..LIMITS
+    };
+    let errs = load_corpus_with(dir.path(), small).unwrap_err().join("; ");
+    assert!(errs.contains("corpus.jsonl: larger than the cap"), "{errs}");
+    let few = Limits {
+        entries: 2,
+        ..LIMITS
+    };
+    let errs = load_corpus_with(dir.path(), few).unwrap_err().join("; ");
+    assert!(errs.contains("over the cap of 2"), "{errs}");
+    let side = Limits {
+        side_bytes: 10,
+        ..LIMITS
+    };
+    let errs = load_corpus_with(dir.path(), side).unwrap_err().join("; ");
+    assert!(
+        errs.contains("manifest.json: larger than the cap"),
+        "{errs}"
+    );
+    const { assert!(MAX_CORPUS_BYTES >= 1 << 20 && MAX_CORPUS_ENTRIES >= 1000) };
+}
+
+/// The entry of `rec(1)` with a reviewed update to the `failure` answer the compat mock gives.
+fn updated_pair() -> (Entry, Update, Answer) {
+    let e = accept(&rec(1)).unwrap();
+    let new = Answer::new(
+        200,
+        format!(
+            r#"[{{"requestKey":"{}","height":100,"result":{{"status":"failure"}}}}]"#,
+            key(1)
+        )
+        .as_bytes(),
+    );
+    let u = Update {
+        id: e.id.clone(),
+        old_sha256: e.sha256.clone(),
+        new_sha256: new.sha256(),
+        reason: "synthetic fix".into(),
+        pr: 87,
+    };
+    (e, u, new)
+}
+
+#[test]
+fn m3_update_accepts_a_node_verified_immutable_new_answer() {
+    let (e, u, new) = updated_pair();
+    let n = apply_update(
+        &e,
+        &u,
+        Some(&new),
+        &NodeVerdict::Verified,
+        Some(&new),
+        "abc",
+    )
+    .unwrap();
+    assert_eq!(n.sha256, u.new_sha256);
+    assert_eq!(n.answer, new);
+    assert_eq!(
+        (n.id.as_str(), n.request.clone()),
+        (e.id.as_str(), e.request.clone())
+    );
+    assert_eq!(n.kind, "node-verified");
+    assert_eq!(n.captured_build.as_deref(), Some("abc"));
+}
+
+#[test]
+fn m3_update_rejects_what_is_not_proven() {
+    let (e, u, new) = updated_pair();
+    let ok = NodeVerdict::Verified;
+    let why = |l: Option<&Answer>, n: &NodeVerdict, a: Option<&Answer>| {
+        apply_update(&e, &u, l, n, a, "abc").unwrap_err()
+    };
+    // Ours does not give the manifest's new answer.
+    assert!(why(Some(&e.answer), &ok, Some(&e.answer)).starts_with("not-the-update"));
+    assert_eq!(why(None, &ok, None), "live-unread");
+    // The node does not verify it.
+    assert!(why(Some(&new), &NodeVerdict::NoPair, Some(&new)).starts_with("node-unverified"));
+    assert!(why(
+        Some(&new),
+        &NodeVerdict::Not("node-diff".into()),
+        Some(&new)
+    )
+    .starts_with("node-unverified"));
+    // Ours changed between the node check and the re-read.
+    assert_eq!(
+        why(Some(&new), &ok, Some(&e.answer)),
+        "ours-changed-during-update"
+    );
+    // The new answer is no longer immutable: a height above the bound, a tip-relative key,
+    // an empty answer, a 4xx.
+    let mk = |body: Value, status: u16| Answer::new(status, body.to_string().as_bytes());
+    for (a, code) in [
+        (
+            mk(json!([{"requestKey": key(1), "height": 5000}]), 200),
+            "above-bound",
+        ),
+        (
+            mk(
+                json!([{"requestKey": key(1), "height": 100, "confirmations": 7}]),
+                200,
+            ),
+            "time-varying field",
+        ),
+        (mk(json!([]), 200), "empty-answer"),
+        (mk(json!({"error": "x"}), 400), "status 400"),
+    ] {
+        let u = Update {
+            new_sha256: a.sha256(),
+            ..u.clone()
+        };
+        let w = apply_update(&e, &u, Some(&a), &ok, Some(&a), "abc").unwrap_err();
+        assert!(w.starts_with(code), "{code}: {w}");
+    }
+}
+
+#[tokio::test]
+async fn m3_update_drops_unverified_entries_and_writes_a_new_corpus() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let cfg = cfg_for(&compat_mock(calls.clone()).await);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("corpus");
+    let es = corpus_of(3);
+    write_corpus(&src, &es, &learn_shapes(&[rec(0)])).unwrap();
+    let before = std::fs::read(src.join("manifest.json")).unwrap();
+    let corpus = load_corpus(&src).unwrap();
+    let (_, u, _) = updated_pair();
+    let ours = Ours::new(&cfg, None, None, 100.0).unwrap();
+    let o = UpdateOpts {
+        corpus: src.clone(),
+        out: dir.path().join("corpus-2"),
+        ours_metrics: String::new(),
+        rest: None,
+        gql: None,
+        rps: 100.0,
+    };
+    // No node context: the updated entry cannot be verified and is dropped; the others stay.
+    let rep = update_entries(&corpus, &Updates(vec![u]), &ours, None, "abc", &o)
+        .await
+        .unwrap();
+    assert_eq!(rep["dropped"][0]["id"], "id0001", "{rep}");
+    assert!(rep["dropped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("node-unverified"));
+    assert_eq!(rep["accepted"], json!([]));
+    let c = load_corpus(&o.out).unwrap();
+    assert_eq!(
+        c.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["id0000", "id0002"]
+    );
+    assert_eq!(rep["manifest_sha256"], json!(c.manifest_sha256));
+    // Only the updated entry was asked (twice: before and after the node check).
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    // The source corpus is untouched.
+    assert_eq!(std::fs::read(src.join("manifest.json")).unwrap(), before);
+}
+
+#[test]
+fn m3_update_writes_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let shapes = learn_shapes(&[rec(0)]);
+    let out = dir.path().join("new");
+    let sha = write_corpus_atomic(&out, &corpus_of(2), &shapes).unwrap();
+    assert_eq!(load_corpus(&out).unwrap().manifest_sha256, sha);
+    // An existing directory is never written into.
+    let before = std::fs::read(out.join("manifest.json")).unwrap();
+    assert!(write_corpus_atomic(&out, &corpus_of(3), &shapes).is_err());
+    assert_eq!(std::fs::read(out.join("manifest.json")).unwrap(), before);
+    // A corpus that does not verify (two entries with one id) is never published, and the
+    // staging directory is gone.
+    let mut dup = corpus_of(2);
+    dup[1].id = dup[0].id.clone();
+    let bad = dir.path().join("bad");
+    let err = write_corpus_atomic(&bad, &dup, &shapes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not verify"), "{err}");
+    assert!(!bad.exists());
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["new"], "{left:?}");
 }

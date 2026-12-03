@@ -6,7 +6,8 @@
 //! (counted in `classify.json`):
 //! - the capture is whole: neither side failed, no `persistent_failure`;
 //! - the answer is immutable: T1's filter still accepts the request at the record's bound
-//!   ([`select::classify`]), the item has a pin from [`IMMUTABLE_PINS`] and no caveat, the
+//!   ([`select::classify`]), the item has a pin from [`IMMUTABLE_PINS`] and no caveat (the
+//!   record's or the filter's own: [`select::gql_caveats`], any `crossChainTransfer`), the
 //!   bound was at least [`MIN_SAFE_DEPTH`] below the tip, no height in either answer is above
 //!   the bound, the request names nothing tip-relative or account-state ([`TIME_VARYING_REQ`])
 //!   and the answer has no such key ([`TIME_VARYING_KEYS`]); a 2xx answer must have been
@@ -27,18 +28,24 @@
 //! It holds captured client requests: it lives on the hosts only (mode 0640, a private
 //! directory), never in the repository.
 //!
-//! **Replay** loads the corpus and verifies it first (manifest format, file hashes, each
-//! entry's answer hash, no duplicate id): any error is one `golden-config` line (a config
+//! **Replay** loads the corpus and verifies it first (size caps, manifest format, file hashes,
+//! each entry's answer hash, no duplicate id, the manifest's sha256 equal to the compare
+//! config's `golden_manifest_sha256`): any error is one `golden-config` line (a config
 //! FAIL in the hourly check) and nothing is replayed. It then asks ours for an hourly
 //! rotating slice ([`slice`]: `--slice` entries, slot `--slot`, every entry once per
 //! `ceil(entries / slice)` slots) and judges each answer ([`judge`]):
-//! `match` (same answer hash), `allowlisted` (a [`Updates`] entry of the golden-update
+//! `match` (same answer hash, unless this build's manifest replaces that answer: then
+//! `golden-diff`, a reverted change), `allowlisted` (a [`Updates`] entry of the golden-update
 //! manifest names this id, the corpus hash and the new hash, and ours runs the build this
 //! kda-compare was built from), `golden-diff` or `shape-diff` (unexplained: the answer
 //! changed; `shape-diff` when it also breaks the E6 catalogue), `a-error` (ours failed:
 //! transport, 5xx, a GraphQL error), `golden-shed` (ours' designed load shedding: not
 //! compared), `golden-config` (an update would apply but the builds differ, or the manifest is
 //! malformed).
+//!
+//! **Update** ([`update`]) carries the deployed build's manifest into a new corpus directory:
+//! each replaced entry is re-read from ours and kept only when node-verified and still
+//! immutable, otherwise dropped with its reason; written atomically ([`write_corpus_atomic`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -103,6 +110,14 @@ pub const TIME_VARYING_KEYS: &[&str] = &[
 ];
 /// Shape violations kept per answer.
 const SHAPE_MAX: usize = 5;
+/// The most bytes of `corpus.jsonl` a load reads (every hour reads and hashes the whole file):
+/// a bigger file is a corpus error (`golden-config`), and classify and update refuse to write
+/// one.
+pub const MAX_CORPUS_BYTES: u64 = 64 << 20;
+/// The most bytes of `manifest.json` and of `shapes.json` a load reads.
+pub const MAX_SIDE_FILE_BYTES: u64 = 16 << 20;
+/// The most entries a corpus may hold.
+pub const MAX_CORPUS_ENTRIES: usize = 100_000;
 
 // ---------------------------------------------------------------------------------------------
 // Answers
@@ -309,8 +324,14 @@ pub fn assess(rec: &Value) -> Result<Pre, String> {
         edge_window: MAX_HEIGHT_SPAN,
         ..Bound::new(bound, confirmations)
     };
-    if let Err(e) = select::classify(&req, b) {
-        return Err(format!("not-immutable: {e}"));
+    match select::classify(&req, b) {
+        Err(e) => return Err(format!("not-immutable: {e}")),
+        // T1's own caveats ([`select::gql_caveats`]): a selected `crossChainTransfer`.
+        Ok(p) => {
+            if let Some(c) = p.caveats.first() {
+                return Err(format!("caveat: {c}"));
+            }
+        }
     }
     for side in [ours_side, stock_side] {
         if let Some(h) = side.get("max_height").and_then(Value::as_u64) {
@@ -395,6 +416,58 @@ pub fn reason_code(why: &str) -> &str {
 pub struct Corpus {
     pub entries: Vec<Entry>,
     pub shapes: Catalogue,
+    /// sha256 of `manifest.json` as read: the value the compare config pins
+    /// (`golden_manifest_sha256`).
+    pub manifest_sha256: String,
+}
+
+/// The size caps of a corpus load ([`MAX_CORPUS_BYTES`] and the rest).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub corpus_bytes: u64,
+    pub side_bytes: u64,
+    pub entries: usize,
+}
+
+pub const LIMITS: Limits = Limits {
+    corpus_bytes: MAX_CORPUS_BYTES,
+    side_bytes: MAX_SIDE_FILE_BYTES,
+    entries: MAX_CORPUS_ENTRIES,
+};
+
+/// The file, or an error when it cannot be read or is over `max` bytes (never more than
+/// `max + 1` bytes are read).
+fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let n = path
+        .file_name()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let f = std::fs::File::open(path).map_err(|e| format!("{n}: {e}"))?;
+    let mut buf = Vec::new();
+    f.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{n}: {e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{n}: larger than the cap of {max} bytes"));
+    }
+    Ok(buf)
+}
+
+/// The compare config's pin (`golden_manifest_sha256`) against the loaded corpus: a corpus
+/// error when it is unset or differs.
+pub fn pin_check(pin: Option<&str>, c: &Corpus) -> Result<(), String> {
+    match pin {
+        None => Err(
+            "golden_manifest_sha256 is not set in the compare config (the corpus is not pinned)"
+                .into(),
+        ),
+        Some(p) if p != c.manifest_sha256 => Err(format!(
+            "manifest.json sha256 {} is not the compare config's golden_manifest_sha256 {p}",
+            c.manifest_sha256
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 fn sha_hex(b: &[u8]) -> String {
@@ -411,12 +484,21 @@ pub fn write_corpus(dir: &Path, entries: &[Entry], shapes: &Catalogue) -> anyhow
     }
     let mut sorted: Vec<&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    anyhow::ensure!(
+        sorted.len() <= MAX_CORPUS_ENTRIES,
+        "{} entries, over the cap of {MAX_CORPUS_ENTRIES}",
+        sorted.len()
+    );
     let mut text = String::new();
     for e in &sorted {
         text += &serde_json::to_string(e)?;
         text.push('\n');
     }
     let shapes_text = serde_json::to_string(shapes)?;
+    anyhow::ensure!(
+        text.len() as u64 <= MAX_CORPUS_BYTES && shapes_text.len() as u64 <= MAX_SIDE_FILE_BYTES,
+        "corpus.jsonl or shapes.json over its cap ({MAX_CORPUS_BYTES} / {MAX_SIDE_FILE_BYTES} bytes)"
+    );
     write_private(&dir.join("corpus.jsonl"), &text)?;
     write_private(&dir.join("shapes.json"), &shapes_text)?;
     let items: Map<String, Value> = sorted
@@ -438,11 +520,24 @@ pub fn write_corpus(dir: &Path, entries: &[Entry], shapes: &Catalogue) -> anyhow
 
 /// Loads and verifies a corpus: every problem found, or the corpus.
 pub fn load_corpus(dir: &Path) -> Result<Corpus, Vec<String>> {
-    let read = |n: &str| std::fs::read(dir.join(n)).map_err(|e| vec![format!("{n}: {e}")]);
-    let manifest: Value = serde_json::from_slice(&read("manifest.json")?)
-        .map_err(|e| vec![format!("manifest.json: {e}")])?;
-    let text = read("corpus.jsonl")?;
-    let shapes_text = read("shapes.json")?;
+    load_corpus_with(dir, LIMITS)
+}
+
+/// [`load_corpus`] with explicit size caps.
+pub fn load_corpus_with(dir: &Path, lim: Limits) -> Result<Corpus, Vec<String>> {
+    let read = |n: &str, max: u64| read_capped(&dir.join(n), max).map_err(|e| vec![e]);
+    let manifest_bytes = read("manifest.json", lim.side_bytes)?;
+    let manifest: Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| vec![format!("manifest.json: {e}")])?;
+    let listed = manifest.get("entries").and_then(Value::as_u64);
+    if listed.is_none_or(|n| n > lim.entries as u64) {
+        return Err(vec![format!(
+            "manifest.json: entries {listed:?} missing or over the cap of {}",
+            lim.entries
+        )]);
+    }
+    let text = read("corpus.jsonl", lim.corpus_bytes)?;
+    let shapes_text = read("shapes.json", lim.side_bytes)?;
     let mut errs = Vec::new();
     if manifest.get("format").and_then(Value::as_str) != Some(CORPUS_FORMAT) {
         errs.push(format!("manifest.json: format is not {CORPUS_FORMAT}"));
@@ -494,7 +589,11 @@ pub fn load_corpus(dir: &Path) -> Result<Corpus, Vec<String>> {
     }
     if errs.is_empty() {
         entries.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Corpus { entries, shapes })
+        Ok(Corpus {
+            entries,
+            shapes,
+            manifest_sha256: sha_hex(&manifest_bytes),
+        })
     } else {
         Err(errs)
     }
@@ -569,6 +668,11 @@ impl Updates {
         } else {
             Err(errs)
         }
+    }
+
+    /// The update that replaces answer `old` of entry `id`, whatever its new answer.
+    pub fn replacing(&self, id: &str, old: &str) -> Option<&Update> {
+        self.0.iter().find(|u| u.id == id && u.old_sha256 == old)
     }
 
     fn find(&self, id: &str, old: &str, new: &str) -> Option<&Update> {
@@ -670,6 +774,22 @@ pub fn judge(
     }
     let now = a.sha256();
     if now == e.sha256 {
+        // The running build's manifest replaces this answer: ours giving it back is a revert of
+        // a reviewed change, never a match.
+        if build.is_ok() {
+            if let Some(u) = updates.replacing(&e.id, &e.sha256) {
+                return Judged {
+                    new_sha256: Some(now),
+                    ..j(
+                        "golden-diff",
+                        Some(format!(
+                            "superseded answer returned (pr{}): this build's golden-update manifest replaces it with {}",
+                            u.pr, u.new_sha256
+                        )),
+                    )
+                };
+            }
+        }
         return j("match", None);
     }
     if let Some(u) = updates.find(&e.id, &e.sha256, &now) {
@@ -747,11 +867,21 @@ fn build_target(
                 .get(n)
                 .with_context(|| format!("no target {n} in the config"))?,
         )),
-        None => cfg
-            .targets
-            .iter()
-            .find(|(_, t)| t.kind == kind)
-            .map(|(n, t)| (n.clone(), t)),
+        // No name: the one target of the kind. Replica peers share ours' kinds, so with more
+        // than one the pick would be a guess (a peer replayed as ours): refused.
+        None => {
+            let all: Vec<_> = cfg.targets.iter().filter(|(_, t)| t.kind == kind).collect();
+            anyhow::ensure!(
+                all.len() <= 1,
+                "{} targets are {kind:?} ({}): name ours' target explicitly",
+                all.len(),
+                all.iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            all.first().map(|(n, t)| ((*n).clone(), *t))
+        }
     };
     let Some((n, t)) = found else {
         return Ok(None);
@@ -789,9 +919,16 @@ impl Ours {
         gql: Option<&str>,
         rps: f64,
     ) -> anyhow::Result<Ours> {
+        // Named targets: only those. One API named and the other not means ours has no target
+        // for the other API here (its entries are `golden-config`), never a guessed one.
+        let explicit = rest.is_some() || gql.is_some();
+        let pick = |kind, name: Option<&str>| match name {
+            None if explicit => Ok(None),
+            n => build_target(cfg, kind, n, rps),
+        };
         let o = Ours {
-            rest: build_target(cfg, TargetKind::KdaIndexerCompat, rest, rps)?,
-            gql: build_target(cfg, TargetKind::KdaIndexerGraphql, gql, rps)?,
+            rest: pick(TargetKind::KdaIndexerCompat, rest)?,
+            gql: pick(TargetKind::KdaIndexerGraphql, gql)?,
         };
         anyhow::ensure!(
             o.rest.is_some() || o.gql.is_some(),
@@ -858,7 +995,11 @@ pub async fn replay(
     out: &mut (dyn Write + Send),
 ) -> anyhow::Result<()> {
     let updates = Updates::parse(EMBEDDED_UPDATES);
-    let corpus = load_corpus(&o.corpus);
+    let corpus = load_corpus(&o.corpus).and_then(|c| {
+        pin_check(cfg.golden_manifest_sha256.as_deref(), &c)
+            .map(|()| c)
+            .map_err(|e| vec![e])
+    });
     let (updates, corpus) = match (updates, corpus) {
         (Ok(u), Ok(c)) => (u, c),
         (u, c) => {
@@ -879,7 +1020,8 @@ pub async fn replay(
         "{}",
         json!({"id": "golden:build", "family": "golden", "skip": "summary",
                "build": {"compare": COMPARE_BUILD, "ours": ours_build, "updates": updates.0.len(),
-                         "updates_usable": build.is_ok(), "why": build.err()}})
+                         "updates_usable": build.is_ok(), "why": build.err(),
+                         "corpus_manifest_sha256": corpus.manifest_sha256}})
     )?;
     Ok(())
 }
@@ -1025,6 +1167,251 @@ pub async fn classify(cfg: CompareConfig, o: &ClassifyOpts) -> anyhow::Result<Va
     let mut f = open_private(&o.out.join("classify.json"), false)?;
     f.write_all(serde_json::to_string_pretty(&report)?.as_bytes())?;
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Update command
+// ---------------------------------------------------------------------------------------------
+
+/// What `kda-compare golden update` was asked.
+#[derive(Debug, Clone)]
+pub struct UpdateOpts {
+    pub corpus: PathBuf,
+    pub out: PathBuf,
+    pub ours_metrics: String,
+    pub rest: Option<String>,
+    pub gql: Option<String>,
+    pub rps: f64,
+}
+
+/// The immutability rules of [`assess`] that read the request and one answer, for an answer
+/// read after capture (no stock side, no capture record): T1's filter at the entry's bound
+/// (with [`MIN_SAFE_DEPTH`], the least depth the bound had), no caveat, nothing tip-relative
+/// in the request or the answer, no height above the bound, a whole non-empty 2xx JSON answer
+/// without GraphQL errors.
+pub fn still_immutable(e: &Entry, a: &Answer) -> Result<(), String> {
+    let b = Bound {
+        window: MAX_HEIGHT_SPAN,
+        edge_window: MAX_HEIGHT_SPAN,
+        ..Bound::new(e.bound_height, MIN_SAFE_DEPTH)
+    };
+    match select::classify(&e.request, b) {
+        Err(why) => return Err(format!("not-immutable: {why}")),
+        Ok(p) => {
+            if let Some(c) = p.caveats.first() {
+                return Err(format!("caveat: {c}"));
+            }
+        }
+    }
+    let text = req_text(&e.request);
+    if let Some(w) = TIME_VARYING_REQ.iter().find(|w| text.contains(*w)) {
+        return Err(format!("time-varying request: {w}"));
+    }
+    if !(200..=299).contains(&a.status) {
+        return Err(format!(
+            "status {}: only a 2xx answer can be node-verified",
+            a.status
+        ));
+    }
+    let Some(body) = a.json() else {
+        return Err("empty-answer: not JSON".into());
+    };
+    if is_empty(body) {
+        return Err("empty-answer".into());
+    }
+    if body
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|x| !x.is_empty())
+    {
+        return Err("graphql-errors".into());
+    }
+    if let Some(k) = time_varying_key(body) {
+        return Err(format!("time-varying field: {k}"));
+    }
+    if let Some(h) = super::capture::max_height(body) {
+        if h > e.bound_height {
+            return Err(format!("above-bound: height {h} > {}", e.bound_height));
+        }
+    }
+    Ok(())
+}
+
+/// One manifest update on its entry: the new entry, or why the entry is dropped. `live` is
+/// ours' answer before the node check, `again` after it; both must be the update's new
+/// answer, so the node judged the answer that becomes golden.
+pub fn apply_update(
+    e: &Entry,
+    u: &Update,
+    live: Option<&Answer>,
+    node: &NodeVerdict,
+    again: Option<&Answer>,
+    ours_build: &str,
+) -> Result<Entry, String> {
+    let Some(a) = live else {
+        return Err("live-unread".into());
+    };
+    let now = a.sha256();
+    if now != u.new_sha256 {
+        return Err(format!(
+            "not-the-update: ours answers {now}, the manifest names {}",
+            u.new_sha256
+        ));
+    }
+    still_immutable(e, a)?;
+    match node {
+        NodeVerdict::Verified => {}
+        NodeVerdict::NoPair => return Err("node-unverified: no node pair".into()),
+        NodeVerdict::Not(c) => return Err(format!("node-unverified: {c}")),
+    }
+    if again.map(Answer::sha256).as_deref() != Some(now.as_str()) {
+        return Err("ours-changed-during-update".into());
+    }
+    Ok(Entry {
+        answer: a.clone(),
+        sha256: now,
+        kind: "node-verified".into(),
+        captured_build: Some(ours_build.to_string()),
+        ..e.clone()
+    })
+}
+
+/// Writes a corpus into `out`, a directory that must not exist yet: the files go to a staging
+/// directory beside it, are synced and verified ([`load_corpus`]), and the staging directory is
+/// renamed to `out` in one step. On any error nothing is left at `out` and the staging
+/// directory is removed. The new `manifest.json`'s sha256.
+pub fn write_corpus_atomic(
+    out: &Path,
+    entries: &[Entry],
+    shapes: &Catalogue,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !out.exists(),
+        "{} exists: write the updated corpus to a new directory",
+        out.display()
+    );
+    let name = out
+        .file_name()
+        .with_context(|| format!("{} has no directory name", out.display()))?;
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let staging = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    let written = (|| -> anyhow::Result<String> {
+        write_corpus(&staging, entries, shapes)?;
+        for n in ["corpus.jsonl", "shapes.json", "manifest.json"] {
+            std::fs::File::open(staging.join(n))?.sync_all()?;
+        }
+        let c = load_corpus(&staging)
+            .map_err(|e| anyhow::anyhow!("the new corpus does not verify: {}", e.join("; ")))?;
+        Ok(c.manifest_sha256)
+    })();
+    let sha = match written {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&staging, out) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e).with_context(|| format!("renaming the staged corpus to {}", out.display()));
+    }
+    Ok(sha)
+}
+
+/// `golden update`: carries the deployed build's golden-update manifest into a corpus. Every
+/// entry the manifest replaces (same id, the corpus hash as `old_sha256`) is re-read from ours
+/// and kept with ours' new answer only when that answer is the manifest's `new_sha256`, still
+/// passes the immutability rules ([`still_immutable`]) and the config's node pairs verify it
+/// (stock is not asked); otherwise the entry is dropped with its reason. Other entries are kept
+/// as they are. The source corpus must verify and match the config's pin, and ours must run
+/// this kda-compare's clean build ([`build_check`]). The result goes to a new directory
+/// ([`write_corpus_atomic`]); the report names its manifest sha256, the new pin.
+pub async fn update(cfg: CompareConfig, o: &UpdateOpts) -> anyhow::Result<Value> {
+    let updates = Updates::parse(EMBEDDED_UPDATES).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
+    let corpus = load_corpus(&o.corpus).map_err(|e| {
+        anyhow::anyhow!(
+            "{}: the corpus does not verify: {}",
+            o.corpus.display(),
+            e.join("; ")
+        )
+    })?;
+    pin_check(cfg.golden_manifest_sha256.as_deref(), &corpus).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        !o.out.exists(),
+        "{} exists: write the updated corpus to a new directory",
+        o.out.display()
+    );
+    let ours_build = super::capture::ours_build(&o.ours_metrics).await;
+    build_check(COMPARE_BUILD, ours_build.as_deref()).map_err(anyhow::Error::msg)?;
+    let ours_build = ours_build.unwrap_or_default();
+    let ours = Ours::new(&cfg, o.rest.as_deref(), o.gql.as_deref(), o.rps)?;
+    let ctx = if cfg.pairs.iter().any(|(_, b)| b == "node") {
+        Some(crate::run::Ctx::new(cfg).await?)
+    } else {
+        tracing::warn!("no [<ours>, \"node\"] pair in the config: every updated entry is dropped");
+        None
+    };
+    update_entries(&corpus, &updates, &ours, ctx.as_ref(), &ours_build, o).await
+}
+
+/// The update of a loaded corpus (no file reads; ours and the node only), then the write.
+pub async fn update_entries(
+    corpus: &Corpus,
+    updates: &Updates,
+    ours: &Ours,
+    ctx: Option<&crate::run::Ctx>,
+    ours_build: &str,
+    o: &UpdateOpts,
+) -> anyhow::Result<Value> {
+    let mut entries = Vec::new();
+    let mut accepted = Vec::new();
+    let mut dropped = Vec::new();
+    for e in &corpus.entries {
+        let Some(u) = updates.replacing(&e.id, &e.sha256) else {
+            entries.push(e.clone());
+            continue;
+        };
+        let (_, l1) = ours.ask(&e.request).await;
+        let l1 = match l1 {
+            Live::Answer(a, _) => Some(a),
+            Live::Error(_) => None,
+        };
+        // The node is asked only about the update's own answer.
+        let node = match (ctx, &l1) {
+            (Some(ctx), Some(a)) if a.sha256() == u.new_sha256 => {
+                node_verdict(&node_outcomes(ctx, &e.request).await)
+            }
+            _ => NodeVerdict::NoPair,
+        };
+        let again = match ours.ask(&e.request).await.1 {
+            Live::Answer(a, _) => Some(a),
+            Live::Error(_) => None,
+        };
+        match apply_update(e, u, l1.as_ref(), &node, again.as_ref(), ours_build) {
+            Ok(n) => {
+                accepted.push(
+                    json!({"id": e.id, "old_sha256": e.sha256, "new_sha256": n.sha256, "pr": u.pr}),
+                );
+                entries.push(n);
+            }
+            Err(why) => dropped.push(json!({"id": e.id, "pr": u.pr, "reason": why})),
+        }
+    }
+    let sha = write_corpus_atomic(&o.out, &entries, &corpus.shapes)?;
+    Ok(
+        json!({"corpus": corpus.entries.len(), "entries": entries.len(),
+              "accepted": accepted, "dropped": dropped, "manifest_sha256": sha}),
+    )
 }
 
 /// The compare config's pairs run on one golden request (the hourly replay's code path).
