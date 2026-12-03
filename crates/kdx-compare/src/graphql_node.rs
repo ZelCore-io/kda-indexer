@@ -5,10 +5,10 @@
 //! | Root | What the node proves |
 //! |---|---|
 //! | `transaction(requestKey)` | the row as the window referee proves an ours-only row ([`decide`]: canonicity by `/poll` and the cut's branch, every selected field, `cmd`, `creationTime`, signers, cross-chain legs, the filter); a `null` answer by `/poll` on the asked chains (the node holds no such tx, or holds it in another block than `blockHash`) |
-//! | `transactions(blockHash)` | every row as above, and the list exact: the request keys of the block's payload (the block canonical on the cut's branch), with a complete page; `totalCount` when it is the number of rows listed |
-//! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and, for a bounded range below the node's cut less [`REPLICA_TIP_MARGIN`] on chains the request names (or the chain graph's), every (chain, height) listed once |
-//! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours, and never below it |
-//! | `pactQuery` | each item's `status`, `result` and `error` against the node's own `/local` of the same code and data ([`query_cmd`]); code that reads the command's metadata is not checked |
+//! | `transactions(blockHash)` | the block's canonicity on the cut's branch first (a block off it: unprovable, its rows not refuted as orphans); then every row as above, and the list exact: the request keys of the block's payload, with a complete first page (never for `after`, `before` or `last`); `totalCount` when it is the number of rows listed |
+//! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and the list complete only for a complete first page (never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
+//! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours and at most [`LAST_HEIGHT_ABOVE`] below it; a difference is checked again after a short wait |
+//! | `pactQuery` | each item's `status`, `result` and `error` against the node's own `/local` of the same code and data ([`query_cmd`]); code that reads the command's metadata is not checked, and ours' own server errors (`[ERROR][...]`, `"{}"`, [`pact_server_error`]) are unprovable, never compared as Pact errors |
 //!
 //! Classes: `match` only when every selected field is proven. [`NODE_DIFF`]: the node refutes
 //! the answer (unexplained). [`NODE_UNREACHABLE`]: a node read failed (not compared).
@@ -18,6 +18,8 @@
 //! `lastBlockHeight` difference, which read a moving tip) is checked once more from scratch: equal
 //! then is `skew` (timing), still different is [`NODE_DIFF`]. Edge cursors and
 //! `pageInfo` cursors are no node facts and are left out, as the window referee leaves them.
+//! The class names are shared with the REST node checks. In the hourly v2 verdict they count
+//! toward node coverage only on a pair whose A side is ours.
 //! A root shape not in the table gets no node outcome (the pair is not run for it). No
 //! allowlist applies.
 
@@ -67,7 +69,26 @@ const PACT_META: &[&str] = &[
     "install-capability",
     "require-capability",
     "compose-capability",
+    "create-capability-guard",
+    "create-capability-pact-guard",
+    "enforce-verifier",
+    "pact-id",
+    "yield",
+    "resume",
 ];
+/// `blocksFromHeight`: the most (chain, height) pairs a range may hold for its completeness to
+/// be checked; a wider range is [`NODE_UNPROVABLE`] before any work.
+pub const BLOCKS_PAIRS_MAX: u64 = 2000;
+/// `blocksFromHeight`: missing pairs named in a difference, at most.
+const MISSING_SAMPLES: usize = 10;
+/// `lastBlockHeight`: ours may stand this many blocks above the node's highest chain (ours may
+/// ingest from another node, a few seconds ahead).
+pub const LAST_HEIGHT_ABOVE: u64 = 3;
+/// `lastBlockHeight`: the wait before its second check, so a node a block behind catches up.
+#[cfg(not(test))]
+const LAST_HEIGHT_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const LAST_HEIGHT_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
 /// `pactQuery`'s command, as ours sends it (`@kadena/client` `dirtyReadClient` defaults).
 const PACT_GAS_LIMIT: u64 = 2500;
 const PACT_TTL: u64 = 600;
@@ -92,7 +113,10 @@ pub(crate) fn shape(op: &GqlOp, vars: &Map<String, Value>) -> Option<Shape> {
     let q = Some(op.query.as_str());
     let f = Filter::of(q, Some(root), vars);
     let unchecked = |s: Shape| {
-        if f.unchecked.is_empty() {
+        if f.chains.as_ref().is_some_and(Vec::is_empty) {
+            // An empty chain list is every chain to ours, no chain to the row filter.
+            Shape::Unprovable("an empty chain list: the chains asked are not node-checkable".into())
+        } else if f.unchecked.is_empty() {
             s
         } else {
             Shape::Unprovable(format!("unchecked arguments: {}", f.unchecked.join(", ")))
@@ -208,6 +232,28 @@ fn arg_value(op: &GqlOp, root: &str, vars: &Map<String, Value>, name: &str) -> O
     }
 }
 
+/// Whether the request pages from a cursor or from the end (`after`, `before` or `last`, as a
+/// literal or a non-null variable): its last page lists only part of the list, so the list's
+/// completeness is never claimed for it.
+fn paged(op: &GqlOp, root: &str, vars: &Map<String, Value>) -> bool {
+    root_args(&op.query, root)
+        .into_iter()
+        .flatten()
+        .any(|(n, v)| {
+            matches!(n.as_str(), "after" | "before" | "last")
+                && match v.strip_prefix('$') {
+                    Some(var) => vars.get(var).is_some_and(|x| !x.is_null()),
+                    None => v.trim() != "null",
+                }
+        })
+}
+
+/// Ours' own server error in place of a Pact result (`pactQuery`'s size limits,
+/// `[ERROR][...]`, or its node call failing, `"{}"`): no Pact answer to compare.
+pub fn pact_server_error(e: &str) -> bool {
+    e == "{}" || e.starts_with("[ERROR][")
+}
+
 fn as_u64(v: &Value) -> Option<u64> {
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
@@ -228,6 +274,10 @@ impl Ctx {
             Check::Done(o) => return Some(*o),
             Check::Race(d, why) => (d, why),
         };
+        if sh == Shape::LastHeight {
+            // The node a block or two behind ours catches up before the second check.
+            tokio::time::sleep(LAST_HEIGHT_RECHECK).await;
+        }
         Some(match self.node_check(ta, op, vars, &sh).await {
             Check::Done(o) if o.class == "match" => self.node_out(
                 op,
@@ -529,24 +579,20 @@ impl Ctx {
             return Err(Fail::unprovable("no edges selected".into()));
         }
         let p = self.nc_rows(ta, op, vars, "transactions", &edges, st).await;
-        Self::nc_rows_result(&p, cut, "/data/transactions/edges")?;
-        if !extra.is_empty() {
-            return Err(Fail::unprovable(format!(
-                "root fields the node does not decide: {}",
-                extra.join(", ")
-            )));
-        }
-        if conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) != Some(&Value::Bool(false)) {
-            return Err(Fail::unprovable(
-                "the page is cut or `hasNextPage` is not selected: the list's completeness is \
-                 not node-checkable"
-                    .into(),
-            ));
-        }
+        let rows_then = |p: &RowsProof, fail: Fail| -> Fail {
+            // A refutation wins over a read left open; never over a non-canonical block.
+            Self::nc_rows_result(p, cut, "/data/transactions/edges")
+                .err()
+                .unwrap_or(fail)
+        };
         let f = Filter::of(Some(op.query.as_str()), Some("transactions"), vars);
         let block = f.block.clone().unwrap_or_default();
+        // The block and its canonicity first: rows of a block off the node's branch are
+        // refuted as orphans by block, which is no node fact against ours (not canonical,
+        // nothing to prove).
         // The block's chain: the rows', the request's, else the chain that knows the hash.
         let mut chains: Vec<u8> = p.rows.iter().filter_map(|r| r.0).collect();
+        chains.sort_unstable();
         chains.dedup();
         if chains.is_empty() {
             chains = match &f.chains {
@@ -566,28 +612,58 @@ impl Ctx {
                     break;
                 }
                 Ok(None) => {}
-                Err(w) => return Err(Fail::Class(open_class(&w), Vec::new(), w)),
+                Err(w) => return Err(rows_then(&p, Fail::Class(open_class(&w), Vec::new(), w))),
             }
         }
-        let Some((chain, h)) = at else {
-            // The node holds no such block: ours must list nothing (a listed row is refuted).
-            return Ok(());
+        let canon = match at {
+            None => None,
+            Some((chain, h)) => match self.h7_canonical(chain, h, st).await {
+                Ok(Some(hd)) => {
+                    if hd.get("hash").and_then(Value::as_str) != Some(block.as_str()) {
+                        return Err(Fail::unprovable(
+                            "the block is not canonical on the node's cut: its rows and list \
+                             are not node-checkable"
+                                .into(),
+                        ));
+                    }
+                    Some((chain, h, hd))
+                }
+                Ok(None) => {
+                    return Err(rows_then(
+                        &p,
+                        Fail::unprovable(format!(
+                            "chain {chain} height {h}: no canonical header (above the cut)"
+                        )),
+                    ))
+                }
+                Err(w) => return Err(rows_then(&p, Fail::Class(open_class(&w), Vec::new(), w))),
+            },
         };
-        let hd = match self.h7_canonical(chain, h, st).await {
-            Ok(Some(hd)) => hd,
-            Ok(None) => {
-                return Err(Fail::unprovable(format!(
-                    "chain {chain} height {h}: no canonical header (above the cut)"
-                )))
-            }
-            Err(w) => return Err(Fail::Class(open_class(&w), Vec::new(), w)),
-        };
-        if hd.get("hash").and_then(Value::as_str) != Some(block.as_str()) {
+        Self::nc_rows_result(&p, cut, "/data/transactions/edges")?;
+        if !extra.is_empty() {
+            return Err(Fail::unprovable(format!(
+                "root fields the node does not decide: {}",
+                extra.join(", ")
+            )));
+        }
+        if paged(op, "transactions", vars) {
             return Err(Fail::unprovable(
-                "the block is not canonical on the node's cut: its list is not node-checkable"
+                "every row proven; a page from a cursor or from the end (`after`, `before`, \
+                 `last`) lists part of the block: the list's completeness is not claimed"
                     .into(),
             ));
         }
+        if conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) != Some(&Value::Bool(false)) {
+            return Err(Fail::unprovable(
+                "the page is cut or `hasNextPage` is not selected: the list's completeness is \
+                 not node-checkable"
+                    .into(),
+            ));
+        }
+        let Some((chain, h, hd)) = canon else {
+            // The node holds no such block: ours must list nothing (a listed row is refuted).
+            return Ok(());
+        };
         let ph = hd
             .get("payloadHash")
             .and_then(Value::as_str)
@@ -673,28 +749,65 @@ impl Ctx {
                     .into(),
             ));
         };
+        if end < start {
+            return Err(Fail::unprovable("endHeight below startHeight".into()));
+        }
+        if paged(op, root, vars) {
+            return Err(Fail::unprovable(
+                "every row proven; a page from a cursor or from the end (`after`, `before`, \
+                 `last`) lists part of the range: its completeness is not claimed"
+                    .into(),
+            ));
+        }
         if conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) != Some(&Value::Bool(false)) {
             return Err(Fail::unprovable(
                 "the page is cut or `hasNextPage` is not selected".into(),
             ));
         }
-        let chains: Vec<u8> = match arg_value(op, root, vars, "chainIds") {
-            Some(Value::Array(cs)) => cs
-                .iter()
-                .filter_map(|c| as_u64(c).and_then(|c| u8::try_from(c).ok()))
-                .collect(),
-            Some(_) => return Err(Fail::unprovable("unreadable `chainIds`".into())),
-            None if self.graph.chains_at(start) == self.graph.chains_at(end) => {
-                self.graph.chains_at(start).to_vec()
+        // The chains, once each, every one in the chain graph for the whole range.
+        let graph_start = self.graph.chains_at(start);
+        let graph_end = self.graph.chains_at(end);
+        let mut chains: Vec<u8> = match arg_value(op, root, vars, "chainIds") {
+            Some(Value::Array(cs)) => {
+                let mut out = Vec::with_capacity(cs.len().min(256));
+                for c in &cs {
+                    match as_u64(c).and_then(|c| u8::try_from(c).ok()) {
+                        Some(c) => out.push(c),
+                        None => return Err(Fail::unprovable(format!("unreadable chain id {c}"))),
+                    }
+                }
+                out
             }
+            Some(_) => return Err(Fail::unprovable("unreadable `chainIds`".into())),
+            None if graph_start == graph_end => graph_start.to_vec(),
             None => {
                 return Err(Fail::unprovable(
                     "the range spans a chain-graph change".into(),
                 ))
             }
         };
-        if end < start {
-            return Err(Fail::unprovable("endHeight below startHeight".into()));
+        chains.sort_unstable();
+        chains.dedup();
+        if chains.is_empty() {
+            return Err(Fail::unprovable(
+                "an empty `chainIds`: the chains asked are not node-checkable".into(),
+            ));
+        }
+        if let Some(c) = chains
+            .iter()
+            .find(|c| !graph_start.contains(c) || !graph_end.contains(c))
+        {
+            return Err(Fail::unprovable(format!(
+                "chain {c} is not in the chain graph for the whole range {start}..={end}"
+            )));
+        }
+        // Bounded before any work: a wide range is not proven complete.
+        let pairs = u128::from(end - start + 1) * chains.len() as u128;
+        if pairs > u128::from(BLOCKS_PAIRS_MAX) {
+            return Err(Fail::unprovable(format!(
+                "{pairs} (chain, height) pairs, more than the {BLOCKS_PAIRS_MAX} a range is \
+                 proven complete for"
+            )));
         }
         if chains
             .iter()
@@ -724,26 +837,69 @@ impl Ctx {
                 ));
             }
         }
-        let mut missing = Vec::new();
+        // Each missing pair is a difference only once the node's canonical header there is
+        // read (within the read cap); counted, never collected beyond the samples.
+        let (mut missing, mut proven) = (0u64, 0u64);
+        let mut samples = Vec::new();
+        let mut open: Option<String> = None;
+        let mut stop = false;
         for c in &chains {
             for h in start..=end {
-                if !seen.contains(&(*c, h)) {
-                    missing.push(json!({"chain": c, "height": h}));
+                if seen.contains(&(*c, h)) {
+                    continue;
+                }
+                missing += 1;
+                if stop {
+                    continue;
+                }
+                match self.h7_canonical(*c, h, st).await {
+                    Ok(Some(_)) => {
+                        proven += 1;
+                        if samples.len() < MISSING_SAMPLES {
+                            samples.push(json!({"chain": c, "height": h}));
+                        }
+                    }
+                    Ok(None) => {
+                        open.get_or_insert_with(|| {
+                            format!("chain {c} height {h}: the node holds no canonical header")
+                        });
+                    }
+                    Err(w) => {
+                        // The cap or a failed read: no more reads, the rest stays unproven.
+                        stop = true;
+                        open = Some(w);
+                    }
                 }
             }
         }
-        if !missing.is_empty() {
-            let n = missing.len();
-            missing.truncate(10);
+        if proven > 0 {
+            let rest = missing - proven;
+            let more = match &open {
+                Some(w) if rest > 0 => format!("; {rest} more not proven ({w})"),
+                _ => String::new(),
+            };
             return Err(Fail::Class(
                 NODE_DIFF,
                 vec![entry(
                     "/data/blocksFromHeight/edges",
                     DiffKind::Missing,
                     None,
-                    Some(json!(missing)),
+                    Some(json!(samples)),
                 )],
-                format!("ours lacks {n} canonical block(s) of the range"),
+                format!(
+                    "ours lacks {proven} canonical block(s) of the range, each read from the \
+                     node{more}"
+                ),
+            ));
+        }
+        if missing > 0 {
+            let w = open.unwrap_or_default();
+            return Err(Fail::Class(
+                open_class(&w),
+                Vec::new(),
+                format!(
+                    "ours lacks {missing} (chain, height) pair(s) the node does not prove: {w}"
+                ),
             ));
         }
         if let Some(tc) = conn.get("totalCount") {
@@ -767,7 +923,7 @@ impl Ctx {
             .copied()
             .max()
             .ok_or_else(|| Fail::unprovable("the node's cut has no chain".into()))?;
-        if ours > top || top - ours > MAX_TIP_SKEW {
+        if ours > top.saturating_add(LAST_HEIGHT_ABOVE) || top.saturating_sub(ours) > MAX_TIP_SKEW {
             let d = vec![entry(
                 "/data/lastBlockHeight",
                 DiffKind::Changed,
@@ -778,7 +934,7 @@ impl Ctx {
                 d,
                 format!(
                     "ours {ours}, the node's highest chain {top} (tolerance: ours at most \
-                     {MAX_TIP_SKEW} below, never above)"
+                     {MAX_TIP_SKEW} below and {LAST_HEIGHT_ABOVE} above)"
                 ),
             ));
         }
@@ -858,6 +1014,15 @@ impl Ctx {
             if pact_reads_meta(code) {
                 return Err(Fail::unprovable(format!(
                     "{path}: the code reads the command's metadata or signatures"
+                )));
+            }
+            if let Some(e) = a
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|e| pact_server_error(e))
+            {
+                return Err(Fail::unprovable(format!(
+                    "{path}: ours' server error {e:?}, not a Pact result"
                 )));
             }
             let Some(chain) = chain_id
@@ -1032,6 +1197,22 @@ mod tests {
     fn pact_meta_code_and_the_command_shape() {
         assert!(pact_reads_meta("(at 'block-time (chain-data))"));
         assert!(!pact_reads_meta("(coin.get-balance \"k:a\")"));
+        // L2: defpact state, yields and the guards built from the command's context.
+        for code in [
+            "(pact-id)",
+            "(yield { 'a: 1 })",
+            "(resume { 'a := a } a)",
+            "(create-capability-guard (free.m.CAP))",
+            "(create-capability-pact-guard (free.m.CAP))",
+            "(enforce-verifier 'allow)",
+        ] {
+            assert!(pact_reads_meta(code), "{code}");
+        }
+        assert!(pact_server_error("[ERROR][RAW_QUERY][LIMIT] too big"));
+        assert!(pact_server_error("{}"));
+        assert!(!pact_server_error("with-read: row not found"));
+        assert_eq!(LAST_HEIGHT_ABOVE, 3);
+        assert_eq!(BLOCKS_PAIRS_MAX, 2000);
         let b = query_cmd("mainnet01", "1", "(+ 1 2)", &json!({}), 7);
         let cmd: Value = serde_json::from_str(b["cmd"].as_str().unwrap()).unwrap();
         assert_eq!(cmd["meta"]["gasLimit"], json!(PACT_GAS_LIMIT));

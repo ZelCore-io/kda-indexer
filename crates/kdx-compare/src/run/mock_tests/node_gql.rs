@@ -437,14 +437,28 @@ async fn t6a_last_height_mismatch() {
     )
     .await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // More than 3 above the node's highest chain, on both checks: a difference.
     let o = case(
         Some(tip_node(200)),
-        same(lbh(json!(201))),
+        same(lbh(json!(204))),
         LBH_DOC,
         json!({}),
     )
     .await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_last_height_ours_a_little_ahead() {
+    // M2: ours ingesting from another node may stand up to 3 blocks above the checker's node.
+    for h in [201, 203] {
+        let o = case(Some(tip_node(200)), same(lbh(json!(h))), LBH_DOC, json!({})).await;
+        assert_eq!(o.class, "match", "{h}: {}", note(&o));
+    }
+    // 4 above at first, within the margin when checked again after the wait: timing.
+    let a = ours(lbh(json!(204)), lbh(json!(202)));
+    let o = case(Some(tip_node(200)), a, LBH_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
 }
 
 #[tokio::test]
@@ -565,4 +579,165 @@ async fn t6a_other_shapes_get_no_node_outcome() {
         crate::graphql::replay_one(&ctx, "{ networkInfo { networkHost } }", None, Map::new()).await;
     assert_eq!(skip, Some("tip-only"));
     assert!(out.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review round 1
+
+/// `blocksFromHeight` variables over `start..=end` with `chainIds` as given (any count).
+fn bl_vars(chains: &[&str], start: u64, end: u64) -> Value {
+    json!({"startHeight": start, "endHeight": end, "chainIds": chains})
+}
+
+fn bl_empty() -> Value {
+    json!({"data": {"blocksFromHeight": {"pageInfo": {"hasNextPage": false}, "edges": []}}})
+}
+
+#[tokio::test]
+async fn t6a_blocks_huge_range_repeated_chains_is_bounded() {
+    // H1: a wide range on a chain repeated 100 times, ours (correctly) empty: unprovable
+    // before any header read, never a list of millions of missing pairs.
+    let node = bl_node(900_000);
+    let calls = node.calls.clone();
+    let vars = bl_vars(&["0"; 100], 0, 852_053);
+    let t = std::time::Instant::now();
+    let o = case(Some(node), same(bl_empty()), BL_DOC, vars).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(
+        note(&o).contains("852054 (chain, height) pairs"),
+        "{}",
+        note(&o)
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.contains("header")), "{calls:?}");
+}
+
+#[tokio::test]
+async fn t6a_blocks_repeated_chains_and_unproven_gaps() {
+    // H1 (the review's probe): `["0","0","0"]` over 0..99 where the node holds no header, ours
+    // empty. The chain counts once, and a gap the node's header does not prove is no
+    // difference.
+    let vars = bl_vars(&["0", "0", "0"], 0, 99);
+    let o = case(Some(bl_node(200)), same(bl_empty()), BL_DOC, vars).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("lacks 100 "), "{}", note(&o));
+    // Repeated chains around a gap the node proves: one missing block, counted once.
+    let a = same(bl_answer(&[("H100", 100)]));
+    let o = case(
+        Some(bl_node(200)),
+        a,
+        BL_DOC,
+        bl_vars(&["0", "0"], 100, 101),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("lacks 1 "), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_chain_below_the_graph_change() {
+    // H1: chain 10 joins at 852054. Below it ours rightly lists nothing; the node may even
+    // answer headers there (a fixture that would prove the gap), still not compared.
+    let mut node = bl_node(200);
+    node.canon.insert((10, 100), "T100".into());
+    node.canon.insert((10, 101), "T101".into());
+    let o = case(
+        Some(node),
+        same(bl_empty()),
+        BL_DOC,
+        bl_vars(&["10"], 100, 101),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("chain graph"), "{}", note(&o));
+    // An empty chain list: unprovable, never "outside the range".
+    let o = case(
+        Some(bl_node(200)),
+        same(bl_answer(&[("H100", 100)])),
+        BL_DOC,
+        bl_vars(&[], 100, 100),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+const BL_PAGED: &str = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!], \
+    $after: String, $last: Int) { blocksFromHeight(startHeight: $startHeight, endHeight: \
+    $endHeight, chainIds: $chainIds, after: $after, last: $last) \
+    { pageInfo { hasNextPage } edges { node { hash height chainId } } } }";
+
+#[tokio::test]
+async fn t6a_blocks_last_page_is_not_a_diff() {
+    // H2: a correct last page (`after` or `last`) with no next page lists part of the range.
+    for extra in [json!({"after": "c1"}), json!({"last": 1})] {
+        let mut v = range(Some(101));
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let a = same(bl_answer(&[("H101", 101)]));
+        let o = case(Some(bl_node(200)), a, BL_PAGED, v.clone()).await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{extra}: {}", note(&o));
+        // Its rows are still proven: a wrong one is a difference.
+        let a = same(bl_answer(&[("X101", 101)]));
+        let o = case(Some(bl_node(200)), a, BL_PAGED, v).await;
+        assert_eq!(o.class, NODE_DIFF, "{extra}: {}", note(&o));
+    }
+    // A null cursor is a first page: completeness still checked.
+    let mut v = range(Some(101));
+    v["after"] = Value::Null;
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, BL_PAGED, v).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+const BT_PAGED: &str = "query Q($blockHash: String!, $after: String) { transactions(blockHash: \
+    $blockHash, after: $after) { totalCount pageInfo { hasNextPage endCursor } edges { cursor \
+    node { id hash cmd { meta { chainId creationTime } } \
+    result { ... on TransactionResult { height block { hash chainId } } } } } } }";
+
+#[tokio::test]
+async fn t6a_block_txs_last_page_is_not_a_diff() {
+    // H2: the last page of a block after a cursor lists only its rows.
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let v = json!({"blockHash": "B100", "after": "c1"});
+    let o = case(
+        Some(node),
+        same(bt_answer(&["s100"], false, 1)),
+        BT_PAGED,
+        v,
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_orphan_block_is_unprovable() {
+    // L1: ours serves the rows of a block the node holds off its canonical branch. The rows
+    // are not refuted as orphans by block: canonicity is checked first.
+    let mut node = tx_node(200, &[("r100", 100)]);
+    node.canon.insert((0, 100), "C100".into());
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100"], false, 1)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("not canonical"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_ours_server_errors_are_unprovable() {
+    // M1: ours' own size limit or node failure is no Pact error to compare.
+    for e in ["[ERROR][RAW_QUERY][LIMIT] input is over 65536 bytes", "{}"] {
+        let a = same(pq(PREC, "error", None, Some(e)));
+        let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{e}: {}", note(&o));
+    }
+    // A Pact error that differs from the node's is still a difference.
+    let a = same(pq(PREC, "error", None, Some("ERROR: boom")));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }
