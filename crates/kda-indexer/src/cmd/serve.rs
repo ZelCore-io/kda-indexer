@@ -166,7 +166,7 @@ pub fn api(
         .native_routes(kdx_api::native::router(search.clone()))
         .compat_routes(kdx_api::compat::router(search.clone()));
     if cfg.api.request_log.enabled {
-        let s = cfg.api.request_log.settings(data_dir);
+        let s = cfg.api.request_log.settings(data_dir)?;
         tracing::info!(path = %s.path.display(), sample_rate = s.sample_rate, "request log on");
         api = api.request_log(kdx_api::reqlog::RequestLog::start(s)?);
     }

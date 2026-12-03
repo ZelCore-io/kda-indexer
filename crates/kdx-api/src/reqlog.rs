@@ -30,6 +30,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::{json, Map, Value};
 
+use crate::limits::IpNet;
 use crate::server::ApiState;
 
 /// Longest path-and-query written; a longer one is cut and flagged `uri_cut`.
@@ -66,6 +67,10 @@ pub struct Settings {
     /// line); a line that would go over is dropped and counted (`dropped_bytes`).
     pub queue_max_bytes: usize,
     pub client_ip: ClientIp,
+    /// Peers whose requests are logged with `local: true`, like loopback (empty: only
+    /// loopback). Matched on the socket peer address, never on a header, so a client cannot
+    /// claim to be one by sending `X-Forwarded-For`.
+    pub internal_clients: Vec<IpNet>,
 }
 
 /// The GraphQL POST body for the log, handed over in the response's extensions (the handler
@@ -290,6 +295,7 @@ struct Inner {
     max_body: usize,
     rate: f64,
     client_ip: ClientIp,
+    internal_clients: Vec<IpNet>,
     key: RandomState,
 }
 
@@ -333,12 +339,18 @@ impl RequestLog {
             max_body: s.max_body_bytes,
             rate: s.sample_rate,
             client_ip: s.client_ip,
+            internal_clients: s.internal_clients.clone(),
             key: RandomState::new(),
         }))
     }
 
     fn take_sample(&self) -> bool {
         sampled(self.0.seen.fetch_add(1, Ordering::Relaxed), self.0.rate)
+    }
+
+    /// True when the socket peer is in `internal_clients` (see [`Settings::internal_clients`]).
+    pub fn is_internal(&self, peer: IpAddr) -> bool {
+        self.0.internal_clients.iter().any(|n| n.contains(peer))
     }
 
     fn client(&self, ip: IpAddr) -> Option<u64> {
@@ -469,12 +481,16 @@ pub async fn layer(
         .extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string());
-    let ip = req
+    let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(peer)| st.client_ip_of(*peer, req.headers()));
+        .map(|ConnectInfo(peer)| *peer);
+    let ip = peer.map(|peer| st.client_ip_of(peer, req.headers()));
     let client = ip.and_then(|ip| log.client(ip));
-    let local = ip.is_some_and(is_loopback);
+    // Loopback is judged on the client address (as `client`); `internal_clients` on the socket
+    // peer alone: an internal peer connects straight to the listener, and a header must not
+    // be able to make a client look internal.
+    let local = ip.is_some_and(is_loopback) || peer.is_some_and(|p| log.is_internal(p.ip()));
     let mut resp = next.run(req).await;
     let body = resp.extensions_mut().remove::<GraphqlBody>();
     let reject = resp.extensions().get::<Reject>().map(|r| r.0);
@@ -511,6 +527,7 @@ mod tests {
             queue: 64,
             queue_max_bytes: 8 << 20,
             client_ip: ClientIp::Hash,
+            internal_clients: Vec::new(),
         }
     }
 
@@ -570,6 +587,52 @@ mod tests {
         let v: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["local"], true);
         assert!(!line.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn internal_clients_match_ips_and_cidrs_of_both_families() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let log = |nets: &[&str]| {
+            let (tx, _rx) = sync_channel(1);
+            let mut s = settings(Path::new("unused"));
+            s.internal_clients = nets.iter().map(|n| IpNet::parse(n).unwrap()).collect();
+            RequestLog::with_sender(tx, &s)
+        };
+        // Empty list: nobody (loopback is `is_loopback`'s business).
+        let none = log(&[]);
+        for a in ["192.0.2.10", "2001:db8::1", "127.0.0.1"] {
+            assert!(!none.is_internal(ip(a)), "{a}");
+        }
+        let l = log(&[
+            "192.0.2.10",
+            "198.51.100.0/24",
+            "2001:db8:1::/48",
+            "2001:db8:2::7",
+        ]);
+        for a in [
+            "192.0.2.10",
+            "198.51.100.0",
+            "198.51.100.255",
+            "2001:db8:1::1",
+            "2001:db8:1:ffff::9",
+            "2001:db8:2::7",
+            // An IPv4-mapped peer counts as its IPv4 address.
+            "::ffff:192.0.2.10",
+            "::ffff:198.51.100.7",
+        ] {
+            assert!(l.is_internal(ip(a)), "{a}");
+        }
+        for a in [
+            "192.0.2.11",
+            "198.51.101.1",
+            "203.0.113.9",
+            "2001:db8:3::1",
+            "2001:db8:2::8",
+            "2001:db9:1::1",
+            "10.0.0.1",
+        ] {
+            assert!(!l.is_internal(ip(a)), "{a}");
+        }
     }
 
     #[test]

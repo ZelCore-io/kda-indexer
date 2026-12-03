@@ -373,6 +373,10 @@ pub struct RequestLogConfig {
     pub queue_mb: u64,
     /// `hash` (keyed per process) or `omit`. The raw address is never written.
     pub client_ip: String,
+    /// Peers (IP or CIDR) whose requests are logged with `local: true`, so the hourly check
+    /// does not sample them again: the other hosts' replays. Judged on the socket peer, never
+    /// on `X-Forwarded-For`. Empty by default (only loopback is local).
+    pub internal_clients: Vec<String>,
 }
 
 impl Default for RequestLogConfig {
@@ -387,6 +391,7 @@ impl Default for RequestLogConfig {
             queue: 8192,
             queue_mb: 8,
             client_ip: "hash".into(),
+            internal_clients: Vec::new(),
         }
     }
 }
@@ -426,12 +431,33 @@ impl RequestLogConfig {
             !self.path.as_os_str().is_empty(),
             "api.request_log.path must not be empty"
         );
+        self.internal_nets()?;
         Ok(())
     }
 
+    /// `internal_clients` parsed; a bad entry is an error naming it. `/0` is refused: it
+    /// would mark every client local and hide all real traffic from the hourly check.
+    fn internal_nets(&self) -> anyhow::Result<Vec<kdx_api::limits::IpNet>> {
+        self.internal_clients
+            .iter()
+            .map(|c| {
+                anyhow::ensure!(
+                    c.split_once('/').is_none_or(|(_, p)| p.trim() != "0"),
+                    "api.request_log.internal_clients: {c:?} would match every client"
+                );
+                kdx_api::limits::IpNet::parse(c).with_context(|| {
+                    format!("api.request_log.internal_clients: {c:?} is not an IP or CIDR")
+                })
+            })
+            .collect()
+    }
+
     /// The writer's settings, with a relative `path` under `data_dir`.
-    pub fn settings(&self, data_dir: &std::path::Path) -> kdx_api::reqlog::Settings {
-        kdx_api::reqlog::Settings {
+    pub fn settings(
+        &self,
+        data_dir: &std::path::Path,
+    ) -> anyhow::Result<kdx_api::reqlog::Settings> {
+        Ok(kdx_api::reqlog::Settings {
             path: data_dir.join(&self.path),
             max_bytes: self.max_mb.saturating_mul(1 << 20),
             keep: self.keep,
@@ -445,7 +471,8 @@ impl RequestLogConfig {
             } else {
                 kdx_api::reqlog::ClientIp::Hash
             },
-        }
+            internal_clients: self.internal_nets()?,
+        })
     }
 }
 
@@ -1616,7 +1643,7 @@ mod api_tests {
         .unwrap()
         .request_log;
         assert!(a.enabled && a.validate().is_ok());
-        let s = a.settings(Path::new("/data"));
+        let s = a.settings(Path::new("/data")).unwrap();
         assert_eq!(s.path, Path::new("/data/log/req.jsonl"));
         assert_eq!(s.max_bytes, 64 << 20);
         assert_eq!(s.queue_max_bytes, 8 << 20);
@@ -1625,7 +1652,7 @@ mod api_tests {
             .unwrap()
             .request_log;
         assert_eq!(
-            abs.settings(Path::new("/data")).path,
+            abs.settings(Path::new("/data")).unwrap().path,
             Path::new("/var/tmp/r.jsonl")
         );
         for bad in [
@@ -1644,6 +1671,42 @@ mod api_tests {
             assert!(c.validate().is_err(), "{bad}");
         }
         assert!(api("[request_log]\nheaders = true").is_err());
+        // `internal_clients`: empty by default, IPs and CIDRs of both families, a bad entry
+        // (or one matching everything) stops the start naming the entry.
+        assert!(d.internal_clients.is_empty());
+        assert!(d
+            .settings(Path::new("/data"))
+            .unwrap()
+            .internal_clients
+            .is_empty());
+        let ic = api("[request_log]\ninternal_clients = [\"192.0.2.10\", \"198.51.100.0/24\", \"2001:db8::/32\"]")
+            .unwrap()
+            .request_log;
+        assert!(ic.validate().is_ok());
+        assert_eq!(
+            ic.settings(Path::new("/data"))
+                .unwrap()
+                .internal_clients
+                .len(),
+            3
+        );
+        for bad in [
+            "\"192.0.2.0/33\"",
+            "\"2001:db8::/129\"",
+            "\"192.0.2.0/\"",
+            "\"not-an-ip\"",
+            "\"192.0.2.0/24/8\"",
+            "\"\"",
+            "\"0.0.0.0/0\"",
+            "\"::/0\"",
+        ] {
+            let c = api(&format!("[request_log]\ninternal_clients = [{bad}]"))
+                .unwrap()
+                .request_log;
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains("internal_clients"), "{bad}: {e}");
+            assert!(c.settings(Path::new("/data")).is_err(), "{bad}");
+        }
         for ok in ["keep = 1000", "max_body_bytes = 8388608"] {
             let c = api(&format!("[request_log]\n{ok}")).unwrap().request_log;
             assert!(c.validate().is_ok(), "{ok}");

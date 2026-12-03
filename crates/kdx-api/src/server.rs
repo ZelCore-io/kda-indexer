@@ -1301,6 +1301,7 @@ pub(crate) mod tests {
             queue: 16,
             queue_max_bytes: 1 << 20,
             client_ip: ClientIp::Hash,
+            internal_clients: Vec::new(),
         })
         .unwrap();
         let ok = || async { "ok" };
