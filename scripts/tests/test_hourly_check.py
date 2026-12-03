@@ -182,9 +182,28 @@ class Classes(unittest.TestCase):
             self.assertNotIn("replica-both-fault", group)
         self.assertEqual(H.item_class(verdict_line(1, "replica-settled")), "timing")
         self.assertEqual(H.item_class(verdict_line(1, "replica-tip-skew")), "timing")
-        for c in ("replica-diff", "replica-tip-unsettled", "peer-not-our-build",
-                  "replica-same-instance", "replica-identity-unread", "peer-error"):
+        for c in ("replica-diff", "replica-tip-unsettled", "peer-not-our-build"):
             self.assertEqual(H.item_class(verdict_line(1, c)), "unexplained", c)
+
+    def test_replica_referee_and_peer_classes(self):
+        # The node referee's classes are unexplained, even beside an equal pair.
+        for c in ("host-divergence:a", "host-divergence:peer", "node-undecided"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "unexplained", c)
+            self.assertEqual(H.item_class(verdict_line(1, "match", c)), "unexplained", c)
+            for group in (H.NOT_COMPARED, H.TIMING, H.EQUAL, H.ALLOWED, H.STOCK, H.GAP, H.CONFIG):
+                self.assertNotIn(c, group)
+        # A peer down or lagging is a coverage loss, not a wrong answer; ours' other pairs
+        # still count.
+        for c in ("peer-error", "peer-lagging"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "not-compared", c)
+            self.assertEqual(H.item_class(verdict_line(1, "match", c)), "equal", c)
+            self.assertEqual(H.item_class(verdict_line(1, "diff", c)), "unexplained", c)
+        # A peer that is not told apart from ours is a config error, worse than anything.
+        for c in ("replica-identity-unread", "replica-same-instance"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "config-error", c)
+            self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "config-error", c)
+        self.assertEqual(H.ORDER[0], "config-error")
+        self.assertNotIn("config-error", H.COMPARED)
 
     def test_legacy_cmd_without_differences_is_legacy_equal(self):
         # 2026-11-28T09: two old /txs/txs?requestkey= replays came back legacy-cmd on the node
@@ -208,6 +227,115 @@ class Classes(unittest.TestCase):
         a = {"outcomes": [{"class": "diff", "record": {"diff": [{"path": "/rows/3/amount", "kind": "Changed"}]}}]}
         b = {"outcomes": [{"class": "diff", "record": {"diff": [{"path": "/rows/7/amount", "kind": "Changed"}]}}]}
         self.assertEqual(H.signature("r", a), H.signature("r", b))
+
+
+def tagged(i, *pairs):
+    """A verdict line whose outcomes carry their pair: `("compat/peer", "diff")`, ..."""
+    return {"id": str(i), "skip": None,
+            "outcomes": [{"pair": p, "class": c, "allowlist": []} for p, c in pairs]}
+
+
+class Recheck(unittest.TestCase):
+    """Review M1: a re-check clears a difference (to timing) only when the pair that differed
+    now compares equal; a re-check where that pair fails, lags or is not compared never
+    turns a difference into equal or timing."""
+
+    NOT_CLEARING = ("peer-error", "peer-lagging", "b-error", "oracle-fault", "no-oracle",
+                    "a-paused", "gen-error", "bad-request", "skew", "known-gap")
+
+    def test_a_peer_that_fails_or_lags_on_the_recheck_never_clears(self):
+        for first in ("host-divergence:peer", "host-divergence:a", "node-undecided", "diff",
+                      "replica-diff"):
+            a = tagged(0, ("compat/node", "match"), ("compat/peer", first))
+            self.assertEqual(H.item_class(a), "unexplained")
+            for again in self.NOT_CLEARING:
+                b = tagged(0, ("compat/node", "match"), ("compat/peer", again))
+                self.assertFalse(H.recheck_clears(a, b), "%s then %s" % (first, again))
+
+    def test_named_cases(self):
+        for first in ("host-divergence:peer", "node-undecided"):
+            a = tagged(0, ("gql/oracle", "match"), ("gql/peer", first))
+            for again in ("peer-error", "peer-lagging"):
+                b = tagged(0, ("gql/oracle", "match"), ("gql/peer", again))
+                self.assertEqual(H.item_class(b), "equal", "the item alone reads equal")
+                self.assertFalse(H.recheck_clears(a, b), "%s then %s" % (first, again))
+
+    def test_a_legitimate_clear(self):
+        a = tagged(0, ("compat/node", "match"), ("compat/peer", "host-divergence:peer"))
+        for again in ("match", "allowlisted"):
+            b = tagged(0, ("compat/node", "match"), ("compat/peer", again))
+            self.assertTrue(H.recheck_clears(a, b), again)
+        # Another pair failing on the re-check does not block the clear of the pair that
+        # differed (it was not the difference).
+        a = tagged(0, ("compat/cwd", "b-error"), ("compat/peer", "diff"))
+        b = tagged(0, ("compat/cwd", "b-error"), ("compat/peer", "match"))
+        self.assertEqual(H.item_class(b), "equal")
+        self.assertTrue(H.recheck_clears(a, b))
+        # Every pair that differed must clear.
+        a = tagged(0, ("compat/cwd", "diff"), ("compat/peer", "diff"))
+        b = tagged(0, ("compat/cwd", "match"), ("compat/peer", "peer-error"))
+        self.assertFalse(H.recheck_clears(a, b))
+        b = tagged(0, ("compat/cwd", "match"), ("compat/peer", "match"))
+        self.assertTrue(H.recheck_clears(a, b))
+        # A pair missing from the re-check is not proof.
+        b = tagged(0, ("compat/cwd", "match"))
+        self.assertFalse(H.recheck_clears(a, b))
+        # Still a difference, ours-error or skipped: no clear.
+        for b in (tagged(0, ("compat/cwd", "match"), ("compat/peer", "diff")),
+                  tagged(0, ("compat/cwd", "match"), ("compat/peer", "a-error")),
+                  dict(tagged(0, ("compat/cwd", "match"), ("compat/peer", "match")), skip="x")):
+            self.assertFalse(H.recheck_clears(a, b), b)
+
+    def test_oracle_pair_clears_as_before(self):
+        # The stock and node pairs (tagged or not, as an older kda-compare printed them).
+        for line in (tagged, lambda i, *ps: verdict_line(i, *(c for _, c in ps))):
+            a = line(0, ("gql/oracle", "diff"))
+            self.assertTrue(H.recheck_clears(a, line(0, ("gql/oracle", "match"))))
+            self.assertTrue(H.recheck_clears(a, line(0, ("gql/oracle", "allowlisted"))))
+            self.assertFalse(H.recheck_clears(a, line(0, ("gql/oracle", "oracle-fault"))))
+            self.assertFalse(H.recheck_clears(a, line(0, ("gql/oracle", "diff"))))
+            a = line(0, ("compat/cwd", "diff"), ("compat/node", "match"))
+            b = line(0, ("compat/cwd", "match"), ("compat/node", "match"))
+            self.assertTrue(H.recheck_clears(a, b))
+            # The pre-existing hole the review named: stock failing beside a node match.
+            b = line(0, ("compat/cwd", "b-error"), ("compat/node", "match"))
+            self.assertFalse(H.recheck_clears(a, b))
+
+    def test_untagged_lines_clear_only_when_every_outcome_clears(self):
+        a = verdict_line(0, "match", "host-divergence:peer")
+        self.assertFalse(H.recheck_clears(a, verdict_line(0, "match", "peer-error")))
+        self.assertFalse(H.recheck_clears(a, verdict_line(0, "match", "peer-lagging")))
+        self.assertTrue(H.recheck_clears(a, verdict_line(0, "match", "match")))
+
+    def test_run_keeps_a_peer_error_recheck_unexplained(self):
+        calls = []
+
+        def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
+            calls.append(1)
+            again = len(calls) > 1
+            out = ""
+            for x in input.splitlines():
+                i = json.loads(x)["id"]
+                path = json.loads(x).get("path", "")
+                if "stats" in path:      # differs, the peer errors on the re-check
+                    peer = "peer-error" if again else "host-divergence:peer"
+                elif "recent" in path:   # differs, the peer lags on the re-check
+                    peer = "peer-lagging" if again else "node-undecided"
+                else:                    # differs, then the pair that differed is equal
+                    peer = "match" if again else "host-divergence:a"
+                out += json.dumps(tagged(i, ("compat/node", "match"), ("compat/peer", peer))) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(H.subprocess, "run", fake_run), \
+                mock.patch.object(H.time, "sleep", lambda s: None):
+            cfg = EndToEnd.setup(None, d)
+            rep = H.run(cfg, "2026-11-27T12", T0, T0 + 3_600_000, False)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(rep["replay"]["per_route"]["compat:/stats"], {"unexplained": 1})
+            self.assertEqual(rep["replay"]["per_route"]["compat:/txs/recent"], {"unexplained": 1})
+            self.assertEqual(rep["replay"]["per_route"]["compat:/txs/tx"], {"timing": 1})
+            self.assertEqual(rep["status"], "FAIL")
 
 
 class Metrics(unittest.TestCase):
@@ -291,6 +419,11 @@ class Verdict(unittest.TestCase):
         status, _ = H.verdict(base_report(replay={"classes": {"stock-unavailable": 299, "unexplained": 1}}),
                               self.cfg)
         self.assertEqual(status, "FAIL")
+        # A config error fails the hour, even with every other item equal.
+        status, why = H.verdict(base_report(replay={"classes": {"equal": 400, "config-error": 1}}),
+                                self.cfg)
+        self.assertEqual(status, "FAIL")
+        self.assertTrue(any("config-error" in w for w in why), why)
         # A dry run compares nothing by design.
         status, _ = H.verdict(base_report(replay={"classes": {}, "dry_run": True}), self.cfg)
         self.assertEqual(status, "PASS")

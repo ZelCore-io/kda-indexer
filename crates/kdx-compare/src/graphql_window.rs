@@ -3039,14 +3039,25 @@ pub struct Longer {
     pub capped: bool,
 }
 
+/// Why [`decide`] rejected a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// The node holds something else (a row off the chain, a field that is not the node's,
+    /// the wrong order): the row is wrong.
+    Refuted,
+    /// The row selects a field the harness cannot check against the node: rejected in the
+    /// window referee (never explained), but not proof that the row is wrong.
+    Unchecked,
+}
+
 /// The window referee's verdict on a pair.
 #[derive(Debug, Default)]
 pub struct Decision {
     /// Why the pair cannot be settled (a failed read, a cap, a row without a height): the
     /// pages stay as they were.
     pub undecided: Vec<String>,
-    /// Rows the node settles against ours: (ours' row, the oracle's row, why).
-    pub rejected: Vec<(Option<Value>, Option<Value>, String)>,
+    /// Rows the node settles against ours: (ours' row, the oracle's row, why, kind).
+    pub rejected: Vec<(Option<Value>, Option<Value>, String, Rejection)>,
     /// Whether the rows were matched (else the pages stay as they were).
     pub grouped: bool,
     /// Matched rows (ours' index, the oracle's index) in ours' order.
@@ -3192,9 +3203,12 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
     for &i in &live_a {
         if ha[i].is_none() {
             match canon(&va[i]) {
-                Canon::No => d
-                    .rejected
-                    .push((Some(p.a[i].edge.clone()), None, not_canonical(i))),
+                Canon::No => d.rejected.push((
+                    Some(p.a[i].edge.clone()),
+                    None,
+                    not_canonical(i),
+                    Rejection::Refuted,
+                )),
                 _ => d.undecided.push(format!(
                     "no height for a row of ours ({}): {}",
                     why_of(va[i].as_ref()),
@@ -3213,8 +3227,12 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
         ("descending", hs.windows(2).any(|x| x[0] < x[1]))
     };
     if back {
-        d.rejected
-            .push((None, None, format!("ours is not in {dir} height order")));
+        d.rejected.push((
+            None,
+            None,
+            format!("ours is not in {dir} height order"),
+            Rejection::Refuted,
+        ));
         return d;
     }
     d.lowest = if w.asc {
@@ -3246,6 +3264,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 "ours lists the row twice".into(),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3271,10 +3290,12 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 {
                     d.coinbase_keys.push(j)
                 }
-                (Some(x), _) if x.canon == Canon::No => {
-                    d.rejected
-                        .push((Some(ra.edge.clone()), None, not_canonical(i)))
-                }
+                (Some(x), _) if x.canon == Canon::No => d.rejected.push((
+                    Some(ra.edge.clone()),
+                    None,
+                    not_canonical(i),
+                    Rejection::Refuted,
+                )),
                 (Some(x), _) if x.canon != Canon::Yes => d.undecided.push(format!(
                     "ours' coinbase requestKey the node did not settle ({}): {}",
                     x.why,
@@ -3287,6 +3308,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                         "an oracle coinbase requestKey the node does not hold ({})",
                         v.why
                     ),
+                    Rejection::Refuted,
                 )),
                 (_, v) => d.undecided.push(format!(
                     "an oracle coinbase requestKey the node did not settle ({}): {}",
@@ -3302,9 +3324,12 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Canon::Yes => d
                     .oracle
                     .extend(jb[1..].iter().map(|&j| evidence(&p.b[j], vi, "duplicate"))),
-                Canon::No => d
-                    .rejected
-                    .push((Some(ra.edge.clone()), None, not_canonical(i))),
+                Canon::No => d.rejected.push((
+                    Some(ra.edge.clone()),
+                    None,
+                    not_canonical(i),
+                    Rejection::Refuted,
+                )),
                 Canon::Unknown => d.undecided.push(format!(
                     "an oracle duplicate the node did not settle ({}): {}",
                     why_of(vi),
@@ -3320,6 +3345,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 "ours lists the row twice".into(),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3336,6 +3362,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 format!("an ours-only row the node calls not canonical ({})", v.why),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3353,6 +3380,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 format!("an ours-only canonical row: unchecked field: {f}"),
+                Rejection::Unchecked,
             ));
             continue;
         }
@@ -3377,6 +3405,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                     Some(ra.edge.clone()),
                     None,
                     format!("an ours-only row whose {f} is not the node's"),
+                    Rejection::Refuted,
                 )),
                 Some(CmdCheck::Unsettled(w)) => d.undecided.push(format!(
                     "an ours-only row whose {what} the node did not settle ({w}): {}",
@@ -3386,6 +3415,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                     Some(ra.edge.clone()),
                     None,
                     format!("an ours-only canonical row: unchecked field: {what}"),
+                    Rejection::Unchecked,
                 )),
             }
             settled = false;
@@ -3422,6 +3452,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                             "an ours-only row whose result.block.canonical {x} is not the window referee's \
                              verdict ({h7})"
                         ),
+Rejection::Refuted,
                     ));
                     continue;
                 }
@@ -3443,6 +3474,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 format!("an ours-only row whose {why}"),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3454,6 +3486,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                     Some(ra.edge.clone()),
                     None,
                     "an ours-only row whose id (its module hash) is not the node's".into(),
+                    Rejection::Refuted,
                 ));
                 continue;
             }
@@ -3464,6 +3497,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                 Some(ra.edge.clone()),
                 None,
                 format!("an ours-only canonical row {why}"),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3485,6 +3519,7 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                     "ours lists the row {copies} times; the node's transaction holds it {held} \
                      times inside the query's filter"
                 ),
+                Rejection::Refuted,
             ));
             continue;
         }
@@ -3628,7 +3663,10 @@ pub fn decide(p: &Prep, va: &[Option<Verdict>], vb: &[Option<Verdict>], w: &Wind
                         d.oracle
                             .extend(g[1..].iter().map(|&j| evidence(&p.b[j], vj, "duplicate")));
                     }
-                    Place::Inside(why) => d.rejected.push((None, Some(rb.edge.clone()), why)),
+                    Place::Inside(why) => {
+                        d.rejected
+                            .push((None, Some(rb.edge.clone()), why, Rejection::Refuted))
+                    }
                     Place::Wait(why) => {
                         d.needs_prefix |= w.prefix.is_none();
                         d.undecided.push(format!("{why}: {}", rb.id.evidence()));
@@ -4200,7 +4238,7 @@ impl Ctx {
                 out.push(entry(UNDECIDED_PATH, Some(ev), None));
             }
             let mut whys = d.undecided.clone();
-            for (ra, rb, why) in &d.rejected {
+            for (ra, rb, why, _) in &d.rejected {
                 out.push(entry(
                     ROW_PATH,
                     Some(json!({"row": ra, "why": why})),
@@ -4285,7 +4323,7 @@ impl Ctx {
             return (out, None);
         }
         let mut whys = Vec::new();
-        for (ra, rb, why) in d.rejected {
+        for (ra, rb, why, _) in d.rejected {
             out.push(entry(
                 ROW_PATH,
                 Some(json!({"row": ra, "why": why})),
@@ -4457,7 +4495,13 @@ impl Ctx {
 
     /// One row's node verdict (single-row reads, cached per compare). `oracle`: the row is
     /// the oracle's.
-    async fn h7_verdict(&self, ta: &Target, r: &Row, oracle: bool, st: &mut Reads) -> Verdict {
+    pub(crate) async fn h7_verdict(
+        &self,
+        ta: &Target,
+        r: &Row,
+        oracle: bool,
+        st: &mut Reads,
+    ) -> Verdict {
         let chain = match r.id.chain {
             Some(c) => Some(c),
             None => self.h7_chain(ta, &r.id, st).await,
@@ -4581,7 +4625,7 @@ impl Ctx {
     /// the payload of the block `/poll` placed it in, that block being the cut branch's at its
     /// height. Sets `v.cmd`; the canonical verdict itself is left as it is. Rows with an
     /// unchecked field are refused in [`decide`] without a read.
-    async fn h7_cmd_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_cmd_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let (Some(chain), Some(rk)) = (v.chain, r.id.rk.as_deref()) else {
             return;
@@ -4630,7 +4674,13 @@ impl Ctx {
 
     /// An ours-only tx row the node places (`v`) under a `publicKey` filter:
     /// the public keys of the signers of the node's signed command. Sets `v.signers`.
-    async fn h7_signers_check(&self, r: &Row, v: &mut Verdict, f: &Filter, st: &mut Reads) {
+    pub(crate) async fn h7_signers_check(
+        &self,
+        r: &Row,
+        v: &mut Verdict,
+        f: &Filter,
+        st: &mut Reads,
+    ) {
         if f.public_key.is_none() || r.id.kind != Some(Kind::Tx) || v.canon != Canon::Yes {
             return;
         }
@@ -4652,7 +4702,7 @@ impl Ctx {
     /// `crossChainTransfer`, whose transaction holds a TRANSFER_XCHAIN_RECD and no
     /// TRANSFER_XCHAIN (a receive leg): the source leg, by `/poll` of the continuation's pact
     /// id on the source chain its TRANSFER_XCHAIN_RECD names. Sets `v.source`.
-    async fn h7_xchain_source_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_xchain_source_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let named = |e: &Value, x: &str| e.get("name").and_then(Value::as_str) == Some(x);
         if r.id.kind != Some(Kind::Transfer)
@@ -4719,7 +4769,7 @@ impl Ctx {
     /// whole seconds (the creationTime-fraction rule's rounding), and a coinbase's block time cut
     /// to whole seconds, both as `.000Z`. Read from that block, the cut branch's at its height.
     /// Sets `v.ctime`.
-    async fn h7_ctime_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_ctime_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let Some(x) = n.get("creationTime") else {
             return;
@@ -4768,7 +4818,7 @@ impl Ctx {
     /// An ours-only tx row that the node places (`v`) and that selects
     /// `result.block.canonical`: whether the node's block for it is the canonical one at its
     /// height on the cut's branch. Sets `v.branch`.
-    async fn h7_branch_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_branch_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         if r.id.kind != Some(Kind::Tx)
             || v.canon != Canon::Yes

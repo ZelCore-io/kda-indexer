@@ -2084,7 +2084,7 @@ impl Ctx {
             s.pair(&route, a, pair_b, &o.class);
             if let Some(rec) = &o.record {
                 s.record_hits(rec, &self.allow);
-                if rec.class == "diff" {
+                if crate::run::replica_referee::unexplained_class(&rec.class) {
                     s.unexplained(&route, &rec.diff);
                 }
             }
@@ -4380,12 +4380,24 @@ pub(crate) fn once_route(kind: OpKind, b: Option<TargetKind>) -> OnceRoute {
 /// the captured document with the same root fields, so the allowlist entries scoped to that
 /// document apply; other documents get the stem `replay`. Returns `(class, outcomes)`:
 /// `class` is set (and `outcomes` empty) when the request is not compared, with the reason.
+#[cfg(test)]
 pub(crate) async fn replay_one(
     ctx: &Ctx,
     query: &str,
     operation_name: Option<&str>,
     vars: Map<String, Value>,
 ) -> (Option<&'static str>, Vec<Outcome>) {
+    let (skip, out) = replay_one_tagged(ctx, query, operation_name, vars).await;
+    (skip, out.into_iter().map(|(_, o)| o).collect())
+}
+
+/// `replay_one` with each outcome's pair (`a/b`), for the `replay-batch` verdict line.
+pub(crate) async fn replay_one_tagged(
+    ctx: &Ctx,
+    query: &str,
+    operation_name: Option<&str>,
+    vars: Map<String, Value>,
+) -> (Option<&'static str>, Vec<(String, Outcome)>) {
     let parsed = match replay_op(query, operation_name) {
         Ok(p) => p,
         Err(e) => return (Some(e.reason()), Vec::new()),
@@ -4437,7 +4449,7 @@ pub(crate) async fn replay_one(
             // Not a GraphQL server (the native API, REST kinds): no replay compare.
             _ => continue,
         };
-        out.push(o);
+        out.push((format!("{a}/{b}"), o));
     }
     if out.is_empty() {
         return (Some(skipped.unwrap_or("no-pair")), out);

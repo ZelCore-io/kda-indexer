@@ -101,7 +101,16 @@ impl RouteSet {
 /// Classes that count as a request compared (the two sides answered and were diffed).
 /// A `known-gap` record is not one: a P record is a fetch that stopped
 /// at ours' fault, so it counts toward no route minimum and no GraphQL total.
-const COMPARED: &[&str] = &["match", "diff", "allowlisted", "legacy-cmd", "skew"];
+const COMPARED: &[&str] = &[
+    "match",
+    "diff",
+    "allowlisted",
+    "legacy-cmd",
+    "skew",
+    crate::run::replica_referee::HOST_DIVERGENCE_A,
+    crate::run::replica_referee::HOST_DIVERGENCE_PEER,
+    crate::run::replica_referee::NODE_UNDECIDED,
+];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Row {
@@ -212,7 +221,11 @@ pub fn rows(w: &Window) -> Vec<Row> {
             a: a.into(),
             b: b.into(),
             compared: COMPARED.iter().map(|c| n(c)).sum(),
-            unexplained: n("diff"),
+            unexplained: n("diff")
+                + crate::run::replica_referee::REFEREE_CLASSES
+                    .iter()
+                    .map(|c| n(c))
+                    .sum::<u64>(),
             allowlisted: n("allowlisted") + n("legacy-cmd"),
             skew: n("skew"),
             known_gap: n("known-gap"),
@@ -857,6 +870,25 @@ mod tests {
             }
         }
         w
+    }
+
+    /// The node referee's classes (`host-divergence:a`, `host-divergence:peer`,
+    /// `node-undecided`) are compared and unexplained in the run summary, like `diff`.
+    #[test]
+    fn referee_classes_are_compared_and_unexplained() {
+        let w = window(&[(
+            "graphql|a|peer",
+            &[
+                ("host-divergence:a", 1),
+                ("host-divergence:peer", 1),
+                ("node-undecided", 1),
+            ],
+        )]);
+        let r = &rows(&w)[0];
+        assert_eq!((r.compared, r.unexplained), (3, 3));
+        let w = window(&[("graphql|a|peer", &[("node-undecided", 2), ("match", 5)])]);
+        let r = &rows(&w)[0];
+        assert_eq!((r.compared, r.unexplained), (7, 2));
     }
 
     #[test]

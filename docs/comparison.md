@@ -650,6 +650,28 @@ differences were classified), the results and what was not covered. In short:
   pages of a large block list after the first, routes and argument shapes no client called in
   the window, and subscriptions.
 
+## Replica pairs
+
+A replica pair compares ours with a peer host of our own build. When the two answer
+differently, the node referee checks each side's rows on the node and names the host that
+is wrong (`host-divergence:a` or `host-divergence:peer`), or says it cannot
+(`node-undecided`). Every one of these classes is an unexplained difference: the referee
+can name a host, never clear a difference.
+
+- **Row-level proof does not prove the list is complete.** For a GraphQL list the referee
+  proves that each listed row is the node's, with the same checks as the window referee. It
+  does not prove that the list holds every row, is in order or keeps its `first:`/`last:`
+  limit. A host named because it lacks a row the other lists is an attribution, not a proof.
+- **`peer-lagging` is coverage loss.** A balance-bearing operation is not compared while the
+  peer lags the node by more than 20 blocks. The gate looks at lag only; the gates on dirty
+  balance rows, the drain and not ready, and an alert on the `peer-lagging` share, come with
+  the T5 coverage floor.
+- **The REST referee is capped** at 200 refereed differences per run (each at most seven node
+  reads). Past the cap a difference stays `node-undecided`.
+- **The hourly check clears a re-checked difference only when the pair that differed now
+  compares equal** (or allowlisted). A re-check where that pair fails, lags or is not compared
+  leaves the difference unexplained.
+
 ## What is not compared
 
 - **chainweb-data backfill time, CPU and disk IO:** not measured.
