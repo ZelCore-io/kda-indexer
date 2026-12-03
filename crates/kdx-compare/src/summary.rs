@@ -101,7 +101,16 @@ impl RouteSet {
 /// Classes that count as a request compared (the two sides answered and were diffed).
 /// A `known-gap` record is not one: a P record is a fetch that stopped
 /// at ours' fault, so it counts toward no route minimum and no GraphQL total.
-const COMPARED: &[&str] = &["match", "diff", "allowlisted", "legacy-cmd", "skew"];
+const COMPARED: &[&str] = &[
+    "match",
+    "diff",
+    "allowlisted",
+    "legacy-cmd",
+    "skew",
+    crate::run::replica_referee::HOST_DIVERGENCE_A,
+    crate::run::replica_referee::HOST_DIVERGENCE_PEER,
+    crate::run::replica_referee::NODE_UNDECIDED,
+];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Row {
@@ -212,7 +221,11 @@ pub fn rows(w: &Window) -> Vec<Row> {
             a: a.into(),
             b: b.into(),
             compared: COMPARED.iter().map(|c| n(c)).sum(),
-            unexplained: n("diff"),
+            unexplained: n("diff")
+                + crate::run::replica_referee::REFEREE_CLASSES
+                    .iter()
+                    .map(|c| n(c))
+                    .sum::<u64>(),
             allowlisted: n("allowlisted") + n("legacy-cmd"),
             skew: n("skew"),
             known_gap: n("known-gap"),

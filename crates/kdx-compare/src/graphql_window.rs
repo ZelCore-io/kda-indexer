@@ -4457,7 +4457,13 @@ impl Ctx {
 
     /// One row's node verdict (single-row reads, cached per compare). `oracle`: the row is
     /// the oracle's.
-    async fn h7_verdict(&self, ta: &Target, r: &Row, oracle: bool, st: &mut Reads) -> Verdict {
+    pub(crate) async fn h7_verdict(
+        &self,
+        ta: &Target,
+        r: &Row,
+        oracle: bool,
+        st: &mut Reads,
+    ) -> Verdict {
         let chain = match r.id.chain {
             Some(c) => Some(c),
             None => self.h7_chain(ta, &r.id, st).await,
@@ -4581,7 +4587,7 @@ impl Ctx {
     /// the payload of the block `/poll` placed it in, that block being the cut branch's at its
     /// height. Sets `v.cmd`; the canonical verdict itself is left as it is. Rows with an
     /// unchecked field are refused in [`decide`] without a read.
-    async fn h7_cmd_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_cmd_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let (Some(chain), Some(rk)) = (v.chain, r.id.rk.as_deref()) else {
             return;
@@ -4630,7 +4636,13 @@ impl Ctx {
 
     /// An ours-only tx row the node places (`v`) under a `publicKey` filter:
     /// the public keys of the signers of the node's signed command. Sets `v.signers`.
-    async fn h7_signers_check(&self, r: &Row, v: &mut Verdict, f: &Filter, st: &mut Reads) {
+    pub(crate) async fn h7_signers_check(
+        &self,
+        r: &Row,
+        v: &mut Verdict,
+        f: &Filter,
+        st: &mut Reads,
+    ) {
         if f.public_key.is_none() || r.id.kind != Some(Kind::Tx) || v.canon != Canon::Yes {
             return;
         }
@@ -4652,7 +4664,7 @@ impl Ctx {
     /// `crossChainTransfer`, whose transaction holds a TRANSFER_XCHAIN_RECD and no
     /// TRANSFER_XCHAIN (a receive leg): the source leg, by `/poll` of the continuation's pact
     /// id on the source chain its TRANSFER_XCHAIN_RECD names. Sets `v.source`.
-    async fn h7_xchain_source_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_xchain_source_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let named = |e: &Value, x: &str| e.get("name").and_then(Value::as_str) == Some(x);
         if r.id.kind != Some(Kind::Transfer)
@@ -4719,7 +4731,7 @@ impl Ctx {
     /// whole seconds (the creationTime-fraction rule's rounding), and a coinbase's block time cut
     /// to whole seconds, both as `.000Z`. Read from that block, the cut branch's at its height.
     /// Sets `v.ctime`.
-    async fn h7_ctime_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_ctime_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         let Some(x) = n.get("creationTime") else {
             return;
@@ -4768,7 +4780,7 @@ impl Ctx {
     /// An ours-only tx row that the node places (`v`) and that selects
     /// `result.block.canonical`: whether the node's block for it is the canonical one at its
     /// height on the cut's branch. Sets `v.branch`.
-    async fn h7_branch_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
+    pub(crate) async fn h7_branch_check(&self, r: &Row, v: &mut Verdict, st: &mut Reads) {
         let n = node_of(r);
         if r.id.kind != Some(Kind::Tx)
             || v.canon != Canon::Yes

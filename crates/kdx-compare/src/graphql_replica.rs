@@ -39,7 +39,11 @@
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
 //!
-//! Who of the two is wrong (the node as referee) is not decided here.
+//! Who of the two is wrong: a `replica-diff` (a difference at one stable tip) goes to the node
+//! referee (`run::replica_referee`), which names the host the node shows wrong
+//! (`host-divergence:a` or `host-divergence:peer`) or says it cannot (`node-undecided`); the
+//! class `replica-diff` itself is then no longer returned. A balance-bearing operation is not
+//! compared while the peer lags the node (`peer-lagging`).
 
 use std::time::Duration;
 
@@ -50,6 +54,7 @@ use crate::graphql::{
     truncate_edges, Answer, GqlOp,
 };
 use crate::report::{DiffEntry, DiffKind};
+use crate::run::replica_referee::PEER_LAGGING;
 use crate::run::{replica_clamp, Ctx, Outcome};
 use crate::target::Target;
 
@@ -655,6 +660,11 @@ impl Ctx {
                 if let Some(o) = self.replica_gate(op, vars, ta, tb, &t, true) {
                     return o;
                 }
+                // Peer health: a balance-bearing answer of a peer lagging the node is not
+                // compared.
+                if let Some(why) = self.peer_lag_gate(op, t.b.as_ref().map(|x| x.height)).await {
+                    return self.replica_refusal(op, vars, ta, tb, PEER_LAGGING, why);
+                }
                 t
             } else {
                 match self.replica_same_tip(ta, tb).await {
@@ -752,7 +762,7 @@ impl Ctx {
             if let Some(f) = &first {
                 note.push_str(&format!("; first: {}", f.note));
             }
-            let c = Compared {
+            let mut c = Compared {
                 a,
                 b,
                 d,
@@ -760,10 +770,16 @@ impl Ctx {
                 a_tip,
             };
             if stable(&pre, &post) {
+                // A difference at one stable tip: the node names the wrong host, or says
+                // it cannot (`run::replica_referee`).
                 let class = if builds_differ {
                     PEER_NOT_OUR_BUILD
                 } else {
-                    REPLICA_DIFF
+                    let (class, why) = self
+                        .gql_replica_referee(ta, tb, op, vars, (&c.a, &c.b), &post)
+                        .await;
+                    c.note.push_str(&format!("; referee: {why}"));
+                    class
                 };
                 return self.replica_record(op, vars, ta, tb, c, class);
             }

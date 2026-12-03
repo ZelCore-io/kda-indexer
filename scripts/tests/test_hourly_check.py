@@ -182,9 +182,28 @@ class Classes(unittest.TestCase):
             self.assertNotIn("replica-both-fault", group)
         self.assertEqual(H.item_class(verdict_line(1, "replica-settled")), "timing")
         self.assertEqual(H.item_class(verdict_line(1, "replica-tip-skew")), "timing")
-        for c in ("replica-diff", "replica-tip-unsettled", "peer-not-our-build",
-                  "replica-same-instance", "replica-identity-unread", "peer-error"):
+        for c in ("replica-diff", "replica-tip-unsettled", "peer-not-our-build"):
             self.assertEqual(H.item_class(verdict_line(1, c)), "unexplained", c)
+
+    def test_replica_referee_and_peer_classes(self):
+        # The node referee's classes are unexplained, even beside an equal pair.
+        for c in ("host-divergence:a", "host-divergence:peer", "node-undecided"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "unexplained", c)
+            self.assertEqual(H.item_class(verdict_line(1, "match", c)), "unexplained", c)
+            for group in (H.NOT_COMPARED, H.TIMING, H.EQUAL, H.ALLOWED, H.STOCK, H.GAP, H.CONFIG):
+                self.assertNotIn(c, group)
+        # A peer down or lagging is a coverage loss, not a wrong answer; ours' other pairs
+        # still count.
+        for c in ("peer-error", "peer-lagging"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "not-compared", c)
+            self.assertEqual(H.item_class(verdict_line(1, "match", c)), "equal", c)
+            self.assertEqual(H.item_class(verdict_line(1, "diff", c)), "unexplained", c)
+        # A peer that is not told apart from ours is a config error, worse than anything.
+        for c in ("replica-identity-unread", "replica-same-instance"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "config-error", c)
+            self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "config-error", c)
+        self.assertEqual(H.ORDER[0], "config-error")
+        self.assertNotIn("config-error", H.COMPARED)
 
     def test_legacy_cmd_without_differences_is_legacy_equal(self):
         # 2026-11-28T09: two old /txs/txs?requestkey= replays came back legacy-cmd on the node
@@ -291,6 +310,11 @@ class Verdict(unittest.TestCase):
         status, _ = H.verdict(base_report(replay={"classes": {"stock-unavailable": 299, "unexplained": 1}}),
                               self.cfg)
         self.assertEqual(status, "FAIL")
+        # A config error fails the hour, even with every other item equal.
+        status, why = H.verdict(base_report(replay={"classes": {"equal": 400, "config-error": 1}}),
+                                self.cfg)
+        self.assertEqual(status, "FAIL")
+        self.assertTrue(any("config-error" in w for w in why), why)
         # A dry run compares nothing by design.
         status, _ = H.verdict(base_report(replay={"classes": {}, "dry_run": True}), self.cfg)
         self.assertEqual(status, "PASS")

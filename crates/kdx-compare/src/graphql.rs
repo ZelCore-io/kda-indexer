@@ -2084,7 +2084,7 @@ impl Ctx {
             s.pair(&route, a, pair_b, &o.class);
             if let Some(rec) = &o.record {
                 s.record_hits(rec, &self.allow);
-                if rec.class == "diff" {
+                if crate::run::replica_referee::unexplained_class(&rec.class) {
                     s.unexplained(&route, &rec.diff);
                 }
             }

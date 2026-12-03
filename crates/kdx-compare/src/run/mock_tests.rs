@@ -24,6 +24,7 @@ mod g;
 mod h;
 mod h2;
 mod orph;
+mod referee;
 mod replica_gql;
 mod shift;
 

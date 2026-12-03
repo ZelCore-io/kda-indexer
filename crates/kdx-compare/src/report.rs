@@ -197,7 +197,7 @@ impl DiffRecord {
         let (a_body, b_body, cut) = bound_bodies(
             &self.a_body_trimmed,
             &self.b_body_trimmed,
-            self.class == "diff",
+            crate::run::replica_referee::unexplained_class(&self.class),
         );
         let body_cap = match (&self.body_cap, cut) {
             (Some(x), Some(y)) => Some(format!("{x}; {y}")),

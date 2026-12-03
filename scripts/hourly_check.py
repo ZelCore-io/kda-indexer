@@ -38,12 +38,13 @@ difference: the node re-encoded an old tx's cmd, every compared field agrees); (
 (a re-check that answers ours-error counts as ours-error; any other re-check keeps the
 difference unexplained); stock-unavailable
 (the stock side failed, or answered a server fault where ours answered well: not counted
-against us and not compared); ours-error; unexplained (open, the (b)
-candidates). The replay happens after the request was served (up to an hour later), so it
+against us and not compared); ours-error; config-error (a replica peer that cannot be told
+apart from ours: FAIL); unexplained (open, the (b) candidates; a replica difference the
+node referee names, host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the request was served (up to an hour later), so it
 judges the answer for the same request now, not the bytes served; tip-dependent answers move in
 between, which is what the timing class and the re-check absorb.
 
-Pass = no unexplained difference and no ours-error, every chain's lag within `ready_max_lag`
+Pass = no unexplained difference, no ours-error and no config-error, every chain's lag within `ready_max_lag`
 (now and in every logged request of the hour), no halted chain or hash mismatch, no restart,
 and no route above `max_5xx_share` of 5xx answers in the hour. Inconclusive = no failure, but
 fewer requests compared (every class but stock-unavailable, not-compared and not-run) than
@@ -105,19 +106,28 @@ TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew"}
 # read) while ours answered well (a 2xx with data; kda-compare reports ours failing too as a
 # difference instead). Not compared, so never equal; any other pair of the item still counts.
 STOCK = {"b-error", "oracle-fault"}
-# The GraphQL replica pair's other classes are unexplained (FAIL): `replica-both-fault` (ours
-# and the peer both answered a server fault; once stock is gone nothing else catches a fault of
-# ours on every host, so it fails the hour rather than lowering coverage), and, until mapped,
-# replica-diff, replica-tip-unsettled, peer-not-our-build, peer-error, replica-same-instance
-# and replica-identity-unread.
-NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error"}
+# The replica pairs (ours against a peer host of our build). `peer-error` (the peer did not
+# answer) and `peer-lagging` (a balance-bearing operation refused because the peer lagged the
+# node by more than `ready_max_lag`) are a coverage loss, not a wrong answer: not compared.
+# `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
+# or the peer is ours reached by another address) are config errors: they FAIL the hour.
+# Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
+# `host-divergence:peer` (the named host disagrees with the node, the other matches it), or
+# cannot settle, `node-undecided`; `replica-both-fault` (ours and the peer both answered a
+# server fault; once stock is gone nothing else catches a fault of ours on every host, so it
+# fails the hour rather than lowering coverage); replica-diff, replica-tip-unsettled and
+# peer-not-our-build.
+NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging"}
+CONFIG = {"replica-identity-unread", "replica-same-instance"}
+REFEREE = {"node-undecided"}
+REFEREE_PREFIX = "host-divergence:"
 OURS = {"a-error"}
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash
 # to the request key), so the outcome is flagged even when every projected field agrees. With
 # no difference recorded it is `legacy-equal`; with any difference it stays unexplained.
 LEGACY = {"legacy-cmd"}
 # Worst first: an item takes the worst class of its pairs.
-ORDER = ["ours-error", "unexplained", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
+ORDER = ["config-error", "ours-error", "unexplained", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
          "stock-unavailable", "not-compared"]
 LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b?"}
 # Classes of an item whose answers were compared (a difference was compared too).
@@ -330,7 +340,11 @@ def item_class(line):
     classes = set()
     for o in line.get("outcomes") or []:
         c = o.get("class")
-        if c in EQUAL:
+        if c in CONFIG:
+            classes.add("config-error")
+        elif c in REFEREE or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
+            classes.add("unexplained")
+        elif c in EQUAL:
             classes.add("equal")
         elif c in ALLOWED:
             classes.add("allowlisted")
@@ -527,6 +541,9 @@ def verdict(rep, cfg):
         why.append("%d unexplained difference(s)" % c["unexplained"])
     if c.get("ours-error"):
         why.append("%d ours-error" % c["ours-error"])
+    if c.get("config-error"):
+        why.append("%d config-error (a replica peer whose instance is unreadable or is ours)"
+                   % c["config-error"])
     if rep["replay"].get("error"):
         why.append("replay: " + rep["replay"]["error"])
     lim = cfg["ready_max_lag"]
@@ -715,7 +732,7 @@ def summary_text(rep):
     out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in ORDER + ["not-run"] if c.get(k))
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
     for r, pc in sorted(rep["replay"]["per_route"].items()):
-        bad = pc.get("unexplained", 0) + pc.get("ours-error", 0)
+        bad = pc.get("unexplained", 0) + pc.get("ours-error", 0) + pc.get("config-error", 0)
         out.append("  %-4s %-40s %s" % ("ok" if not bad else "FAIL", r,
                                         " ".join("%s=%d" % (k, v) for k, v in sorted(pc.items()))))
     if rep.get("coverage"):

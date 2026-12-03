@@ -88,8 +88,14 @@ kind = "chainweb_data"
 # pair. `replay-batch` sends each GraphQL item to ours and the peer and compares the answers
 # exactly: no allowlist, no field rules; only root list rows above min(tip A, tip B) - 5 are
 # dropped, and a difference while either tip moved is re-checked once both hosts show the same
-# tip. What is left is `replica-diff` (or `replica-tip-unsettled` when the tips never
-# settled, `peer-not-our-build` when the hosts report different builds), all unexplained; a
+# tip. A difference left at one stable tip goes to the node referee: `host-divergence:a` or
+# `host-divergence:peer` names the host the node proves wrong (the other matches the node
+# field by field), `node-undecided` says the node cannot tell; all unexplained. The same
+# referee settles a REST replica pair's `diff` (`/txs/tx` and `/txs/txs` by request key;
+# other routes are `node-undecided`). A balance-bearing operation is not compared while the
+# peer lags the node by more than 20 blocks (`peer-lagging`, not compared). Otherwise
+# `replica-tip-unsettled` (the tips never settled) or `peer-not-our-build` (the hosts report
+# different builds), both unexplained; a
 # difference a re-check settled is `replica-settled` and an equal answer at tips more than 20
 # blocks apart `replica-tip-skew` (both timing); a server fault on both hosts is
 # `replica-both-fault` (unexplained, never equal); a peer that does not answer is `peer-error`. The peer
@@ -98,7 +104,7 @@ kind = "chainweb_data"
 # A peer that answers with ours' id (its own private IP or DNS name in the url) refuses the
 # pair for the run (`replica-same-instance`, one error line); a host without the header (an
 # older build) refuses each item (`replica-identity-unread`), so both hosts need a build that
-# serves it. The peer takes no max_height. Use the peer's private address, where its GraphQL
+# serves it. The hourly check fails both as config errors; `peer-error` is not compared. The peer takes no max_height. Use the peer's private address, where its GraphQL
 # listener binds.
 # pairs = [..., ["gql", "peer"]]
 # [targets.peer]

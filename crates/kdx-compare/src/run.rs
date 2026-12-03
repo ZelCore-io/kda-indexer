@@ -922,6 +922,14 @@ impl Ctx {
                     continue;
                 }
                 let mut o = self.vs_target(req, ta, tb, None).await;
+                // A replica pair's difference: the node names the wrong host, or says it
+                // cannot (`replica_referee`); never explained.
+                if o.class == "diff"
+                    && ta.kind == crate::config::TargetKind::KdaIndexerCompat
+                    && tb.kind == crate::config::TargetKind::KdaIndexerCompat
+                {
+                    o = self.rest_replica_referee(req, ta, tb, o).await;
+                }
                 // kda-txs is fed by its own indexer and can answer differently a moment later
                 // (seen live: set shifts that were gone when re-fetched). One retry; when it
                 // agrees, the visible hit /~oracle-unstable replaces the diff.
@@ -956,7 +964,7 @@ impl Ctx {
                 {
                     let mut s = self.summary.lock().expect("summary");
                     s.record_hits(rec, &self.allow);
-                    if rec.class == "diff" {
+                    if replica_referee::unexplained_class(&rec.class) {
                         s.unexplained(route, &rec.diff);
                     }
                 }
@@ -4338,6 +4346,7 @@ mod compose;
 mod offset_shift;
 mod orphan_blocks;
 mod orphan_rows;
+pub(crate) mod replica_referee;
 
 #[cfg(test)]
 mod mock_tests;

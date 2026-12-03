@@ -6,14 +6,14 @@
 
 use super::*;
 use crate::graphql_replica::{
-    INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, REPLICA_BOTH_FAULT, REPLICA_DIFF,
-    REPLICA_IDENTITY_UNREAD, REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW,
-    REPLICA_TIP_UNSETTLED, TIP_QUERY,
+    INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD,
+    REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW, REPLICA_TIP_UNSETTLED, TIP_QUERY,
 };
+use crate::run::replica_referee::NODE_UNDECIDED;
 
 /// One mocked side: its tips in turn, its version, and its answer at a tip (`None`: HTTP 503).
 #[derive(Clone)]
-struct Side {
+pub(super) struct Side {
     tips: Vec<u64>,
     version: &'static str,
     /// The `x-kdx-instance` it answers (`None`: no header).
@@ -24,7 +24,10 @@ struct Side {
 }
 
 impl Side {
-    fn new(tips: &[u64], body: impl Fn(u64) -> Option<Value> + Send + Sync + 'static) -> Side {
+    pub(super) fn new(
+        tips: &[u64],
+        body: impl Fn(u64) -> Option<Value> + Send + Sync + 'static,
+    ) -> Side {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Side {
@@ -36,7 +39,7 @@ impl Side {
         }
     }
 
-    fn requests(&self) -> usize {
+    pub(super) fn requests(&self) -> usize {
         self.seen.lock().unwrap().1
     }
 
@@ -45,7 +48,7 @@ impl Side {
     }
 }
 
-async fn side_gql(s: Side) -> String {
+pub(super) async fn side_gql(s: Side) -> String {
     let app = Router::new().route(
         "/graphql",
         post(move |Json(req): Json<Value>| {
@@ -149,8 +152,9 @@ async fn t2_equal_answers_match() {
     assert_eq!((a.requests(), b.requests()), (1, 1));
 }
 
-/// A difference with both sides on one stable tip: `replica-diff`, unexplained, no
-/// allowlist id, not re-checked.
+/// A difference with both sides on one stable tip: unexplained, no allowlist id, not
+/// re-checked. The node referee cannot prove a balance (not a connection row):
+/// `node-undecided`.
 #[tokio::test]
 async fn t2_a_real_difference_stays_unexplained() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,8 +164,19 @@ async fn t2_a_real_difference_stays_unexplained() {
     let (skip, out) = replay(&ctx).await;
     assert_eq!(skip, None);
     let o = &out[0];
-    assert_eq!(o.class, REPLICA_DIFF);
+    assert_eq!(o.class, NODE_UNDECIDED);
     assert!(o.allowlist_ids.is_empty());
+    assert!(
+        o.record
+            .as_ref()
+            .unwrap()
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("referee: "),
+        "{:?}",
+        o.record
+    );
     let r = o.record.as_ref().expect("record");
     assert_eq!(r.allowlisted, None);
     assert_eq!(r.b_target, "peer");
@@ -339,7 +354,7 @@ async fn t2_a_fault_on_both_sides_is_never_a_match() {
     // A fault on one side only is a difference; refused input on both sides stays a match.
     let a = Side::new(&[100], fault("INTERNAL_SERVER_ERROR"));
     let ctx = replica_ctx(a, Side::new(&[100], account("1.5")), dir.path()).await;
-    assert_eq!(replay(&ctx).await.1[0].class, REPLICA_DIFF);
+    assert_eq!(replay(&ctx).await.1[0].class, NODE_UNDECIDED);
     let (a, b) = (
         Side::new(&[100], fault("BAD_USER_INPUT")),
         Side::new(&[100], fault("BAD_USER_INPUT")),
@@ -455,7 +470,7 @@ async fn t2_the_oracle_ceiling_skips_only_the_oracle_pair() {
     let (skip, out) = replay(&ctx).await;
     assert_eq!(skip, None, "{out:?}");
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].class, REPLICA_DIFF);
+    assert_eq!(out[0].class, NODE_UNDECIDED);
     assert_eq!(out[0].record.as_ref().unwrap().b_target, "peer");
 }
 
