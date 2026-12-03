@@ -923,7 +923,10 @@ impl Ctx {
                 continue;
             }
             let o = if b == "node" || b == "node_local" {
-                if req.route == RouteKind::V1Txs {
+                // The node serves no /v1/txs: only ours' rows are checked on it (`node_rows`).
+                if req.route == RouteKind::V1Txs
+                    && (b != "node" || ta.kind != crate::config::TargetKind::KdaIndexerCompat)
+                {
                     continue;
                 }
                 if req.route == RouteKind::Balances {
@@ -976,7 +979,11 @@ impl Ctx {
                 .pair(route, a, b, &o.class);
             self.note_a_result(&o.class);
             self.count_class(route, &o.class);
-            if let Some(rec) = &o.record {
+            // A node-rows match carries only its stats (`replay-batch` prints them): no diff
+            // log line.
+            let stats_only =
+                o.class == "match" && o.record.as_ref().and_then(node_rows::rows_stats).is_some();
+            if let Some(rec) = o.record.as_ref().filter(|_| !stats_only) {
                 {
                     let mut s = self.summary.lock().expect("summary");
                     s.record_hits(rec, &self.allow);
@@ -2583,6 +2590,13 @@ impl Ctx {
         let mut va = pa.items.clone();
         normalize(&req.route, &mut va);
         match &req.oracle {
+            // The rows of ours' list routes, every request of them (`node_rows`); a stock A
+            // has no row check here.
+            None if node_rows::rows_route(req.route)
+                && ta.kind == crate::config::TargetKind::KdaIndexerCompat =>
+            {
+                self.rows_vs_node(req, ta, &pa).await
+            }
             None => Self::simple("no-oracle"),
             Some(OracleRef::Poll { chain, request_key }) => {
                 self.poll_compare(req, ta, &pa, *chain, request_key).await
@@ -4129,7 +4143,7 @@ pub async fn once(cfg: CompareConfig, path: &str) -> anyhow::Result<Vec<Outcome>
 }
 
 /// The `/poll` oracle of a `/txs/tx` or `/txs/txs` request with a request key (chain from A).
-fn poll_oracle(path: &str) -> Option<OracleRef> {
+pub(crate) fn poll_oracle(path: &str) -> Option<OracleRef> {
     match RouteKind::from_path(path) {
         RouteKind::Tx | RouteKind::Txs => path
             .split_once('?')
@@ -4168,6 +4182,10 @@ pub fn batch_line(id: &str, skip: Option<&str>, out: &[(String, Outcome)]) -> Va
             let mut v = json!({ "pair": pair, "class": o.class, "allowlist": o.allowlist_ids });
             if let Some(r) = o.record.as_ref().filter(|_| o.class != "match") {
                 v["record"] = serde_json::to_value(r).unwrap_or(Value::Null);
+            }
+            // The node row checks' "rows checked / rows listed" (`node_rows`).
+            if let Some(st) = o.record.as_ref().and_then(node_rows::rows_stats) {
+                v["rows"] = st;
             }
             v
         })
@@ -4372,6 +4390,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 }
 
 mod compose;
+mod node_rows;
 mod offset_shift;
 mod orphan_blocks;
 mod orphan_rows;

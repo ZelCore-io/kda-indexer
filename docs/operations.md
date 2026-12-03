@@ -1085,8 +1085,11 @@ could not run (or "busy"), 3 = inconclusive.
 Output: a short summary on stdout (pass or fail, counts per class, a line per route, the chain
 line, up to five difference examples marked `NEW` when that route and set of differing fields
 was not seen in an earlier hour, and the reasons for a fail), and the full report as
-`<out_dir>/hourly-<hour>.json`. `<out_dir>/hourly-state.json` carries the restart counters,
-the drain level and the newest 5,000 differences seen to the next run. The report holds
+`<out_dir>/hourly-<hour>.json`. `stock-unconfirmed` items are listed apart
+(`replay.unconfirmed_examples`, up to 20, at most three printed) with their own saved
+signatures, so they never push out an unexplained example or mark one `seen`.
+`<out_dir>/hourly-state.json` carries the restart counters, the drain level and the newest
+5,000 differences seen (and, separately, 5,000 stock-unconfirmed ones) to the next run. The report holds
 request paths and GraphQL variables: both files are written mode 0640; keep them on the host.
 
 ### Coverage by family
@@ -1123,6 +1126,21 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 - **INCONCLUSIVE**, never PASS: a dry run; the compare config unreadable; any unattributed
   outcome; the deadline hit or an item not run; a coverage floor missed; or `peer-error` plus
   `peer-lagging` items at 10% or more of the items with a replica pair (at least 1).
+- Node row checks: on the node pair (`["compat", "node"]`), `/txs/account`, `/txs/events`,
+  `/v1/txs`, `/txs/search` and `/txs/recent` are checked row by row on the node (kda-compare
+  `run/node_rows.rs`): up to 25 rows per item (evenly spaced above that), their request keys
+  polled in batches per chain, each row in the node's canonical chain in its block at its
+  height, then the route's proof (the TRANSFER or event at the row's `idx`, the whole
+  `/v1/txs` row on the signed command, the search or recent summary fields, the search term
+  in the proven code). `/txs/recent` is also checked complete for the heights above its
+  lowest listed one (at most 3, not within 5 heights of the node's cut). A row or field the
+  node cannot prove (a coinbase row, a continuation's history, a re-encoded legacy command, a
+  field no proof covers) is unchecked, never equal. Classes: `node-row-diff` is unexplained;
+  `node-unavailable` (a node read failed or the read budget, 150 reads per item and the run's
+  node budget, ran out) and `node-unchecked` (nothing provable, e.g. an empty list) are not
+  compared, so they count as attempted but not compared toward the node floor. The rows
+  checked against the rows listed are in `v2.families.node.rows` (per route and total) and in
+  the summary line `v2 node rows: checked <n> of <listed> listed ...`.
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
   v2 pairs at least 200. Probe and golden families are not built yet (`implemented: false`)
@@ -1131,10 +1149,15 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
-`floor-node`, `floor-total`, `peer-unavailable`. The summary ends with one line
+`floor-node`, `floor-total`, `peer-unavailable`. The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.
+
+The v2 block is also written alone, with the hour and the v1 status, to
+`<out_dir>/hourly-v2-<hour>.json` (mode 0640). The summary then compares v1 with v2 for this
+hour and the 23 before it whose files are in `out_dir` (`v1_v2` in the report): `v1/v2 last
+<n> hour(s): agree <a>, differ <d>, no v2 <x>`, and one line per hour where they differ.
 
 ### The hourly wrapper
 

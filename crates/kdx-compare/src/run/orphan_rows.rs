@@ -382,99 +382,112 @@ impl Ctx {
                 "the query does not provably select ours' row {rk} (module notes)"
             ));
         }
-        if tx.hash.to_b64url() != rk {
-            return Err(format!("the node's payload tx is not {rk}"));
+        summary_row_proof(r, p, hd, copy, tx)
+    }
+}
+
+/// A `TxSummary` row (`/txs/search`, `/txs/recent`) against the node, without the query: the
+/// checks of [`Ctx::search_row_proof`] after its query fit.
+pub(super) fn summary_row_proof(
+    r: &Value,
+    p: &Value,
+    hd: Option<&Value>,
+    copy: Option<&Value>,
+    tx: &DecodedTx,
+) -> Result<(), String> {
+    let rk = s(r, "requestKey").unwrap_or("");
+    if tx.hash.to_b64url() != rk {
+        return Err(format!("the node's payload tx is not {rk}"));
+    }
+    let (c, exec) = exec_cmd(tx)?;
+    let meta = c.get("meta").unwrap_or(&Value::Null);
+    for k in ["initialCode", "previousSteps"] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(format!("ours' {k} of {rk} (a continuation's history)"));
         }
-        let (c, exec) = exec_cmd(tx)?;
-        let meta = c.get("meta").unwrap_or(&Value::Null);
-        for k in ["initialCode", "previousSteps"] {
-            if r.get(k).is_some_and(|v| !v.is_null()) {
-                return Err(format!("ours' {k} of {rk} (a continuation's history)"));
-            }
+    }
+    let code = exec.get("code").filter(|v| v.is_string());
+    if !r.get("code").zip(code).is_some_and(|(x, y)| x == y) {
+        return Err(format!(
+            "ours' code of {rk} is not the node's signed command's"
+        ));
+    }
+    let sender = meta.get("sender").unwrap_or(&Value::Null);
+    if !r
+        .get("sender")
+        .is_some_and(|x| crate::diff::json_exact_eq(x, sender))
+    {
+        return Err(format!(
+            "ours' sender of {rk} is not the node's signed command's"
+        ));
+    }
+    if r.get("creationTime").and_then(Value::as_str) != cmd_creation_time(meta).as_deref() {
+        return Err(format!(
+            "ours' creationTime of {rk} is not the node's signed command's"
+        ));
+    }
+    let keys: Vec<&String> = r
+        .as_object()
+        .map(|m| m.keys().collect())
+        .unwrap_or_default();
+    for k in &keys {
+        if !SEARCH_PROVEN.contains(&k.as_str()) && !SEARCH_INTRINSIC.contains(&k.as_str()) {
+            return Err(format!("a field {k} the proof does not cover"));
         }
-        let code = exec.get("code").filter(|v| v.is_string());
-        if !r.get("code").zip(code).is_some_and(|(x, y)| x == y) {
+    }
+    if let Some(ph) = p.pointer("/metaData/blockHeight") {
+        if ph.as_u64() != row_height(r) {
+            return Err(format!("the node's /poll puts {rk} at another height"));
+        }
+    }
+    let want = match p.pointer("/result/status").and_then(Value::as_str) {
+        Some("success") => "TxSucceeded",
+        Some("failure") => "TxFailed",
+        _ => return Err(format!("the node's /poll gives no result status for {rk}")),
+    };
+    if s(r, "result") != Some(want) {
+        return Err(format!(
+            "ours' result of {rk} is not the node's /poll outcome {want}"
+        ));
+    }
+    if let Some(x) = r.get("continuation") {
+        let node = p.get("continuation").unwrap_or(&Value::Null);
+        if !crate::diff::json_exact_eq(x, node) {
+            return Err(format!("ours' continuation of {rk} is not the node's"));
+        }
+    }
+    if r.get("blockTime").is_some() {
+        let us = hd
+            .and_then(|h| h.get("creationTime"))
+            .and_then(Value::as_u64);
+        if !block_time_is(s(r, "blockTime"), us) {
             return Err(format!(
-                "ours' code of {rk} is not the node's signed command's"
+                "ours' blockTime of {rk} is not the canonical header's"
             ));
         }
-        let sender = meta.get("sender").unwrap_or(&Value::Null);
-        if !r
-            .get("sender")
-            .is_some_and(|x| crate::diff::json_exact_eq(x, sender))
-        {
-            return Err(format!(
-                "ours' sender of {rk} is not the node's signed command's"
-            ));
-        }
-        if r.get("creationTime").and_then(Value::as_str) != cmd_creation_time(meta).as_deref() {
-            return Err(format!(
-                "ours' creationTime of {rk} is not the node's signed command's"
-            ));
-        }
-        let keys: Vec<&String> = r
-            .as_object()
-            .map(|m| m.keys().collect())
-            .unwrap_or_default();
-        for k in &keys {
-            if !SEARCH_PROVEN.contains(&k.as_str()) && !SEARCH_INTRINSIC.contains(&k.as_str()) {
-                return Err(format!("a field {k} the proof does not cover"));
-            }
-        }
-        if let Some(ph) = p.pointer("/metaData/blockHeight") {
-            if ph.as_u64() != row_height(r) {
-                return Err(format!("the node's /poll puts {rk} at another height"));
-            }
-        }
-        let want = match p.pointer("/result/status").and_then(Value::as_str) {
-            Some("success") => "TxSucceeded",
-            Some("failure") => "TxFailed",
-            _ => return Err(format!("the node's /poll gives no result status for {rk}")),
-        };
-        if s(r, "result") != Some(want) {
-            return Err(format!(
-                "ours' result of {rk} is not the node's /poll outcome {want}"
-            ));
-        }
-        if let Some(x) = r.get("continuation") {
-            let node = p.get("continuation").unwrap_or(&Value::Null);
-            if !crate::diff::json_exact_eq(x, node) {
-                return Err(format!("ours' continuation of {rk} is not the node's"));
-            }
-        }
-        if r.get("blockTime").is_some() {
-            let us = hd
-                .and_then(|h| h.get("creationTime"))
-                .and_then(Value::as_u64);
-            if !block_time_is(s(r, "blockTime"), us) {
+    }
+    if let Some(b) = copy {
+        for k in SEARCH_INTRINSIC {
+            let eq = match (r.get(*k), b.get(*k)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => crate::diff::json_exact_eq(x, y),
+                _ => false,
+            };
+            if !eq {
                 return Err(format!(
-                    "ours' blockTime of {rk} is not the canonical header's"
+                    "ours' {k} of {rk} differs from stock's orphan copy"
                 ));
             }
         }
-        if let Some(b) = copy {
-            for k in SEARCH_INTRINSIC {
-                let eq = match (r.get(*k), b.get(*k)) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => crate::diff::json_exact_eq(x, y),
-                    _ => false,
-                };
-                if !eq {
-                    return Err(format!(
-                        "ours' {k} of {rk} differs from stock's orphan copy"
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 /// The node's signed exec command of `tx` and its `payload.exec`: the command hashes to the
 /// request key (so every field of it is the signed one), parses, and is an exec. A
 /// continuation refuses: its row's `initialCode` and `previousSteps` come from the
 /// defpact's earlier txs (possibly on another chain), which no read here proves.
-fn exec_cmd(tx: &DecodedTx) -> Result<(&Value, &Value), String> {
+pub(super) fn exec_cmd(tx: &DecodedTx) -> Result<(&Value, &Value), String> {
     let rk = tx.hash.to_b64url();
     if !oracle::cmd_hashes(tx) {
         return Err(format!("the node's command of {rk} does not hash to it"));

@@ -669,8 +669,8 @@ can name a host, never clear a difference.
   balance rows, the drain and not ready are still to come. The hourly check's v2 verdict
   counts `peer-lagging` and `peer-error` items separately and is INCONCLUSIVE when they reach
   10% of the items with a replica pair (docs/operations.md, "v2 verdict (shadow)").
-  The design's `hourly-v2-*.json` files and the v1/v2 comparison report are deferred to T6;
-  until then v2 is read from the `v2` block of the hourly report and the `v2=` log line.
+  v2 is written to `hourly-v2-<hour>.json` beside the hourly report, and the summary compares
+  v1 with v2 per hour over the last 24 hours (docs/operations.md, "v2 verdict (shadow)").
 - **The REST referee is capped** at 200 refereed differences per run (each at most seven node
   reads). Past the cap a difference stays `node-undecided`.
 - **The hourly check clears a re-checked difference only when the pair that differed now
