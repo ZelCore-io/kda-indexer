@@ -430,6 +430,73 @@ mod tests {
         assert_eq!(ids, vec!["search-window".to_string()]);
     }
 
+    /// `event-search-window` explains only whole rows stock lists and kda-indexer lacks, and
+    /// only when kda-indexer declared its scan cut (`X-Search-Truncated`). A changed field on
+    /// a row both sides list, and a row only kda-indexer lists, are reported with or without
+    /// the header. The entry once had `/**` and `any` and hid every `search=` events diff.
+    #[test]
+    fn event_search_window_explains_only_stock_rows_below_a_declared_cut() {
+        let al = shipped();
+        let req = "/txs/events?search=DISPATCH&limit=3";
+        let none: [(String, String); 0] = [];
+        let cut = [("X-Search-Truncated".to_string(), "true".to_string())];
+        let row = |h: u64, p: &str| {
+            serde_json::json!({
+                "chain": 0, "height": h, "requestKey": format!("rk{h}"), "idx": 0,
+                "name": "DISPATCH-ID", "params": [p], "moduleName": "m"
+            })
+        };
+        let classify = |a: &serde_json::Value, b: &serde_json::Value, hdr: &[(String, String)]| {
+            let d = diff_route(&RouteKind::Events, a, b);
+            let (left, ids) = al.classify_request(&RouteKind::Events, req, hdr, &d);
+            (d.len(), left.len(), ids)
+        };
+        let both = serde_json::json!([row(30, "a"), row(20, "b")]);
+        // A changed param on a row both sides list.
+        let changed = serde_json::json!([row(30, "a"), row(20, "X")]);
+        for hdr in [&none[..], &cut[..]] {
+            let (n, left, ids) = classify(&both, &changed, hdr);
+            assert!(
+                n > 0 && left == n && ids.is_empty(),
+                "changed: {n} {left} {ids:?}"
+            );
+        }
+        // A row only A lists (the stock side lacks it).
+        let a_extra = serde_json::json!([row(30, "a"), row(20, "b"), row(10, "c")]);
+        for hdr in [&none[..], &cut[..]] {
+            let (n, left, ids) = classify(&a_extra, &both, hdr);
+            assert!(
+                n > 0 && left == n && ids.is_empty(),
+                "A extra: {n} {left} {ids:?}"
+            );
+        }
+        // Trailing rows only stock lists: explained only with the header.
+        let stock_more = serde_json::json!([row(30, "a"), row(20, "b"), row(10, "c"), row(5, "d")]);
+        let (n, left, ids) = classify(&both, &stock_more, &none);
+        assert!(
+            n > 0 && left == n && ids.is_empty(),
+            "no header: {n} {left} {ids:?}"
+        );
+        let other = [("content-type".to_string(), "application/json".to_string())];
+        let (n, left, _) = classify(&both, &stock_more, &other);
+        assert_eq!(left, n, "an unrelated header does not count");
+        let (n, left, ids) = classify(&both, &stock_more, &cut);
+        assert!(n > 0 && left == 0, "cut: {n} {left}");
+        assert_eq!(ids, vec!["event-search-window".to_string()]);
+        // The cut covers the trailing rows only: a changed row beside them is still reported.
+        let (n, left, _) = classify(&changed, &stock_more, &cut);
+        assert!(left > 0 && left < n, "mixed: {n} {left}");
+        // Not an events `search=` request: no explanation at all.
+        let d = diff_route(&RouteKind::Events, &both, &stock_more);
+        let (left, _) = al.classify_request(
+            &RouteKind::Events,
+            "/txs/events?name=DISPATCH-ID&limit=3",
+            &cut,
+            &d,
+        );
+        assert_eq!(left.len(), d.len());
+    }
+
     /// `pactid-cap` matches only an answer carrying X-Search-Truncated (the
     /// 1,000-tx cap cut the walk); an uncapped pactid answer is compared in full.
     #[test]

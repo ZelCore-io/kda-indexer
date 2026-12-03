@@ -12,13 +12,14 @@
 [[entry]]
 id = "event-search-window"
 route = "events"
-json_path_glob = "/**"
-condition = "any"
+json_path_glob = "/*"
+condition = "b_extra"
 request_contains = "search="
-reason = "Event text search only covers a bounded recent window in kda-indexer; chainweb-data scans further back, so older matches differ."
+a_header = "x-search-truncated"
+reason = "kda-indexer cut an event text search and said so with X-Search-Truncated: a `search=` without a literal run of enough characters, or a window past search.max_scan_heights, runs the bounded newest-first scan and stops at its height or time limit, so it covers a bounded recent window; chainweb-data scans further back. Only whole rows chainweb-data lists and kda-indexer does not (one path segment, only in B) are explained, and only when the answer carries the header. A changed field on a row both sides list, a row only kda-indexer lists, and any answer without the header are reported."
 status = "ACCEPTED"
-ruling = "Owner note: accepted by the owner; the full-store comparison for the minimum search length."
-owner_note = "Accepted by the owner. Exact module/name event queries are not covered by this entry. Also covers the minimum search length (kda-indexer 400, chainweb-data 200 on short strings): a known gap, compat is to match chainweb-data."
+ruling = "Owner note: accepted by the owner; narrowed 2026-12-03 (it had hidden every difference on a `search=` events page)."
+owner_note = "Accepted by the owner. 2026-12-03: owner approved narrowing. Only whole rows stock lists and kda-indexer lacks, when kda-indexer says its scan was cut (X-Search-Truncated), are explained. A changed field or a row only kda-indexer lists is reported. Exact module/name event queries are not covered by this entry. `search` has no minimum length (events.rs)."
 
 [[entry]]
 id = "orphan-rows-txs"
