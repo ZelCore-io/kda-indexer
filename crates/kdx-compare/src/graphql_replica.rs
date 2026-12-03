@@ -33,8 +33,8 @@
 //!   ([`REPLICA_IDENTITY_UNREAD`]; a peer that does not answer is [`PEER_ERROR`]).
 //! - **A fault on both sides.** Two hosts of one build answer a store or read fault with the
 //!   same body. When both answer a server fault ([`server_fault`]) the item is
-//!   [`REPLICA_BOTH_FAULT`]: not compared, never equal. A fault on one side only is a
-//!   difference.
+//!   [`REPLICA_BOTH_FAULT`]: never equal (the hourly check fails it as unexplained). A fault
+//!   on one side only is a difference.
 //! - **Another build.** A difference while the two sides report different
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
@@ -64,7 +64,7 @@ pub const PEER_ERROR: &str = "peer-error";
 /// record keeps the first round's difference, so a recurring one shows (the hourly check's
 /// timing, never equal).
 pub const REPLICA_SETTLED: &str = "replica-settled";
-/// Both sides answered a server fault ([`server_fault`]): not compared, never equal.
+/// Both sides answered a server fault ([`server_fault`]): never equal; unexplained hourly.
 pub const REPLICA_BOTH_FAULT: &str = "replica-both-fault";
 /// Equal answers after the clamp dropped rows while the tips stood more than
 /// [`MAX_TIP_SKEW`] apart: a lagging side's newest rows were not compared.

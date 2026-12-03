@@ -105,11 +105,12 @@ TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew"}
 # read) while ours answered well (a 2xx with data; kda-compare reports ours failing too as a
 # difference instead). Not compared, so never equal; any other pair of the item still counts.
 STOCK = {"b-error", "oracle-fault"}
-# `replica-both-fault`: ours and the peer both answered a server fault, so nothing was compared
-# (never equal). The replica pair's other classes (replica-diff, replica-tip-unsettled,
-# peer-not-our-build, peer-error, replica-same-instance, replica-identity-unread) are
-# unexplained until mapped.
-NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "replica-both-fault"}
+# The GraphQL replica pair's other classes are unexplained (FAIL): `replica-both-fault` (ours
+# and the peer both answered a server fault; once stock is gone nothing else catches a fault of
+# ours on every host, so it fails the hour rather than lowering coverage), and, until mapped,
+# replica-diff, replica-tip-unsettled, peer-not-our-build, peer-error, replica-same-instance
+# and replica-identity-unread.
+NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error"}
 OURS = {"a-error"}
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash
 # to the request key), so the outcome is flagged even when every projected field agrees. With

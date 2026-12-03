@@ -92,7 +92,7 @@ kind = "chainweb_data"
 # settled, `peer-not-our-build` when the hosts report different builds), all unexplained; a
 # difference a re-check settled is `replica-settled` and an equal answer at tips more than 20
 # blocks apart `replica-tip-skew` (both timing); a server fault on both hosts is
-# `replica-both-fault` (not compared); a peer that does not answer is `peer-error`. The peer
+# `replica-both-fault` (unexplained, never equal); a peer that does not answer is `peer-error`. The peer
 # must be another host: check-config refuses A's own host by URL (any loopback name, any
 # port), and every run compares the `x-kdx-instance` id each host's API stamps on its answers.
 # A peer that answers with ours' id (its own private IP or DNS name in the url) refuses the
