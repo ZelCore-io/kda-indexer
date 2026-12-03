@@ -581,7 +581,9 @@ fn classify_gql(
 /// The most fields one document may select, counted after fragments are expanded.
 const MAX_SELECTED_FIELDS: usize = 64;
 /// The most selection items (fields, inline fragments, spreads) one document may visit: a
-/// fragment that spreads others twice over would otherwise be walked exponentially often.
+/// fragment that spreads others twice over would otherwise be walked exponentially often. This
+/// is a CPU guard, tighter than the field cap: merged duplicates add no fields, so only this
+/// stops them.
 const MAX_SELECTION_ITEMS: usize = 256;
 
 /// What a selection walk has used so far.
@@ -591,9 +593,23 @@ struct Budget {
     items: usize,
 }
 
+/// What one parent has selected so far, shared by every merged occurrence of it: the field
+/// behind each response key, the field names used (to refuse a second response key onto one
+/// field), and the scope of each field that has a selection.
+#[derive(Default)]
+struct Scope {
+    keys: HashMap<String, String>,
+    fields: HashSet<String>,
+    children: HashMap<String, Scope>,
+}
+
 /// Walks a selection under type `ty`: every field must be on [`child`] and take no argument.
-/// Under one parent (fragments expanded into it) a response key or a field name may appear
-/// once, and the document as a whole selects at most [`MAX_SELECTED_FIELDS`] fields.
+/// Under one parent (fragments expanded into it) a repeated selection of the same response key
+/// and field is merged, as GraphQL does, and runs once (Apollo adds `__typename` to every
+/// fragment, and union members often select the same leaf). A second response key onto a field
+/// already selected (an alias) is refused, as is a response key reused for another field. Merged
+/// selections count once towards [`MAX_SELECTED_FIELDS`], the most one document may select.
+/// No field takes an argument here, so two selections of one key never differ in arguments.
 fn check_selection(
     set: &async_graphql_parser::types::SelectionSet,
     doc: &async_graphql_parser::types::ExecutableDocument,
@@ -601,8 +617,7 @@ fn check_selection(
     depth: usize,
     budget: &mut Budget,
 ) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    walk_selection(set, doc, ty, depth, budget, &mut seen)
+    walk_selection(set, doc, ty, depth, budget, &mut Scope::default())
 }
 
 fn walk_selection(
@@ -611,7 +626,7 @@ fn walk_selection(
     ty: Ty,
     depth: usize,
     budget: &mut Budget,
-    seen: &mut HashSet<String>,
+    scope: &mut Scope,
 ) -> Result<(), String> {
     use async_graphql_parser::types::Selection;
     if depth > 32 {
@@ -633,20 +648,36 @@ fn walk_selection(
                 if !f.node.arguments.is_empty() {
                     return Err(format!("selects {ty:?}.{n} with arguments"));
                 }
-                budget.fields += 1;
-                if budget.fields > MAX_SELECTED_FIELDS {
-                    return Err(format!("selects more than {MAX_SELECTED_FIELDS} fields"));
-                }
                 let key = f.node.response_key().node.as_str();
-                if !seen.insert(format!("key:{key}")) {
-                    return Err(format!("selects response key {key} twice under {ty:?}"));
-                }
-                if !seen.insert(format!("field:{n}")) {
-                    return Err(format!("selects {ty:?}.{n} twice (aliases)"));
+                match scope.keys.get(key) {
+                    Some(prev) if prev == n => {}
+                    Some(prev) => {
+                        return Err(format!(
+                            "selects response key {key} for two different fields ({ty:?}.{prev}, {ty:?}.{n})"
+                        ));
+                    }
+                    None => {
+                        if !scope.fields.insert(n.to_string()) {
+                            return Err(format!("selects {ty:?}.{n} twice (aliases)"));
+                        }
+                        scope.keys.insert(key.to_string(), n.to_string());
+                        budget.fields += 1;
+                        if budget.fields > MAX_SELECTED_FIELDS {
+                            return Err(format!("selects more than {MAX_SELECTED_FIELDS} fields"));
+                        }
+                    }
                 }
                 match next {
                     Some(t) => {
-                        check_selection(&f.node.selection_set.node, doc, t, depth + 1, budget)?
+                        let child_scope = scope.children.entry(key.to_string()).or_default();
+                        walk_selection(
+                            &f.node.selection_set.node,
+                            doc,
+                            t,
+                            depth + 1,
+                            budget,
+                            child_scope,
+                        )?
                     }
                     None if !f.node.selection_set.node.items.is_empty() => {
                         return Err(format!("selects {ty:?}.{n} with a selection"));
@@ -654,9 +685,14 @@ fn walk_selection(
                     None => {}
                 }
             }
-            Selection::InlineFragment(i) => {
-                walk_selection(&i.node.selection_set.node, doc, ty, depth + 1, budget, seen)?
-            }
+            Selection::InlineFragment(i) => walk_selection(
+                &i.node.selection_set.node,
+                doc,
+                ty,
+                depth + 1,
+                budget,
+                scope,
+            )?,
             Selection::FragmentSpread(fs) => {
                 let n = fs.node.fragment_name.node.as_str();
                 let fd = doc
@@ -670,7 +706,7 @@ fn walk_selection(
                     ty,
                     depth + 1,
                     budget,
-                    seen,
+                    scope,
                 )?;
             }
         }

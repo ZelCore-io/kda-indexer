@@ -28,8 +28,8 @@
 //! stock target that is not a failed connection (a reset, a connection closed mid-request) is
 //! treated the same way: stock may have received the request. A 429 or a refused connection
 //! stays retryable on a later run. A run started after such a stop waits out the pause first
-//! ([`resume_wait`]): the pause is not kept in memory only. The run also stops as `partial` after `max_consecutive_failures`
-//! failures in a row on one target. `complete` means nothing is left to retry.
+//! ([`resume_wait`]): the pause is not kept in memory only. The run also stops as `partial`
+//! after `max_consecutive_failures` failures in a row on one target. `complete` means nothing is left to retry.
 //!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
 //! (stock-confirmed, node-verified) from the stored bodies.
@@ -491,6 +491,9 @@ pub struct Health {
     inner: std::sync::Mutex<HashMap<String, TargetHealth>>,
     /// Set by the first stock timeout or 502/503/504: what happened. Nothing more goes to stock.
     halted: std::sync::Mutex<Option<String>>,
+    /// One gate per target: a request holds it from the pause check to its answer, so a
+    /// request queued behind a timeout checks the pause that timeout set, not the one before.
+    gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct TargetHealth {
@@ -519,7 +522,14 @@ impl Health {
             max_consecutive,
             inner: std::sync::Mutex::new(HashMap::new()),
             halted: std::sync::Mutex::new(None),
+            gates: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The gate of target `name` (see [`Health::gates`]).
+    fn gate(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.gates.lock().expect("health");
+        g.entry(name.to_string()).or_default().clone()
     }
 
     /// Why the run must stop sending to stock, once a stock target timed out or answered
@@ -595,7 +605,12 @@ impl Health {
 }
 
 async fn send(t: &Target, r: &Req, health: &Health) -> Option<Value> {
-    if let Some(d) = health.pause_left(&t.name, Instant::now()) {
+    // The target takes one request at a time. Taking the gate before the pause check means a
+    // request queued behind a failing one reads the pause (and the halt) that failure set, not
+    // the state from before it queued. The pause is read again after each sleep.
+    let gate = health.gate(&t.name);
+    let _gate = gate.lock().await;
+    while let Some(d) = health.pause_left(&t.name, Instant::now()) {
         tokio::time::sleep(d).await;
     }
     // After the first stock timeout nothing more is sent to stock (checked after the pause).
