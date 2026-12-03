@@ -47,14 +47,29 @@ unexplained (open, the (b) candidates; a replica difference the node referee nam
 host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the
 request was served (up to an hour later), so it judges the answer for the same request now,
 not the bytes served; tip-dependent answers move in between, which is what the timing class
-and the re-check absorb.
+and the re-check absorb. stock-unconfirmed: a difference only against stock pairs whose
+re-check found those stock pairs failing and nothing else wrong (INCONCLUSIVE, never a pass;
+ours failing or differing on the re-check is never softened).
 
 Pass = no unexplained difference, no ours-error and no config-error, every chain's lag within
 `ready_max_lag` (now and in every logged request of the hour), no halted chain or hash
 mismatch, no restart, and no route above `max_5xx_share` of 5xx answers in the hour.
 Inconclusive = no failure, but fewer requests compared (every class but stock-unavailable,
 not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
-is higher: stock down all hour, or the deadline hit before the answers came back.
+is higher: stock down all hour, or the deadline hit before the answers came back; or any
+stock-unconfirmed item.
+
+v2 (shadow, `v2` in the report and the `v2=` summary line; the exit code stays v1's): the
+verdict without the stock oracle (checker-after-oracles design, section 3). It reads only the
+node, replica and internal pairs (roles from the compare config's `pairs` and target kinds);
+stock-pair outcomes are ignored, ours' `a-error` on any pair is ours-error, and an outcome of
+no known pair is unattributed (a difference there is unexplained). FAIL = any unexplained
+(incl. host-divergence, node-undecided, replica-both-fault), ours-error or config-error
+(replica-identity-unread, replica-same-instance) after the same re-check rule read on the v2
+pairs, or any of v1's follow, restart, 5xx and log failures. INCONCLUSIVE, never PASS = a dry
+run, unknown roles, any unattributed outcome, the deadline hit, a coverage floor missed
+(V2_DIFF_SHARE, V2_NODE_MIN, V2_TOTAL_MIN), or many peer-error/peer-lagging items
+(V2_PEER_UNAVAILABLE_SHARE). There is no acceptance path.
 """
 
 import argparse
@@ -145,6 +160,50 @@ COMPARED = ("equal", "legacy-equal", "allowlisted", "known-gap", "timing", "unex
 # and every pair that differed is one of these on its own (`recheck_clears`).
 RECHECK_CLEARS = ("equal", "allowlisted")
 EXIT = {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}
+# v1 only: an item whose first-pass difference was only against stock pairs, and whose re-check
+# found those stock pairs failing (`b-error`, `oracle-fault`) with nothing else wrong: stock
+# could not re-confirm its own difference. Not compared and not a pass: the hour is at best
+# INCONCLUSIVE. Ours failing or differing anywhere on the re-check is never softened.
+UNCONFIRMED = "stock-unconfirmed"
+PRINT_ORDER = ORDER[:3] + [UNCONFIRMED] + ORDER[3:] + ["not-run"]
+
+# Pair roles (`pair_roles`), from the compare config: `node` (B is "node" or a node_local
+# target), `replica` (A and B both kda_indexer_compat, or both kda_indexer_graphql: ours on
+# another host), `internal` (B is ours' native API) and `stock` (chainweb-data, kda-txs,
+# kda-txs-via-cwd, the GraphQL oracle).
+STOCK_KINDS = {"chainweb_data", "kda_txs", "kda_txs_via_cwd", "graphql_oracle"}
+OUR_PEER_KINDS = {"kda_indexer_compat", "kda_indexer_graphql"}
+
+# The v2 verdict (checker-after-oracles design, section 3), computed in shadow next to the v1
+# verdict above, which stays the one that sets the exit code. v2 reads only the node, replica
+# and internal pairs; stock-pair outcomes are `ignored`, except ours' own failure (`a-error`)
+# on any pair, which is ours-error. An outcome whose pair is not tagged or not in the compare
+# config is `unattributed`: a difference there is unexplained, anything else makes the hour
+# INCONCLUSIVE. Worst first, as ORDER.
+V2_ROLES = ("node", "replica", "internal")
+V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "timing", "known-gap",
+            "allowlisted", "legacy-equal", "equal", "peer-lagging", "peer-error", "not-compared",
+            "ignored"]
+V2_COMPARED = set(COMPARED)
+# Coverage floors (design 3.2). Differential: items where a replica pair compared, at least
+# max(ceil(0.6 x sampled), 1) when anything was sampled. Node: items where a node pair
+# compared, at least min(100, items with a node pair): every one in a small hour. Total: items
+# compared on any v2 pair, at least 200. Peer unavailable: items with `peer-error` or
+# `peer-lagging` at most 10% of the items with a replica pair, and none when that 10% rounds to
+# under 1. The probe (E1) and golden (D) families are not built yet (T7, T8): reported as
+# `implemented: false` and not part of the floor.
+V2_DIFF_SHARE = 0.6
+V2_NODE_MIN = 100
+V2_TOTAL_MIN = 200
+V2_PEER_UNAVAILABLE_SHARE = 0.1
+# Reason codes of v2 (`<code>: <text>` in the report, codes on the `v2=` summary line).
+# FAIL: unexplained, ours-error, config-error, replay-error, lag, hash, halted,
+# follow-incomplete, served-lag, restart, 5xx, no-lines. INCONCLUSIVE: dry-run, roles,
+# unattributed, deadline, floor-differential, floor-node, floor-total, peer-unavailable.
+V2_FAIL_CODES = ("unexplained", "ours-error", "config-error", "replay-error", "lag", "hash",
+                 "halted", "follow-incomplete", "served-lag", "restart", "5xx", "no-lines")
+V2_INCONCLUSIVE_CODES = ("dry-run", "roles", "unattributed", "deadline", "floor-differential",
+                         "floor-node", "floor-total", "peer-unavailable")
 
 
 def write_private(path, text):
@@ -404,6 +463,130 @@ def recheck_clears(first, again):
     return True
 
 
+def pair_roles(path):
+    """{"a/b": role} of the compare config's pairs (see STOCK_KINDS), or None when the config
+    cannot be read. A pair of an unknown kind, or a pair string two pairs share with
+    different roles, has no role: its outcomes are unattributed."""
+    try:
+        with open(path, "rb") as f:
+            conf = tomllib.load(f)
+    except (OSError, ValueError):
+        return None
+    targets = conf.get("targets") if isinstance(conf.get("targets"), dict) else {}
+
+    def kind(name):
+        t = targets.get(name)
+        return t.get("kind") if isinstance(t, dict) else None
+
+    out = {}
+    for p in conf.get("pairs") or []:
+        if not (isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)):
+            continue
+        a, b = p
+        ka, kb = kind(a), ("node" if b == "node" else kind(b))
+        if kb in ("node", "node_local"):
+            role = "node"
+        elif ka in OUR_PEER_KINDS and kb == ka:
+            role = "replica"
+        elif kb == "kda_indexer_native":
+            role = "internal"
+        elif kb in STOCK_KINDS:
+            role = "stock"
+        else:
+            role = None
+        key = "%s/%s" % (a, b)
+        out[key] = role if out.get(key, role) == role else None
+    return out
+
+
+def role_of(o, roles):
+    pair = o.get("pair")
+    return roles.get(pair) if roles and isinstance(pair, str) else None
+
+
+def stock_recheck_unconfirmed(first, again, roles):
+    """True (v1: `stock-unconfirmed`, INCONCLUSIVE) when every pair that differed in `first`
+    is a stock pair, each of them failed on the re-check (`b-error`, `oracle-fault`), and the
+    re-check shows nothing worse elsewhere (no difference, ours-error or config-error). Needs
+    every outcome tagged and the pair roles; otherwise False (the item stays unexplained)."""
+    if not roles or again.get("skip"):
+        return False
+    old = first.get("outcomes") or []
+    new = again.get("outcomes") or []
+    if not old or not new or not all(isinstance(o.get("pair"), str) for o in old + new):
+        return False
+    if item_class(first) != "unexplained" or item_class(again) in ("config-error", "ours-error", "unexplained"):
+        return False
+    differed = {o["pair"] for o in old if outcome_class(o) == "unexplained"}
+    if not differed or any(roles.get(p) != "stock" for p in differed):
+        return False
+    for pair in differed:
+        now = [outcome_class(o) for o in new if o["pair"] == pair]
+        if not now or any(c != "stock-unavailable" for c in now):
+            return False
+    return True
+
+
+def v2_outcome_class(o, roles):
+    """The v2 class of one pair's outcome (see V2_ORDER)."""
+    c = outcome_class(o)
+    if c in ("config-error", "ours-error"):
+        return c
+    role = role_of(o, roles)
+    if role is None:
+        return "unexplained" if c == "unexplained" else "unattributed"
+    if role == "stock":
+        return "ignored"
+    if o.get("class") in ("peer-error", "peer-lagging"):
+        return o["class"]
+    if c == "stock-unavailable":
+        return "not-compared"  # the node (or a peer) failed: no answer to compare
+    return c
+
+
+def v2_item_class(line, roles):
+    if line.get("skip"):
+        return "not-compared"
+    classes = {v2_outcome_class(o, roles) for o in line.get("outcomes") or []}
+    for c in V2_ORDER:
+        if c in classes:
+            return c
+    return "not-compared"
+
+
+def v2_view(line, roles):
+    """The line with only the outcomes v2 reads (v2 pairs, and ours-error on any pair), for
+    `recheck_clears`. When any outcome is untagged or has no role, the whole line: the
+    re-check must then clear on every pair, stock included."""
+    outs = line.get("outcomes") or []
+    if any(role_of(o, roles) is None for o in outs):
+        return line
+    return dict(line, outcomes=[o for o in outs if role_of(o, roles) in V2_ROLES
+                                or outcome_class(o) == "ours-error"])
+
+
+def with_recheck(first, again, roles):
+    """`first` with what its re-check `again` says, for v1 and v2."""
+    return dict(first, recheck=item_class(again), recheck_clears=recheck_clears(first, again),
+                recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
+                recheck_v2=v2_item_class(again, roles),
+                recheck_v2_clears=recheck_clears(v2_view(first, roles), v2_view(again, roles)))
+
+
+def v2_final_class(v, roles):
+    """The v2 class of an item's line `v` (None: not run), after its re-check if it had one:
+    an unexplained item becomes timing only when the re-check clears on the v2 pairs
+    (`recheck_clears` on `v2_view`), and a re-check where ours failed is ours-error."""
+    if v is None:
+        return "not-run"
+    c2 = v2_item_class(v, roles)
+    if c2 == "unexplained" and v.get("recheck_v2_clears") is True:
+        return "timing"
+    if c2 != "config-error" and v.get("recheck_v2") == "ours-error":
+        return "ours-error"
+    return c2
+
+
 def no_difference(outcome):
     """True only when the outcome's record says, with an empty list, that nothing differed (a
     missing record or diff is not proof of equality)."""
@@ -568,53 +751,139 @@ def served_stats(entries):
     return out, lag
 
 
-def verdict(rep, cfg):
-    """(status, reasons) of a report: PASS, FAIL, or INCONCLUSIVE (no failure, but too few
-    requests compared)."""
+def failures(rep, cfg, c):
+    """[(code, text)]: the reasons the hour FAILs, with `c` the item classes (v1's or v2's)."""
     why = []
-    c = rep["replay"]["classes"]
     if c.get("unexplained"):
-        why.append("%d unexplained difference(s)" % c["unexplained"])
+        why.append(("unexplained", "%d unexplained difference(s)" % c["unexplained"]))
     if c.get("ours-error"):
-        why.append("%d ours-error" % c["ours-error"])
+        why.append(("ours-error", "%d ours-error" % c["ours-error"]))
     if c.get("config-error"):
-        why.append("%d config-error (a replica peer whose instance is unreadable or is ours)"
-                   % c["config-error"])
+        why.append(("config-error", "%d config-error (a replica peer whose instance is unreadable or is ours)"
+                    % c["config-error"]))
     if rep["replay"].get("error"):
-        why.append("replay: " + rep["replay"]["error"])
+        why.append(("replay-error", "replay: " + rep["replay"]["error"]))
     lim = cfg["ready_max_lag"]
     for ch, r in rep["follow"]["chains"].items():
         if r.get("lag") is not None and r["lag"] > lim:
-            why.append("chain %s lag %d > %d" % (ch, r["lag"], lim))
+            why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
-            why.append("chain %s hash differs from the node at height %s" % (ch, r["ours"]))
+            why.append(("hash", "chain %s hash differs from the node at height %s" % (ch, r["ours"])))
         if r.get("halted"):
-            why.append("chain %s halted" % ch)
+            why.append(("halted", "chain %s halted" % ch))
     if rep["follow"]["errors"]:
-        why.append("follow check incomplete: " + "; ".join(rep["follow"]["errors"])[:300])
+        why.append(("follow-incomplete", "follow check incomplete: " + "; ".join(rep["follow"]["errors"])[:300]))
     if rep["served_lag_max"] is not None and rep["served_lag_max"] > lim:
-        why.append("served with lag %d > %d during the hour" % (rep["served_lag_max"], lim))
+        why.append(("served-lag", "served with lag %d > %d during the hour" % (rep["served_lag_max"], lim)))
     if rep.get("restarts"):
-        why.append("restart: " + rep["restarts"])
+        why.append(("restart", "restart: " + rep["restarts"]))
     for k, s in rep["served"].items():
         if s["5xx"] >= cfg["min_5xx"] and s["5xx"] > cfg["max_5xx_share"] * s["n"]:
-            why.append("%s: %d of %d answers 5xx" % (k, s["5xx"], s["n"]))
+            why.append(("5xx", "%s: %d of %d answers 5xx" % (k, s["5xx"], s["n"])))
     if rep["lines"] == 0:
-        why.append("no request log lines in the hour (log off, wrong path, or no traffic)")
+        why.append(("no-lines", "no request log lines in the hour (log off, wrong path, or no traffic)"))
+    return why
+
+
+def verdict(rep, cfg):
+    """(status, reasons) of a report: PASS, FAIL, or INCONCLUSIVE (no failure, but too few
+    requests compared, or a difference against stock that stock could not re-confirm)."""
+    c = rep["replay"]["classes"]
+    why = [t for _, t in failures(rep, cfg, c)]
     if why:
         return "FAIL", why
-    if not rep["replay"].get("dry_run"):
-        compared = sum(c.get(k, 0) for k in COMPARED)
-        need = max(math.ceil(cfg["min_compared_share"] * rep.get("sampled", 0)), cfg["min_compared"])
-        if compared < need:
-            return "INCONCLUSIVE", [
-                "%d of %d sampled requests compared, below the floor of %d (stock-unavailable %d, "
-                "not-compared %d, not-run %d%s)" % (
-                    compared, rep.get("sampled", 0), need, c.get("stock-unavailable", 0),
-                    c.get("not-compared", 0), c.get("not-run", 0),
-                    ", deadline hit" if rep["replay"].get("deadline_hit") else "")
-                + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else "")]
-    return "PASS", why
+    if rep["replay"].get("dry_run"):
+        return "PASS", why
+    compared = sum(c.get(k, 0) for k in COMPARED)
+    need = max(math.ceil(cfg["min_compared_share"] * rep.get("sampled", 0)), cfg["min_compared"])
+    if compared < need:
+        why.append(
+            "%d of %d sampled requests compared, below the floor of %d (stock-unavailable %d, "
+            "not-compared %d, not-run %d%s)" % (
+                compared, rep.get("sampled", 0), need, c.get("stock-unavailable", 0),
+                c.get("not-compared", 0), c.get("not-run", 0),
+                ", deadline hit" if rep["replay"].get("deadline_hit") else "")
+            + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
+    if c.get(UNCONFIRMED):
+        why.append("%d difference(s) against stock not re-confirmed: stock failed on the re-check "
+                   "(%s)" % (c[UNCONFIRMED], UNCONFIRMED))
+    return ("INCONCLUSIVE", why) if why else ("PASS", why)
+
+
+def v2_verdict(rep, cfg):
+    """(status, ["<code>: <text>"]) of the v2 shadow verdict. Never PASS on a dry run, with
+    the pair roles unknown, with an unattributed outcome, with the deadline hit or an item
+    not run, or below a coverage floor."""
+    v2 = rep["v2"]
+    c = v2.get("classes") or {}
+    fail = failures(rep, cfg, c)
+    if fail:
+        return "FAIL", ["%s: %s" % x for x in fail]
+    inc = []
+    if rep["replay"].get("dry_run"):
+        return "INCONCLUSIVE", ["dry-run: nothing replayed"]
+    if v2.get("roles") is None:
+        inc.append(("roles", "the compare config's pairs could not be read"))
+    if c.get("unattributed"):
+        inc.append(("unattributed", "%d item(s) with an outcome of no known pair" % c["unattributed"]))
+    if rep["replay"].get("deadline_hit") or c.get("not-run"):
+        inc.append(("deadline", "deadline hit, %d item(s) not run" % c.get("not-run", 0)))
+    fam = v2["families"]
+    sampled = rep.get("sampled", 0)
+    d, n = fam["differential"], fam["node"]
+    if d["compared"] < d["floor"]:
+        inc.append(("floor-differential", "differential: peer unavailable, %d of %d sampled compared on a "
+                    "replica pair, floor %d" % (d["compared"], sampled, d["floor"])))
+    if n["compared"] < n["floor"]:
+        inc.append(("floor-node", "node: %d of %d items with a node pair compared, floor %d"
+                    % (n["compared"], n["attempted"], n["floor"])))
+    if v2["total"]["compared"] < v2["total"]["floor"]:
+        inc.append(("floor-total", "%d item(s) compared on node, replica or internal pairs, floor %d"
+                    % (v2["total"]["compared"], v2["total"]["floor"])))
+    lost = d["peer_error"] + d["peer_lagging"]
+    if lost and lost >= max(1, math.ceil(V2_PEER_UNAVAILABLE_SHARE * d["attempted"])):
+        inc.append(("peer-unavailable", "peer-error %d, peer-lagging %d of %d items with a replica pair"
+                    % (d["peer_error"], d["peer_lagging"], d["attempted"])))
+    if inc:
+        return "INCONCLUSIVE", ["%s: %s" % x for x in inc]
+    return "PASS", []
+
+
+def v2_families(per_item, sampled):
+    """The v2 coverage block from [(v2 item class, {role: set of v2 outcome classes})]."""
+    fam = {r: {"attempted": 0, "compared": 0, "peer_error": 0, "peer_lagging": 0} for r in V2_ROLES}
+    total = 0
+    for c2, by_role in per_item:
+        total += c2 in V2_COMPARED
+        for role, cs in by_role.items():
+            f = fam[role]
+            f["attempted"] += 1
+            f["compared"] += bool(cs & V2_COMPARED)
+            f["peer_error"] += "peer-error" in cs
+            f["peer_lagging"] += "peer-lagging" in cs
+    out = {"differential": dict(fam["replica"], sampled=sampled,
+                                floor=max(math.ceil(V2_DIFF_SHARE * sampled), 1) if sampled else 0),
+           "node": dict(fam["node"], floor=min(V2_NODE_MIN, fam["node"]["attempted"])),
+           "internal": fam["internal"],
+           "probe": {"implemented": False},
+           "golden": {"implemented": False}}
+    return out, {"compared": total, "floor": V2_TOTAL_MIN}
+
+
+def v2_line(rep):
+    """One line for logs: `v2=<status> <counts> codes=<codes>`."""
+    v2 = rep.get("v2") or {}
+    c = v2.get("classes") or {}
+    fam = v2.get("families") or {}
+    d, n = fam.get("differential") or {}, fam.get("node") or {}
+    codes = sorted({r.split(":", 1)[0] for r in v2.get("reasons") or []})
+    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d peer-error=%d "
+            "peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
+                v2.get("status", "NONE"), c.get("unexplained", 0), c.get("ours-error", 0),
+                c.get("config-error", 0), c.get("unattributed", 0), d.get("peer_error", 0),
+                d.get("peer_lagging", 0), (v2.get("total") or {}).get("compared", 0), rep.get("sampled", 0),
+                d.get("compared", 0), d.get("sampled", 0), n.get("compared", 0), n.get("attempted", 0),
+                ",".join(codes) or "-"))
 
 
 def family_of(route):
@@ -667,7 +936,11 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
            "routes": dict(routes), "skipped": dict(skipped), "sampled": len(items),
            "served": served, "served_lag_max": lag,
            "replay": {"classes": {}, "per_route": {}, "examples": [], "not_run": 0,
-                      "deadline_hit": False}}
+                      "deadline_hit": False},
+           "v2": {"classes": {}, "per_route": {}}}
+    roles = pair_roles(cfg["compare_config"]) if cfg.get("compare_config") else None
+    rep["v2"]["roles"] = roles
+    v2_items = []
     state_path = os.path.join(cfg["out_dir"], "hourly-state.json")
     try:
         with open(state_path) as f:
@@ -688,8 +961,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             for it in diffs:
                 v = again.get(it["id"])
                 if v is not None:
-                    got[it["id"]] = dict(got[it["id"]], recheck=item_class(v),
-                                         recheck_clears=recheck_clears(got[it["id"]], v))
+                    got[it["id"]] = with_recheck(got[it["id"]], v, roles)
         cls = collections.Counter()
         per = collections.defaultdict(collections.Counter)
         for it in items:
@@ -700,8 +972,22 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 c = "timing"
             elif r == "ours-error":
                 c = "ours-error"
+            elif v is not None and v.get("recheck_unconfirmed") is True:
+                c = UNCONFIRMED
             cls[c] += 1
             per[it["route"]][c] += 1
+            # v2 (shadow): the same re-check, read on the v2 pairs only.
+            c2 = v2_final_class(v, roles)
+            by_role = {}
+            if v is not None and not v.get("skip"):
+                for o in v.get("outcomes") or []:
+                    role = role_of(o, roles)
+                    if role in V2_ROLES:
+                        by_role.setdefault(role, set()).add(v2_outcome_class(o, roles))
+            v2_items.append((c2, by_role))
+            rep["v2"]["classes"][c2] = rep["v2"]["classes"].get(c2, 0) + 1
+            pr = rep["v2"]["per_route"].setdefault(it["route"], {})
+            pr[c2] = pr.get(c2, 0) + 1
             if c == "unexplained":
                 sig = signature(it["route"], v)
                 new = sig not in seen
@@ -751,6 +1037,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         rep["restarts"] = "unit %s" % unit.get("ActiveState")
     rep["status"], rep["reasons"] = verdict(rep, cfg)
     rep["pass"] = rep["status"] == "PASS"
+    rep["v2"]["families"], rep["v2"]["total"] = v2_families(v2_items, rep["sampled"])
+    rep["v2"]["status"], rep["v2"]["reasons"] = v2_verdict(rep, cfg)
     if not dry:
         state = {"signatures": list(seen)[-SIGNATURES_KEPT:],
                  "last": {"hour": label, "unit": unit,
@@ -766,7 +1054,7 @@ def summary_text(rep):
         rep["hour"], rep["status"], rep["lines"], rep["sampled"],
         rep["replay"].get("not_run", 0), rep.get("skipped_local", 0))]
     c = rep["replay"]["classes"]
-    out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in ORDER + ["not-run"] if c.get(k))
+    out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in PRINT_ORDER if c.get(k))
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
     for r, pc in sorted(rep["replay"]["per_route"].items()):
         bad = pc.get("unexplained", 0) + pc.get("ours-error", 0) + pc.get("config-error", 0)
@@ -790,6 +1078,13 @@ def summary_text(rep):
                                              e["request"][:160], e["diff"][:200]))
     for r in rep["reasons"]:
         out.append("  reason: " + r)
+    if rep.get("v2", {}).get("status"):
+        v2 = rep["v2"]
+        out.append("v2 shadow (not gating): classes " + " ".join(
+            "%s=%d" % (k, v2["classes"][k]) for k in V2_ORDER + ["not-run"] if v2["classes"].get(k)))
+        for r in v2["reasons"]:
+            out.append("  v2 reason: " + r)
+        out.append(v2_line(rep))
     return "\n".join(out)
 
 

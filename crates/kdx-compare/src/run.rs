@@ -1106,18 +1106,20 @@ impl Ctx {
         }
         // chainweb-data answers 500 to a `next` cursor in our format (seen live on
         // /txs/account/{account} and /txs/events: the request a client sent with ours'
-        // Chainweb-Next): it cannot read our cursor, so there is no answer of its to compare.
-        // Class `oracle-fault` (errB; the hourly check's stock-unavailable, never equal), and
-        // only where ours answered a 2xx with a JSON list and stock's 5xx carries no data;
-        // ours failing too, any other stock status, or a request without our cursor stays a
-        // normal compare. The routes are the ones that take `next` (`PagingParams`): account,
-        // events and search (`/txs/recent` has no `next`).
+        // Chainweb-Next), or 400 "Invalid next token" (seen live 2026-12-03 on
+        // /txs/events?search=...): it cannot read our cursor, so there is no answer of its to
+        // compare. Class `oracle-fault` (errB; the hourly check's stock-unavailable, never
+        // equal), and only where ours answered a 2xx with a JSON list and stock's 5xx or 400
+        // carries no data; ours failing too, any other stock status (404, 422, 429 and every
+        // other 4xx stay a compare), or a request without our cursor stays a normal compare.
+        // The routes are the ones that take `next` (`PagingParams`): account, events and
+        // search (`/txs/recent` has no `next`).
         if tb.kind == crate::config::TargetKind::ChainwebData
             && matches!(
                 req.route,
                 RouteKind::Account | RouteKind::Events | RouteKind::Search
             )
-            && sb >= 500
+            && (sb >= 500 || sb == 400)
             && !json_has_data(&pb.pages[0].body)
             && (200..300).contains(&sa)
             && pa.items.is_array()
@@ -1135,7 +1137,7 @@ impl Ctx {
                 "oracle-fault",
                 &[],
                 String::new(),
-                Some("chainweb-data 5xx on a next cursor in our format".into()),
+                Some(format!("chainweb-data {sb} on a next cursor in our format")),
             );
             return Outcome {
                 allowlist_ids: Vec::new(),

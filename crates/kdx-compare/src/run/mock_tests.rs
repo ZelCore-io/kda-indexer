@@ -9490,10 +9490,19 @@ async fn account_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
         run(ours_cursor, (400, "invalid cursor"), (500, "x")).await,
         "diff"
     );
-    // (Stock's 4xx against ours' 200 is a normal compare: whatever the allowlist says of it,
-    // it is not this class.)
-    let c = run(ours_cursor, (200, ours_rows), (400, "x")).await;
+    // Stock 400 without data (chainweb-data's "Invalid next token") is the same oracle fault;
+    // a 400 that carries data, and every other 4xx, is a normal compare: whatever the
+    // allowlist says of it, it is not this class.
+    assert_eq!(
+        run(ours_cursor, (200, ours_rows), (400, "Invalid next token")).await,
+        "oracle-fault"
+    );
+    let c = run(ours_cursor, (200, ours_rows), (400, r#"{"error":"x"}"#)).await;
     assert!(c != "oracle-fault" && c != "match", "{c}");
+    for sb in [401, 403, 404, 409, 422, 429, 499] {
+        let c = run(ours_cursor, (200, ours_rows), (sb, "x")).await;
+        assert!(c != "oracle-fault" && c != "match", "{sb}: {c}");
+    }
     let c = run(ours_cursor, (200, ours_rows), (200, "[]")).await;
     assert!(c != "oracle-fault" && c != "match", "{c}");
     let no_cursor = "/txs/account/w:EY2C:keys-any?limit=100";
@@ -9549,6 +9558,34 @@ async fn events_and_search_oracle_fault_only_on_our_cursor_and_ours_answering_we
         // Ours answers no list.
         let c = rest_compare_class(ours_cursor, (200, "not json"), (500, "x")).await;
         assert_ne!(c, "oracle-fault", "{base}");
+        // Stock 400 "Invalid next token" (seen live 2026-12-03 on all three hosts): the same
+        // oracle fault, only with ours' cursor, ours a 2xx list and stock's 400 without data.
+        assert_eq!(
+            rest_compare_class(ours_cursor, (200, ours_rows), (400, "Invalid next token")).await,
+            "oracle-fault",
+            "{base}"
+        );
+        let c =
+            rest_compare_class(ours_cursor, (200, "not json"), (400, "Invalid next token")).await;
+        assert_ne!(c, "oracle-fault", "{base}");
+        // Ours rejecting the cursor too: a normal compare of two 400s, never this class.
+        let c = rest_compare_class(ours_cursor, (400, "bad"), (400, "Invalid next token")).await;
+        assert_ne!(c, "oracle-fault", "{base}");
+        let c = rest_compare_class(ours_cursor, (200, ours_rows), (400, stock_rows)).await;
+        assert!(c != "oracle-fault" && c != "match", "{base}: {c}");
+        let c = rest_compare_class(
+            Box::leak(base.to_string().into_boxed_str()),
+            (200, ours_rows),
+            (400, "Invalid next token"),
+        )
+        .await;
+        assert!(c != "oracle-fault" && c != "match", "{base}: {c}");
+        // Never another 4xx.
+        for sb in [401, 403, 404, 422, 429] {
+            let c =
+                rest_compare_class(ours_cursor, (200, ours_rows), (sb, "Invalid next token")).await;
+            assert!(c != "oracle-fault" && c != "match", "{base} {sb}: {c}");
+        }
         // A 5xx that carries data is compared as usual: never an oracle fault, never equal.
         let c = rest_compare_class(ours_cursor, (200, ours_rows), (500, stock_rows)).await;
         assert!(c != "oracle-fault" && c != "match", "{base}: {c}");

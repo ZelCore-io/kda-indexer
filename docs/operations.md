@@ -757,12 +757,14 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `known-gap` (d) | a known gap the allowlist names | no |
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
+   | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
    | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
 
-   A re-check that answers `ours-error` makes the request `ours-error`; any other re-check
-   (stock failed, not compared, still different, no answer) keeps it `unexplained`.
+   A re-check that answers `ours-error` makes the request `ours-error`; a re-check where only
+   stock differed and stock failed is `stock-unconfirmed`; any other re-check (not compared,
+   still different, no answer) keeps it `unexplained`.
 
    `allowlisted` covers verified classes too: a rule settles the difference against the node
    and the record keeps a visible hit (`/~...`) that one allowlist entry names. Each accepts
@@ -1099,6 +1101,36 @@ reason ends with `by family: compat 95/95 compared, graphql 0/60 compared`
 floor. An example compare config for the time after the GraphQL oracle is removed is at the end
 of `hourly-check.toml.example`.
 
+### v2 verdict (shadow)
+
+The report also carries `v2`, the verdict without the stock oracle (checker-after-oracles
+design, section 3), computed next to the verdict above and never setting the exit code. It
+reads only the node pairs (B `node` or `node_local`), the replica pairs (ours against ours on
+another host, with the node referee classes) and the internal pair (GraphQL against the
+native API); the pair roles come from the compare config's `pairs` and target kinds.
+Stock-pair outcomes are ignored, except ours' `a-error` on any pair. An outcome with no `pair`
+tag or a pair of no known role is unattributed: a difference there is unexplained.
+
+- **FAIL**: any `unexplained` (incl. `host-divergence:*`, `node-undecided`,
+  `replica-both-fault`), `ours-error` or `config-error` (`replica-identity-unread`,
+  `replica-same-instance`) after the re-check, read on the v2 pairs with the same rule as
+  above; or any of the follow, restart, 5xx and request-log failures.
+- **INCONCLUSIVE**, never PASS: a dry run; the compare config unreadable; any unattributed
+  outcome; the deadline hit or an item not run; a coverage floor missed; or `peer-error` plus
+  `peer-lagging` items at 10% or more of the items with a replica pair (at least 1).
+- Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
+  node (a node pair compared) at least min(100, items with a node pair); total compared on
+  v2 pairs at least 200. Probe and golden families are not built yet (`implemented: false`)
+  and are not part of the floor. There is no acceptance path.
+
+`v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
+`replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
+`no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
+`floor-node`, `floor-total`, `peer-unavailable`. The summary ends with one line
+`v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
+peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
+codes=<codes>`.
+
 ### The hourly wrapper
 
 `kdx-hourly-wrap` (installed as `/usr/share/kda-indexer/compare/kdx-hourly-wrap`; the timer runs
@@ -1106,7 +1138,9 @@ of `hourly-check.toml.example`.
 wrapper after the next upgrade:
 `ln -sfn /usr/share/kda-indexer/compare/kdx-hourly-wrap /usr/local/sbin/kdx-hourly-wrap`) runs `hourly_check.py` with the same arguments and appends
 one line per run to `<out_dir>/hourly-verdicts.log`:
-`<UTC time> rc=<exit code of the check> <PASS|FAIL|NOT-RUN|INCONCLUSIVE> <note>`. Exit codes 0, 1
+`<UTC time> rc=<exit code of the check> <PASS|FAIL|NOT-RUN|INCONCLUSIVE> [<note>] v2=<...>`, the
+`v2=` part copied from this run's summary (`v2=NONE` when it printed none); it never changes
+the exit code or the note. Exit codes 0, 1
 and 2 pass through. Exit 3 becomes 0 and the line ends with `ACCEPTED (owner ruling 2026-11-28:
 coverage floor only)` only when all of these hold:
 
