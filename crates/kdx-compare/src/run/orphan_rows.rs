@@ -280,6 +280,12 @@ impl Ctx {
             ));
         }
         let created = hd.get("creationTime").and_then(Value::as_u64);
+        // The events: the canonical block payload output's, never /poll's re-rendering.
+        let tx = self.node_payload_tx(c, &hd, rk, &mut cache.st).await?;
+        let mut p = with_payload_events(&p, &tx, rk)?;
+        // A modref's `refSpec` compares as a set on both sides, as the pair compare
+        // normalized ours' row (`normalize`).
+        crate::normalize::refspec_as_set(&mut p["events"]);
         let evs = oracle::v1txs_events(&p);
         let evs = evs.as_array().cloned().unwrap_or_default();
         for (ra, _) in &pairs {
@@ -295,7 +301,8 @@ impl Ctx {
             match route {
                 RouteKind::Account => transfer_is(ra, ev, &evs, idx)?,
                 _ => {
-                    let want = json!({"name": ra.get("name"), "params": ra.get("params")});
+                    let mut want = json!({"name": ra.get("name"), "params": ra.get("params")});
+                    crate::normalize::refspec_as_set(&mut want);
                     if !crate::diff::json_exact_eq(&want, ev) {
                         return Err(format!("ours' event {rk}/{idx} is not the node's"));
                     }
@@ -608,17 +615,45 @@ pub(crate) fn payload_output<'a>(tx: &'a DecodedTx, rk: &str) -> Result<&'a Valu
     Ok(&tx.output)
 }
 
+/// The node's `/poll` entry `p` for `rk` with its `events` replaced by the block payload
+/// output's ([`payload_output`]: the caller read `tx` from the canonical block's payload, its
+/// bytes recomputed up to the header's `payloadHash`). `/poll` re-renders event params (seen
+/// live: a module reference's `refSpec` sorted, where the payload output keeps the order the
+/// node committed), so ours' events are proven on the payload, never on `/poll`. `Err` (not
+/// compared, never a match) when the output does not read or is not `rk`'s.
+pub(crate) fn with_payload_events(p: &Value, tx: &DecodedTx, rk: &str) -> Result<Value, String> {
+    let out = payload_output(tx, rk)?;
+    let evs = match out.get("events") {
+        Some(a @ Value::Array(_)) => a.clone(),
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(_) => {
+            return Err(format!(
+                "the payload output's events of {rk} are not a list"
+            ))
+        }
+    };
+    let mut q = p.clone();
+    match q.as_object_mut() {
+        Some(m) => {
+            m.insert("events".into(), evs);
+        }
+        None => return Err(format!("the node's /poll entry of {rk} is not an object")),
+    }
+    Ok(q)
+}
+
 /// A `/v1/txs` row only ours lists (`kdatxs-gap`, `kdatxs-missing-node`), every field
 /// proven on the node with strict JSON equality ([`crate::diff::json_exact_eq`]): against
 /// its `/poll` entry `p` (`requestKey`, `blockHash` and `height` in `metaData`, `gas`,
-/// `logs`, `txid`, `continuation`, and `events` by qualified name and exact params), the
+/// `logs`, `txid`, `continuation`), the
 /// canonical header `hd` at its (chain, height) on the cut's branch (`blockHash`, `height`,
 /// `chain`, `blockTime` to the microsecond), and the signed command `tx` of that block's
 /// payload ([`exec_cmd`]: `code`, `data`, `nonce`, `sender`, `gasLimit`, `gasPrice`, `ttl`,
 /// `creationTime`, `signers`, `sigs`) with its output ([`payload_output`]: `success` and
-/// `result` from `result`, and `metadata`), whose bytes the caller's read recomputes up to
-/// the header's `payloadHash`. `/poll` does not prove `result`: for older txs it is a lossy
-/// re-rendering of the payload output. A continuation, or a row with a non-null `pactId`,
+/// `result` from `result`, `events` by qualified name and exact params, and `metadata`),
+/// whose bytes the caller's read recomputes up to the header's `payloadHash`. `/poll` does
+/// not prove `result` or `events`: for older txs it is a lossy re-rendering of the payload
+/// output, and it re-renders module-reference params (a modref's `refSpec` sorted). A continuation, or a row with a non-null `pactId`,
 /// `step`, `rollback`, `proof`, `initialCode` or `previousSteps`, refuses (the defpact's
 /// history is not proven). The row must also be on the page: one of the node's events is a
 /// `{namespace}.TRANSFER` or `coin.TRANSFER` naming `account` as sender or receiver (the
@@ -717,20 +752,26 @@ pub(crate) fn v1tx_row_proof(
     if !eq("continuation", p.get("continuation").unwrap_or(&null)) {
         return not("continuation", "the node's");
     }
-    let raw = match p.get("events") {
+    // The events: the payload output's too. /poll re-renders module-reference params (seen
+    // live: a modref's `refSpec` sorted, where the payload output keeps the module's order).
+    let raw = match out.get("events") {
         Some(Value::Array(a)) => a.as_slice(),
         None | Some(Value::Null) => &[],
-        Some(_) => return Err(format!("the node's events of {rk} are not a list")),
+        Some(_) => {
+            return Err(format!(
+                "the payload output's events of {rk} are not a list"
+            ))
+        }
     };
     if raw
         .iter()
         .any(|e| !e.get("params").is_some_and(Value::is_array))
     {
-        return Err(format!("a node event of {rk} has no params list"));
+        return Err(format!("a payload output event of {rk} has no params list"));
     }
-    let evs = oracle::v1txs_events(p);
+    let evs = oracle::v1txs_events(out);
     if !eq("events", &evs) {
-        return not("events", "the node's (name, module and params)");
+        return not("events", "the payload output's (name, module and params)");
     }
     if !eq("metadata", out.get("metaData").unwrap_or(&null)) {
         return not("metadata", "the payload output's");
@@ -1093,5 +1134,104 @@ mod tests {
         ));
         tx.out_req_key = None;
         assert!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").is_err());
+    }
+
+    /// A modref param whose `refSpec` `/poll` re-renders sorted (seen live on a SWAP event)
+    /// while the payload output keeps the committed order.
+    fn modref(spec: [&str; 2]) -> Value {
+        json!({"refSpec": [{"name": spec[0], "namespace": null},
+            {"name": spec[1], "namespace": null}], "refName": {"name": "tok", "namespace": "ns"}})
+    }
+
+    /// The v1tx fixture with its one event's third param a modref: `poll` in `/poll`, `out` in
+    /// the payload output, `ours` in ours' row.
+    fn v1tx_modref(
+        poll: [&str; 2],
+        out: [&str; 2],
+        ours: [&str; 2],
+    ) -> (Value, Value, Value, DecodedTx) {
+        let res = json!({"status": "success", "data": "Write succeeded"});
+        let (mut r, mut p, hd, mut tx) = v1tx_fixture(res.clone(), res);
+        p["events"][0]["params"][2] = modref(poll);
+        tx.output["events"][0]["params"][2] = modref(out);
+        r["events"][0]["params"][2] = modref(ours);
+        (r, p, hd, tx)
+    }
+
+    /// Ours' events equal to the payload output's, `/poll` sorting a modref's `refSpec`: a
+    /// match. RED with the events proven on `/poll` again.
+    #[test]
+    fn v1tx_events_are_the_payload_outputs_not_polls_rerendering() {
+        use super::super::node_rows::{v1tx_verdict, RowVerdict};
+        let committed = ["fungible-xchain-v1", "fungible-v2"];
+        let sorted = ["fungible-v2", "fungible-xchain-v1"];
+        let (r, p, hd, tx) = v1tx_modref(sorted, committed, committed);
+        assert_eq!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin"), Ok(()));
+        let rk = tx.hash.to_b64url();
+        assert!(matches!(
+            v1tx_verdict(&r, &p, &hd, &tx, &rk, "k:a", "coin"),
+            RowVerdict::Match(_)
+        ));
+    }
+
+    /// Ours' events not the payload output's are a node-diff, also where they equal `/poll`'s
+    /// re-rendering; a payload output that does not read is unchecked. RED (Ok) with the
+    /// events proven on `/poll` again.
+    #[test]
+    fn v1tx_events_differing_from_the_payload_output_are_refused() {
+        use super::super::node_rows::{v1tx_verdict, RowVerdict};
+        let committed = ["fungible-xchain-v1", "fungible-v2"];
+        let sorted = ["fungible-v2", "fungible-xchain-v1"];
+        let (r, p, hd, tx) = v1tx_modref(sorted, committed, sorted);
+        let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
+        assert!(e.contains("events") && e.contains("payload output"), "{e}");
+        let rk = tx.hash.to_b64url();
+        assert!(matches!(
+            v1tx_verdict(&r, &p, &hd, &tx, &rk, "k:a", "coin"),
+            RowVerdict::Mismatch(_)
+        ));
+        let other = ["fungible-xchain-v1", "fungible-v3"];
+        let (r, p, hd, mut tx) = v1tx_modref(other, committed, other);
+        assert!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").is_err());
+        tx.output = Value::Null;
+        assert!(matches!(
+            v1tx_verdict(&r, &p, &hd, &tx, &rk, "k:a", "coin"),
+            RowVerdict::Unchecked(_)
+        ));
+    }
+
+    /// A `/txs/events` row (the node rows check) against [`with_payload_events`]: ours equal
+    /// to the payload output's event while `/poll` sorts the modref is proven; ours equal to
+    /// `/poll` only is a mismatch. RED with the events taken from `/poll`.
+    #[test]
+    fn event_row_is_proven_on_the_payload_output() {
+        use super::super::node_rows::{event_row, RowVerdict};
+        let committed = ["fungible-xchain-v1", "fungible-v2"];
+        let sorted = ["fungible-v2", "fungible-xchain-v1"];
+        let (_, mut p, _, mut tx) = v1tx_fixture(
+            json!({"status": "success", "data": "ok"}),
+            json!({"status": "success", "data": "ok"}),
+        );
+        let rk = tx.hash.to_b64url();
+        p["events"][0]["params"][2] = modref(sorted);
+        p["metaData"]["blockTime"] = json!(1_700_000_000_000_000u64);
+        tx.output["events"][0]["params"][2] = modref(committed);
+        let row = |spec: [&str; 2]| {
+            json!({"requestKey": rk, "chain": 3, "height": 100, "blockHash": "bh-1", "idx": 0,
+                "blockTime": "2023-11-14T22:13:20Z", "name": "coin.TRANSFER",
+                "params": ["k:a", "k:b", modref(spec)], "moduleHash": "mh"})
+        };
+        let q = with_payload_events(&p, &tx, &rk).unwrap();
+        let path = "/txs/events?name=TRANSFER";
+        assert!(matches!(
+            event_row(path, &row(committed), &q),
+            RowVerdict::Match(_)
+        ));
+        assert!(matches!(
+            event_row(path, &row(sorted), &q),
+            RowVerdict::Mismatch(_)
+        ));
+        tx.output = Value::Null;
+        assert!(with_payload_events(&p, &tx, &rk).is_err());
     }
 }

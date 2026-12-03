@@ -889,10 +889,6 @@ const EVH_DOC: &str = "query Q($qualifiedEventName: String!, $chainId: String, \
     first: $first) { pageInfo { hasNextPage } edges { node { requestKey orderIndex name \
     qualifiedName parameters moduleHash chainId block { hash height } } } } }";
 
-fn b64(v: &Value) -> String {
-    kdx_types::hash::b64url_encode(v.to_string().as_bytes())
-}
-
 fn xfer(from: &str, to: &str, amt: f64) -> Value {
     json!({"name": "TRANSFER", "module": {"name": "coin"}, "params": [from, to, amt],
         "moduleHash": "MH"})
@@ -904,41 +900,38 @@ fn xfer(from: &str, to: &str, amt: f64) -> Value {
 fn ev_node(tip: u64, cb: Value) -> NodeMock {
     let evs = [
         (
-            "e1",
+            E1,
             json!([xfer("s", "r", 1.5), {"name": "OTHER", "module": {"name": "m"},
             "params": [], "moduleHash": "MM"}]),
         ),
-        ("e2", json!([xfer("a", "b", 2.0)])),
+        (E2, json!([xfer("a", "b", 2.0)])),
     ];
     let mut node = NodeMock {
         tip,
         ..NodeMock::default()
     };
     for (rk, e) in &evs {
-        let (k, v) = h7_poll(rk, "B100", 100, e.clone());
+        let (k, v) = h7_poll(rk, BK, 100, e.clone());
         node.polls.insert(k, v);
     }
-    h7_back_cmds(&mut node, CT, &[]);
-    let txs: Vec<Value> = evs
-        .iter()
-        .map(|(rk, e)| {
-            json!([
-                b64(&json!({"hash": rk})),
-                b64(&json!({"reqKey": rk, "events": e}))
-            ])
-        })
-        .collect();
-    node.payloads.insert(
-        "PB100".into(),
-        json!({"transactions": txs, "coinbase": b64(&json!({"reqKey": "cb", "events": cb}))}),
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": BK, "height": 100, "chainId": 0})],
     );
+    // The block's payload, its outputs bound to the header's payloadHash.
+    fullrow::commit_polls(&mut node, &HashMap::new(), cb);
     node
 }
+
+/// The events' request keys and block: 32-byte hashes, as the node's payload read decodes them.
+const E1: &str = "e1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const E2: &str = "e2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const BK: &str = "B100AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn ev_row(rk: &str, idx: u64, params: &str) -> Value {
     json!({"node": {"requestKey": rk, "orderIndex": idx, "name": "TRANSFER",
         "qualifiedName": "coin.TRANSFER", "parameters": params, "moduleHash": "MH",
-        "chainId": "0", "block": {"hash": "B100", "height": 100}}})
+        "chainId": "0", "block": {"hash": BK, "height": 100}}})
 }
 
 fn ev_answer(rows: &[(&str, &str)], more: bool) -> Value {
@@ -951,7 +944,7 @@ const P1: &str = r#"["s","r",1.5]"#;
 const P2: &str = r#"["a","b",2.0]"#;
 
 fn ev_vars() -> Value {
-    json!({"qualifiedEventName": "coin.TRANSFER", "blockHash": "B100"})
+    json!({"qualifiedEventName": "coin.TRANSFER", "blockHash": BK})
 }
 
 fn evh_vars(first: Option<u64>) -> Value {
@@ -961,11 +954,11 @@ fn evh_vars(first: Option<u64>) -> Value {
 
 #[tokio::test]
 async fn t6c_events_match() {
-    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E2, P2)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, "match", "{}", note(&o));
     // One height on one chain: the same block, canonical at that height.
-    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E2, P2)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EVH_DOC, evh_vars(None)).await;
     assert_eq!(o.class, "match", "{}", note(&o));
 }
@@ -973,7 +966,7 @@ async fn t6c_events_match() {
 #[tokio::test]
 async fn t6c_events_mismatch() {
     // An event of the block missing from ours.
-    let a = same(ev_answer(&[("e1", P1)], false));
+    let a = same(ev_answer(&[(E1, P1)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     assert!(
@@ -982,11 +975,11 @@ async fn t6c_events_mismatch() {
         note(&o)
     );
     // Ours' parameters are not the node's event's.
-    let a = same(ev_answer(&[("e1", r#"["s","r",9.5]"#), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, r#"["s","r",9.5]"#), (E2, P2)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     // The node's event at ours' index is another module's.
-    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    let mut v = ev_answer(&[(E1, P1), (E2, P2)], false);
     v["data"]["events"]["edges"][0]["node"]["orderIndex"] = json!(1);
     let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
@@ -995,35 +988,35 @@ async fn t6c_events_mismatch() {
         { events(qualifiedEventName: $qualifiedEventName, blockHash: $blockHash) \
         { edges { node { id chainId } } } }";
     let row = |rk: &str, i: u64| {
-        let id = format!("Event:[\"B100\",\"{i}\",\"{rk}\"]");
+        let id = format!("Event:[\"{BK}\",\"{i}\",\"{rk}\"]");
         json!({"node": {"id": crate::graphql::base64_std(id.as_bytes()), "chainId": "0"}})
     };
-    let v = json!({"data": {"events": {"edges": [row("e1", 1), row("e2", 0)]}}});
+    let v = json!({"data": {"events": {"edges": [row(E1, 1), row(E2, 0)]}}});
     let o = case(Some(ev_node(200, json!([]))), same(v), doc, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     assert!(note(&o).contains("at their index"), "{}", note(&o));
     // Ours' module hash is not the node's.
-    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    let mut v = ev_answer(&[(E1, P1), (E2, P2)], false);
     v["data"]["events"]["edges"][1]["node"]["moduleHash"] = json!("XX");
     let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     // The coinbase's TRANSFER missing from ours (at one height too).
     let cb = json!([xfer("", "miner", 1.0)]);
-    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E2, P2)], false));
     let o = case(Some(ev_node(200, cb.clone())), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
-    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E2, P2)], false));
     let o = case(Some(ev_node(200, cb)), a, EVH_DOC, evh_vars(None)).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     // The same event listed twice, without its index.
-    let mut v = ev_answer(&[("e1", P1), ("e1", P1), ("e2", P2)], false);
+    let mut v = ev_answer(&[(E1, P1), (E1, P1), (E2, P2)], false);
     for e in v["data"]["events"]["edges"].as_array_mut().unwrap() {
         e["node"].as_object_mut().unwrap().remove("orderIndex");
     }
     let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
     // The same event listed twice.
-    let a = same(ev_answer(&[("e1", P1), ("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E1, P1), (E2, P2)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }
@@ -1031,13 +1024,13 @@ async fn t6c_events_mismatch() {
 #[tokio::test]
 async fn t6c_events_unprovable() {
     // A root field the node does not decide.
-    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    let mut v = ev_answer(&[(E1, P1), (E2, P2)], false);
     v["data"]["events"]["pageInfo"]["hasPreviousPage"] = json!(false);
     let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
     assert!(note(&o).contains("hasPreviousPage"), "{}", note(&o));
     // A count that is not the rows listed.
-    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    let mut v = ev_answer(&[(E1, P1), (E2, P2)], false);
     v["data"]["events"]["totalCount"] = json!(3);
     let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
@@ -1066,7 +1059,7 @@ async fn t6c_events_unprovable() {
 
 #[tokio::test]
 async fn t6c_events_node_down() {
-    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let a = same(ev_answer(&[(E1, P1), (E2, P2)], false));
     let o = case(None, a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
 }
@@ -1075,13 +1068,13 @@ async fn t6c_events_node_down() {
 async fn t6c_events_tip_race() {
     // The block two under the node's tip: ours lacked e2, then lists it.
     let a = ours(
-        ev_answer(&[("e1", P1)], false),
-        ev_answer(&[("e1", P1), ("e2", P2)], false),
+        ev_answer(&[(E1, P1)], false),
+        ev_answer(&[(E1, P1), (E2, P2)], false),
     );
     let o = case(Some(ev_node(102, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
     // Still lacking it on the second check: a difference.
-    let a = same(ev_answer(&[("e1", P1)], false));
+    let a = same(ev_answer(&[(E1, P1)], false));
     let o = case(Some(ev_node(102, json!([]))), a, EV_DOC, ev_vars()).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }
@@ -1089,14 +1082,14 @@ async fn t6c_events_tip_race() {
 #[tokio::test]
 async fn t6c_events_paging() {
     // `first`: the rows are proven, the list's completeness is not claimed.
-    let a = same(ev_answer(&[("e1", P1)], false));
+    let a = same(ev_answer(&[(E1, P1)], false));
     let o = case(Some(ev_node(200, json!([]))), a, EVH_DOC, evh_vars(Some(1))).await;
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
     // A `first` from the variable's default, as ours runs it.
     let doc = EVH_DOC.replace("$first: Int)", "$first: Int = 1)");
     let mut vars = evh_vars(None);
     vars.as_object_mut().unwrap().remove("first");
-    let a = same(ev_answer(&[("e1", P1)], false));
+    let a = same(ev_answer(&[(E1, P1)], false));
     let o = case(Some(ev_node(200, json!([]))), a, &doc, vars).await;
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
     // `after`: the same, and a wrong row on that page is still a difference.
@@ -1106,10 +1099,10 @@ async fn t6c_events_paging() {
         parameters chainId block { hash height } } } } }";
     let mut vars = ev_vars();
     vars["after"] = json!("c");
-    let a = same(ev_answer(&[("e2", P2)], false));
+    let a = same(ev_answer(&[(E2, P2)], false));
     let o = case(Some(ev_node(200, json!([]))), a, doc, vars.clone()).await;
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
-    let a = same(ev_answer(&[("e2", P1)], false));
+    let a = same(ev_answer(&[(E2, P1)], false));
     let o = case(Some(ev_node(200, json!([]))), a, doc, vars).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }

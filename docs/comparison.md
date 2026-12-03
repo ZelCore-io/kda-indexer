@@ -565,12 +565,16 @@ wrong. Each entry names the function and the read in `node_read`:
     must meet every filter of the request: the account as sender or receiver, `token`
     (default `coin`), `chain`, and `minheight` / `maxheight`; any other parameter refuses;
   - a `/v1/txs` row (`kdatxs-missing-node`, `kdatxs-gap`): every field of the `TxDetail`,
-    strictly: `blockHash`, `height`, `success`, `result`, `gas`, `logs`, `txid`,
-    `continuation` and `events` (qualified name and exact params) from `/poll`; `blockTime`
-    from the canonical header at its chain and height; `code`, `data`, `nonce`, `sender`,
-    `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers` and `sigs` from the signed
-    command in that block's `payloadWithOutputs` (it must hash to the request key), and
-    `metadata` from the payload's output. The tx must carry a `<namespace>.TRANSFER` or
+    strictly: `blockHash`, `height`, `gas`, `logs`, `txid` and `continuation` from `/poll`;
+    `blockTime` from the canonical header at its chain and height; `code`, `data`, `nonce`,
+    `sender`, `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers` and `sigs` from the
+    signed command in that block's `payloadWithOutputs` (it must hash to the request key),
+    and `success`, `result`, `events` (qualified name and exact params) and `metadata` from
+    the payload's output, its bytes recomputed up to the header's `payloadHash`. `/poll` does
+    not prove `result` or `events`: for older txs it re-renders the result lossily, and it
+    re-renders module-reference params (a modref's `refSpec` comes back sorted, where the
+    payload output keeps the committed order). A payload output that does not read leaves
+    the row unproven (`node-unprovable` on the node pair), never a match. The tx must carry a `<namespace>.TRANSFER` or
     `coin.TRANSFER` naming the account. A continuation refuses (its `initialCode` and
     `previousSteps` come from the defpact's other transactions, which no read proves), as
     does a field missing or not in `TxDetail`, and a fractional or text `creationTime`,
@@ -581,8 +585,9 @@ wrong. Each entry names the function and the read in `node_read`:
     `\` that the node's code holds (case-sensitive), `minheight` / `maxheight`, paging. A
     `pactid` query, a `+` in the query, a row with `initialCode` or `previousSteps`, and any
     other parameter refuse;
-  - an event row (`cwd-events-missing-node`, `cwd-offset-shift`): the event at its `idx` on
-    `/poll`, its module hash and the canonical header's time. The query must select it:
+  - an event row (`cwd-events-missing-node`, `cwd-offset-shift`): `/poll` places it in its
+    block; the event at its `idx` in that canonical block's payload output (never `/poll`'s
+    re-rendering of the params), its module hash and the canonical header's time. The query must select it:
     `requestkey`, `chain`, `modulename` and `blockhash` exactly, the height bounds, `name` a
     term without `%`, `_` or `\` that the name holds, `param` a term of letters, digits,
     `:`, `.` and `-` that a string param holds, `search` either of those. Any other

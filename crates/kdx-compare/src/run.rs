@@ -3759,8 +3759,9 @@ impl Ctx {
 
     /// Node tie-break of per-row events against kda-txs. Rows both sides list (by
     /// request key, block and idx) whose `events` differ are polled on the node (at most
-    /// EVENT_NODE_CHECKS rows). When for every such row the node has the tx in A's block
-    /// with A's events, B's events are set to A's and `[chain, height, requestKey]` of each
+    /// EVENT_NODE_CHECKS rows). When for every such row the node has the tx in A's block,
+    /// that block is canonical, and its payload output (never `/poll`'s re-rendering) holds
+    /// A's events, B's events are set to A's and `[chain, height, requestKey]` of each
     /// row is returned; otherwise nothing changes.
     async fn events_node_tiebreak(&self, req: &Request, va: &Value, vb: &mut Value) -> Vec<Value> {
         let (Value::Array(xa), Value::Array(xb)) = (va, &mut *vb) else {
@@ -3804,6 +3805,8 @@ impl Ctx {
                 }
             }
         }
+        let mut cache = CanonCache::default();
+        let mut checks = 0usize;
         for (_, ra) in &cand {
             let rk = s(ra, "requestKey").unwrap_or_default();
             let Some(n) = node.get(&rk) else {
@@ -3811,10 +3814,33 @@ impl Ctx {
             };
             let in_block = n.pointer("/metaData/blockHash").and_then(Value::as_str)
                 == s(ra, "blockHash").as_deref();
-            let mut ne = oracle::v1txs_events(n);
+            if !in_block {
+                return Vec::new();
+            }
+            // A's events against the canonical block's payload output, never /poll's
+            // re-rendering (a module reference's `refSpec` sorted). Unread: no tie-break.
+            let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+                return Vec::new();
+            };
+            let Some(Some(hd)) = self.canon_header(&mut cache, &mut checks, c, h).await else {
+                return Vec::new();
+            };
+            if hd.get("hash").and_then(Value::as_str) != s(ra, "blockHash").as_deref() {
+                return Vec::new();
+            }
+            let Ok(tx) = self.node_payload_tx(c, &hd, &rk, &mut cache.st).await else {
+                return Vec::new();
+            };
+            let Ok(n) = orphan_rows::with_payload_events(n, &tx, &rk) else {
+                return Vec::new();
+            };
+            let mut ne = oracle::v1txs_events(&n);
             numbers_as_f64(&mut ne);
             let mut ae = ra.get("events").cloned().unwrap_or(Value::Null);
             numbers_as_f64(&mut ae);
+            // A modref's `refSpec` as a set on both sides, as the compare normalized A.
+            crate::normalize::refspec_as_set(&mut ne);
+            crate::normalize::refspec_as_set(&mut ae);
             if !in_block || !same_events(&ae, &ne) {
                 return Vec::new();
             }

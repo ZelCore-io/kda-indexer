@@ -184,7 +184,13 @@ pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value 
     m.insert("logs".into(), get(poll, "logs"));
     m.insert("txid".into(), get(poll, "txId"));
     m.insert("continuation".into(), get(poll, "continuation"));
-    let events = poll
+    // The events: the block payload output's when it reads and is this key's (`/poll`
+    // re-renders module-reference params: a `refSpec` sorted); else `/poll`'s.
+    let rk = poll.get("reqKey").and_then(Value::as_str);
+    let src = tx
+        .filter(|t| t.output.is_object() && rk.is_some() && t.out_req_key.as_deref() == rk)
+        .map_or(poll, |t| &t.output);
+    let events = src
         .get("events")
         .and_then(Value::as_array)
         .map(|evs| {

@@ -157,8 +157,10 @@ fn sort_keys(v: &mut Value) {
 }
 
 /// Sort the `refSpec` list of every module reference `{"refName", "refSpec"}` by canonical text
-/// (run after `sort_keys`), so the interface list compares as a set.
-fn refspec_as_set(v: &mut Value) {
+/// (run after `sort_keys`), so the interface list compares as a set. Also run on both sides of
+/// a node proof of a row the compare normalized (the referees of `run`), so ours' normalized
+/// row meets the node's payload output on the same terms.
+pub(crate) fn refspec_as_set(v: &mut Value) {
     match v {
         Value::Object(m) => {
             let is_ref = m.len() == 2 && m.contains_key("refName");

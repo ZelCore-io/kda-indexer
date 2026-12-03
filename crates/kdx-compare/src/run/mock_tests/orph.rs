@@ -953,6 +953,12 @@ async fn split_tx_404_undecided_rows_keep_the_difference() {
 /// The orphan's creationTime (stock's copy carries it), one second before the canonical one.
 const T_ORPH: &str = "2026-12-03T08:59:59.123456Z";
 
+/// The polled request key and the canonical (`BX`) and orphan (`BY`) blocks: 32-byte hashes,
+/// as the node's payload read decodes them.
+const T1: &str = "t1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const BX: &str = "XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const BY: &str = "YAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 /// The node: chain 0's canonical block at RO is `X` (creationTime T_US); `/poll` puts `t1` in
 /// `X` with `events` (coin TRANSFERs or other events, `/poll` form).
 fn pair_node(events: Value) -> NodeMock {
@@ -962,16 +968,17 @@ fn pair_node(events: Value) -> NodeMock {
     };
     node.branch.insert(
         (0, RO),
-        json!({"chainId": 0, "height": RO, "hash": "X", "creationTime": T_US}),
+        json!({"chainId": 0, "height": RO, "hash": BX, "creationTime": T_US}),
     );
     node.polls.insert(
-        "t1".into(),
+        T1.into(),
         (
             0,
-            json!({"reqKey": "t1", "result": {"status": "success"}, "events": events,
-                "metaData": {"blockHash": "X", "blockHeight": RO, "blockTime": T_US}}),
+            json!({"reqKey": T1, "result": {"status": "success"}, "events": events,
+                "metaData": {"blockHash": BX, "blockHeight": RO, "blockTime": T_US}}),
         ),
     );
+    fullrow::commit_polls(&mut node, &HashMap::new(), json!([]));
     node
 }
 
@@ -982,7 +989,7 @@ fn transfer_ev(from: &str, to: &str, amount: &str) -> Value {
 
 /// A `/txs/account` row of `t1` in `block`.
 fn xrow(block: &str, idx: u64, amount: &str, time: &str) -> Value {
-    json!({"blockHash": block, "requestKey": "t1", "chain": 0, "height": RO, "idx": idx,
+    json!({"blockHash": block, "requestKey": T1, "chain": 0, "height": RO, "idx": idx,
         "token": "coin", "fromAccount": "k:a", "toAccount": "k:b", "crossChainAccount": null,
         "crossChainId": null, "amount": serde_json::from_str::<Value>(amount).unwrap(),
         "blockTime": time})
@@ -991,7 +998,7 @@ fn xrow(block: &str, idx: u64, amount: &str, time: &str) -> Value {
 /// A `/txs/events` row of `t1` in `block`.
 fn evrow(block: &str, idx: u64, params: Value, time: &str) -> Value {
     json!({"name": "coin.TRANSFER", "params": params, "moduleHash": "mh", "chain": 0,
-        "height": RO, "blockTime": time, "blockHash": block, "requestKey": "t1", "idx": idx})
+        "height": RO, "blockTime": time, "blockHash": block, "requestKey": T1, "idx": idx})
 }
 
 /// `oracle_orphans_rows` on `route`: the stock rows moved, and both sides after.
@@ -1024,11 +1031,11 @@ async fn pair_transfer_proven_on_the_node_leaves() {
     let (moved, va, vb) = pair_run(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.50", T_REST)]),
-        json!([xrow("Y", 0, "1.50", T_ORPH)]),
+        json!([xrow(BX, 0, "1.50", T_REST)]),
+        json!([xrow(BY, 0, "1.50", T_ORPH)]),
     )
     .await;
-    assert_eq!(moved, vec![xrow("Y", 0, "1.50", T_ORPH)]);
+    assert_eq!(moved, vec![xrow(BY, 0, "1.50", T_ORPH)]);
     assert_eq!((va, vb), (json!([]), json!([])));
 }
 
@@ -1041,8 +1048,8 @@ async fn pair_transfer_wrong_amount_is_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "2.5", T_REST)]),
-        json!([xrow("Y", 0, "2.5", T_ORPH)]),
+        json!([xrow(BX, 0, "2.5", T_REST)]),
+        json!([xrow(BY, 0, "2.5", T_ORPH)]),
     )
     .await;
     // One unit of 1e-12 off is off.
@@ -1050,8 +1057,8 @@ async fn pair_transfer_wrong_amount_is_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.000000000002", T_REST)]),
-        json!([xrow("Y", 0, "1.000000000002", T_ORPH)]),
+        json!([xrow(BX, 0, "1.000000000002", T_REST)]),
+        json!([xrow(BY, 0, "1.000000000002", T_ORPH)]),
     )
     .await;
 }
@@ -1064,8 +1071,8 @@ async fn pair_transfer_wrong_block_time_is_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.5", T_ORPH)]),
-        json!([xrow("Y", 0, "1.5", T_ORPH)]),
+        json!([xrow(BX, 0, "1.5", T_ORPH)]),
+        json!([xrow(BY, 0, "1.5", T_ORPH)]),
     )
     .await;
 }
@@ -1079,8 +1086,8 @@ async fn pair_phantom_transfer_is_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.5", T_REST), xrow("X", 1, "1.5", T_REST)]),
-        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+        json!([xrow(BX, 0, "1.5", T_REST), xrow(BX, 1, "1.5", T_REST)]),
+        json!([xrow(BY, 0, "1.5", T_ORPH), xrow(BY, 1, "1.5", T_ORPH)]),
     )
     .await;
     // At idx 1 the node holds another event, not a TRANSFER.
@@ -1092,8 +1099,8 @@ async fn pair_phantom_transfer_is_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.5", T_REST), xrow("X", 1, "1.5", T_REST)]),
-        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+        json!([xrow(BX, 0, "1.5", T_REST), xrow(BX, 1, "1.5", T_REST)]),
+        json!([xrow(BY, 0, "1.5", T_ORPH), xrow(BY, 1, "1.5", T_ORPH)]),
     )
     .await;
 }
@@ -1109,13 +1116,13 @@ async fn pair_transfer_near_misses_are_refused() {
     assert_refused(
         pair_node(evs.clone()),
         RouteKind::Account,
-        json!([xrow("X", 0, "1.5", T_REST)]),
-        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+        json!([xrow(BX, 0, "1.5", T_REST)]),
+        json!([xrow(BY, 0, "1.5", T_ORPH), xrow(BY, 1, "1.5", T_ORPH)]),
     )
     .await;
-    let mut extra = xrow("X", 0, "1.5", T_REST);
+    let mut extra = xrow(BX, 0, "1.5", T_REST);
     extra["fee"] = json!(1);
-    let mut extra_b = xrow("Y", 0, "1.5", T_ORPH);
+    let mut extra_b = xrow(BY, 0, "1.5", T_ORPH);
     extra_b["fee"] = json!(1);
     assert_refused(
         pair_node(evs.clone()),
@@ -1124,9 +1131,9 @@ async fn pair_transfer_near_misses_are_refused() {
         json!([extra_b]),
     )
     .await;
-    let mut other = xrow("X", 0, "1.5", T_REST);
+    let mut other = xrow(BX, 0, "1.5", T_REST);
     other["toAccount"] = json!("k:c");
-    let mut other_b = xrow("Y", 0, "1.5", T_ORPH);
+    let mut other_b = xrow(BY, 0, "1.5", T_ORPH);
     other_b["toAccount"] = json!("k:c");
     assert_refused(
         pair_node(evs.clone()),
@@ -1140,8 +1147,8 @@ async fn pair_transfer_near_misses_are_refused() {
     assert_refused(
         node,
         RouteKind::Account,
-        json!([xrow("X", 0, "1.5", T_REST)]),
-        json!([xrow("Y", 0, "1.5", T_ORPH)]),
+        json!([xrow(BX, 0, "1.5", T_REST)]),
+        json!([xrow(BY, 0, "1.5", T_ORPH)]),
     )
     .await;
 }
@@ -1154,8 +1161,8 @@ async fn pair_event_wrong_param_is_refused() {
     let (moved, va, vb) = pair_run(
         pair_node(evs.clone()),
         RouteKind::Events,
-        json!([evrow("X", 0, json!(["k:a", "k:b", 1.5]), T_REST)]),
-        json!([evrow("Y", 0, json!(["k:a", "k:b", 1.5]), T_ORPH)]),
+        json!([evrow(BX, 0, json!(["k:a", "k:b", 1.5]), T_REST)]),
+        json!([evrow(BY, 0, json!(["k:a", "k:b", 1.5]), T_ORPH)]),
     )
     .await;
     assert_eq!(moved.len(), 1);
@@ -1163,8 +1170,8 @@ async fn pair_event_wrong_param_is_refused() {
     assert_refused(
         pair_node(evs),
         RouteKind::Events,
-        json!([evrow("X", 0, json!(["k:a", "k:z", 1.5]), T_REST)]),
-        json!([evrow("Y", 0, json!(["k:a", "k:z", 1.5]), T_ORPH)]),
+        json!([evrow(BX, 0, json!(["k:a", "k:z", 1.5]), T_REST)]),
+        json!([evrow(BY, 0, json!(["k:a", "k:z", 1.5]), T_ORPH)]),
     )
     .await;
 }
@@ -1184,7 +1191,7 @@ async fn pair_coinbase_row_needs_the_payload_proof() {
         let mut node = pair_node(json!([]));
         node.branch.insert(
             (0, RO),
-            json!({"chainId": 0, "height": RO, "hash": "X", "creationTime": T_US,
+            json!({"chainId": 0, "height": RO, "hash": BX, "creationTime": T_US,
                 "payloadHash": "pX"}),
         );
         let out = json!({"result": {"status": "success"}, "events": [{"name": "TRANSFER",
@@ -1198,8 +1205,8 @@ async fn pair_coinbase_row_needs_the_payload_proof() {
     let (moved, va, vb) = pair_run(
         node(),
         RouteKind::Account,
-        json!([cb("X", "k:b", 0.9, T_REST)]),
-        json!([cb("Y", "k:b", 0.9, T_ORPH)]),
+        json!([cb(BX, "k:b", 0.9, T_REST)]),
+        json!([cb(BY, "k:b", 0.9, T_ORPH)]),
     )
     .await;
     assert_eq!(moved.len(), 1);
@@ -1208,24 +1215,24 @@ async fn pair_coinbase_row_needs_the_payload_proof() {
     assert_refused(
         node(),
         RouteKind::Account,
-        json!([cb("X", "k:b", 1.1, T_REST)]),
-        json!([cb("Y", "k:b", 1.1, T_ORPH)]),
+        json!([cb(BX, "k:b", 1.1, T_REST)]),
+        json!([cb(BY, "k:b", 1.1, T_ORPH)]),
     )
     .await;
     // The orphan's miner carried over.
     assert_refused(
         node(),
         RouteKind::Account,
-        json!([cb("X", "k:m", 0.9, T_REST)]),
-        json!([cb("Y", "k:m", 0.9, T_ORPH)]),
+        json!([cb(BX, "k:m", 0.9, T_REST)]),
+        json!([cb(BY, "k:m", 0.9, T_ORPH)]),
     )
     .await;
     // The orphan's time.
     assert_refused(
         node(),
         RouteKind::Account,
-        json!([cb("X", "k:b", 0.9, T_ORPH)]),
-        json!([cb("Y", "k:b", 0.9, T_ORPH)]),
+        json!([cb(BX, "k:b", 0.9, T_ORPH)]),
+        json!([cb(BY, "k:b", 0.9, T_ORPH)]),
     )
     .await;
 }
@@ -1233,13 +1240,12 @@ async fn pair_coinbase_row_needs_the_payload_proof() {
 /// `/v1/txs` rows carry the whole tx output: refused, both sides kept.
 #[tokio::test]
 async fn pair_v1txs_rows_are_refused() {
-    let v1 =
-        |block: &str| json!({"requestKey": "t1", "blockHash": block, "chain": 0, "height": RO});
+    let v1 = |block: &str| json!({"requestKey": T1, "blockHash": block, "chain": 0, "height": RO});
     assert_refused(
         pair_node(json!([])),
         RouteKind::V1Txs,
-        json!([v1("X")]),
-        json!([v1("Y")]),
+        json!([v1(BX)]),
+        json!([v1(BY)]),
     )
     .await;
 }
@@ -1265,7 +1271,7 @@ async fn search_gap_wrong_result_is_refused() {
             let mut ours = t1.search_row();
             ours["result"] = json!(result);
             let mut stock = t1.search_row();
-            stock["blockHash"] = json!("Y");
+            stock["blockHash"] = json!(BY);
             stock["result"] = json!(result);
             let a = SideMock {
                 search: json!([ours, t0()]),
@@ -1299,8 +1305,8 @@ const M1_REQ: &str = "/txs/account/k:a?token=coin&chain=0&limit=1";
 /// record fails. RED with `node_confirms`' field proof reverted.
 #[tokio::test]
 async fn m1_limit_edge_drops_the_orphan_copy_and_a_wrong_amount_fails() {
-    let ours = json!([xrow("X", 0, "2.5", T_REST)]);
-    let stock = json!([xrow("Y", 0, "2.5", T_ORPH)]);
+    let ours = json!([xrow(BX, 0, "2.5", T_REST)]);
+    let stock = json!([xrow(BY, 0, "2.5", T_ORPH)]);
     // The rules themselves.
     let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
     let out = tempfile::tempdir().unwrap();

@@ -781,7 +781,9 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    failure with `callStack: []` and `info: "<toplevel>:0"`). An output that does not read or
    does not hash to the header leaves the row unsettled (`node-unprovable` on `node-rows`),
    never a match. Each `events` row is also checked against the node's event at its
-   index in its transaction (`/poll`: name, parameters, module hash); the list is complete
+   index in its transaction (name, parameters, module hash), taken from the canonical
+   block payload's output, never `/poll`'s re-rendering (`/poll` sorts a module reference's
+   `refSpec`; the payload output keeps the committed order); the list is complete
    only for a first page without `after`, `before`, `last` or `first` (variable defaults
    included) of canonical blocks, against the events of `qualifiedEventName` in the block
    payload's outputs, the coinbase's included, by request key and index (by count when rows
@@ -835,8 +837,9 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      - At each height above the edge, chainweb-data's canonical rows, repeats counted, are
        no more than ours'.
      - Every row ours lists that chainweb-data lacks (above the edge, or on the compared
-       page) is on the node: `/poll` in that block and height, the event at that `idx` with
-       that name, params and `moduleHash`, and the canonical header there, whose
+       page) is on the node: `/poll` in that block and height, the event at that `idx` of
+       that block's payload output (never `/poll`'s re-rendering) with that name, params
+       and `moduleHash`, and the canonical header there, whose
        `creationTime` equals the row's `blockTime` to the microsecond. Name and params are
        compared by strict JSON equality (`json_exact_eq` in `crates/kdx-compare/src/diff.rs`):
        numbers as exact decimals (never f64; a number whose canonical exponent is past
@@ -954,13 +957,17 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      4. The node's `(<module>.details (read-msg "a"))` on `/local`, the account sent as
         data (never in the code): on the row's chain for `balance`; on every chain of the
         current graph for `totalBalance` (20 reads on mainnet, a failed read never taken as
-        no row). Each read that finds a row must answer at a height at or above ours' tip
-        (the freshness rule of `graphql-unknown-block-hash`), else "the node is behind". A
-        node behind ours (a row read below ours' tip, or a chain with no row below it on
-        the cut) is read once more after a wait of 3 s (`BALANCE_BEHIND_WAIT`), on reads
+        no row). Each read that finds a row must answer at a height at or above ours'
+        height on that chain (the freshness rule of `graphql-unknown-block-hash`), else "the
+        node is behind". Ours' height per chain comes with ours' tip read (`lastBlockHeight`
+        and ours' newest `blocksFromDepth` blocks of the read chains); a chain that read does
+        not list takes ours' tip. A chain one height below the highest on the braid is not
+        behind (seen 2026-12-03: a correct `totalBalance` refused with chain 0 read at ours'
+        own height there, one below ours' tip). A node behind ours (a row read below ours'
+        height there, or a chain with no row below it on the cut) is read once more after a wait of 3 s (`BALANCE_BEHIND_WAIT`), on reads
         reserved anew from the same caps (the compare's node read cap, the run's balance
         cap and node budget); the value compared is the second read's, which must itself
-        be at or above ours' tip. Behind on both reads, or no reads left for the second,
+        be at or above ours' height there. Behind on both reads, or no reads left for the second,
         the candidate refuses. (Seen in production 2026-12-03: a correct balance refused
         with the node one block behind.) An
         answer of no row carries no height, so on `totalBalance` a chain with no row adds 0
@@ -1069,10 +1076,10 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       proven on the node: `requestKey`, `chain` and `idx` equal to stock's copy; `blockHash`
       and `height` by `/poll` `metaData` and the canonical header on a fresh cut's branch;
       `blockTime` as that header's `creationTime` to the microsecond; a transfer's `token`,
-      `fromAccount`, `toAccount` and `amount` (exact decimal) as the `/poll` TRANSFER event at
-      its `idx`, `crossChainAccount` and `crossChainId` as joined from the `/poll` events; an
-      event's `name`, `params` and `moduleHash` as the `/poll` event at its `idx` (strict
-      JSON). A coinbase transfer (no request key to poll) is proven by the canonical block's
+      `fromAccount`, `toAccount` and `amount` (exact decimal) as the TRANSFER event at its
+      `idx`, `crossChainAccount` and `crossChainId` as joined from the events; an event's
+      `name`, `params` and `moduleHash` as the event at its `idx` (strict JSON). The events
+      are the canonical block payload output's, never `/poll`'s re-rendering. A coinbase transfer (no request key to poll) is proven by the canonical block's
       payload: its coinbase output pays the row's `toAccount` exactly the row's amount.
       Any other field, `/v1/txs` rows (the tx's whole output: `gas`, `logs`, `txid`,
       `metadata`, ...) and coinbase event rows refuse. A refusal keeps ours' rows and puts

@@ -10,8 +10,10 @@
 //! - `/txs/account`: the row names the queried account, and
 //!   [`orphan_rows::account_row_on_poll`] (blockTime, the TRANSFER at the row's `idx` with
 //!   its accounts, token and exact amount).
-//! - `/txs/events`: the `/poll` event at the row's `idx` has the row's name and params (strict
-//!   JSON equality) and `moduleHash`, and the block time is the row's `blockTime`.
+//! - `/txs/events`: the event at the row's `idx` of the canonical block's payload output
+//!   ([`orphan_rows::with_payload_events`]; never `/poll`'s, which re-renders params) has the
+//!   row's name and params (strict JSON equality) and `moduleHash`, and the block time is the
+//!   row's `blockTime`. A payload output that does not read is unchecked.
 //! - `/v1/txs`: [`orphan_rows::v1tx_row_proof`] on the canonical header and the signed
 //!   command of that block's payload (every field, and the row's TRANSFER naming the account).
 //! - `/txs/search` and `/txs/recent`: [`orphan_rows::summary_row_proof`] (result, code,
@@ -397,7 +399,18 @@ impl Ctx {
     ) -> RowVerdict {
         match req.route {
             RouteKind::Account => account_row(req, r, p, account),
-            RouteKind::Events => event_row(&req.path_and_query, r, p),
+            RouteKind::Events => {
+                // The event is proven on the canonical block's payload output, never on
+                // /poll's re-rendering of it (a module reference's `refSpec` sorted).
+                let (_, tx) = match self.rows_block_tx(c, h, bh, rk, st).await {
+                    Ok(x) => x,
+                    Err(v) => return v,
+                };
+                match orphan_rows::with_payload_events(p, &tx, rk) {
+                    Ok(q) => event_row(&req.path_and_query, r, &q),
+                    Err(w) => RowVerdict::Unchecked(w),
+                }
+            }
             RouteKind::V1Txs | RouteKind::Search | RouteKind::Recent => {
                 let hist: &[&str] = if req.route == RouteKind::V1Txs {
                     &[
@@ -466,8 +479,8 @@ impl Ctx {
         let mut verdicts: Vec<(usize, RowVerdict)> = Vec::new();
         let mut by_chain: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
         // Reads per row at most: a `/poll` each, and the header and payload of its block
-        // where the route's proof needs the signed command.
-        let per_row = if matches!(req.route, RouteKind::Account | RouteKind::Events) {
+        // where the route's proof needs the signed command or the payload output's events.
+        let per_row = if req.route == RouteKind::Account {
             1
         } else {
             3

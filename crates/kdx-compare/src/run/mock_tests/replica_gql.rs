@@ -511,3 +511,54 @@ async fn t2_a_native_b_gets_no_graphql_replay() {
         assert_eq!((skip, out.len()), (Some("no-pair"), 0), "{doc}: {out:?}");
     }
 }
+
+/// The day's diff log lines in `dir` (`diffs-*.jsonl`).
+fn diff_log_lines(dir: &std::path::Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("diffs-") && name.ends_with(".jsonl") {
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            for l in text.lines() {
+                assert!(
+                    l.len() <= crate::report::MAX_RECORD_BYTES,
+                    "a line past the cap"
+                );
+                out.push(serde_json::from_str(l).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// A GraphQL replay's records go to the diff log in full, as the REST replay's do: the
+/// referee's reason (the record's note, which the hourly report trims to 600 chars) is
+/// checkable afterwards. A match writes no line. RED (no line) with the append removed.
+#[tokio::test]
+async fn graphql_replay_records_are_kept_in_the_diff_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = replica_ctx(
+        Side::new(&[100], account("1.5")),
+        Side::new(&[100], account("1.50")),
+        dir.path(),
+    )
+    .await;
+    let (_, out) = replay(&ctx).await;
+    let rec = out[0].record.as_ref().unwrap();
+    let lines = diff_log_lines(dir.path());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["class"], json!(out[0].class));
+    assert_eq!(lines[0]["note"], json!(rec.note), "the whole note");
+    assert_eq!(lines[0]["diff"], serde_json::to_value(&rec.diff).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = replica_ctx(
+        Side::new(&[100], account("1.5")),
+        Side::new(&[100], account("1.5")),
+        dir.path(),
+    )
+    .await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, "match");
+    assert!(diff_log_lines(dir.path()).is_empty());
+}

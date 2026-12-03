@@ -19,11 +19,14 @@
 //! 2. The node's balance: `(<module>.details (read-msg "a"))` on `/local`, the account sent
 //!    as data (never in the code), on the row's chain (`balance`), or on every chain of the
 //!    current graph, summed exactly (`totalBalance`). Each row read must answer at a height at
-//!    or above ours' tip (the freshness rule of the unknown-hash check: the node holds every
-//!    block ours can hold), or the node is behind. An answer of no row carries no height, so
+//!    or above ours' height on that chain (the freshness rule of the unknown-hash check: the
+//!    node holds every block ours can hold), or the node is behind. Ours' height per chain is
+//!    read with ours' tip ([`OursTips`]: ours' newest blocks; a chain not listed takes ours'
+//!    tip), since a chain sits a height below the highest one on the braid as a matter of
+//!    course. An answer of no row carries no height, so
 //!    a chain with no row adds 0 only when the node's cut, read before the chain reads (or
 //!    the run's cached cut, when its lowest chain is already at or above ours' tip), puts
-//!    that chain at or above ours' tip: node heights only grow, so the later read is at
+//!    that chain at or above ours' height there: node heights only grow, so the later read is at
 //!    least that fresh.
 //! 3. Ours equals the node exactly: `totalBalance` (ours an exact `Decimal`) as exact
 //!    decimals; `balance` (a schema `Float`, which ours fills with its stored decimal rounded
@@ -444,25 +447,30 @@ impl Ctx {
         };
         // Every node read this candidate may make, before any read.
         let mut r = self.balance_reserve(chains.len() + usize::from(total), st)?;
-        // 1. Ours' tip, read after ours answered.
-        let tip = self
+        // 1. Ours' tip, read after ours answered, with ours' height on each read chain.
+        let data = self
             .balance_ours(
                 ta,
-                "query { lastBlockHeight }",
-                json!({}),
-                "/lastBlockHeight",
+                OURS_TIPS_QUERY,
+                json!({"c": chains.iter().map(u8::to_string).collect::<Vec<_>>(),
+                    "n": OURS_TIPS_PER_CHAIN * chains.len()}),
+                "",
                 st,
             )
             .await?;
+        let tip = data
+            .get("lastBlockHeight")
+            .ok_or_else(|| format!("ours' read gave no /lastBlockHeight: {data}"))?;
         let tip = tip
             .as_u64()
             .or_else(|| tip.as_str()?.parse().ok())
             .ok_or_else(|| format!("ours' tip is not a height: {tip}"))?;
+        let tips = OursTips::new(tip, &data);
         // 2. The node's balance. A node behind ours' tip is read again once, after a short
         // wait, on reads reserved anew from the same caps; still behind, it refuses.
         let n = chains.len() + usize::from(total);
         let mut got = self
-            .balance_node_value(&chains, total, &module, &account, tip, &mut r, st)
+            .balance_node_value(&chains, total, &module, &account, &tips, &mut r, st)
             .await;
         let mut retried = None;
         if let Err(Behind::Yes(why)) = &got {
@@ -473,7 +481,7 @@ impl Ctx {
                 .balance_reserve(n, st)
                 .map_err(|w| format!("{why}; no reads left to read it again: {w}"))?;
             got = self
-                .balance_node_value(&chains, total, &module, &account, tip, &mut r2, st)
+                .balance_node_value(&chains, total, &module, &account, &tips, &mut r2, st)
                 .await;
             if let Err(Behind::Yes(again)) = &got {
                 return Err(format!(
@@ -543,9 +551,9 @@ impl Ctx {
     }
 
     /// The node's balance (module notes, step 2): one chain's text and the height it was read
-    /// at, or the exact sum over every chain. `Behind::Yes` when a read is below ours' `tip`
-    /// (a row read below it, or a chain with no row whose height before the reads was), every
-    /// other failure `Behind::No`.
+    /// at, or the exact sum over every chain. `Behind::Yes` when a read is below ours' height
+    /// on that chain ([`OursTips::on`]: a row read below it, or a chain with no row whose
+    /// height before the reads was), every other failure `Behind::No`.
     #[allow(clippy::too_many_arguments)]
     async fn balance_node_value(
         &self,
@@ -553,14 +561,16 @@ impl Ctx {
         total: bool,
         module: &str,
         account: &str,
-        tip: u64,
+        tips: &OursTips,
         r: &mut Reserved<'_>,
         st: &mut Reads,
     ) -> Result<NodeValue, Behind> {
+        let tip = tips.tip;
         let fresh = |chain: u8, h: u64| -> Result<(), Behind> {
-            if h < tip {
+            let t = tips.on(chain);
+            if h < t {
                 return Err(Behind::Yes(format!(
-                    "the node is behind: chain {chain} read at height {h}, ours' tip at {tip}"
+                    "the node is behind: chain {chain} read at height {h}, ours at {t} there"
                 )));
             }
             Ok(())
@@ -596,10 +606,11 @@ impl Ctx {
                 }
                 None => {
                     let h = heights.get(&ch).copied().unwrap_or(0);
-                    if h < tip {
+                    let t = tips.on(ch);
+                    if h < t {
                         return Err(Behind::Yes(format!(
                             "the node is behind: chain {ch} has no {module} row, and its \
-                             height before the read was {h}, below ours' tip {tip}"
+                             height before the read was {h}, below ours' {t} there"
                         )));
                     }
                 }
@@ -608,6 +619,57 @@ impl Ctx {
         let sum = exact_sum(texts.iter().map(String::as_str))
             .ok_or_else(|| Behind::No(format!("the node's balances do not sum: {texts:?}")))?;
         Ok(NodeValue::Total(sum, texts))
+    }
+}
+
+/// Ours' tip read (step 1): `lastBlockHeight` and ours' newest blocks on the read chains,
+/// height descending ([`OursTips`]).
+const OURS_TIPS_QUERY: &str = "query($c: [String!], $n: Int) { lastBlockHeight \
+    blocksFromDepth(minimumDepth: 0, chainIds: $c, first: $n) { edges { node { chainId height } } } }";
+
+/// Ours' newest blocks read per read chain: chains of the braid sit within a height or two of
+/// each other, so this many of the newest blocks hold each chain's tip.
+const OURS_TIPS_PER_CHAIN: usize = 3;
+
+/// Ours' heights after ours answered: `tip` (`lastBlockHeight`, the highest chain) and, per
+/// chain, ours' highest block among the newest blocks read (height descending, so a chain
+/// listed at all is listed with its highest block). A chain sits a height below the highest
+/// one on the braid as a matter of course, so the node's read on a chain is compared with
+/// ours' height on that chain, not with the highest. A chain the read does not list (ours'
+/// chain lagging further, or a read that gave no blocks) takes `tip`: never a lower bar.
+pub(crate) struct OursTips {
+    pub(crate) tip: u64,
+    chains: BTreeMap<u8, u64>,
+}
+
+impl OursTips {
+    pub(crate) fn new(tip: u64, data: &Value) -> Self {
+        let mut chains: BTreeMap<u8, u64> = BTreeMap::new();
+        let edges = data
+            .pointer("/blocksFromDepth/edges")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for e in edges {
+            let n = &e["node"];
+            let c = n["chainId"]
+                .as_u64()
+                .or_else(|| n["chainId"].as_str()?.parse().ok())
+                .and_then(|c| u8::try_from(c).ok());
+            let h = n["height"].as_u64();
+            if let (Some(c), Some(h)) = (c, h) {
+                let x = chains.entry(c).or_insert(h);
+                *x = (*x).max(h);
+            }
+        }
+        OursTips { tip, chains }
+    }
+
+    /// Ours' height on `chain`: at most `tip`, and `tip` where the read did not list it.
+    pub(crate) fn on(&self, chain: u8) -> u64 {
+        self.chains
+            .get(&chain)
+            .map_or(self.tip, |h| (*h).min(self.tip))
     }
 }
 

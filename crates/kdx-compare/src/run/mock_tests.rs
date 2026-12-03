@@ -2488,10 +2488,18 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = NodeMock::default();
     let xfer = json!([{"name": "TRANSFER", "module": {"name": "coin"}, "params": ["s", "r", 1.5]}]);
-    for rk in ["e1", "e5"] {
-        let (k, v) = h7_poll(rk, "B100", 100, xfer.clone());
+    // The event rows' keys and block as 32-byte hashes: their events are read from the
+    // block payload (committed before the tx rows' blocks get theirs).
+    let (k1, k5, blk) = (fullrow::key("e1"), fullrow::key("e5"), fullrow::key("B100"));
+    for rk in [&k1, &k5] {
+        let (k, v) = h7_poll(rk, &blk, 100, xfer.clone());
         node.polls.insert(k, v);
     }
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": blk, "height": 100, "chainId": 0})],
+    );
+    fullrow::commit_polls(&mut node, &HashMap::new(), json!([]));
     for (rk, h) in [("r105", 105), ("r104", 104)] {
         let (k, mut v) = h7_poll(rk, &format!("B{h}"), h, json!([]));
         v.1["gas"] = json!(50);
@@ -2502,7 +2510,7 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
     let ev = |rk: &str, params: &str| {
         json!({"cursor": "c", "node": {"name": "TRANSFER", "qualifiedName": "coin.TRANSFER",
             "orderIndex": 0, "parameters": params, "chainId": "0",
-            "block": {"hash": "B100", "height": 100}, "requestKey": rk}})
+            "block": {"hash": blk, "height": 100}, "requestKey": rk}})
     };
     let settle = |a: Vec<Value>, b: Vec<Value>, root: &'static str| {
         let ctx = &ctx;
@@ -2520,9 +2528,9 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
             .await
         }
     };
-    let e1 = ev("e1", r#"["s","r",1.5]"#);
+    let e1 = ev(&k1, r#"["s","r",1.5]"#);
     let (d, note) = settle(
-        vec![e1.clone(), ev("e5", r#"["s","r",2.5]"#)],
+        vec![e1.clone(), ev(&k5, r#"["s","r",2.5]"#)],
         vec![e1.clone()],
         "events",
     )
@@ -2535,7 +2543,7 @@ async fn h7_content_of_one_sided_rows_is_the_nodes() {
         "{note}"
     );
     let (d, _) = settle(
-        vec![e1.clone(), ev("e5", r#"["s","r",1.50]"#)],
+        vec![e1.clone(), ev(&k5, r#"["s","r",1.50]"#)],
         vec![e1],
         "events",
     )
@@ -5723,21 +5731,27 @@ async fn c6_an_ours_only_event_with_null_parameters_stays_a_diff() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = NodeMock::default();
     let xfer = json!([{"name": "TRANSFER", "module": {"name": "coin"}, "params": ["s", "r", 1.5]}]);
-    for rk in ["e1", "e5"] {
-        let (k, v) = h7_poll(rk, "B100", 100, xfer.clone());
+    // Request keys and block as 32-byte hashes: the events are read from the block payload.
+    let (k1, k5, blk) = (fullrow::key("e1"), fullrow::key("e5"), fullrow::key("B100"));
+    for rk in [&k1, &k5] {
+        let (k, v) = h7_poll(rk, &blk, 100, xfer.clone());
         node.polls.insert(k, v);
     }
-    h7_back_cmds(&mut node, "2024-01-01T10:00:00Z", &[]);
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": blk, "height": 100, "chainId": 0})],
+    );
+    fullrow::commit_polls(&mut node, &HashMap::new(), json!([]));
     let ctx = gql_ctx(node, dir.path()).await;
     let ev = |rk: &str, params: Value| {
         json!({"cursor": "c", "node": {"name": "TRANSFER", "qualifiedName": "coin.TRANSFER",
             "orderIndex": 0, "parameters": params, "chainId": "0",
-            "block": {"hash": "B100", "height": 100}, "requestKey": rk}})
+            "block": {"hash": blk, "height": 100}, "requestKey": rk}})
     };
-    let e1 = ev("e1", json!(r#"["s","r",1.5]"#));
+    let e1 = ev(&k1, json!(r#"["s","r",1.5]"#));
     for (e5, explained) in [
-        (ev("e5", json!(r#"["s","r",1.5]"#)), true),
-        (ev("e5", Value::Null), false),
+        (ev(&k5, json!(r#"["s","r",1.5]"#)), true),
+        (ev(&k5, Value::Null), false),
     ] {
         let mut a = h7_page("events", false, vec![e1.clone(), e5.clone()]);
         let mut b = h7_page("events", false, vec![e1.clone()]);
