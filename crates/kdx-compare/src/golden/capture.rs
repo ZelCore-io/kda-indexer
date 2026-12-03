@@ -29,7 +29,8 @@
 //! treated the same way: stock may have received the request. A 429 or a refused connection
 //! stays retryable on a later run. A run started after such a stop waits out the pause first
 //! ([`resume_wait`]): the pause is not kept in memory only. The run also stops as `partial`
-//! after `max_consecutive_failures` failures in a row on one target. `complete` means nothing is left to retry.
+//! after `max_consecutive_failures` failures in a row on one target. `complete` means nothing
+//! is left to retry.
 //!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
 //! (stock-confirmed, node-verified) from the stored bodies.
@@ -309,20 +310,32 @@ pub async fn tip(t: &Target) -> Option<u64> {
 
 /// Tips of every target and of the node (`node` = the lowest chain height of its cut).
 pub async fn tips(cfg: &CompareConfig, p: &Pairs) -> BTreeMap<String, Option<u64>> {
-    tips_except(cfg, p, &HashSet::new()).await
+    tips_except(cfg, p, None).await
 }
 
-/// [`tips`] without reading the targets named in `skip` (they are absent from the result).
+/// [`tips`] for a run in progress. With `health`, a stock target is read only while holding its
+/// gate, and only if the run is not halted and the target is not paused when the gate is taken.
+/// A request ahead of the read may time out or set a pause: the check is made after waiting
+/// for it, so no tip read reaches a halted or paused stock target. Such a target is absent from
+/// the result.
 async fn tips_except(
     cfg: &CompareConfig,
     p: &Pairs,
-    skip: &HashSet<String>,
+    health: Option<&Health>,
 ) -> BTreeMap<String, Option<u64>> {
     let mut out = BTreeMap::new();
     for t in p.all() {
-        if !skip.contains(&t.name) {
-            out.insert(t.name.clone(), tip(t).await);
+        let gate = health.filter(|_| is_stock(t.kind)).map(|h| h.gate(&t.name));
+        let _held = match &gate {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
+        if let Some(h) = health.filter(|_| is_stock(t.kind)) {
+            if h.halted().is_some() || h.pause_left(&t.name, Instant::now()).is_some() {
+                continue;
+            }
         }
+        out.insert(t.name.clone(), tip(t).await);
     }
     let node = match cfg.node_client() {
         Ok(n) => n
@@ -441,17 +454,6 @@ fn stock_stop(a: &Value) -> bool {
 /// The kinds whose load is the point of the stock allowlist.
 fn is_stock(kind: TargetKind) -> bool {
     kind.is_stock()
-}
-
-/// The stock targets nothing may be sent to now: all of them once the run is halted, else the
-/// ones in a pause.
-fn stock_quiet(p: &Pairs, health: &Health, now: Instant) -> HashSet<String> {
-    let halted = health.halted().is_some();
-    p.all()
-        .into_iter()
-        .filter(|t| is_stock(t.kind) && (halted || health.pause_left(&t.name, now).is_some()))
-        .map(|t| t.name.clone())
-        .collect()
 }
 
 /// How much longer a run resuming this manifest must wait: the last run stopped on a stock
@@ -1210,10 +1212,10 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                // Nothing goes to a halted or paused stock target, not even a tip read.
-                let quiet = stock_quiet(&pairs, &health, Instant::now());
+                // Nothing goes to a halted or paused stock target, not even a tip read: each
+                // stock target is checked under its gate, just before its read.
                 let mut t = tb.read().await.clone();
-                t.extend(tips_except(&cfg, &pairs, &quiet).await);
+                t.extend(tips_except(&cfg, &pairs, Some(&*health)).await);
                 for p in [&pairs.rest, &pairs.gql].into_iter().flatten() {
                     if let Some(Some(h)) = t.get(&p.stock.name) {
                         if *h < bound.height {

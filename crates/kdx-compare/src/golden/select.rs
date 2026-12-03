@@ -327,6 +327,8 @@ fn rest_shape(req: &Req, family: &str) -> String {
 enum Ty {
     Transaction,
     Command,
+    Signer,
+    Capability,
     Meta,
     Payload,
     Sig,
@@ -339,10 +341,13 @@ enum Ty {
 
 /// The fields stock may be asked for under an allowlisted root: `Some(None)` a leaf (a column
 /// of the row already read), `Some(Some(t))` an object read by primary key or hash, `None` not
-/// allowed. No list or connection is reachable (a block's `transactions` or `events`, a result's
-/// `events` or `transfers`, `signers`, `crossChainTransfer`, `eventCount`), nor any field read
-/// now (`balance`, accounts), nor a field stock resolves with a call to its node per block
-/// (`minerAccount`, a Pact `/local`; `powHash`, an HTTP fetch without a timeout).
+/// allowed. No connection is reachable (a block's `transactions` or `events`, a result's
+/// `events` or `transfers`, `crossChainTransfer`, `eventCount`); the one list is a transaction's
+/// `signers` (stock reads it by the transaction's primary key: an index scan of `Transactions_pkey`
+/// and of `signers_transaction_id_idx`, about three rows, and no field of a `Signer` or of its
+/// `clist` has a resolver of its own). Nor is any field read now (`balance`, accounts), nor a
+/// field stock resolves with a call to its node per block (`minerAccount`, a Pact `/local`;
+/// `powHash`, an HTTP fetch without a timeout).
 fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
     use Ty::*;
     if field == "__typename" {
@@ -355,6 +360,10 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (Transaction, "sigs") => Some(Sig),
         (Command, "networkId" | "nonce") => None,
         (Command, "meta") => Some(Meta),
+        (Command, "signers") => Some(Signer),
+        (Signer, "address" | "id" | "orderIndex" | "pubkey" | "scheme") => None,
+        (Signer, "clist") => Some(Capability),
+        (Capability, "args" | "name") => None,
         (Command, "payload") => Some(Payload),
         (Meta, "chainId" | "creationTime" | "gasLimit" | "gasPrice" | "sender" | "ttl") => None,
         (Payload, "code" | "data" | "pactId" | "proof" | "rollback" | "step") => None,
@@ -368,7 +377,7 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (
             Block,
             "hash" | "id" | "height" | "chainId" | "creationTime" | "difficulty" | "epoch"
-            | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase",
+            | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase" | "canonical",
         ) => None,
         (Block, "parent") => Some(Block),
         (BlockConnection, "edges") => Some(BlockEdge),

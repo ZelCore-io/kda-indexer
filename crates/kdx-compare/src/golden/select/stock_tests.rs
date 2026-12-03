@@ -174,10 +174,6 @@ fn nested_lists_under_a_pinned_root_are_excluded() {
             json!({}),
         ),
         g(
-            &format!("{{ transaction(requestKey: \"{RK}\") {{ cmd {{ signers {{ pubkey }} }} }} }}"),
-            json!({}),
-        ),
-        g(
             &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ block {{ transactions {{ totalCount }} }} }} }} }} }}"),
             json!({}),
         ),
@@ -288,4 +284,56 @@ fn aliases_fragments_and_extra_arguments_do_not_hide_a_shape() {
         ),
         g("{ block(hash: \"not-a-hash\") { hash } }", json!({})),
     ]);
+}
+
+/// `Command.signers` is read by the transaction's primary key (stock's `getSigners` joins
+/// `Signers` to `Transactions` on `t.id = $1`), and no `Signer` field has a resolver of its own.
+#[test]
+fn signers_and_canonical_are_allowed_and_cannot_fan_out() {
+    let tx = |sel: &str| format!("{{ transaction(requestKey: \"{RK}\") {{ {sel} }} }}");
+    let planned = |q: &str| classify(&g(q, json!({})), bound()).is_ok();
+    // Every Signer field, the capability list and its two fields.
+    assert!(planned(&tx(
+        "cmd { signers { address id orderIndex pubkey scheme __typename clist { args name } } }"
+    )));
+    assert!(planned(&tx(
+        "cmd { signers { pubkey clist { name args } } } result { ... on TransactionResult { block { canonical } } }"
+    )));
+    assert!(planned(&format!(
+        "{{ block(hash: \"{RK}\") {{ canonical parent {{ canonical }} }} }}"
+    )));
+    // The same field twice is one selection (as GraphQL merges it).
+    assert!(planned(&tx(
+        "cmd { signers { pubkey } signers { clist { name } } }"
+    )));
+
+    let why = |q: String| classify(&g(&q, json!({})), bound()).unwrap_err();
+    // An alias of `signers` (or of a Signer field) is fan-out: stock runs the lookup per key.
+    assert!(
+        why(tx("cmd { signers { pubkey } s2: signers { pubkey } }")).contains("twice (aliases)")
+    );
+    let fan = (0..40)
+        .map(|i| format!("s{i}: signers {{ pubkey }}"))
+        .collect::<String>();
+    assert!(why(tx(&format!("cmd {{ {fan} }}"))).contains("twice (aliases)"));
+    assert!(why(tx("cmd { signers { pubkey p2: pubkey } }")).contains("twice (aliases)"));
+    assert!(
+        why(tx("cmd { signers { clist { name } c2: clist { name } } }"))
+            .contains("twice (aliases)")
+    );
+    assert!(why(tx("cmd { signers { clist { name n2: name } } }")).contains("twice (aliases)"));
+    // Arguments and sub-selections on a leaf, and fields the schema does not have.
+    assert!(why(tx("cmd { signers(first: 1) { pubkey } }")).contains("with arguments"));
+    assert!(why(tx("cmd { signers { pubkey { x } } }")).contains("with a selection"));
+    assert_eq!(
+        why(tx("cmd { signers { publicKey } }")),
+        "gql-transaction: selects Signer.publicKey (not on the stock allowlist)"
+    );
+    assert_eq!(
+        why(tx("cmd { signers { clist { value } } }")),
+        "gql-transaction: selects Capability.value (not on the stock allowlist)"
+    );
+    // Signer is not a root, and `canonical` stays off types that are not a Block.
+    assert!(why(tx("signers { pubkey }")).contains("Transaction.signers"));
+    assert!(why(tx("canonical")).contains("Transaction.canonical"));
 }

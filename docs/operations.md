@@ -850,19 +850,33 @@ fields in all, counted after identical selections are merged. The same response 
 same field twice under one parent is one selection, as GraphQL merges it (the `__typename` Apollo
 adds to every fragment, or a union's members each selecting `data`). A second response key onto a
 field already selected (an alias), or one key used for two fields, is refused, so aliases cannot
-multiply a field:
+multiply a field (`signers` included):
 
 | Under | Allowed fields |
 |---|---|
 | `Transaction` | `hash`, `id`, `cmd`, `result`, `sigs { sig }` |
-| `cmd` | `networkId`, `nonce`, `meta { chainId creationTime gasLimit gasPrice sender ttl }`, `payload { code data pactId proof rollback step }` |
+| `cmd` | `networkId`, `nonce`, `meta { chainId creationTime gasLimit gasPrice sender ttl }`, `payload { code data pactId proof rollback step }`, `signers { address id orderIndex pubkey scheme clist { args name } }` |
 | `result` | `badResult`, `goodResult`, `gas`, `height`, `logs`, `continuation`, `transactionId`, `status`, `block` |
-| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `parent` |
+| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `canonical`, `parent` |
 | `blocksFromHeight` | `edges { cursor node }`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` |
 
-`__typename` is allowed anywhere. Not allowed under a root: every list or connection
-(`Block.transactions`, `Block.events`, `TransactionResult.events`, `TransactionResult.transfers`,
-`cmd.signers`), `crossChainTransfer`, `eventCount`, anything read now (`balance`, accounts), and
+Evidence for the two newest entries (stock source, schema and resolvers):
+
+- `cmd.signers`: the resolver calls `getSigners({ transactionId })`, which is `SELECT ... FROM
+  "Signers" s JOIN "Transactions" t ON s."transactionId" = t.id WHERE t.id = $1`. Its production
+  plan is a nested loop of an index scan on `Transactions_pkey` and one on
+  `signers_transaction_id_idx` (cost 5.6, about 3 rows). `Signer` and `TransactionCapability`
+  have no field resolver, so every field is a property of the row `getSigners` returned
+  (`address`, `id`, `orderIndex`, `pubkey`, `scheme` and `clist { args name }`): nothing runs
+  per field. `signerMetaValidator` shapes the rows in memory: `id` is a base64 of the request
+  key and the order index, and `scheme` is a constant empty string. The leaf is named `pubkey` in
+  the schema (the SQL column alias `publicKey` is not a field).
+- `Block.canonical`: a plain column of the block row already loaded (`buildBlockOutput`), with no
+  field resolver. It is allowed wherever a `Block` is reachable.
+
+`__typename` is allowed anywhere. Not allowed under a root: every connection
+(`Block.transactions`, `Block.events`, `TransactionResult.events`, `TransactionResult.transfers`),
+`crossChainTransfer`, `eventCount`, anything read now (`balance`, accounts), and
 the two block fields stock resolves with a call to its node for every block: `minerAccount` (a
 Pact `/local`) and `powHash` (an HTTP fetch without a timeout).
 
@@ -919,8 +933,10 @@ is not a failed connection (a reset, a connection closed before the answer) is t
 timeout, because the request may have reached stock: it is final, stops the run and is never
 sent again (the harness does not retry a failed send to a stock target either). A 503 stops
 the run but its item stays retryable; a 429, a refused connection or another 5xx is retried on
-a later run. The tip refresher sends nothing to a stock target that is halted or paused. Any
-target is also paused for 120 s, doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
+a later run. The tip refresher sends nothing to a stock target that is halted or paused: it
+takes the target's gate, as a request does, and checks the halt and the pause under it, so a
+request ahead of the read that times out or sets a pause is seen. Any target is also paused for
+120 s, doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
 `--max-consecutive-failures` (10) failures in a row on one target the run stops with status
 `partial`. Status is `complete` only when the whole plan is done and nothing is left to retry
 (`retry_pending` 0 in the manifest).
@@ -936,8 +952,8 @@ keep the directory outside the repository and copy it to the other hosts as it i
   (an answer holds a height, so T8 can see an ignored bound), `stock_over_bound`, `attempt` and
   `persistent_failure` on a record that took several attempts, `stock_timeout` when stock
   timed out or answered 502/504, and `ours` and `stock`, each with `target`, `t` (unix ms),
-  `ms`, `status`, the kept `headers`, the raw `body` (text, or `{"base64": ...}`), `body_sha256` and `max_height`, or
-  `error` when the request failed.
+  `ms`, `status`, the kept `headers`, the raw `body` (text, or `{"base64": ...}`),
+  `body_sha256` and `max_height`, or `error` when the request failed.
 - `immature.jsonl`: items whose answer on ours was newer than the bound (ours only).
 - `pruned.jsonl`: plan lines dropped by `golden prune`, with the reason.
 - `retry.jsonl`: failed attempts (see above), kept for the log of what went wrong; they are
@@ -1044,8 +1060,8 @@ and check stock's health between slices.
 The full run takes roughly 8 to 9 hours per 30,000 items at 0.5 r/s on the oracle, so at
 0.2 r/s plan with a smaller `--max-items`. Disk is typically 1 to 3 GB; the ceiling is
 `max_items` x 2 x the body cap (8 MiB), plus `retry.jsonl`, which keeps up to 3 failed attempts
-per item (each with ours' body; error bodies are small in practice), so check `df` first. If the log rotations together are
-larger than the memory limit, the plan step can hit `MemoryMax`: raise it or plan from fewer
+per item (each with ours' body; error bodies are small in practice), so check `df` first. If
+the log rotations together are larger than the memory limit, the plan step can hit `MemoryMax`: raise it or plan from fewer
 logs.
 
 ## `/stats` freshness

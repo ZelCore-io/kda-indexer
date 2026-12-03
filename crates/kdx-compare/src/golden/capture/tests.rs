@@ -1186,20 +1186,19 @@ async fn the_tip_refresher_reads_nothing_from_a_halted_or_paused_stock_target() 
 
     // Nothing wrong: every target is read, stock included.
     let h = Health::new(10);
-    assert!(stock_quiet(&p, &h, now).is_empty());
+    let t = tips_except(&e.cfg, &p, Some(&h)).await;
+    assert!(t.contains_key("cwd") && t.contains_key("oracle") && t.contains_key("compat"));
 
     // A pause on one stock target quiets that one only (ours is never quiet).
     h.note(&cwd, &json!({"status": 429}), now);
     for _ in 0..BACKOFF_AFTER {
         h.note(&cwd, &json!({"status": 429}), now);
     }
-    let quiet = stock_quiet(&p, &h, now);
-    assert_eq!(quiet, HashSet::from(["cwd".to_string()]));
     let before = (
         hits(&e.calls["cwd"], "/txs/recent"),
         hits(&e.calls["oracle"], "lastBlockHeight"),
     );
-    let t = tips_except(&e.cfg, &p, &quiet).await;
+    let t = tips_except(&e.cfg, &p, Some(&h)).await;
     assert!(!t.contains_key("cwd") && t.contains_key("oracle") && t.contains_key("compat"));
     assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), before.0);
     assert_eq!(hits(&e.calls["oracle"], "lastBlockHeight"), before.1 + 1);
@@ -1211,17 +1210,70 @@ async fn the_tip_refresher_reads_nothing_from_a_halted_or_paused_stock_target() 
         &json!({"error": "timed out", "timeout": true}),
         now,
     );
-    let quiet = stock_quiet(&p, &h, now);
-    assert_eq!(
-        quiet,
-        HashSet::from(["cwd".to_string(), "oracle".to_string()])
-    );
     let (c0, o0) = (
         hits(&e.calls["cwd"], "/txs/recent"),
         e.calls["oracle"].lock().unwrap().len(),
     );
-    let t = tips_except(&e.cfg, &p, &quiet).await;
-    assert!(t.contains_key("compat") && t.contains_key("gql") && !t.contains_key("oracle"));
+    let t = tips_except(&e.cfg, &p, Some(&h)).await;
+    assert!(t.contains_key("compat") && t.contains_key("gql"));
+    assert!(!t.contains_key("cwd") && !t.contains_key("oracle"));
     assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), c0);
     assert_eq!(e.calls["oracle"].lock().unwrap().len(), o0);
+}
+
+/// The refresher used to choose its targets before reading, so a request ahead of it on a
+/// target's gate could halt the run or set a pause after the choice and before the read.
+#[tokio::test]
+async fn a_tip_read_queued_behind_a_request_sees_the_halt_or_pause_that_request_sets() {
+    let e = env().await;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let (cwd, oracle) = (p.rest.clone().unwrap().stock, p.gql.clone().unwrap().stock);
+    let read = |h: Arc<Health>| {
+        let (cfg, p) = (e.cfg.clone(), p.clone());
+        tokio::spawn(async move { tips_except(&cfg, &p, Some(&h)).await })
+    };
+    let stock_hits = || {
+        (
+            hits(&e.calls["cwd"], "/txs/recent"),
+            e.calls["oracle"].lock().unwrap().len(),
+        )
+    };
+
+    // A request holds both gates, as `send` does from its pause check to its answer. While it
+    // does, the read waits; the request times out and halts the run; the read then sends
+    // nothing to stock.
+    let h = Arc::new(Health::new(10));
+    let held = (
+        h.gate("cwd").lock_owned().await,
+        h.gate("oracle").lock_owned().await,
+    );
+    let before = stock_hits();
+    let task = read(h.clone());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!task.is_finished(), "the read must wait for the gate");
+    assert_eq!(stock_hits(), before);
+    h.note(
+        &oracle,
+        &json!({"error": "timed out", "timeout": true}),
+        Instant::now(),
+    );
+    drop(held);
+    let t = task.await.unwrap();
+    assert!(!t.contains_key("cwd") && !t.contains_key("oracle") && t.contains_key("compat"));
+    assert_eq!(stock_hits(), before, "a halted run reads no stock tip");
+
+    // The same for a pause set by the request ahead: that target is skipped, the other read.
+    let h = Arc::new(Health::new(10));
+    let held = h.gate("cwd").lock_owned().await;
+    let before = stock_hits();
+    let task = read(h.clone());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..=BACKOFF_AFTER {
+        h.note(&cwd, &json!({"status": 429}), Instant::now());
+    }
+    drop(held);
+    let t = task.await.unwrap();
+    assert!(!t.contains_key("cwd") && t.contains_key("oracle"));
+    assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), before.0);
+    assert_eq!(stock_hits().1, before.1 + 1);
 }
