@@ -353,21 +353,23 @@ fn explorer(vars: Value) -> Result<Pinned, String> {
 /// `transfers_transactionid_idx` (all of that transaction's rows, sorted, then `first`),
 /// `crossChainTransfer` by `transactiondetails_pactid_idx` (no `LIMIT`: the transactions that
 /// share the pact id), and the counterpart's block and transaction by `Blocks` hash and
-/// `Transfers_pkey`. The explorer page is allowed with `first` from 1 to 20 (or null).
+/// `Transfers_pkey`. The explorer page is allowed with `first` from 1 to 50 (or null); 50 is what it sends.
 #[test]
 fn explorer_transaction_query_is_allowed_with_a_bounded_first() {
     let p = explorer(json!({"first": 10, "transfersFirst2": 10})).unwrap();
+    // The explorer's own values.
+    assert!(explorer(json!({"first": 50, "transfersFirst2": 50})).is_ok());
     assert_eq!(p.family, "gql-transaction");
     assert_eq!(p.pins, ["requestKey"]);
-    // 1 and 20 are the ends; null and absent are stock's default page of 20.
-    assert!(explorer(json!({"first": 1, "transfersFirst2": 20})).is_ok());
+    // 1 and 50 are the ends; null and absent are stock's default page of 20.
+    assert!(explorer(json!({"first": 1, "transfersFirst2": 50})).is_ok());
     assert!(explorer(json!({})).is_ok());
     assert!(explorer(json!({"first": null, "transfersFirst2": null})).is_ok());
     // Each connection is checked on its own.
     for bad in [
         json!(0),
         json!(-1),
-        json!(21),
+        json!(51),
         json!(1000),
         json!(1.5),
         json!("10"),
@@ -381,10 +383,10 @@ fn explorer_transaction_query_is_allowed_with_a_bounded_first() {
             "transfers first {bad}"
         );
     }
-    let e = explorer(json!({"first": 21})).unwrap_err();
+    let e = explorer(json!({"first": 51})).unwrap_err();
     assert_eq!(
         e,
-        "gql-transaction: selects TxResult.events with first not 1 to 20"
+        "gql-transaction: selects TxResult.events with first not 1 to 50"
     );
     assert!(explorer(json!({"first": 1000})).is_err());
 }
@@ -402,9 +404,9 @@ fn connection_arguments_are_first_only_and_resolved() {
     };
     // Inline and variable values, and the operation's default.
     assert!(tx("events(first: 5) { totalCount }", json!({})).is_ok());
-    assert!(tx("events(first: $f) { totalCount }", json!({"f": 20})).is_ok());
-    assert!(tx("events(first: 21) { totalCount }", json!({})).is_err());
-    assert!(tx("events(first: $f) { totalCount }", json!({"f": 21})).is_err());
+    assert!(tx("events(first: $f) { totalCount }", json!({"f": 50})).is_ok());
+    assert!(tx("events(first: 51) { totalCount }", json!({})).is_err());
+    assert!(tx("events(first: $f) { totalCount }", json!({"f": 51})).is_err());
     assert!(tx("events(first: null) { totalCount }", json!({})).is_ok());
     let defaulted = |d: &str| {
         classify(

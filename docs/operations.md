@@ -866,8 +866,9 @@ multiply a field (`signers` included):
 | `blocksFromHeight` | `edges { cursor node }`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` |
 
 `first` is accepted only on `events` and `transfers` of a transaction's result: absent or null
-(stock's own default page of 20) or an integer from 1 to 20, inline or from a variable or the
-operation's default. Stock has no ceiling on `first` (`LIMIT first + 1`), so 21 or more, 0, a
+(stock's own default page of 20) or an integer from 1 to 50 (what the explorer's transaction
+page sends), inline or from a variable or the operation's default. Stock has no ceiling on `first`
+(`LIMIT first + 1`), so 51 or more, 0, a
 negative or a non-integer is refused, as are `last`, `after`, `before` and any other argument. The
 same connection selected twice must resolve to the same `first`; an alias of it is refused, as
 for every field. These connections hang only under `transaction(requestKey)`: they are not
@@ -912,7 +913,7 @@ index scans do not by themselves bound the rows read: see the bounds on the even
   count of one transaction's transfers: `Transactions_pkey` and `transfers_transactionid_idx`
   (cost 54). The transfer leaves are built in memory.
 - `crossChainTransfer`: runs only for a page row with an empty sender or receiver (otherwise null,
-  no query), once per such row, so at most 20 per request. Plan:
+  no query), once per such row, so at most 50 per connection. Plan:
   `transactiondetails_transactionid_idx` for the pact id, then `transactiondetails_pactid_idx`, `transfers_transactionid_idx`,
   `Transactions_pkey`, `Blocks_pkey` (cost 58). The query has no `LIMIT` and stock takes the
   first row: the rows read are the transfers of every transaction that shares the pact id,

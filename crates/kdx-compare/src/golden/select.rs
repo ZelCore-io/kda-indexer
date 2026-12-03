@@ -14,7 +14,7 @@
 //!   [`MAX_HEIGHT_SPAN`]) and an explicit list of chain ids. The selection under the root may
 //!   only use the fields of `child`: columns of the row read and objects read by key or hash,
 //!   no list or connection and no argument, except what hangs under `transaction(requestKey)`:
-//!   `signers`, and a result's `events(first)` and `transfers(first)` (`first` at most 20; index
+//!   `signers`, and a result's `events(first)` and `transfers(first)` (`first` at most 50; index
 //!   scans by transaction id, but stock reads and sorts that transaction's rows before it
 //!   applies `first`, so a page is bounded by the transaction's own row count) with their
 //!   `crossChainTransfer` (no `LIMIT`: bounded by the transactions that share the pact id,
@@ -340,7 +340,7 @@ enum Ty {
     TxResult,
     Block,
     /// `CrossTransfer.block`: the counterpart's block, leaves only. `parent` has a resolver of
-    /// its own (a read per row), so it stays off here: under a page of up to 20 rows it would
+    /// its own (a read per row), so it stays off here: under a page of up to 50 rows it would
     /// multiply, and the bound would rest on stock's own depth limits.
     CrossBlock,
     BlockConnection,
@@ -365,9 +365,13 @@ enum Ty {
     CrossResult,
 }
 
-/// The most `first` a connection under a pinned transaction may ask for: stock's own default
-/// page, so an absent or null `first` costs the same (`LIMIT 21`).
-const MAX_CONNECTION_FIRST: u64 = 20;
+/// The most `first` a connection under a pinned transaction may ask for. 50 is what the
+/// explorer's transaction page sends. Stock reads and sorts all of that transaction's rows
+/// before its `LIMIT first + 1`, so the list itself costs no more at 50 than at 20; what
+/// grows is `crossChainTransfer` (one indexed read chain per page row with an empty sender or
+/// receiver), at most 50 per connection instead of 20. Absent or null is stock's default page
+/// of 20.
+const MAX_CONNECTION_FIRST: u64 = 50;
 
 /// The fields stock may be asked for under an allowlisted root: `Some(None)` a leaf (a column
 /// of the row already read), `Some(Some(t))` an object read by primary key or hash, `None` not
@@ -380,7 +384,7 @@ const MAX_CONNECTION_FIRST: u64 = 20;
 /// `clist` has a resolver of its own), and the two connections of its result: events by
 /// `events_transactionid_idx` and transfers by `transfers_transactionid_idx`. Both are index
 /// scans, but stock reads and sorts every event or transfer of that one transaction before it
-/// applies `first` (at most 20 here), so a page is bounded by the transaction's own row count,
+/// applies `first` (at most 50 here), so a page is bounded by the transaction's own row count,
 /// not by `first`. `crossChainTransfer` (at most once per page row) has no `LIMIT`: it reads
 /// the transfers of every transaction that shares the pact id, normally 2, by
 /// `transactiondetails_pactid_idx`, then its `block` (`Blocks` by hash, leaves only: no
