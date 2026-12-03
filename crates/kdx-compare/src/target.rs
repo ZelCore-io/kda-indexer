@@ -52,7 +52,8 @@ impl Limiter {
 #[derive(Debug, Clone)]
 pub struct HttpCapture {
     pub status: u16,
-    /// Only `content-type`, `Chainweb-Next`, `x-search-truncated` and `x-count-age`.
+    /// Only `content-type`, `Chainweb-Next`, `x-search-truncated` and `x-count-age` (GET), or
+    /// `x-kdx-instance` (`post_json`).
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     pub ms: u64,
@@ -280,6 +281,18 @@ impl Target {
             .await
             .with_context(|| format!("{} POST", self.name))?;
         let status = resp.status().as_u16();
+        // Only the instance id (the GraphQL replica pair's identity check).
+        let headers = resp
+            .headers()
+            .get(crate::graphql_replica::INSTANCE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                vec![(
+                    crate::graphql_replica::INSTANCE_HEADER.to_string(),
+                    v.to_string(),
+                )]
+            })
+            .unwrap_or_default();
         let limit = self.max_body_bytes;
         let mut buf = Vec::new();
         while let Some(chunk) = resp
@@ -294,7 +307,7 @@ impl Target {
         }
         Ok(HttpCapture {
             status,
-            headers: Vec::new(),
+            headers,
             body: Bytes::from(buf),
             ms: t0.elapsed().as_millis() as u64,
         })

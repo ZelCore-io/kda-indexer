@@ -1,16 +1,23 @@
 //! The GraphQL replica pair in replay (`graphql_replica.rs`): ours and a peer of our build,
 //! both mocked. Each side answers the tip reading from its own list of tips (the k-th reading
 //! the k-th tip, the last one repeating) and every other request from its body at the tip it
-//! last showed.
+//! last showed. Each side names itself with its own `x-kdx-instance` unless a test says
+//! otherwise.
 
 use super::*;
-use crate::graphql_replica::{PEER_ERROR, REPLICA_DIFF, REPLICA_TIP_UNSETTLED, TIP_QUERY};
+use crate::graphql_replica::{
+    INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, REPLICA_BOTH_FAULT, REPLICA_DIFF,
+    REPLICA_IDENTITY_UNREAD, REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW,
+    REPLICA_TIP_UNSETTLED, TIP_QUERY,
+};
 
 /// One mocked side: its tips in turn, its version, and its answer at a tip (`None`: HTTP 503).
 #[derive(Clone)]
 struct Side {
     tips: Vec<u64>,
     version: &'static str,
+    /// The `x-kdx-instance` it answers (`None`: no header).
+    instance: Option<String>,
     body: Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>,
     /// (tip readings, other requests) so far.
     seen: Arc<Mutex<(usize, usize)>>,
@@ -18,9 +25,12 @@ struct Side {
 
 impl Side {
     fn new(tips: &[u64], body: impl Fn(u64) -> Option<Value> + Send + Sync + 'static) -> Side {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Side {
             tips: tips.to_vec(),
             version: "0.1.0",
+            instance: Some(format!("{n:032x}")),
             body: Arc::new(body),
             seen: Arc::default(),
         }
@@ -28,6 +38,10 @@ impl Side {
 
     fn requests(&self) -> usize {
         self.seen.lock().unwrap().1
+    }
+
+    fn tip_reads(&self) -> usize {
+        self.seen.lock().unwrap().0
     }
 }
 
@@ -45,7 +59,11 @@ async fn side_gql(s: Side) -> String {
                     let v = json!({"data": {"lastBlockHeight": h,
                         "networkInfo": {"totalDifficulty": h * 7},
                         "graphConfiguration": {"version": s.version}}});
-                    return Json(v).into_response();
+                    let mut r = Json(v).into_response();
+                    if let Some(id) = &s.instance {
+                        r.headers_mut().insert(INSTANCE_HEADER, id.parse().unwrap());
+                    }
+                    return r;
                 }
                 seen.1 += 1;
                 let h = tip_at(seen.0.saturating_sub(1));
@@ -132,13 +150,12 @@ async fn t2_equal_answers_match() {
 }
 
 /// A difference with both sides on one stable tip: `replica-diff`, unexplained, no
-/// allowlist id, not re-checked; a build difference is named in the note.
+/// allowlist id, not re-checked.
 #[tokio::test]
 async fn t2_a_real_difference_stays_unexplained() {
     let dir = tempfile::tempdir().unwrap();
     let a = Side::new(&[100], account("1.5"));
-    let mut b = Side::new(&[100], account("1.50"));
-    b.version = "0.2.0";
+    let b = Side::new(&[100], account("1.50"));
     let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
     let (skip, out) = replay(&ctx).await;
     assert_eq!(skip, None);
@@ -152,8 +169,6 @@ async fn t2_a_real_difference_stays_unexplained() {
         r.diff.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
         ["/data/fungibleAccount/totalBalance"]
     );
-    let note = r.note.as_deref().unwrap_or_default();
-    assert!(note.contains("builds differ: A 0.1.0, B 0.2.0"), "{note}");
     assert_eq!(r.a_tip_height, Some(100));
     assert_eq!(
         (a.requests(), b.requests()),
@@ -163,7 +178,8 @@ async fn t2_a_real_difference_stays_unexplained() {
 }
 
 /// The peer one block behind when the request reached it, caught up right after: the count
-/// differs, the tips moved, the re-check at the common tip finds the answers equal.
+/// differs, the tips moved, the re-check at the common tip finds the answers equal:
+/// `replica-settled`, with the first difference on the record (in the verdict line).
 #[tokio::test]
 async fn t2_a_tip_moving_difference_rechecks_and_settles() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,7 +188,25 @@ async fn t2_a_tip_moving_difference_rechecks_and_settles() {
     let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
     let (skip, out) = replay(&ctx).await;
     assert_eq!(skip, None);
-    assert_eq!(out[0].class, "match", "{:?}", out[0].record);
+    // Settled, not `match`: the record keeps the first round's difference.
+    let o = &out[0];
+    assert_eq!(o.class, REPLICA_SETTLED);
+    let r = o.record.as_ref().expect("record");
+    assert_eq!(
+        r.diff.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+        ["/data/fungibleAccount/transactions/totalCount"]
+    );
+    let note = r.note.as_deref().unwrap_or_default();
+    assert!(
+        note.starts_with("settled: round 1") && note.contains("first: round 0"),
+        "{note}"
+    );
+    let line = crate::run::batch_line("i", None, &out);
+    assert_eq!(line["outcomes"][0]["class"], REPLICA_SETTLED);
+    assert!(
+        line["outcomes"][0]["record"]["diff"][0].is_object(),
+        "{line}"
+    );
     assert_eq!((a.requests(), b.requests()), (2, 2), "one re-check");
 }
 
@@ -235,4 +269,214 @@ async fn t2_rows_near_the_tip_are_clamped() {
     vars.insert("accountName".into(), json!("k:abc"));
     let (_, out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
     assert_eq!(out[0].class, "match", "{:?}", out[0].record);
+}
+
+/// A replay config of ours (`a`), its peer and `extra` targets, with these `pairs`.
+async fn pairs_ctx(a: Side, b: Side, pairs: &str, extra: &str, dir: &std::path::Path) -> Ctx {
+    let nu = node_server(NodeMock::default()).await;
+    let (au, bu) = (side_gql(a).await, side_gql(b).await);
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let extra = extra.replace("{bu}", &bu);
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+pairs = {pairs}
+follow_depth = 0
+allowlist = {allow:?}
+out_dir = {dir:?}
+[node]
+url = "{nu}"
+timeout_ms = 5000
+[graphql]
+own_ops_dir = "no-such-dir"
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_graphql"
+rate_rps = 1000.0
+[targets.peer]
+url = "{bu}"
+kind = "kda_indexer_graphql"
+rate_rps = 1000.0
+{extra}
+"#
+    ))
+    .unwrap();
+    Ctx::new(cfg).await.unwrap()
+}
+
+fn fault(code: &'static str) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    move |_| {
+        Some(
+            json!({"data": null, "errors": [{"message": "internal error",
+            "extensions": {"code": code}, "code": code}]}),
+        )
+    }
+}
+
+/// Both hosts answer a server fault (HTTP 200, `INTERNAL_SERVER_ERROR`, null data) with the
+/// same body: `replica-both-fault`, never `match`, not re-checked.
+#[tokio::test]
+async fn t2_a_fault_on_both_sides_is_never_a_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        Side::new(&[100], fault("INTERNAL_SERVER_ERROR")),
+        Side::new(&[100], fault("INTERNAL_SERVER_ERROR")),
+    );
+    let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+    let (skip, out) = replay(&ctx).await;
+    assert_eq!(skip, None);
+    let o = &out[0];
+    assert_eq!(o.class, REPLICA_BOTH_FAULT);
+    let r = o.record.as_ref().expect("record");
+    assert!(r.diff.is_empty(), "the same body on both sides");
+    assert!(r
+        .note
+        .as_deref()
+        .unwrap_or_default()
+        .contains("server fault"));
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    // A fault on one side only is a difference; refused input on both sides stays a match.
+    let a = Side::new(&[100], fault("INTERNAL_SERVER_ERROR"));
+    let ctx = replica_ctx(a, Side::new(&[100], account("1.5")), dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, REPLICA_DIFF);
+    let (a, b) = (
+        Side::new(&[100], fault("BAD_USER_INPUT")),
+        Side::new(&[100], fault("BAD_USER_INPUT")),
+    );
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, "match");
+}
+
+/// A peer that answers with ours' own instance id is ours by another address: refused, no
+/// data request, and refused again for the rest of the run without a single request.
+#[tokio::test]
+async fn t2_a_peer_that_is_ours_is_refused_for_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Side::new(&[100], account("1.5"));
+    let mut b = Side::new(&[100], account("1.5"));
+    a.instance = Some("0123456789abcdef0123456789abcdef".into());
+    b.instance = a.instance.clone();
+    let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+    let (skip, out) = replay(&ctx).await;
+    assert_eq!(skip, None);
+    assert_eq!(out[0].class, REPLICA_SAME_INSTANCE);
+    let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+    assert!(note.contains("own instance"), "{note}");
+    assert_eq!((a.requests(), b.requests()), (0, 0));
+    let reads = (a.tip_reads(), b.tip_reads());
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, REPLICA_SAME_INSTANCE);
+    assert_eq!(
+        (a.tip_reads(), b.tip_reads()),
+        reads,
+        "no request once refused"
+    );
+    assert_eq!((a.requests(), b.requests()), (0, 0));
+}
+
+/// An instance id that cannot be read (a peer of an older build, or not ours at all): the
+/// item is refused, never compared, even when the answers would be equal.
+#[tokio::test]
+async fn t2_an_unread_instance_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let mut b = Side::new(&[100], account("1.5"));
+    b.instance = None;
+    let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, REPLICA_IDENTITY_UNREAD);
+    assert_eq!((a.requests(), b.requests()), (0, 0));
+}
+
+/// A difference while the peer reports another build: `peer-not-our-build`, not
+/// `replica-diff`; equal answers across builds stay a match.
+#[tokio::test]
+async fn t2_a_peer_of_another_build_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let mut b = Side::new(&[100], account("1.50"));
+    b.version = "0.2.0";
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, PEER_NOT_OUR_BUILD);
+    let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+    assert!(note.contains("builds differ: A 0.1.0, B 0.2.0"), "{note}");
+    let mut b = Side::new(&[100], account("1.5"));
+    b.version = "0.2.0";
+    let ctx = replica_ctx(Side::new(&[100], account("1.5")), b, dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, "match");
+}
+
+/// The peer far behind ours: the clamp drops every row of a recent-rows page on both sides,
+/// so the pages compare equal; with the tips more than the skew limit apart that is
+/// `replica-tip-skew`, not `match`.
+#[tokio::test]
+async fn t2_a_wide_tip_gap_is_not_a_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |top: u64| {
+        move |_h: u64| {
+            let edges: Vec<Value> = (0..4)
+                .map(|i| json!({"cursor": format!("c{}", top - i), "node": {"height": top - i}}))
+                .collect();
+            Some(json!({"data": {"blocks": {"edges": edges,
+                "pageInfo": {"hasNextPage": true, "endCursor": format!("c{}", top - 3)}}}}))
+        }
+    };
+    let ctx = replica_ctx(
+        Side::new(&[200], rows(199)),
+        Side::new(&[100], rows(99)),
+        dir.path(),
+    )
+    .await;
+    let doc = "query Q($accountName: String!) { blocks: transactions(accountName: $accountName) \
+        { edges { cursor node { height } } pageInfo { hasNextPage endCursor } } }";
+    let mut vars = serde_json::Map::new();
+    vars.insert("accountName".into(), json!("k:abc"));
+    let (_, out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
+    assert_eq!(out[0].class, REPLICA_TIP_SKEW, "{:?}", out[0].record);
+    let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+    assert!(note.contains("100 blocks apart"), "{note}");
+}
+
+/// An account above the oracle's ceiling skips only the oracle pair: the peer pair still
+/// compares the item, and the item is not marked skipped.
+#[tokio::test]
+async fn t2_the_oracle_ceiling_skips_only_the_oracle_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = pairs_ctx(
+        Side::new(&[100], account("1.5")),
+        Side::new(&[100], account("1.50")),
+        r#"[["a", "oracle"], ["a", "peer"]]"#,
+        "[targets.oracle]\nurl = \"{bu}\"\nkind = \"graphql_oracle\"\nmax_height = 50\nrate_rps = 1000.0",
+        dir.path(),
+    )
+    .await;
+    let (skip, out) = replay(&ctx).await;
+    assert_eq!(skip, None, "{out:?}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].class, REPLICA_DIFF);
+    assert_eq!(out[0].record.as_ref().unwrap().b_target, "peer");
+}
+
+/// A GraphQL A paired with the native API is not replayed: no GraphQL document goes to a B
+/// that is not a GraphQL server, whatever the operation's kind.
+#[tokio::test]
+async fn t2_a_native_b_gets_no_graphql_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = pairs_ctx(
+        Side::new(&[100], account("1.5")),
+        Side::new(&[100], account("1.5")),
+        r#"[["a", "native"]]"#,
+        "[targets.native]\nurl = \"{bu}\"\nkind = \"kda_indexer_native\"\nrate_rps = 1000.0",
+        dir.path(),
+    )
+    .await;
+    for doc in [
+        "query Q($height: Int) { block(height: $height) { hash } }",
+        "query { pactQuery(pactQuery: [{code: \"(+ 1 2)\", chainId: \"0\"}]) { status result } }",
+    ] {
+        let (skip, out) = crate::graphql::replay_one(&ctx, doc, None, serde_json::Map::new()).await;
+        assert_eq!((skip, out.len()), (Some("no-pair"), 0), "{doc}: {out:?}");
+    }
 }

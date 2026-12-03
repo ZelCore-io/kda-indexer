@@ -1110,6 +1110,7 @@ pub(crate) enum ListStop {
 }
 
 /// An answer: the response (pages merged), the HTTP statuses and a verdict on transport.
+#[derive(Clone)]
 pub struct Answer {
     pub body: Value,
     pub status: u16,
@@ -1145,7 +1146,7 @@ pub(crate) fn answered_well(a: &Answer, op: &GqlOp) -> bool {
 /// The response keys (alias, else name) of the operation's root fields, in document order.
 /// `None` where they cannot be read: the document does not parse, the operation is not found,
 /// or the root selection holds a fragment.
-fn root_response_keys(op: &GqlOp) -> Option<Vec<String>> {
+pub(crate) fn root_response_keys(op: &GqlOp) -> Option<Vec<String>> {
     use async_graphql_parser::types::{DocumentOperations, Selection};
     let doc = async_graphql_parser::parse_query(&op.query).ok()?;
     let o = match (&doc.operations, op.operation_name.as_deref()) {
@@ -1399,7 +1400,7 @@ pub(crate) fn malformed_input_both_refuse(
 }
 
 impl Answer {
-    fn error_codes(&self) -> Vec<String> {
+    pub(crate) fn error_codes(&self) -> Vec<String> {
         self.body
             .get("errors")
             .and_then(Value::as_array)
@@ -4317,26 +4318,57 @@ pub async fn once(cfg: CompareConfig, stem: &str) -> anyhow::Result<Vec<Outcome>
         let vars = ctx
             .gql_vars(&op, &sample)
             .context("variables unavailable")?;
-        let o = match (op.kind, tb) {
-            (OpKind::Tip | OpKind::Subscription, _) => continue,
-            (_, Some(tb)) if tb.kind == TargetKind::KdaIndexerGraphql => {
-                ctx.gql_vs_replica(ta, tb, &op, &vars).await
-            }
-            (OpKind::NotSupported, _) => ctx.gql_not_supported(ta, &op, &vars).await,
-            (OpKind::Pact, Some(tb)) => ctx.gql_pact(ta, tb, &op, &vars).await,
-            (OpKind::Oracle, Some(tb)) => {
+        let o = match (once_route(op.kind, tb.map(|t| t.kind)), tb) {
+            (OnceRoute::Replica, Some(tb)) => ctx.gql_vs_replica(ta, tb, &op, &vars).await,
+            (OnceRoute::NotSupported, _) => ctx.gql_not_supported(ta, &op, &vars).await,
+            (OnceRoute::Pact, Some(tb)) => ctx.gql_pact(ta, tb, &op, &vars).await,
+            (OnceRoute::Oracle, Some(tb)) => {
                 let max = ctx.cfg.targets[&tb.name].max_height.unwrap_or(u64::MAX);
                 ctx.gql_vs_oracle(ta, tb, &op, &vars, max).await
             }
-            (OpKind::NodeTx, None) => ctx.gql_node_tx(ta, &op, &vars, &sample).await,
-            (OpKind::NodeBlock, None) => ctx.gql_node_block(ta, &op, &vars, &sample).await,
-            (OpKind::NodeBalance, None) => ctx.gql_node_balance(ta, &op, &vars, &sample).await,
-            (OpKind::NodeBalance, Some(tb)) => ctx.gql_native_balance(ta, tb, &op, &vars).await,
+            (OnceRoute::NodeTx, _) => ctx.gql_node_tx(ta, &op, &vars, &sample).await,
+            (OnceRoute::NodeBlock, _) => ctx.gql_node_block(ta, &op, &vars, &sample).await,
+            (OnceRoute::NodeBalance, _) => ctx.gql_node_balance(ta, &op, &vars, &sample).await,
+            (OnceRoute::NativeBalance, Some(tb)) => {
+                ctx.gql_native_balance(ta, tb, &op, &vars).await
+            }
             _ => continue,
         };
         out.push(o);
     }
     Ok(out)
+}
+
+/// Where `once` sends one operation of a GraphQL pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnceRoute {
+    Skip,
+    /// A peer of our build as B ([`Ctx::gql_vs_replica`]), for every kind but tip and
+    /// subscription.
+    Replica,
+    NotSupported,
+    Pact,
+    Oracle,
+    NodeTx,
+    NodeBlock,
+    NodeBalance,
+    NativeBalance,
+}
+
+/// `once`'s dispatch by the operation's kind and B's kind (`None`: B is the node).
+pub(crate) fn once_route(kind: OpKind, b: Option<TargetKind>) -> OnceRoute {
+    match (kind, b) {
+        (OpKind::Tip | OpKind::Subscription, _) => OnceRoute::Skip,
+        (_, Some(TargetKind::KdaIndexerGraphql)) => OnceRoute::Replica,
+        (OpKind::NotSupported, _) => OnceRoute::NotSupported,
+        (OpKind::Pact, Some(_)) => OnceRoute::Pact,
+        (OpKind::Oracle, Some(_)) => OnceRoute::Oracle,
+        (OpKind::NodeTx, None) => OnceRoute::NodeTx,
+        (OpKind::NodeBlock, None) => OnceRoute::NodeBlock,
+        (OpKind::NodeBalance, None) => OnceRoute::NodeBalance,
+        (OpKind::NodeBalance, Some(_)) => OnceRoute::NativeBalance,
+        _ => OnceRoute::Skip,
+    }
 }
 
 /// `replay-batch`: one logged GraphQL request (document, `operationName` and variables as the
@@ -4665,6 +4697,47 @@ mod tests {
     /// A replayed client document is parsed as GraphQL, so a `# kdx:`
     /// comment does not change its kind; a mutation or subscription anywhere in the document
     /// is not replayed; `operationName` selects one of several queries and is sent along.
+    /// `once` sends every compared kind to the replica compare when B is a peer of our build,
+    /// and keeps the oracle's, the node's and the native API's routes for the others.
+    #[test]
+    fn once_routes_a_peer_b_to_the_replica_compare() {
+        use TargetKind::{GraphqlOracle, KdaIndexerGraphql, KdaIndexerNative};
+        for k in [
+            OpKind::Oracle,
+            OpKind::Pact,
+            OpKind::NotSupported,
+            OpKind::NodeTx,
+            OpKind::NodeBlock,
+            OpKind::NodeBalance,
+        ] {
+            assert_eq!(
+                once_route(k, Some(KdaIndexerGraphql)),
+                OnceRoute::Replica,
+                "{k:?}"
+            );
+        }
+        for k in [OpKind::Tip, OpKind::Subscription] {
+            assert_eq!(
+                once_route(k, Some(KdaIndexerGraphql)),
+                OnceRoute::Skip,
+                "{k:?}"
+            );
+        }
+        assert_eq!(
+            once_route(OpKind::Oracle, Some(GraphqlOracle)),
+            OnceRoute::Oracle
+        );
+        assert_eq!(
+            once_route(OpKind::Pact, Some(GraphqlOracle)),
+            OnceRoute::Pact
+        );
+        assert_eq!(once_route(OpKind::NodeTx, None), OnceRoute::NodeTx);
+        assert_eq!(
+            once_route(OpKind::NodeBalance, Some(KdaIndexerNative)),
+            OnceRoute::NativeBalance
+        );
+    }
+
     #[test]
     fn replay_op_ignores_directives_and_rejects_non_queries() {
         use super::{body_of, replay_op, OpKind, ReplayReject};

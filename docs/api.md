@@ -25,6 +25,7 @@ All routes are `GET` under `/api/v1`. JSON field names are snake_case. Errors ar
 - **Genesis blocks** are served here (the compat API hides them).
 - **Coinbase** txs have `request_key: null` and `kind: "coinbase"`.
 - Account names are 1 to 256 bytes.
+- **`X-Kdx-Instance`** is on every answer of every listener (native, compat, GraphQL, admin): 32 hex digits drawn at random once per process. It names the running process only (no host, address, time or build), changes on every restart, and lets a client tell whether two addresses reach the same process. `kda-compare` uses it to refuse a GraphQL replica pair whose peer is really the host itself.
 
 ## Routes
 

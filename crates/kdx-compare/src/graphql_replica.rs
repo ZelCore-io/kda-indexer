@@ -1,6 +1,6 @@
 //! The GraphQL replica pair: a logged GraphQL request replayed against ours (A) and a peer
 //! (B), another host running our own build (`kda_indexer_graphql` as B; the config refuses a
-//! peer on A's own host).
+//! peer on A's own host by its URL, and every run checks the instance id below).
 //!
 //! Two copies of the same build must give the same answer, so the pair has no allowlist, no
 //! field rules and no normalisers: the bodies compare exactly, cursors included (our cursors
@@ -9,15 +9,35 @@
 //! - **Tip clamp.** Root list rows above `min(tip A, tip B) - REPLICA_TIP_MARGIN` are dropped
 //!   on both sides, as in the REST replica pair, and the pages are cut to their common prefix
 //!   where a side's page reached further down only because the other dropped more rows. The
-//!   root `pageInfo` is then set aside on both sides (its cursors point at dropped rows).
+//!   root `pageInfo` is then set aside on both sides (its cursors point at dropped rows). An
+//!   otherwise equal answer where the clamp dropped rows while the tips stood more than
+//!   [`MAX_TIP_SKEW`] apart is [`REPLICA_TIP_SKEW`], not `match`.
 //! - **Re-check.** A tip is `lastBlockHeight` with `networkInfo.totalDifficulty` (the sum of
 //!   the 20 chain tips' weights, so a new block on any chain changes it). Each side's tip is
 //!   read before and after the fetch. A difference with all four readings equal is a
 //!   difference at one stable tip: `replica-diff`, never re-checked. Otherwise the tips moved
 //!   or the sides stood at different tips: the compare waits for both sides to show the same
-//!   tip and runs again (at most [`RECHECKS`] times). Equal answers then are `match`; a
-//!   difference at a stable common tip is `replica-diff`; tips that never settle leave
+//!   tip and runs again (at most [`RECHECKS`] times). Equal answers then are
+//!   [`REPLICA_SETTLED`] (the first round's difference kept on the record); a difference at a
+//!   stable common tip is `replica-diff`; tips that never settle leave
 //!   `replica-tip-unsettled` with the last difference. Both classes are unexplained.
+//!
+//! What is never `match`:
+//!
+//! - **The same instance.** Every response of our API carries `x-kdx-instance`, a random id
+//!   drawn once per process (`kdx_api::server::INSTANCE`). Each tip reading reads it on both
+//!   sides. The first reading of an item must show two ids that differ; a peer that shows
+//!   ours' id is ours reached by another address (its private IP, its DNS name, a balancer),
+//!   so the pair is refused for the rest of the run ([`REPLICA_SAME_INSTANCE`], one error
+//!   line in the log). An id that cannot be read refuses the item
+//!   ([`REPLICA_IDENTITY_UNREAD`]; a peer that does not answer is [`PEER_ERROR`]).
+//! - **A fault on both sides.** Two hosts of one build answer a store or read fault with the
+//!   same body. When both answer a server fault ([`server_fault`]) the item is
+//!   [`REPLICA_BOTH_FAULT`]: not compared, never equal. A fault on one side only is a
+//!   difference.
+//! - **Another build.** A difference while the two sides report different
+//!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
+//!   pointed at stock or caught mid-rollout is not read as a data defect.
 //!
 //! Who of the two is wrong (the node as referee) is not decided here.
 
@@ -26,8 +46,8 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::graphql::{
-    drop_above, edges_len, fetch_stop_entry, has_next, root_connection, truncate_edges, Answer,
-    GqlOp,
+    drop_above, edges_len, fetch_stop_entry, has_next, root_connection, root_response_keys,
+    truncate_edges, Answer, GqlOp,
 };
 use crate::report::{DiffEntry, DiffKind};
 use crate::run::{replica_clamp, Ctx, Outcome};
@@ -40,9 +60,28 @@ pub const REPLICA_DIFF: &str = "replica-diff";
 pub const REPLICA_TIP_UNSETTLED: &str = "replica-tip-unsettled";
 /// The peer did not answer (transport error, timeout, 5xx, 408 or 429): no compare.
 pub const PEER_ERROR: &str = "peer-error";
-/// Counted (not an outcome class) when a re-check at a stable common tip found the answers
-/// equal: the first difference was the tip's.
-pub const RECHECK_SETTLED: &str = "replica-recheck-settled";
+/// A first difference that a re-check at a stable common tip found equal: the tip's. The
+/// record keeps the first round's difference, so a recurring one shows (the hourly check's
+/// timing, never equal).
+pub const REPLICA_SETTLED: &str = "replica-settled";
+/// Both sides answered a server fault ([`server_fault`]): not compared, never equal.
+pub const REPLICA_BOTH_FAULT: &str = "replica-both-fault";
+/// Equal answers after the clamp dropped rows while the tips stood more than
+/// [`MAX_TIP_SKEW`] apart: a lagging side's newest rows were not compared.
+pub const REPLICA_TIP_SKEW: &str = "replica-tip-skew";
+/// A difference while the sides report different builds (`graphConfiguration.version`):
+/// unexplained, but not read as a data defect of ours.
+pub const PEER_NOT_OUR_BUILD: &str = "peer-not-our-build";
+/// The peer answered with ours' instance id: the pair is refused for the rest of the run.
+pub const REPLICA_SAME_INSTANCE: &str = "replica-same-instance";
+/// A side's instance id could not be read: the item is refused, never compared.
+pub const REPLICA_IDENTITY_UNREAD: &str = "replica-identity-unread";
+
+/// The response header with the process's instance id (`kdx_api::server::INSTANCE`).
+pub const INSTANCE_HEADER: &str = "x-kdx-instance";
+/// The widest tip gap (blocks) at which a clamped, otherwise equal answer is still `match`:
+/// the indexer's default `ready_max_lag`.
+pub const MAX_TIP_SKEW: u64 = 20;
 
 /// Re-checks after a first difference that was not at one stable tip.
 pub const RECHECKS: usize = 4;
@@ -67,6 +106,8 @@ pub struct PeerTip {
     pub mark: Value,
     /// `graphConfiguration.version`.
     pub version: Option<String>,
+    /// The [`INSTANCE_HEADER`] of the answer (`None`: absent or empty).
+    pub instance: Option<String>,
 }
 
 impl PeerTip {
@@ -87,6 +128,7 @@ impl PeerTip {
                 .pointer("/graphConfiguration/version")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            instance: None,
         })
     }
 
@@ -100,11 +142,34 @@ impl PeerTip {
     }
 }
 
+/// Why a side's tip was not read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TipMiss {
+    /// No answer: transport error, timeout, 5xx, 408 or 429.
+    Unanswered(String),
+    /// An answer without a tip (another status, or no `lastBlockHeight`).
+    Unread(String),
+}
+
 /// Both sides' tips at one moment.
 #[derive(Debug, Clone, Default)]
 pub struct PairTips {
     pub a: Option<PeerTip>,
     pub b: Option<PeerTip>,
+    /// Why `a` (`b`) is `None`.
+    pub a_miss: Option<TipMiss>,
+    pub b_miss: Option<TipMiss>,
+}
+
+/// What one tip reading says about the two instances.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Identity {
+    /// Two ids, and they differ.
+    Distinct,
+    /// The same id on both sides: the peer is ours.
+    Same(String),
+    /// An id that could not be read, and why.
+    Unread(String),
 }
 
 impl PairTips {
@@ -112,6 +177,69 @@ impl PairTips {
     pub fn same(&self) -> bool {
         matches!((&self.a, &self.b), (Some(x), Some(y)) if x.same_cut(y))
     }
+
+    /// The instance ids of this reading. A side that answered its tip must carry an id. With
+    /// `strict` (an item's first reading) both sides must have answered; otherwise a side
+    /// that did not answer this reading is no evidence either way.
+    pub fn identity(&self, strict: bool) -> Identity {
+        fn id(t: &Option<PeerTip>) -> Option<Option<&str>> {
+            t.as_ref().map(|t| t.instance.as_deref())
+        }
+        let miss =
+            |m: &Option<TipMiss>| m.as_ref().map_or_else(String::new, |m| format!(" ({m:?})"));
+        match (id(&self.a), id(&self.b)) {
+            (Some(Some(x)), Some(Some(y))) if x == y => Identity::Same(x.to_string()),
+            (Some(Some(_)), Some(Some(_))) => Identity::Distinct,
+            (Some(None), _) => {
+                Identity::Unread(format!("ours answered its tip without {INSTANCE_HEADER}"))
+            }
+            (_, Some(None)) => Identity::Unread(format!(
+                "the peer answered its tip without {INSTANCE_HEADER}"
+            )),
+            _ if !strict => Identity::Distinct,
+            (None, _) => Identity::Unread(format!("ours' tip unread{}", miss(&self.a_miss))),
+            (_, None) => Identity::Unread(format!("the peer's tip unread{}", miss(&self.b_miss))),
+        }
+    }
+
+    /// The gap between the two sides' lowest heights in this reading (`None` unless both read).
+    fn skew(&self, o: &PairTips) -> Option<u64> {
+        let low = |x: &Option<PeerTip>, y: &Option<PeerTip>| {
+            [x, y].into_iter().flatten().map(|t| t.height).min()
+        };
+        Some(low(&self.a, &o.a)?.abs_diff(low(&self.b, &o.b)?))
+    }
+}
+
+/// A server fault in an answer: `errors` that hold any error not coded
+/// `BAD_USER_INPUT` (uncoded included), with `data` absent or null, a requested root
+/// missing or null, or any error coded `INTERNAL_SERVER_ERROR` or uncoded. A document whose
+/// roots cannot be read counts every error as a fault. Errors that are all `BAD_USER_INPUT`
+/// (a refused argument, the same on every host) are not a fault, and nor is a field nulled in
+/// place by our own limit codes while every root holds data.
+pub fn server_fault(a: &Answer, op: &GqlOp) -> bool {
+    let errors = a
+        .body
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if errors == 0 {
+        return false;
+    }
+    let codes = a.error_codes();
+    if codes.len() == errors && codes.iter().all(|c| c == "BAD_USER_INPUT") {
+        return false;
+    }
+    let roots_hold_data = match (
+        a.body.get("data").and_then(Value::as_object),
+        root_response_keys(op),
+    ) {
+        (Some(d), Some(keys)) => {
+            !keys.is_empty() && keys.iter().all(|k| d.get(k).is_some_and(|v| !v.is_null()))
+        }
+        _ => false,
+    };
+    !roots_hold_data || codes.len() < errors || codes.iter().any(|c| c == "INTERNAL_SERVER_ERROR")
 }
 
 /// Every reading of both sides before and after the fetch is the same cut.
@@ -231,6 +359,7 @@ fn unanswered(status: u16) -> bool {
 
 /// A round that left a difference: both answers (as compared), the diff, the note and A's
 /// tip after the fetch.
+#[derive(Clone)]
 struct Compared {
     a: Answer,
     b: Answer,
@@ -248,34 +377,152 @@ enum Round {
 }
 
 impl Ctx {
-    /// One side's tip ([`TIP_QUERY`]); `None` when it cannot be read.
-    pub(crate) async fn replica_tip(&self, t: &Target) -> Option<PeerTip> {
+    /// One side's tip ([`TIP_QUERY`]) with its instance id, or why it was not read.
+    pub(crate) async fn replica_tip(&self, t: &Target) -> Result<PeerTip, TipMiss> {
         self.count_request("graphql:replica-tip", &t.name, 1);
-        let cap = t.post_json(&json!({ "query": TIP_QUERY })).await.ok()?;
-        if cap.status != 200 {
-            return None;
+        let cap = t
+            .post_json(&json!({ "query": TIP_QUERY }))
+            .await
+            .map_err(|e| TipMiss::Unanswered(format!("{e:#}")))?;
+        if unanswered(cap.status) {
+            return Err(TipMiss::Unanswered(format!("HTTP {}", cap.status)));
         }
-        PeerTip::parse(&serde_json::from_slice::<Value>(&cap.body).ok()?)
+        if cap.status != 200 {
+            return Err(TipMiss::Unread(format!("HTTP {}", cap.status)));
+        }
+        let mut tip = serde_json::from_slice::<Value>(&cap.body)
+            .ok()
+            .and_then(|v| PeerTip::parse(&v))
+            .ok_or_else(|| TipMiss::Unread("no lastBlockHeight in the answer".into()))?;
+        tip.instance = cap
+            .header(INSTANCE_HEADER)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        Ok(tip)
     }
 
     async fn replica_tips(&self, ta: &Target, tb: &Target) -> PairTips {
         let (a, b) = tokio::join!(self.replica_tip(ta), self.replica_tip(tb));
-        PairTips { a, b }
+        let (a, a_miss) = match a {
+            Ok(t) => (Some(t), None),
+            Err(m) => (None, Some(m)),
+        };
+        let (b, b_miss) = match b {
+            Ok(t) => (Some(t), None),
+            Err(m) => (None, Some(m)),
+        };
+        PairTips {
+            a,
+            b,
+            a_miss,
+            b_miss,
+        }
     }
 
-    /// Waits for both sides to show the same tip: the reading, or `None` after
-    /// [`TIP_POLLS`] readings.
+    /// Waits for both sides to show the same tip: that reading, or `None` after
+    /// [`TIP_POLLS`] readings. A reading whose instance ids are not distinct is returned at
+    /// once, for the caller's [`Ctx::replica_gate`].
     async fn replica_same_tip(&self, ta: &Target, tb: &Target) -> Option<PairTips> {
         for i in 0..TIP_POLLS {
             if i > 0 {
                 tokio::time::sleep(TIP_POLL_PAUSE).await;
             }
             let t = self.replica_tips(ta, tb).await;
-            if t.same() {
+            if t.same() || t.identity(false) != Identity::Distinct {
                 return Some(t);
             }
         }
         None
+    }
+
+    /// The identity check of one tip reading (module notes): `None` when the two instances
+    /// differ, else the refusal. The same instance refuses the pair for the rest of the run,
+    /// with one error line.
+    #[allow(clippy::too_many_arguments)]
+    fn replica_gate(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        tb: &Target,
+        tips: &PairTips,
+        strict: bool,
+    ) -> Option<Outcome> {
+        if strict {
+            if let Some(TipMiss::Unanswered(e)) = &tips.a_miss {
+                return Some(self.gql_a_error(op, vars, ta, &tb.name, &format!("tip: {e}")));
+            }
+            if let Some(TipMiss::Unanswered(e)) = &tips.b_miss {
+                return Some(self.replica_refusal(
+                    op,
+                    vars,
+                    ta,
+                    tb,
+                    PEER_ERROR,
+                    format!("peer tip: {e}"),
+                ));
+            }
+        }
+        match tips.identity(strict) {
+            Identity::Distinct => None,
+            Identity::Same(id) => {
+                let first = self
+                    .replica_refused
+                    .lock()
+                    .expect("replica_refused")
+                    .insert((ta.name.clone(), tb.name.clone()));
+                if first {
+                    tracing::error!(
+                        a = %ta.name,
+                        peer = %tb.name,
+                        "GraphQL replica pair refused for this run: the peer answers as the same \
+                         instance as ours ({INSTANCE_HEADER} {id}), so it is not another host; fix \
+                         the peer's url"
+                    );
+                }
+                Some(self.replica_refusal(
+                    op,
+                    vars,
+                    ta,
+                    tb,
+                    REPLICA_SAME_INSTANCE,
+                    format!("the peer answers as ours' own instance ({INSTANCE_HEADER} {id}): pair refused for this run"),
+                ))
+            }
+            Identity::Unread(why) => Some(self.replica_refusal(
+                op,
+                vars,
+                ta,
+                tb,
+                REPLICA_IDENTITY_UNREAD,
+                format!("instance not verified, not compared: {why}"),
+            )),
+        }
+    }
+
+    fn replica_refusal(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        tb: &Target,
+        class: &str,
+        note: String,
+    ) -> Outcome {
+        self.gql_record(
+            op,
+            vars,
+            ta,
+            &tb.name,
+            None,
+            None,
+            "",
+            Vec::new(),
+            class,
+            &[],
+            Some(note),
+        )
     }
 
     /// Both fetches at once; a side that did not answer ends the compare.
@@ -369,7 +616,7 @@ impl Ctx {
     }
 
     /// GraphQL ours vs a peer of our own build (module notes): exact answers at a common
-    /// tip, with the tip clamp and the re-check.
+    /// tip, with the tip clamp and the re-check, behind the identity check.
     pub(crate) async fn gql_vs_replica(
         &self,
         ta: &Target,
@@ -377,6 +624,22 @@ impl Ctx {
         op: &GqlOp,
         vars: &Map<String, Value>,
     ) -> Outcome {
+        let pair = (ta.name.clone(), tb.name.clone());
+        if self
+            .replica_refused
+            .lock()
+            .expect("replica_refused")
+            .contains(&pair)
+        {
+            return self.replica_refusal(
+                op,
+                vars,
+                ta,
+                tb,
+                REPLICA_SAME_INSTANCE,
+                "pair refused for this run: the peer answered as ours' own instance".into(),
+            );
+        }
         let depth = if crate::graphql_scope::root_scoped(&op.roots, vars) {
             self.cfg
                 .follow_depth
@@ -384,15 +647,23 @@ impl Ctx {
         } else {
             self.cfg.follow_depth
         };
-        let route = op.route();
         let mut last: Option<Compared> = None;
-        let mut first: Option<String> = None;
+        let mut first: Option<Compared> = None;
         for round in 0..=RECHECKS {
             let pre = if round == 0 {
-                self.replica_tips(ta, tb).await
+                let t = self.replica_tips(ta, tb).await;
+                if let Some(o) = self.replica_gate(op, vars, ta, tb, &t, true) {
+                    return o;
+                }
+                t
             } else {
                 match self.replica_same_tip(ta, tb).await {
-                    Some(t) => t,
+                    Some(t) => {
+                        if let Some(o) = self.replica_gate(op, vars, ta, tb, &t, false) {
+                            return o;
+                        }
+                        t
+                    }
                     None => {
                         if let Some(l) = last.as_mut() {
                             l.note.push_str(&format!(
@@ -408,17 +679,8 @@ impl Ctx {
                 Round::Done(o) => return *o,
             };
             let post = self.replica_tips(ta, tb).await;
-            let clamp = clamp_of(&pre, &post);
-            let (d, dropped) = replica_compare(&mut a.body, &mut b.body, clamp);
-            if d.is_empty() {
-                if round > 0 {
-                    self.count_class(&route, RECHECK_SETTLED);
-                }
-                return Outcome {
-                    allowlist_ids: Vec::new(),
-                    class: "match".into(),
-                    record: None,
-                };
+            if let Some(o) = self.replica_gate(op, vars, ta, tb, &post, false) {
+                return o;
             }
             let mut note = format!(
                 "round {round}: tips A {} -> {}, B {} -> {}",
@@ -427,35 +689,96 @@ impl Ctx {
                 PeerTip::show(pre.b.as_ref()),
                 PeerTip::show(post.b.as_ref()),
             );
+            // A fault on both sides is not compared (module notes); one side's is a difference.
+            if server_fault(&a, op) && server_fault(&b, op) {
+                note.push_str(&format!(
+                    "; both answered a server fault (ours {:?}, peer {:?}): not compared",
+                    a.error_codes(),
+                    b.error_codes()
+                ));
+                let d = exact_diff(&a.body, &b.body);
+                let a_tip = post.a.as_ref().map(|t| t.height);
+                let c = Compared {
+                    a,
+                    b,
+                    d,
+                    note,
+                    a_tip,
+                };
+                return self.replica_record(op, vars, ta, tb, c, REPLICA_BOTH_FAULT);
+            }
+            let clamp = clamp_of(&pre, &post);
+            let (d, dropped) = replica_compare(&mut a.body, &mut b.body, clamp);
             if let Some(c) = clamp.filter(|_| dropped > 0) {
                 note.push_str(&format!("; clamp dropped {dropped} rows above {c}"));
+            }
+            let a_tip = post.a.as_ref().map(|t| t.height);
+            if d.is_empty() {
+                if let Some(mut c) = first.take() {
+                    // Equal at a stable common tip after a first difference: the tip's.
+                    c.note = format!("settled: {note}; first: {}", c.note);
+                    return self.replica_record(op, vars, ta, tb, c, REPLICA_SETTLED);
+                }
+                let skew = pre.skew(&post).unwrap_or(0);
+                if dropped > 0 && skew > MAX_TIP_SKEW {
+                    note.push_str(&format!(
+                        "; tips {skew} blocks apart (> {MAX_TIP_SKEW}): the newest rows of the side ahead were not compared"
+                    ));
+                    let c = Compared {
+                        a,
+                        b,
+                        d,
+                        note,
+                        a_tip,
+                    };
+                    return self.replica_record(op, vars, ta, tb, c, REPLICA_TIP_SKEW);
+                }
+                return Outcome {
+                    allowlist_ids: Vec::new(),
+                    class: "match".into(),
+                    record: None,
+                };
             }
             let version = |x: &Option<PeerTip>, y: &Option<PeerTip>| {
                 [x, y].into_iter().flatten().find_map(|t| t.version.clone())
             };
-            if let (Some(va), Some(vb)) = (version(&pre.a, &post.a), version(&pre.b, &post.b)) {
-                if va != vb {
+            let builds_differ = match (version(&pre.a, &post.a), version(&pre.b, &post.b)) {
+                (Some(va), Some(vb)) if va != vb => {
                     note.push_str(&format!("; builds differ: A {va}, B {vb}"));
+                    true
                 }
-            }
-            match &first {
-                Some(f) => note.push_str(&format!("; first: {f}")),
-                None => first = Some(note.clone()),
+                _ => false,
+            };
+            if let Some(f) = &first {
+                note.push_str(&format!("; first: {}", f.note));
             }
             let c = Compared {
                 a,
                 b,
                 d,
                 note,
-                a_tip: post.a.as_ref().map(|t| t.height),
+                a_tip,
             };
             if stable(&pre, &post) {
-                return self.replica_record(op, vars, ta, tb, c, REPLICA_DIFF);
+                let class = if builds_differ {
+                    PEER_NOT_OUR_BUILD
+                } else {
+                    REPLICA_DIFF
+                };
+                return self.replica_record(op, vars, ta, tb, c, class);
+            }
+            if first.is_none() {
+                first = Some(c.clone());
             }
             last = Some(c);
         }
         let c = last.expect("a round ran");
-        self.replica_record(op, vars, ta, tb, c, REPLICA_TIP_UNSETTLED)
+        let class = if c.note.contains("; builds differ: ") {
+            PEER_NOT_OUR_BUILD
+        } else {
+            REPLICA_TIP_UNSETTLED
+        };
+        self.replica_record(op, vars, ta, tb, c, class)
     }
 
     fn replica_record(
@@ -496,6 +819,7 @@ mod tests {
             height: h,
             mark: json!(m),
             version: None,
+            instance: None,
         })
     }
 
@@ -515,11 +839,13 @@ mod tests {
         let same = PairTips {
             a: tip(10, 1),
             b: tip(10, 1),
+            ..Default::default()
         };
         // Same height, another chain moved: not the same cut.
         let moved = PairTips {
             a: tip(10, 1),
             b: tip(10, 2),
+            ..Default::default()
         };
         assert!(stable(&same, &same));
         assert!(!stable(&same, &moved) && !stable(&moved, &same));
@@ -527,14 +853,16 @@ mod tests {
             &same,
             &PairTips {
                 a: tip(10, 1),
-                b: None
+                b: None,
+                ..Default::default()
             }
         ));
         assert!(!stable(
             &same,
             &PairTips {
                 a: tip(11, 3),
-                b: tip(11, 3)
+                b: tip(11, 3),
+                ..Default::default()
             }
         ));
         assert_eq!(
@@ -542,7 +870,8 @@ mod tests {
                 &same,
                 &PairTips {
                     a: tip(12, 4),
-                    b: tip(9, 0)
+                    b: tip(9, 0),
+                    ..Default::default()
                 }
             ),
             Some(4)
@@ -597,5 +926,100 @@ mod tests {
         assert_eq!(d[0].path, "/a~1b");
         assert_eq!(d[0].kind, DiffKind::Extra);
         assert_eq!(d[1].kind, DiffKind::Missing);
+    }
+
+    fn id_tip(id: Option<&str>) -> Option<PeerTip> {
+        let mut t = tip(10, 1);
+        if let Some(t) = t.as_mut() {
+            t.instance = id.map(str::to_string);
+        }
+        t
+    }
+
+    #[test]
+    fn identity_needs_two_distinct_ids() {
+        let r = |a, b| PairTips {
+            a,
+            b,
+            ..Default::default()
+        };
+        assert_eq!(
+            r(id_tip(Some("x")), id_tip(Some("y"))).identity(true),
+            Identity::Distinct
+        );
+        assert_eq!(
+            r(id_tip(Some("x")), id_tip(Some("x"))).identity(false),
+            Identity::Same("x".into())
+        );
+        // An answered tip without an id refuses, strict or not.
+        for strict in [true, false] {
+            assert!(matches!(
+                r(id_tip(Some("x")), id_tip(None)).identity(strict),
+                Identity::Unread(_)
+            ));
+            assert!(matches!(
+                r(id_tip(None), id_tip(Some("y"))).identity(strict),
+                Identity::Unread(_)
+            ));
+        }
+        // A side not read: refused on an item's first reading, no evidence later.
+        assert!(matches!(
+            r(id_tip(Some("x")), None).identity(true),
+            Identity::Unread(_)
+        ));
+        assert_eq!(
+            r(id_tip(Some("x")), None).identity(false),
+            Identity::Distinct
+        );
+    }
+
+    fn answer(body: Value) -> Answer {
+        Answer {
+            body,
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn server_faults() {
+        let op = crate::graphql::replay_op(
+            "query Q($h: Int) { block(height: $h) { hash } lastBlockHeight }",
+            None,
+        )
+        .unwrap();
+        let err = |code: Option<&str>| match code {
+            Some(c) => json!([{"message": "x", "extensions": {"code": c}}]),
+            None => json!([{"message": "x"}]),
+        };
+        let fault = |v: Value| server_fault(&answer(v), &op);
+        assert!(fault(
+            json!({"data": null, "errors": err(Some("INTERNAL_SERVER_ERROR"))})
+        ));
+        assert!(fault(json!({"errors": err(Some("INTERNAL_SERVER_ERROR"))})));
+        // A root nulled by any non-input error, or an internal or uncoded error anywhere.
+        assert!(fault(json!({"data": {"block": null, "lastBlockHeight": 5},
+            "errors": err(Some("TIMEOUT"))})));
+        assert!(fault(
+            json!({"data": {"block": {"hash": null}, "lastBlockHeight": 5},
+            "errors": err(Some("INTERNAL_SERVER_ERROR"))})
+        ));
+        assert!(fault(
+            json!({"data": {"block": {"hash": null}, "lastBlockHeight": 5},
+            "errors": err(None)})
+        ));
+        // Not faults: no errors, refused input, a field nulled in place under full roots.
+        assert!(!fault(
+            json!({"data": {"block": null, "lastBlockHeight": 5}})
+        ));
+        assert!(!fault(
+            json!({"data": {"block": null, "lastBlockHeight": null},
+            "errors": err(Some("BAD_USER_INPUT"))})
+        ));
+        assert!(!fault(
+            json!({"data": {"block": {"hash": null}, "lastBlockHeight": 5},
+            "errors": err(Some("LIMIT"))})
+        ));
     }
 }

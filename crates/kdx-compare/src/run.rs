@@ -714,6 +714,9 @@ pub struct Ctx {
     orph_reads: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
+    /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
+    /// the same instance as ours ([`crate::graphql_replica`]).
+    pub(crate) replica_refused: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 /// What one compare produced.
@@ -784,6 +787,7 @@ impl Ctx {
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
+            replica_refused: Mutex::default(),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.

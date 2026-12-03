@@ -555,6 +555,40 @@ const STATUS_READS: usize = 2;
 /// Header carrying the compat next-page token.
 pub const CHAINWEB_NEXT: HeaderName = HeaderName::from_static("chainweb-next");
 
+/// Header naming this process on every response of every listener: a random id drawn once at
+/// start (32 hex digits, no host, address, time or build detail in it). Two answers that carry
+/// the same id came from the same running process; `kda-compare` reads it to refuse a GraphQL
+/// replica pair whose peer is really ours (any address that reaches this process).
+pub const INSTANCE: HeaderName = HeaderName::from_static("x-kdx-instance");
+
+/// This process's instance id (see [`INSTANCE`]): two 64-bit hashes keyed by the standard
+/// library's random per-process hash keys, over the pid and start time; drawn on first use.
+pub fn instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let t = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let word = |salt: u64| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(salt);
+            h.write_u32(std::process::id());
+            h.write_u128(t);
+            h.finish()
+        };
+        format!("{:016x}{:016x}", word(1), word(2))
+    })
+}
+
+/// Stamps [`INSTANCE`] on a response.
+async fn stamp_instance(mut r: Response) -> Response {
+    if let Ok(v) = HeaderValue::from_str(instance_id()) {
+        r.headers_mut().insert(INSTANCE, v);
+    }
+    r
+}
+
 /// A request's deadline, shared by the guard and the handler. It
 /// starts at the listener's deadline from arrival; only code that actually starts work
 /// allowed to run longer (the GraphQL Pact passthrough) moves it later, by
@@ -1031,9 +1065,11 @@ impl Api {
                 );
             }
         }
+        // Every response, refusals of the guard included, carries the instance id.
         let data = |r: Router<Arc<ApiState>>, api: &'static str| {
             r.layer(middleware::from_fn_with_state(st.clone(), guard))
                 .layer(middleware::from_fn_with_state(api, track))
+                .layer(middleware::map_response(stamp_instance))
                 .with_state(st.clone())
         };
         // Swagger UI and the specs ride on the two REST listeners only (never admin, which
@@ -1084,6 +1120,7 @@ impl Api {
         let admin = admin::router()
             .layer(middleware::from_fn_with_state(st.clone(), admin_guard))
             .layer(middleware::from_fn_with_state("admin", track))
+            .layer(middleware::map_response(stamp_instance))
             .with_state(st.clone());
         tokio::spawn(crate::sampler::run(st.clone(), shutdown.clone()));
         tokio::spawn(crate::compat::stats::run_refresh(
@@ -1282,6 +1319,64 @@ pub(crate) mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// Every listener stamps the same `x-kdx-instance` on its answers: this process's id, 32
+    /// hex digits, the same on every call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_listener_names_this_instance() {
+        let (_d, store) = crate::testutil::store();
+        let ok = || async { "ok" };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let api = Api::new(store, settings(4), TipWatch::default())
+            .native_routes(Router::new().route("/n", axum::routing::get(ok)))
+            .compat_routes(Router::new().route("/c", axum::routing::get(ok)))
+            .graphql_routes(Router::new().route("/graphql", axum::routing::post(ok)))
+            .on_bound(move |a| {
+                let _ = tx.send(a.to_vec());
+            });
+        let one = || vec!["127.0.0.1:0".parse().unwrap()];
+        let binds = Binds {
+            native: one(),
+            compat: one(),
+            graphql: one(),
+            admin: one(),
+        };
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(api.serve(binds, stop.clone()));
+        let addrs = rx.await.unwrap();
+        let at = |n: &str| addrs.iter().find(|(k, _)| *k == n).unwrap().1;
+        let calls = [
+            (at("native"), "GET /n"),
+            (at("compat"), "GET /c"),
+            (at("compat"), "GET /no-such-route"),
+            (at("graphql"), "POST /graphql"),
+            (at("admin"), "GET /healthz"),
+        ];
+        let ids = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            calls.map(|(a, line)| {
+                let mut c = std::net::TcpStream::connect(a).unwrap();
+                let req = format!(
+                    "{line} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                c.write_all(req.as_bytes()).unwrap();
+                let mut s = String::new();
+                let _ = c.read_to_string(&mut s);
+                s.lines()
+                    .find_map(|l| l.strip_prefix("x-kdx-instance: "))
+                    .unwrap_or_else(|| panic!("{line}: no instance header in {s}"))
+                    .to_string()
+            })
+        })
+        .await
+        .unwrap();
+        let id = instance_id();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(ids.iter().all(|x| x == id), "{ids:?}");
+        stop.cancel();
+        task.await.unwrap().unwrap();
     }
 
     /// `[api.request_log]`: the compat and GraphQL listeners log one line per request (the
