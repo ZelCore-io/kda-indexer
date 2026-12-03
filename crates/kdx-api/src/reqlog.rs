@@ -349,7 +349,7 @@ impl RequestLog {
     }
 
     /// True when the socket peer is in `internal_clients` (see [`Settings::internal_clients`]).
-    pub fn is_internal(&self, peer: IpAddr) -> bool {
+    pub fn is_internal_client(&self, peer: IpAddr) -> bool {
         self.0.internal_clients.iter().any(|n| n.contains(peer))
     }
 
@@ -490,7 +490,7 @@ pub async fn layer(
     // Loopback is judged on the client address (as `client`); `internal_clients` on the socket
     // peer alone: an internal peer connects straight to the listener, and a header must not
     // be able to make a client look internal.
-    let local = ip.is_some_and(is_loopback) || peer.is_some_and(|p| log.is_internal(p.ip()));
+    let local = ip.is_some_and(is_loopback) || peer.is_some_and(|p| log.is_internal_client(p.ip()));
     let mut resp = next.run(req).await;
     let body = resp.extensions_mut().remove::<GraphqlBody>();
     let reject = resp.extensions().get::<Reject>().map(|r| r.0);
@@ -601,7 +601,7 @@ mod tests {
         // Empty list: nobody (loopback is `is_loopback`'s business).
         let none = log(&[]);
         for a in ["192.0.2.10", "2001:db8::1", "127.0.0.1"] {
-            assert!(!none.is_internal(ip(a)), "{a}");
+            assert!(!none.is_internal_client(ip(a)), "{a}");
         }
         let l = log(&[
             "192.0.2.10",
@@ -620,18 +620,18 @@ mod tests {
             "::ffff:192.0.2.10",
             "::ffff:198.51.100.7",
         ] {
-            assert!(l.is_internal(ip(a)), "{a}");
+            assert!(l.is_internal_client(ip(a)), "{a}");
         }
         for a in [
             "192.0.2.11",
-            "198.51.101.1",
+            "203.0.113.1",
             "203.0.113.9",
             "2001:db8:3::1",
             "2001:db8:2::8",
-            "2001:db9:1::1",
+            "2001:db8:ffff::1",
             "10.0.0.1",
         ] {
-            assert!(!l.is_internal(ip(a)), "{a}");
+            assert!(!l.is_internal_client(ip(a)), "{a}");
         }
     }
 

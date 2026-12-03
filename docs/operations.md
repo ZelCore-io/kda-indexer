@@ -657,8 +657,17 @@ listener sees as the peer of the connection, not on `X-Forwarded-For` (`api.trus
 does not apply), so a client cannot make itself internal with a header. That is why the
 peers must connect to the compat and GraphQL listeners directly, on the private interface,
 not through the load balancer: through it the peer is the balancer, which must not be listed
-(it would hide all client traffic). A bad entry, or one with prefix `/0`, stops the start
-with an error naming it (the check runs when the config loads, also with `enabled = false`).
+(it would hide all client traffic). The start stops with an error naming the entry when:
+
+- an entry is not an IP or CIDR, or its prefix is not plain decimal digits (no sign, no
+  leading zeros: `/+24` and `/024` are refused, so each network has one spelling);
+- an entry covers a whole address family, however it is written: `0.0.0.0/0`, `::/0`, and also
+  `0.0.0.0/00`, `::/000` or the IPv4-mapped `::ffff:0.0.0.0/96` (a mapped network is its IPv4
+  equivalent), because it would mark every client local;
+- an entry overlaps an `api.trusted_proxies` entry (the error names both), because a listed
+  proxy would hide all client traffic.
+
+The checks run when the config loads, also with `enabled = false`.
 The address itself is never written to the log.
 
 One line, for example:
@@ -675,7 +684,7 @@ One line, for example:
 | `route` | the route template that served it (null when none matched) |
 | `status`, `ms` | status the client got (the limits' 429/503/504 included) and the time to the response head |
 | `client` | keyed hash of the client address (after `api.trusted_proxies`); absent with `client_ip = "omit"` |
-| `local` | `true` when the client address (as for `client`, after `api.trusted_proxies`) is loopback (127.0.0.0/8 or ::1), or the socket peer is in `internal_clients`; absent otherwise, and written with `client_ip = "omit"` too. The address itself is never written. `hourly_check.py` skips these lines, so its own loopback replays are not sampled again |
+| `local` | `true` when the client address (as for `client`, after `api.trusted_proxies`) is loopback (127.0.0.0/8 or ::1), or the socket peer is in `internal_clients`; absent otherwise, and written with `client_ip = "omit"` too. The address itself is never written. `hourly_check.py` skips these lines, so its own loopback replays, and those of the `internal_clients` peers, are not sampled again |
 | `reject` | which of our own limits refused the request; absent when none did. `rate` (429, the per-client token bucket), `in_flight` (503 with `Retry-After: 1`, `api.max_in_flight`), `deadline` (504, the request deadline passed: the listener cut the request, or its read ran out of time), `heavy_queue` (503 with `Retry-After: 1`, the client already has `api.heavy_waiting_per_client` heavy reads waiting behind its running one; default 32, raise it if wallets with many accounts are refused, lower it to shed one client's load sooner), `v1txs_slots` (503 with `Retry-After: 1`, no `/v1/txs` slot within the deadline), `search_client` (429, the client's search queue is full), `search_wait` (504, the deadline passed while the search waited behind the client's earlier ones), `search_global` (503, `search.concurrency` searches run) |
 | `tip_min`, `tip_max`, `lag_max` | lowest and highest indexed chain height and the largest chain lag, as last sampled for `/metrics` (at most 10 s old) |
 | `gql` | GraphQL POST only: the body's `operationName`, `query` and `variables` (each request of a batch) |
