@@ -361,6 +361,17 @@ fn replica_supply_skew(
     Some(pair)
 }
 
+/// A `/result` difference `/poll`'s cut-down rendering of an older tx can make on its own:
+/// a failure's `callStack` (served `[]`) or `info` (served `<toplevel>:0`), or a `refInfo` the
+/// node's object lacks (a guard served without it).
+fn poll_result_rendering(e: &DiffEntry) -> bool {
+    let p = e.path.as_str();
+    p == "/result/error/callStack"
+        || p.starts_with("/result/error/callStack/")
+        || p == "/result/error/info"
+        || (p.starts_with("/result/") && p.ends_with("/refInfo") && e.b.is_none())
+}
+
 /// Replica pair: splits off the route-intrinsic tolerance entries (`/stats` count and
 /// supply inside their tolerance, which move on every block, so two independently tailing
 /// stores differ there whenever they read different tips). Returns the other entries and
@@ -2381,6 +2392,29 @@ impl Ctx {
         curl_b: String,
         note: Option<String>,
     ) -> Outcome {
+        self.finish_on(
+            req, ta, b_name, pa, b_status, b_body, d, legacy, curl_b, note, false,
+        )
+    }
+
+    /// [`Ctx::finish`]; `bound_node`: B is the node's Merkle-bound payload output and A is
+    /// ours (the compat/node pair of `/txs/tx` and `/txs/txs`), so the allowlist entries
+    /// marked `not_on_bound_node` are skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_on(
+        &self,
+        req: &Request,
+        ta: &Target,
+        b_name: &str,
+        pa: &Paged,
+        b_status: Option<u16>,
+        b_body: String,
+        d: Vec<DiffEntry>,
+        legacy: bool,
+        curl_b: String,
+        note: Option<String>,
+        bound_node: bool,
+    ) -> Outcome {
         // A pair of two kda-indexer targets (primary and replica) has no allowlist: the
         // entries explain differences from chainweb-data, the node or kda-txs, never between
         // two copies of this indexer. Only the route-intrinsic `/stats` tolerances apply
@@ -2397,9 +2431,13 @@ impl Ctx {
         } else {
             let a_headers: Vec<(String, String)> =
                 pa.pages.iter().flat_map(|c| c.headers.clone()).collect();
-            let c = self
-                .allow
-                .classify_known(&req.route, &req.path_and_query, &a_headers, &d);
+            let c = self.allow.classify_known_on(
+                &req.route,
+                &req.path_and_query,
+                &a_headers,
+                &d,
+                bound_node,
+            );
             (c.unexplained.clone(), c.ids.clone(), c)
         };
         let (legacy_entries, other): (Vec<_>, Vec<_>) = if legacy {
@@ -2877,16 +2915,25 @@ impl Ctx {
             (_, Value::Object(_)) => oracle::project_tx_detail(a_body),
             _ => Value::Null,
         };
-        // The result and the events are the Merkle-bound payload output's when it reads
-        // (`bound`), else `/poll`'s re-rendering ([`oracle::from_poll`]).
+        // The result, events, continuation, gas, logs and txId are the Merkle-bound payload
+        // output's when it reads (`bound`), else `/poll`'s re-rendering
+        // ([`oracle::from_poll`]).
         let bound = oracle::bound_output(&entry, tx.as_ref()).is_some();
-        // Ours' events are compared exactly, `refSpec` order included, against the payload's
-        // (the set rule of `normalize` stays for stock, whose order is a stock-compat matter).
-        let exact = ta.kind == crate::config::TargetKind::KdaIndexerCompat && !va.is_null();
-        let (ea, eb) = (
-            crate::normalize::exact_events(&va),
-            crate::normalize::exact_events(&vb),
-        );
+        // Ours' events and continuation are compared exactly, `refSpec` order included,
+        // against the payload's (the set rule of `normalize` stays for stock, whose order is a
+        // stock-compat matter).
+        let compat = ta.kind == crate::config::TargetKind::KdaIndexerCompat;
+        let exact = compat && !va.is_null();
+        let exact_pairs: Vec<(&str, Value, Value)> = ["events", "continuation"]
+            .into_iter()
+            .map(|k| {
+                (
+                    k,
+                    crate::normalize::exact_field(&va, k),
+                    crate::normalize::exact_field(&vb, k),
+                )
+            })
+            .collect();
         normalize(&req.route, &mut va);
         normalize(&req.route, &mut vb);
         let mut d = if va.is_null() {
@@ -2913,15 +2960,19 @@ impl Ctx {
         // Differences only `/poll`'s rendering can make, when the payload output does not
         // read: never a node-diff, never a match (`node-unprovable`).
         let mut unprovable = Vec::new();
-        let events_diff = d
-            .iter()
-            .any(|e| e.path == "/events" || e.path.starts_with("/events/"));
-        if exact && ea != eb && !events_diff {
+        for (k, xa, xb) in exact_pairs {
+            let top = format!("/{k}");
+            let already = d
+                .iter()
+                .any(|e| e.path == top || e.path.starts_with(&format!("{top}/")));
+            if !exact || xa == xb || already {
+                continue;
+            }
             let e = DiffEntry {
-                path: "/events".into(),
+                path: top,
                 kind: DiffKind::Changed,
-                a: Some(ea),
-                b: Some(eb),
+                a: Some(xa),
+                b: Some(xb),
             };
             if bound {
                 d.push(e);
@@ -2932,13 +2983,13 @@ impl Ctx {
         }
         if !bound && !va.is_null() {
             // `/poll` cuts an older tx's result down (a guard without `refInfo`, a failure's
-            // `callStack: []`); its status is never re-rendered.
+            // `callStack: []` and `info`); its status is never re-rendered. Only those
+            // differences are unprovable; any other under `/result` stays a node-diff.
             let status = d
                 .iter()
                 .any(|e| e.path == "/result" || e.path == "/result/status");
             if !status {
-                let (u, rest): (Vec<_>, Vec<_>) =
-                    d.into_iter().partition(|e| e.path.starts_with("/result/"));
+                let (u, rest): (Vec<_>, Vec<_>) = d.into_iter().partition(poll_result_rendering);
                 unprovable.extend(u);
                 d = rest;
             }
@@ -2964,7 +3015,9 @@ impl Ctx {
             _ => None,
         };
         let b_body = serde_json::to_string(&entry).unwrap_or_default();
-        let o = self.finish(
+        // Against the bound payload output, the entries marked `not_on_bound_node` do not
+        // apply to ours: their reason (the node's cut-down rendering) is not this side.
+        let o = self.finish_on(
             req,
             ta,
             "node",
@@ -2975,6 +3028,7 @@ impl Ctx {
             legacy,
             curl_b.clone(),
             note,
+            bound && compat,
         );
         if unprovable.is_empty() || matches!(o.class.as_str(), "diff" | "known-gap") {
             return o;

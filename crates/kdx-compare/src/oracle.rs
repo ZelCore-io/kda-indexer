@@ -180,11 +180,11 @@ pub fn bound_output<'a>(poll: &Value, tx: Option<&'a DecodedTx>) -> Option<&'a V
 }
 
 /// Node `/poll` entry + canonical header (+ the payload tx, for the command fields) ->
-/// projection. The `result` and the `events` are the Merkle-bound payload output's
-/// ([`bound_output`]) when it reads: `/poll` re-renders older txs' outputs (a module
-/// reference's `refSpec` sorted, a guard without `refInfo`, a failure with `callStack: []`).
-/// Else they are `/poll`'s, and the caller treats a difference only that rendering can make
-/// as unprovable.
+/// projection. The `result`, `events`, `continuation`, `gas`, `logs` and `txId` are the
+/// Merkle-bound payload output's ([`bound_output`]) when it reads: `/poll` re-renders older
+/// txs' outputs (a module reference's `refSpec` sorted, a guard without `refInfo`, a failure
+/// with `callStack: []`). Else they are `/poll`'s, and the caller treats a difference only
+/// that rendering can make as unprovable.
 pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value {
     let hf = header_fields(header);
     let mut m = Map::new();
@@ -193,13 +193,13 @@ pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value 
         m.insert(k.into(), hf.get(k).cloned().unwrap_or(Value::Null));
     }
     let out = bound_output(poll, tx);
-    m.insert("result".into(), get(out.unwrap_or(poll), "result"));
-    m.insert("gas".into(), get(poll, "gas"));
-    m.insert("logs".into(), get(poll, "logs"));
-    m.insert("txid".into(), get(poll, "txId"));
-    m.insert("continuation".into(), get(poll, "continuation"));
-    let events = out
-        .unwrap_or(poll)
+    let src = out.unwrap_or(poll);
+    m.insert("result".into(), get(src, "result"));
+    m.insert("gas".into(), get(src, "gas"));
+    m.insert("logs".into(), get(src, "logs"));
+    m.insert("txid".into(), get(src, "txId"));
+    m.insert("continuation".into(), get(src, "continuation"));
+    let events = src
         .get("events")
         .and_then(Value::as_array)
         .map(|evs| {

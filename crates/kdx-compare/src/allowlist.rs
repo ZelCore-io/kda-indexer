@@ -74,6 +74,11 @@ pub struct Entry {
     /// allows at most 1.5 × this per hour of the window.
     #[serde(default)]
     pub baseline_per_hour: Option<f64>,
+    /// Optional, default false: the entry does not apply where B is the node's Merkle-bound
+    /// payload output (ours on `/txs/tx` and `/txs/txs` against the node), because its reason
+    /// is the node's re-rendering and that side is the stored output itself.
+    #[serde(default)]
+    pub not_on_bound_node: bool,
     /// Required: PROPOSED, ACCEPTED or KNOWN-GAP.
     pub status: Status,
     pub reason: String,
@@ -141,7 +146,7 @@ impl Allowlist {
         let mut unexplained = Vec::new();
         let mut ids: Vec<String> = Vec::new();
         for d in diffs {
-            match self.hit(route, request, a_headers, d) {
+            match self.hit(route, request, a_headers, d, false) {
                 Some(e) if e.status != Status::KnownGap => push_id(&mut ids, &e.id),
                 _ => unexplained.push(d.clone()),
             }
@@ -158,9 +163,22 @@ impl Allowlist {
         a_headers: &[(String, String)],
         diffs: &[DiffEntry],
     ) -> Classified {
+        self.classify_known_on(route, request, a_headers, diffs, false)
+    }
+
+    /// [`Allowlist::classify_known`]; with `bound_node` (B is the node's Merkle-bound payload
+    /// output, A is ours) the entries marked `not_on_bound_node` are skipped.
+    pub fn classify_known_on(
+        &self,
+        route: &RouteKind,
+        request: &str,
+        a_headers: &[(String, String)],
+        diffs: &[DiffEntry],
+        bound_node: bool,
+    ) -> Classified {
         let mut c = Classified::default();
         for d in diffs {
-            match self.hit(route, request, a_headers, d) {
+            match self.hit(route, request, a_headers, d, bound_node) {
                 Some(e) if e.status == Status::KnownGap => {
                     push_id(&mut c.known_ids, &e.id);
                     c.known.push(d.clone());
@@ -187,6 +205,7 @@ impl Allowlist {
         request: &str,
         a_headers: &[(String, String)],
         d: &DiffEntry,
+        bound_node: bool,
     ) -> Option<&Entry> {
         // A streamed `/v1/txs` hash or row difference is a diff whatever the allowlist
         // says: a request-scoped `/**` entry must not explain it.
@@ -197,7 +216,8 @@ impl Allowlist {
             return None;
         }
         let fits = |e: &&Entry| {
-            (e.route == "*" || e.route == route.as_str())
+            !(bound_node && e.not_on_bound_node)
+                && (e.route == "*" || e.route == route.as_str())
                 && e.condition.matches(d.kind)
                 && e.request_contains
                     .as_deref()

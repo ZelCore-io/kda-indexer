@@ -156,12 +156,12 @@ fn sort_keys(v: &mut Value) {
     }
 }
 
-/// The `events` of a projected tx row with its keys sorted and nothing else touched: a module
-/// reference's `refSpec` keeps its order. For the pairs whose other side is the block
-/// payload's own output (ours against the node on `/txs/tx` and `/txs/txs`), where the order
-/// is the node's and [`refspec_as_set`] would hide a wrong one.
-pub(crate) fn exact_events(row: &Value) -> Value {
-    let mut e = row.get("events").cloned().unwrap_or(Value::Null);
+/// A top-level field of a projected tx row (`events`, `continuation`) with its keys sorted and
+/// nothing else touched: a module reference's `refSpec` keeps its order. For the pairs whose
+/// other side is the block payload's own output (ours against the node on `/txs/tx` and
+/// `/txs/txs`), where the order is the node's and [`refspec_as_set`] would hide a wrong one.
+pub(crate) fn exact_field(row: &Value, key: &str) -> Value {
+    let mut e = row.get(key).cloned().unwrap_or(Value::Null);
     sort_keys(&mut e);
     e
 }

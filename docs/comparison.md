@@ -616,7 +616,10 @@ wrong. Each entry names the function and the read in `node_read`:
   ruling of 2026-11-19, with the node as the reference; the harness does not read the node per
   record for these (`failed-tx-callstack`, `failed-tx-error-info`). Only a `callStack` stock has
   and ours lacks, and an `info` where ours answers the node's `<toplevel>:0`, are accepted;
-  ours having a `callStack`, or any other `info` of ours, is reported;
+  ours having a `callStack`, or any other `info` of ours, is reported. Narrowed on
+  2026-12-04 (`not_on_bound_node`): neither entry applies to ours against the node on
+  `/txs/tx` and `/txs/txs` when the node side is the bound payload output, which holds the
+  full failure, so a cut-down failure from ours is a diff there;
 - stale supply: stock's `networkInfo.coinsInCirculation` is lower while the node's tip is above
   stock's own `lastBlockHeight` (suite rule `networkInfo-coins-stale`).
 
@@ -699,13 +702,17 @@ as proven.
 
 - **`/txs/tx` and `/txs/txs`.** The same pair compares the request key's row against the
   node's projection: `/poll` places it, the canonical header gives the block fields, the
-  signed command in that block's `payloadWithOutputs` the command fields, and `result` and
-  `events` come from the payload's output, its bytes recomputed up to the header's
-  `payloadHash`. `/poll` serves them only when that output does not read or does not hash to
-  the header. Ours' events are compared exactly there, a module reference's `refSpec` order
-  included. When the result and events are `/poll`'s, a difference only its re-rendering can
-  make (in `result` other than its status, or a `refSpec` order) is `node-unprovable`, never
-  a match and never a diff. Every other pair compares a `refSpec` as a set (`normalize`):
+  signed command in that block's `payloadWithOutputs` the command fields, and `result`,
+  `events`, `continuation`, `gas`, `logs` and `txid` come from the payload's output, its
+  bytes recomputed up to the header's `payloadHash`. `/poll` serves them only when that
+  output does not read or does not hash to the header. Ours' events and continuation are
+  compared exactly there, a module reference's `refSpec` order included, and the allowlist
+  entries marked `not_on_bound_node` (`failed-tx-callstack`, `failed-tx-error-info`) do not
+  apply. When these fields are `/poll`'s, a difference only its re-rendering can make is
+  `node-unprovable`, never a match and never a diff: a failure's `callStack` or `info`, a
+  `refInfo` missing on the node side, or a `refSpec` order in the events or the
+  continuation. Any other difference, inside `result` too, stays a diff. Every other pair
+  compares a `refSpec` as a set (`normalize`):
   the stock pairs (chainweb-data, kda-txs and stock against the node), whose order is a
   stock-compat matter, and the referees whose other side is `/poll` or a stock row (offset
   shift, events gap, orphan pair, the kda-txs tie-break).

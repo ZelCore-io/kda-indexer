@@ -34,6 +34,18 @@ async fn check_with(
     budget: Option<usize>,
     extra: &str,
 ) -> (Outcome, Value) {
+    check_kind(node, path, body, budget, extra, "kda_indexer_compat").await
+}
+
+/// [`check_with`] with A of target kind `kind`.
+async fn check_kind(
+    node: NodeMock,
+    path: &str,
+    body: Value,
+    budget: Option<usize>,
+    extra: &str,
+    kind: &str,
+) -> (Outcome, Value) {
     let dir = tempfile::tempdir().unwrap();
     let (nu, au) = (node_server(node).await, ours(body).await);
     let allow =
@@ -53,7 +65,7 @@ url = "{nu}"
 timeout_ms = 20000
 [targets.a]
 url = "{au}"
-kind = "kda_indexer_compat"
+kind = "{kind}"
 "#
     ))
     .unwrap();
@@ -773,8 +785,8 @@ fn cut_guard() -> Value {
 /// `/poll`'s cut-down rendering of an older tx. Ours equal to the payload: a match (RED with
 /// `from_poll` taking `result` from `/poll`: a diff for the guard, the visible
 /// `failed-tx-callstack`/`failed-tx-error-info` hits for the failure). Ours equal to `/poll`'s
-/// cut-down guard: a diff. Ours equal to the cut-down failure: those allowlist entries'
-/// visible hits (they cover `/result/error/callStack` and `info` on every pair), never a match.
+/// cut-down guard: a diff. Ours equal to the cut-down failure: a diff with no allowlist id
+/// (N1: those entries are `not_on_bound_node`; RED, allowlisted, without the flag).
 #[tokio::test]
 async fn tx_pair_result_is_the_payload_outputs_not_polls() {
     let t = NodeTx::exec(0, H, CODE);
@@ -786,10 +798,8 @@ async fn tx_pair_result_is_the_payload_outputs_not_polls() {
     let (t, node, mut row) = older_failed();
     row["result"] = cut_failure()["error"].clone();
     let (o, _) = check(node, &tx_path(&t), row, None).await;
-    assert_eq!(o.class, "allowlisted", "ours = /poll's cut-down failure");
-    let mut ids = o.allowlist_ids.clone();
-    ids.sort();
-    assert_eq!(ids, ["failed-tx-callstack", "failed-tx-error-info"]);
+    assert_eq!(o.class, "diff", "ours = /poll's cut-down failure");
+    assert!(o.allowlist_ids.is_empty(), "{:?}", o.allowlist_ids);
     let guard = || {
         let t = NodeTx::exec_with(0, H, CODE, |o| o["result"] = full_guard());
         let mut node = node_with(&[&t]);
@@ -917,4 +927,81 @@ async fn tx_pair_refspec_order_on_poll_alone_is_unprovable() {
         json!([ACCT, "k:z", modref(SORTED)]);
     let (o, _) = check(node, &tx_path(&t), modref_row(&t, COMMITTED), None).await;
     assert_eq!(o.class, "node-unprovable", "{:?}", o.record);
+}
+
+/// N2: without a bound payload only the differences `/poll`'s cut-down rendering makes on its
+/// own (`callStack`, `info`, a missing `refInfo`) are `node-unprovable`; another difference
+/// under `/result` (a data value) stays a diff (RED, node-unprovable, with every `/result/`
+/// difference moved).
+#[tokio::test]
+async fn tx_pair_unbound_payload_keeps_other_result_differences_as_diffs() {
+    // The header commits to the guard as `/poll` renders it; the tampered output is not read.
+    let unbound = || {
+        let mut t = NodeTx::exec_with(0, H, CODE, |o| o["result"] = cut_guard());
+        tamper_output(&mut t, |o| o["result"] = full_guard());
+        let node = node_with(&[&t]);
+        (t, node)
+    };
+    let (t, node) = unbound();
+    let mut row = t.v1_row();
+    row["result"] = full_guard()["data"].clone();
+    let (o, _) = check(node, &tx_path(&t), row.clone(), None).await;
+    assert_eq!(
+        o.class, "node-unprovable",
+        "missing refInfo: {:?}",
+        o.record
+    );
+    let (_, node) = unbound();
+    let mut bad = row.clone();
+    bad["result"]["fun"] = json!("ns.m.other");
+    let (o, _) = check(node, &tx_path(&t), bad, None).await;
+    assert_eq!(o.class, "diff", "a data value: {:?}", o.record);
+}
+
+/// A defpact continuation whose yield holds a module reference in `spec` order.
+fn cont_value(spec: [&str; 2]) -> Value {
+    json!({"pactId": "P", "step": 0, "stepCount": 2, "executed": null, "stepHasRollback": false,
+        "continuation": {"def": "ns.m.p", "args": [modref(spec)]},
+        "yield": {"data": {"r": modref(spec)}, "provenance": null, "source": "0"}})
+}
+
+/// A tx whose payload output commits the continuation in `COMMITTED` order; `/poll` serves
+/// it in `SORTED` order.
+fn cont_tx() -> (NodeTx, NodeMock) {
+    let t = NodeTx::exec_with(0, H, CODE, |o| o["continuation"] = cont_value(COMMITTED));
+    let mut node = node_with(&[&t]);
+    node.polls.get_mut(&t.rk).unwrap().1["continuation"] = cont_value(SORTED);
+    (t, node)
+}
+
+/// N3: on the compat/node pair the continuation is the bound payload output's and compared
+/// exactly. Ours equal to the payload, `/poll` sorting the `refSpec`: a match (RED, diff,
+/// with `from_poll` taking the continuation from `/poll`). Ours in another `refSpec` order
+/// than the payload's: a diff (RED, match, without `/continuation` in the exact re-check).
+#[tokio::test]
+async fn tx_pair_compares_the_continuation_exactly_against_the_payload() {
+    let (t, node) = cont_tx();
+    let mut row = t.v1_row();
+    row["continuation"] = cont_value(COMMITTED);
+    let (o, _) = check(node, &tx_path(&t), row.clone(), None).await;
+    assert_eq!(o.class, "match", "ours = payload: {:?}", o.record);
+    let (_, node) = cont_tx();
+    row["continuation"] = cont_value(SORTED);
+    let (o, _) = check(node, &tx_path(&t), row, None).await;
+    assert_eq!(o.class, "diff", "ours = /poll's order: {:?}", o.record);
+    let paths: Vec<_> = o
+        .record
+        .unwrap()
+        .diff
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    assert_eq!(paths, ["/continuation"]);
+    // A stock A (chainweb-data) against the node keeps the set rule: its order is a
+    // stock-compat matter.
+    let (t, node) = cont_tx();
+    let mut row = t.v1_row();
+    row["continuation"] = cont_value(SORTED);
+    let (o, _) = check_kind(node, &tx_path(&t), row, None, "", "chainweb_data").await;
+    assert_eq!(o.class, "match", "stock keeps the set rule: {:?}", o.record);
 }
