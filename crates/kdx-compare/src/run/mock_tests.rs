@@ -9411,36 +9411,33 @@ async fn cont_payload_data_stays_when_the_node_read_fails() {
     }
 }
 
-/// `/txs/account/{account}` with ours' `next` cursor (seen live 2026-12-01: chainweb-data
-/// answers 500, it cannot read our cursor; ours 200 with rows): `oracle-fault`, never
-/// `match`, and only there. Ours failing, a stock status other than 5xx, or a request
-/// without our cursor stays a normal compare.
-#[tokio::test]
-async fn account_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
-    let ours_rows = r#"[{"amount":"20.0","blockHash":"rW7X","chain":2,"height":7453371,"idx":0,"requestKey":"3efs","token":"coin"}]"#;
-    let run = |path: &'static str,
-               (sa, a_body): (u16, &'static str),
-               (sb, b_body): (u16, &'static str)| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let side = |status: u16, body: &'static str| {
-            Router::new().fallback(move || async move {
-                (
-                    axum::http::StatusCode::from_u16(status).unwrap(),
-                    [("content-type", "application/json")],
-                    body,
-                )
-            })
-        };
-        let (nu, au, bu) = (
-            node_server(NodeMock::default()).await,
-            serve(side(sa, a_body)).await,
-            serve(side(sb, b_body)).await,
-        );
-        let allow =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
-        let out = dir.path();
-        let cfg: CompareConfig = toml::from_str(&format!(
-            r#"
+/// One compare of `path` against a mock ours (`kda_indexer_compat`) and a mock stock
+/// (`chainweb_data`) answering the given status and body: the record's class.
+async fn rest_compare_class(
+    path: &'static str,
+    (sa, a_body): (u16, &'static str),
+    (sb, b_body): (u16, &'static str),
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let side = |status: u16, body: &'static str| {
+        Router::new().fallback(move || async move {
+            (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                [("content-type", "application/json")],
+                body,
+            )
+        })
+    };
+    let (nu, au, bu) = (
+        node_server(NodeMock::default()).await,
+        serve(side(sa, a_body)).await,
+        serve(side(sb, b_body)).await,
+    );
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let out = dir.path();
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
 network = "mainnet01"
 rate_rps = 1000.0
 follow_depth = 0
@@ -9457,11 +9454,20 @@ kind = "kda_indexer_compat"
 url = "{bu}"
 kind = "chainweb_data"
 "#
-        ))
-        .unwrap();
-        let ctx = Ctx::new(cfg).await.unwrap();
-        compare(&ctx, path).await.0
-    };
+    ))
+    .unwrap();
+    let ctx = Ctx::new(cfg).await.unwrap();
+    compare(&ctx, path).await.0
+}
+
+/// `/txs/account/{account}` with ours' `next` cursor (seen live 2026-12-01: chainweb-data
+/// answers 500, it cannot read our cursor; ours 200 with rows): `oracle-fault`, never
+/// `match`, and only there. Ours failing, a stock status other than 5xx, or a request
+/// without our cursor stays a normal compare.
+#[tokio::test]
+async fn account_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
+    let ours_rows = r#"[{"amount":"20.0","blockHash":"rW7X","chain":2,"height":7453371,"idx":0,"requestKey":"3efs","token":"coin"}]"#;
+    let run = rest_compare_class;
     let ours_cursor = "/txs/account/w:EY2C:keys-any?limit=100&next=AQBxursCABAAAACtbtcs";
     assert!(super::has_our_cursor(ours_cursor));
     assert_eq!(
@@ -9495,6 +9501,76 @@ kind = "chainweb_data"
     assert!(!super::has_our_cursor(stock_cursor));
     let c = run(stock_cursor, (200, ours_rows), (500, "x")).await;
     assert!(c != "oracle-fault" && c != "match", "{c}");
+}
+
+/// `/txs/events` and `/txs/search` with ours' `next` cursor (seen live 2026-12-03:
+/// chainweb-data answers `500 Something went wrong` in under 1 ms, ours a 200 list): the same
+/// `oracle-fault` gate as `/txs/account`. Ours failing, a stock 5xx that carries data, or a
+/// request without our cursor stays a normal compare, never `oracle-fault` and never `match`.
+#[tokio::test]
+async fn events_and_search_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
+    let ours_rows = r#"[{"blockHash":"rW7X","chain":2,"height":7453371,"idx":0,"requestKey":"3efs","name":"TRANSFER"}]"#;
+    let stock_rows = r#"[{"blockHash":"zzzz","chain":2,"height":7453371,"idx":0,"requestKey":"other","name":"TRANSFER"}]"#;
+    for base in [
+        "/txs/events?search=x&limit=100",
+        "/txs/search?search=x&limit=100",
+    ] {
+        let with = |cursor: &str| format!("{base}&next={cursor}");
+        let ours_cursor: &'static str = Box::leak(with("AQBxhbICAAEAAAPLvuva").into_boxed_str());
+        assert!(super::has_our_cursor(ours_cursor));
+        assert_eq!(
+            rest_compare_class(ours_cursor, (200, ours_rows), (500, "Something went wrong")).await,
+            "oracle-fault",
+            "{base}"
+        );
+        assert_eq!(
+            rest_compare_class(ours_cursor, (200, "[]"), (502, "")).await,
+            "oracle-fault",
+            "{base}"
+        );
+        // Ours failing too: ours' own error (`a-error`), not the oracle's fault.
+        assert_eq!(
+            rest_compare_class(
+                ours_cursor,
+                (500, "Something went wrong"),
+                (500, "Something went wrong")
+            )
+            .await,
+            "a-error",
+            "{base}"
+        );
+        assert_eq!(
+            rest_compare_class(ours_cursor, (400, "invalid cursor"), (500, "x")).await,
+            "diff",
+            "{base}"
+        );
+        // Ours answers no list.
+        let c = rest_compare_class(ours_cursor, (200, "not json"), (500, "x")).await;
+        assert_ne!(c, "oracle-fault", "{base}");
+        // A 5xx that carries data is compared as usual: never an oracle fault, never equal.
+        let c = rest_compare_class(ours_cursor, (200, ours_rows), (500, stock_rows)).await;
+        assert!(c != "oracle-fault" && c != "match", "{base}: {c}");
+        // Without our cursor, or with stock's own format: a normal diff.
+        let c = rest_compare_class(
+            Box::leak(base.to_string().into_boxed_str()),
+            (200, ours_rows),
+            (500, "Something went wrong"),
+        )
+        .await;
+        assert!(c != "oracle-fault" && c != "match", "{base}: {c}");
+        let stock_cursor: &'static str = Box::leak(with("NzQ1MzM3MSwzZWZzLDA").into_boxed_str());
+        assert!(!super::has_our_cursor(stock_cursor));
+        let c = rest_compare_class(stock_cursor, (200, ours_rows), (500, "x")).await;
+        assert!(c != "oracle-fault" && c != "match", "{base}: {c}");
+    }
+    // `/txs/recent` takes no `next`: the gate does not apply there.
+    let c = rest_compare_class(
+        "/txs/recent?next=AQBxhbICAAEAAAPLvuva",
+        (200, ours_rows),
+        (500, "Something went wrong"),
+    )
+    .await;
+    assert!(c != "oracle-fault" && c != "match", "recent: {c}");
 }
 
 /// The oracle's server fault (seen live 2026-12-01: `blocksFromHeight` with an `after`

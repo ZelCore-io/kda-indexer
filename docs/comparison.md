@@ -400,14 +400,16 @@ its doc.
   the value does not percent-decode to a request key (`not-a-request-key`).
 - Stock answers a server fault with no data (GraphQL 5xx or `INTERNAL_SERVER_ERROR` with
   `data` absent, null, or null at every root, seen on `blocksFromHeight` with an `after`
-  cursor; chainweb-data 500 on `/txs/account/{account}` with a `next` cursor in our format,
-  which it cannot read): class `oracle-fault`, counted with stock's errors and as
-  `stock-unavailable` in the hourly check (not compared, never equal). A stock answer with
+  cursor; chainweb-data 500 on `/txs/account/{account}`, `/txs/events` or `/txs/search` with a
+  `next` cursor in our format, which it cannot read): class `oracle-fault`, counted with
+  stock's errors and as `stock-unavailable` in the hourly check (not compared, never equal). A stock answer with
   any data beside the error is compared as usual. Only where ours answered well: on GraphQL
   a 2xx with a `data` object holding every requested root (by alias or name) non-null and
-  no `errors`, on `/txs/account` a 2xx JSON list, and for chainweb-data only with our
-  cursor. Ours failing too is the unexplained diff `/~oracle-fault-ours-unchecked` (GraphQL)
-  or a normal compare (REST). The same GraphQL gate applies where stock did not answer at
+  no `errors`, on `/txs/account`, `/txs/events` and `/txs/search` a 2xx JSON list, and for
+  chainweb-data only with our cursor and a 5xx body that holds no data (a plain-text fault or
+  an empty body; a 5xx carrying JSON data is compared as usual). `/txs/recent` takes no `next`,
+  so the gate does not apply to it. Ours failing too is the unexplained diff
+  `/~oracle-fault-ours-unchecked` (GraphQL) or a normal compare (REST). The same GraphQL gate applies where stock did not answer at
   all (transport error, timeout, or a 5xx that is not JSON, class `b-error`), `pactQuery`
   included.
   Two exceptions on `block(hash:)` and `transaction(requestKey:)` roots whose argument is
