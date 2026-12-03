@@ -1392,3 +1392,41 @@ async fn a_failed_stock_tip_read_halts_the_run_like_a_request() {
         "a good tip read does not reset the count"
     );
 }
+
+/// The tip read that starts a run goes through the same gate, halt and pause check, and
+/// [`Health::note`] as the refresher's: a stock tip read that fails on a resumed plan (or one
+/// made with `--bound-height`) halts the run before any item is sent.
+#[tokio::test]
+async fn the_tip_read_at_the_start_of_a_run_halts_on_a_stock_failure() {
+    for status in [502u16, 503, 504] {
+        let mut e = env().await;
+        let mut o = opts(&e, write_log(e.dir.path()));
+        o.concurrency = 1;
+        o.bound_height = Some(3000);
+        // Plan only: the tips are read once, by the planner (good answers), nothing is captured.
+        let mut plan = o.clone();
+        plan.plan_only = true;
+        go(&e.cfg, plan).await.unwrap();
+        // Resume with chainweb-data failing every request, its tip read included.
+        let calls = Calls::default();
+        let c = calls.clone();
+        let url = serve(
+            Router::new().fallback(get(move |OriginalUri(u): OriginalUri| {
+                let c = c.clone();
+                async move {
+                    c.lock().unwrap().push(u.to_string());
+                    (axum::http::StatusCode::from_u16(status).unwrap(), "busy")
+                }
+            })),
+        )
+        .await;
+        e.cfg.targets.get_mut("cwd").unwrap().url = url.parse().unwrap();
+        go(&e.cfg, o.clone()).await.unwrap();
+        let m = manifest(&o);
+        assert_eq!(m["status"], "partial", "{status}");
+        assert_eq!(m["runs"][0]["stopped_on"], STOPPED_ON_STOCK_TIMEOUT);
+        assert_eq!(m["runs"][0]["stop_detail"], format!("cwd: status {status}"));
+        // The tip read was the only request stock saw: it halted the run before any item.
+        assert_eq!(calls.lock().unwrap().len(), 1, "{status}");
+    }
+}

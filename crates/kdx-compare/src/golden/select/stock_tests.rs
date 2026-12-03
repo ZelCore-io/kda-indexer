@@ -350,9 +350,10 @@ fn explorer(vars: Value) -> Result<Pinned, String> {
 }
 
 /// Stock reads a transaction's events and transfers by `events_transactionid_idx` and
-/// `transfers_transactionid_idx` (bounded by `first`), `crossChainTransfer` by
-/// `transactiondetails_pactid_idx`, and the counterpart's block and transaction by `Blocks`
-/// hash and `Transfers_pkey`. The explorer page is allowed with `first` from 1 to 20 (or null).
+/// `transfers_transactionid_idx` (all of that transaction's rows, sorted, then `first`),
+/// `crossChainTransfer` by `transactiondetails_pactid_idx` (no `LIMIT`: the transactions that
+/// share the pact id), and the counterpart's block and transaction by `Blocks` hash and
+/// `Transfers_pkey`. The explorer page is allowed with `first` from 1 to 20 (or null).
 #[test]
 fn explorer_transaction_query_is_allowed_with_a_bounded_first() {
     let p = explorer(json!({"first": 10, "transfersFirst2": 10})).unwrap();
@@ -526,6 +527,37 @@ fn connections_stay_out_of_every_other_parent() {
     // The shapes above that are the allowed ones, for contrast.
     assert!(planned(&tx("orphanedTransactions { id hash __typename } sigs { sig } result { ... on TransactionResult { eventCount logs continuation events(first: 5) { totalCount pageInfo { hasNextPage } edges { cursor node { id parameters chainId height } } } } }")).is_ok());
     assert!(planned(&tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { id tokenId crossChainTransfer { id amount block { hash } transaction { hash id result { ... on TransactionResult { goodResult gas logs eventCount } } } } } } } } }")).is_ok());
+}
+
+/// `Block.parent` has a resolver of its own. Under `crossChainTransfer.block` (up to 20 rows) it
+/// would multiply per row, so there the block is leaves only; everywhere else `Block` is as it was.
+#[test]
+fn cross_chain_transfer_block_has_no_parent() {
+    let planned = |q: &str| classify(&g(q, json!({"requestKey": RK})), bound());
+    let blk = |sel: &str| format!("{{ block(hash: \"{RK}\") {{ {sel} }} }}");
+    let tx = |sel: &str| {
+        format!(
+            "query Q($requestKey: String!) {{ transaction(requestKey: $requestKey) {{ {sel} }} }}"
+        )
+    };
+    let cross = |block: &str| {
+        tx(&format!("result {{ ... on TransactionResult {{ transfers(first: 20) {{ edges {{ node {{ crossChainTransfer {{ block {{ {block} }} }} }} }} }} }} }}"))
+    };
+    for q in [
+        cross("parent { hash }"),
+        cross("canonical parent { parent { parent { parent { hash } } } }"),
+        cross("chainId ... on Block { parent { hash } }"),
+    ] {
+        let err = planned(&q).unwrap_err();
+        assert!(err.contains("parent"), "{q}: {err}");
+    }
+    // The explorer's leaves stay allowed there, and `parent` stays allowed where it was.
+    assert!(planned(&cross("canonical chainId hash height")).is_ok());
+    assert!(planned(&tx(
+        "result { ... on TransactionResult { block { parent { parent { hash } } } } }"
+    ))
+    .is_ok());
+    assert!(planned(&blk("parent { hash }")).is_ok());
 }
 
 /// 77 distinct fields in one explorer page: over the old cap of 64, under 96. A page bigger
