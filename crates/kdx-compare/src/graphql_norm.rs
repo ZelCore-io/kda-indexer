@@ -102,10 +102,11 @@ pub fn decimal_zeros_candidates(d: &mut [crate::report::DiffEntry], na: &Value) 
 /// values are numbers equal within the f64 tolerance (the rule that once explained it as
 /// `graphql-r57-float`) becomes an unchecked candidate ([`BALANCE_UNCHECKED_PATH`]) for
 /// `Ctx::gql_balance_exact` to settle on the node. It carries ours' value, the diff path and
-/// what ours' answer `na` (the normalized answer the diff ran on) says of the row: the account
-/// and module from the row or its nearest enclosing object, the chain from the row itself, and
-/// whether the answer's root is a fungible-account root. A difference past the tolerance stays
-/// the plain difference it was.
+/// the row's `chainId` in ours' answer `na` (the normalized answer the diff ran on). The
+/// account, module and chain are not read from response keys here: the node check places the
+/// row from the operation's document (`graphql_balance::place_balance`), and takes the row's
+/// `chainId` only for a row of a list that selects `chainId` under its own name. A difference
+/// past the tolerance stays the plain difference it was.
 pub fn balance_candidates(d: &mut [crate::report::DiffEntry], na: &Value) {
     for e in d.iter_mut() {
         let Some((parent, key)) = e.path.rsplit_once('/') else {
@@ -120,32 +121,16 @@ pub fn balance_candidates(d: &mut [crate::report::DiffEntry], na: &Value) {
         if !matches!((num_f64(a), num_f64(b)), (Some(x), Some(y)) if f64_eq(x, y)) {
             continue;
         }
-        let up = |k: &str| -> Option<String> {
-            let mut p = parent;
-            loop {
-                if let Some(v) = na.pointer(p).and_then(|o| o.get(k)).and_then(Value::as_str) {
-                    return Some(v.to_string());
-                }
-                p = p.rsplit_once('/')?.0;
-            }
-        };
         let chain = na
             .pointer(parent)
             .and_then(|r| r.get("chainId"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        // `/data/<root>/...`: the root's response key must name a fungible-account root (an
-        // alias does not, and is refused).
-        let root = parent.split('/').nth(2).unwrap_or("");
-        let fungible_root = parent.starts_with("/data/") && root.starts_with("fungible");
         e.a = Some(serde_json::json!({
             "field": key,
             "ours": a,
             "at": e.path,
-            "account": up("accountName"),
-            "module": up("fungibleName"),
             "chain": chain,
-            "fungible_root": fungible_root,
         }));
         e.path = BALANCE_UNCHECKED_PATH.into();
     }
@@ -1579,7 +1564,7 @@ mod tests {
     }
 
     /// A balance difference inside the old f64 tolerance is no longer explained: it becomes
-    /// a node candidate carrying ours' value and the row's account, module and chain. Ours
+    /// a node candidate carrying ours' value, its path and the row's chain. Ours
     /// off by 1e-12 on a 250 KDA balance (once accepted as `graphql-r57-float`) is one; a
     /// difference past the tolerance stays the plain difference; other float fields keep
     /// the f64 rule.
@@ -1630,20 +1615,17 @@ mod tests {
         assert_eq!(c["field"], "balance");
         assert_eq!(c["ours"], ours);
         assert_eq!(c["at"], p);
-        assert_eq!(c["account"], "k:abc");
-        assert_eq!(c["module"], "coin");
         assert_eq!(c["chain"], "3");
-        assert_eq!(c["fungible_root"], true);
         assert_eq!(d[0].b, Some(theirs.clone()));
         // Past the tolerance, and not a balance: unchanged.
         assert_eq!(d[1].path, p);
         assert_eq!(d[2].path, "/data/fungibleAccount/accountName");
-        // An aliased root is not a fungible-account root.
+        // Any root is a candidate: the node check places it from the document, or refuses.
         let na = json!({"data": {"x": {"balance": ours}}});
         let mut d = vec![entry("/data/x/balance", &ours, &theirs)];
         balance_candidates(&mut d, &na);
         assert_eq!(d[0].path, BALANCE_UNCHECKED_PATH);
-        assert_eq!(d[0].a.as_ref().unwrap()["fungible_root"], false);
+        assert_eq!(d[0].a.as_ref().unwrap()["chain"], Value::Null);
     }
 
     #[test]

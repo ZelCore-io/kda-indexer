@@ -827,11 +827,30 @@ impl GqlState {
             .is_ok()
     }
 
-    /// Takes one balance-check node read from the run's cap; false once it is spent.
-    pub(crate) fn take_balance_read(&self) -> bool {
+    /// Takes `k` balance-check node reads from the run's cap at once; false (nothing taken)
+    /// when fewer are left.
+    pub(crate) fn take_balance_reads(&self, k: usize) -> bool {
         self.balance_reads
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(k))
             .is_ok()
+    }
+
+    /// Takes `k` node reads from the run's budget at once; false (nothing taken) when fewer
+    /// are left.
+    pub(crate) fn take_node_reads(&self, k: usize) -> bool {
+        self.node_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(k))
+            .is_ok()
+    }
+
+    /// Gives back `k` reads taken by [`Self::take_balance_reads`] and
+    /// [`Self::take_node_reads`] and not made.
+    pub(crate) fn refund_balance_reads(&self, k: usize) {
+        for a in [&self.balance_reads, &self.node_budget] {
+            let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(k))
+            });
+        }
     }
 
     /// The run's unknown-hash state (held only between awaits).
@@ -1231,7 +1250,7 @@ fn malformed_hash_root_each(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec
 /// A field's argument `arg` as a plain string: `$v` names a variable (its string value in
 /// `vars`), `"..."` is a string literal (read as JSON; a block string or an escape JSON does
 /// not share is not read). `None` for anything else, or the argument absent.
-fn string_arg(
+pub(crate) fn string_arg(
     f: &async_graphql_parser::types::Field,
     arg: &str,
     vars: &Map<String, Value>,
@@ -2605,7 +2624,7 @@ impl Ctx {
         // Ours' amount text against the node's TRANSFER event.
         self.gql_decimal_zeros(&mut d, vars, &a.body, st).await;
         // A balance difference within the f64 tolerance: ours exact against the node.
-        self.gql_balance_exact(ta, &mut d, vars, st).await;
+        self.gql_balance_exact(ta, op, &mut d, vars, st).await;
         // Cut nested lists by prefix, ours' rows against the node's payload.
         self.gql_h6_prefix(&mut d, st).await;
         d.extend(h8);

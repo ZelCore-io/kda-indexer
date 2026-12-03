@@ -69,6 +69,8 @@ pub(super) struct NodeMock {
     pub header_by_hash_all_404: bool,
     /// `/cut` reads so far.
     pub cut_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The cut's height on these chains instead of `tip` (a chain behind or ahead).
+    pub cut_heights: HashMap<u8, u64>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -114,7 +116,10 @@ async fn node_server(n: NodeMock) -> String {
                     None => (n.tip, String::new()),
                 };
                 let hashes: serde_json::Map<String, Value> = (0..20u8)
-                    .map(|c| (c.to_string(), json!({"height": tip, "hash": format!("cut-{c}{sfx}")})))
+                    .map(|c| {
+                        let h = n.cut_heights.get(&c).copied().unwrap_or(tip);
+                        (c.to_string(), json!({"height": h, "hash": format!("cut-{c}{sfx}")}))
+                    })
                     .collect();
                 Json(json!({"hashes": hashes, "height": n.tip * 20, "weight": "w"}))
             }),

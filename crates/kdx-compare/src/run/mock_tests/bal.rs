@@ -3,7 +3,9 @@
 //! case is RED with its guard reverted.
 
 use super::*;
+use crate::graphql_balance::BALANCE_NODE_READS;
 use crate::graphql_norm::{f64_eq, num_f64, BALANCE_NODE_PATH, BALANCE_UNCHECKED_PATH};
+use std::sync::atomic::Ordering;
 
 const ACCOUNT: &str = "k:5a1e";
 
@@ -70,22 +72,88 @@ fn node_with(rows: &[(u8, &str)]) -> NodeMock {
     node
 }
 
-/// The diff of one oracle pair through the settle path; `prep` adjusts the context first.
+/// The captured `QFungibleChainAccount` and `QFungibleAccount` shapes the answers below
+/// answer.
+const Q_CHAIN: &str = "query QFungibleChainAccount($accountName: String!, $chainId: String!, \
+    $fungibleName: String) { fungibleChainAccount(accountName: $accountName, chainId: $chainId, \
+    fungibleName: $fungibleName) { chainId accountName balance } }";
+const Q_TOTAL: &str = "query QFungibleAccount($accountName: String!, $fungibleName: String) { \
+    fungibleAccount(accountName: $accountName, fungibleName: $fungibleName) { accountName \
+    fungibleName totalBalance } }";
+
+/// The operation `query` (parsed as a captured `QFungibleChainAccount`, its document `query`).
+fn op_of(query: &str) -> crate::graphql::GqlOp {
+    crate::graphql::GqlOp {
+        query: query.to_string(),
+        ..crate::graphql::parse_op("QFungibleChainAccount", Q_CHAIN, true).unwrap()
+    }
+}
+
+/// The variables the compare sends: the account, chain 3, `coin`.
+fn sent_vars() -> serde_json::Map<String, Value> {
+    h7_vars(&[
+        ("accountName", json!(ACCOUNT)),
+        ("chainId", json!("3")),
+        ("fungibleName", json!("coin")),
+    ])
+}
+
+/// The diff of one oracle pair through the settle path, under [`Q_TOTAL`] or [`Q_CHAIN`] (by
+/// the answer's root); `prep` adjusts the context first.
 async fn settle(
+    node: NodeMock,
+    ours_url: &str,
+    a: crate::graphql::Answer,
+    b: crate::graphql::Answer,
+    prep: impl FnOnce(&Ctx),
+) -> Vec<crate::report::DiffEntry> {
+    settle_left(node, ours_url, a, b, prep).await.0
+}
+
+/// [`settle`], with the run's balance reads and node budget left after it.
+async fn settle_left(
+    node: NodeMock,
+    ours_url: &str,
+    a: crate::graphql::Answer,
+    b: crate::graphql::Answer,
+    prep: impl FnOnce(&Ctx),
+) -> (Vec<crate::report::DiffEntry>, usize, usize) {
+    let q = if a.body["data"].get("fungibleAccount").is_some() {
+        Q_TOTAL
+    } else {
+        Q_CHAIN
+    };
+    settle_op(node, ours_url, a, b, Some(&op_of(q)), prep).await
+}
+
+/// [`settle_left`] under the operation `op` (`None`: no document).
+async fn settle_op(
     node: NodeMock,
     ours_url: &str,
     mut a: crate::graphql::Answer,
     mut b: crate::graphql::Answer,
+    op: Option<&crate::graphql::GqlOp>,
     prep: impl FnOnce(&Ctx),
-) -> Vec<crate::report::DiffEntry> {
+) -> (Vec<crate::report::DiffEntry>, usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     let ctx = gql_ctx_at(node, dir.path(), ours_url).await;
     prep(&ctx);
-    let vars = h7_vars(&[("accountName", json!(ACCOUNT))]);
     let (d, _) = ctx
-        .gql_settle(&ctx.targets["a"], &vars, &mut a, &mut b, 7_000_000, false)
+        .gql_settle_op(
+            &ctx.targets["a"],
+            op,
+            &sent_vars(),
+            &mut a,
+            &mut b,
+            7_000_000,
+            false,
+        )
         .await;
-    d
+    (
+        d,
+        ctx.gql.balance_reads.load(Ordering::Relaxed),
+        ctx.gql.node_budget.load(Ordering::Relaxed),
+    )
 }
 
 /// The single entry left at `path`, and its `why`.
@@ -187,11 +255,32 @@ async fn total_balance_is_the_nodes_exact_sum() {
     ));
     let url = ours(100, &[sum], Arc::default()).await;
     let node = node_with(&rows);
-    let calls = node.calls.clone();
-    let d = settle(node, &url, total_answer(sum), total_answer(stock), |_| {}).await;
+    let (calls, cut_reads) = (node.calls.clone(), node.cut_reads.clone());
+    let (d, left, _) =
+        settle_left(node, &url, total_answer(sum), total_answer(stock), |_| {}).await;
     let ev = accepted(&d);
     assert_eq!(ev["chains"].as_array().unwrap().len(), 20);
     assert_eq!(calls.lock().unwrap().len(), 20);
+    // The cut read before the chain reads: 21 reads in all, none given back.
+    let uncached = cut_reads.load(Ordering::Relaxed);
+    assert_eq!(left, BALANCE_NODE_READS - 21);
+    // A cached cut whose lowest chain is at ours' tip: no cut read, the reserved one given
+    // back.
+    let url = ours(100, &[sum], Arc::default()).await;
+    let node = node_with(&rows);
+    let cut_reads = node.cut_reads.clone();
+    let (d, left, _) = settle_left(node, &url, total_answer(sum), total_answer(stock), |ctx| {
+        ctx.gql.unknown_hash_state().cut = Some(crate::graphql_window::NodeFloor {
+            floor: 100,
+            chain: 0,
+            hash: "cut-0".into(),
+            height: 100,
+        });
+    })
+    .await;
+    accepted(&d);
+    assert_eq!(cut_reads.load(Ordering::Relaxed) + 1, uncached);
+    assert_eq!(left, BALANCE_NODE_READS - 20);
     // Ours 1e-12 over the node's sum, stock its float: refused.
     let off = "1000.123456789014";
     let url = ours(100, &[off], Arc::default()).await;
@@ -285,7 +374,8 @@ async fn a_balance_that_moved_between_the_reads_refuses() {
 #[tokio::test]
 async fn the_runs_balance_read_cap_refuses() {
     let b = "250.123456789012";
-    let url = ours(100, &[b], Arc::default()).await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = ours(100, &[b], log.clone()).await;
     let node = node_with(&[(3, b)]);
     let calls = node.calls.clone();
     let d = settle(
@@ -303,21 +393,208 @@ async fn the_runs_balance_read_cap_refuses() {
     let why = refused(&d, P);
     assert!(why.contains("balance node reads is reached"), "{why}");
     assert!(calls.lock().unwrap().is_empty());
+    // Ours is not read either: the reads are reserved before ours' tip read.
+    // RED with the reservation after the tip read.
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
 }
 
-/// A balance under a root that is not a fungible-account root (an alias) or a row naming no
-/// account refuses without a node read.
+/// M1: totalBalance where a chain has no row and the node's cut, read before the chain
+/// reads, has that chain behind ours' tip. Ours equals the node's partial sum (ours lost a
+/// row on that chain the node has not reached yet): refused, never 0 for that chain.
+/// RED with "no row adds 0" taken without the height check.
 #[tokio::test]
-async fn a_row_the_check_cannot_place_refuses() {
+async fn total_balance_no_row_on_a_chain_behind_ours_refuses() {
+    let rows = [(0u8, "600.000000000001"), (5, "400.123456789012")];
+    let sum = "1000.123456789013";
+    let url = ours(100, &[sum], Arc::default()).await;
+    let mut node = node_with(&rows);
+    node.cut_heights.insert(7, 99);
+    let d = settle(
+        node,
+        &url,
+        total_answer(sum),
+        total_answer("1000.1234567890129"),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, T);
+    assert!(
+        why.contains("chain 7 has no coin row") && why.contains("was 99, below ours' tip 100"),
+        "{why}"
+    );
+}
+
+/// L3: totalBalance with a chain's row read below ours' tip refuses, every chain with no row
+/// being at or above it on the cut. RED with the freshness check on the totalBalance rows
+/// reverted.
+#[tokio::test]
+async fn total_balance_a_row_read_behind_ours_refuses() {
+    let rows = [(0u8, "600.000000000001"), (5, "400.123456789012")];
+    let sum = "1000.123456789013";
+    let url = ours(101, &[sum], Arc::default()).await;
+    let mut node = node_with(&rows);
+    // The node's rows read at 100; its cut at 101 on every chain.
+    node.cut_heights = (0..20).map(|c| (c, 101)).collect();
+    let d = settle(
+        node,
+        &url,
+        total_answer(sum),
+        total_answer("1000.1234567890129"),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, T);
+    assert!(
+        why.contains("the node is behind: chain 0 read at height 100, ours' tip at 101"),
+        "{why}"
+    );
+}
+
+/// L1: a refusal at the compare's cap takes nothing from the run's balance cap or node
+/// budget, and reads neither ours nor the node. RED with the compare's cap checked after the
+/// run's reads are taken.
+#[tokio::test]
+async fn a_compare_cap_refusal_keeps_the_runs_reads() {
+    let b = "250.123456789012";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = ours(100, &[b], log.clone()).await;
+    let node = node_with(&[(3, b)]);
+    let calls = node.calls.clone();
+    let budget = Arc::new(Mutex::new(0usize));
+    let bud = budget.clone();
+    let (d, left, budget_after) = settle_left(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        move |ctx| {
+            ctx.gql.compare_reads.store(0, Ordering::Relaxed);
+            *bud.lock().unwrap() = ctx.gql.node_budget.load(Ordering::Relaxed);
+        },
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(why.contains("node reads per compare is reached"), "{why}");
+    assert_eq!(left, BALANCE_NODE_READS);
+    assert_eq!(budget_after, *budget.lock().unwrap());
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// L1: a totalBalance with fewer run reads left than it needs (20 chains and a cut) refuses
+/// before any read, and keeps them. RED with the reads taken one at a time.
+#[tokio::test]
+async fn a_total_balance_short_of_reads_refuses_before_reading() {
+    let rows = [(0u8, "600.000000000001"), (5, "400.123456789012")];
+    let sum = "1000.123456789013";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = ours(100, &[sum], log.clone()).await;
+    let node = node_with(&rows);
+    let calls = node.calls.clone();
+    let (d, left, _) = settle_left(
+        node,
+        &url,
+        total_answer(sum),
+        total_answer("1000.1234567890129"),
+        |ctx| ctx.gql.balance_reads.store(20, Ordering::Relaxed),
+    )
+    .await;
+    let why = refused(&d, T);
+    assert!(why.contains("fewer than the 21 needed"), "{why}");
+    assert_eq!(left, 20);
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// L2: the module is the document's own argument, a literal here, not the `fungibleName`
+/// variable the compare also sent (nor `coin`). The node has ours' value in `coin` and no
+/// `n_x.tok` row: refused. RED with the module taken from the variable.
+#[tokio::test]
+async fn the_module_is_the_documents_literal_argument() {
     let b = "250.123456789012";
     let url = ours(100, &[b], Arc::default()).await;
-    let mut a = chain_answer(b);
-    let mut s = chain_answer("250.12345678901206");
-    for x in [&mut a, &mut s] {
-        let v = x.body["data"]["fungibleChainAccount"].take();
-        x.body["data"] = json!({ "alias": v });
-    }
-    let d = settle(node_with(&[(3, b)]), &url, a, s, |_| {}).await;
+    let mut node = node_with(&[(3, b)]);
+    node.local_by_module
+        .insert((3, "n_x.tok".into()), Value::Null);
+    let op = op_of(
+        "query Q($accountName: String!, $chainId: String!) { fungibleChainAccount(\
+         accountName: $accountName, chainId: $chainId, fungibleName: \"n_x.tok\") { chainId \
+         accountName balance } }",
+    );
+    let (d, _, _) = settle_op(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        Some(&op),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(why.contains("the node has no n_x.tok row"), "{why}");
+}
+
+/// L2: a leaf alias (`balance: totalBalance`, the account's sum at a key named `balance`)
+/// is not a chain balance: refused, though the node's chain-3 row (the `chainId` variable
+/// sent) equals it. RED with the leaf's own name not checked.
+#[tokio::test]
+async fn a_leaf_alias_refuses() {
+    let b = "250.123456789012";
+    let url = ours(100, &[b], Arc::default()).await;
+    let op = op_of(
+        "query Q($accountName: String!, $fungibleName: String) { fungibleAccount(\
+         accountName: $accountName, fungibleName: $fungibleName) { balance: totalBalance } }",
+    );
+    let ans = |v: &str| crate::graphql::Answer {
+        body: json!({"data": {"fungibleAccount": {"balance": num(v)}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let (d, _, _) = settle_op(
+        node_with(&[(3, b)]),
+        &url,
+        ans(b),
+        ans("250.12345678901206"),
+        Some(&op),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, "/data/fungibleAccount/balance");
+    assert!(why.contains("not a balance of"), "{why}");
+}
+
+/// L2: an aliased root is placed by its field name and its own arguments (accepted when the
+/// node shows ours exact); without the document nothing is placed (refused).
+#[tokio::test]
+async fn a_row_is_placed_from_the_document_only() {
+    let b = "250.123456789012";
+    let stock = "250.12345678901206";
+    let url = ours(100, &[b], Arc::default()).await;
+    let op = op_of(
+        "query Q($accountName: String!) { alias: fungibleChainAccount(accountName: \
+         $accountName, chainId: \"3\") { balance } }",
+    );
+    let ans = |v: &str| crate::graphql::Answer {
+        body: json!({"data": {"alias": {"balance": num(v)}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let (d, _, _) = settle_op(
+        node_with(&[(3, b)]),
+        &url,
+        ans(b),
+        ans(stock),
+        Some(&op),
+        |_| {},
+    )
+    .await;
+    let ev = accepted(&d);
+    assert_eq!(ev["account"], ACCOUNT);
+    assert_eq!(ev["module"], "coin");
+    assert_eq!(ev["chains"], json!([3]));
+    let (d, _, _) = settle_op(node_with(&[(3, b)]), &url, ans(b), ans(stock), None, |_| {}).await;
     let why = refused(&d, "/data/alias/balance");
-    assert!(why.contains("fungible-account root"), "{why}");
+    assert!(why.contains("document is not known"), "{why}");
 }
