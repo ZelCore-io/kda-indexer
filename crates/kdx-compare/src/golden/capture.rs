@@ -14,14 +14,19 @@
 //!    bound, and skips ids already written. At the end (or on SIGINT/SIGTERM) `manifest.json`
 //!    gets the counts, the capture window, the tips at the end and the sha256 of every file.
 //!
+//! Only requests on the stock allowlist are planned or sent ([`super::select`]).
+//!
 //! A record whose ours or stock side failed (a transport error or timeout, status 429 or 5xx)
 //! is not a capture: it goes to `retry.jsonl`, stays "not done", and a rerun asks again. After
 //! [`MAX_ATTEMPTS`] failed attempts the last answers are kept as a record marked
-//! `persistent_failure`; a timeout on stock is final at once (`persistent_failure` with
-//! `stock_timeout`), since the query it started most likely keeps running there. A target that
-//! timed out or answered 5xx is paused (chainweb-data at least [`CWD_TIMEOUT_PAUSE`] after a
-//! timeout, since its database keeps running the abandoned query), and the run stops as `partial` after `max_consecutive_failures` failures in a row on
-//! one target. `complete` means nothing is left to retry.
+//! `persistent_failure`. A stock timeout, or a 502 or 504 from stock, is final at once
+//! (`persistent_failure` with `stock_timeout`): the query it started most likely keeps running
+//! there. The first stock timeout or 502/503/504 also stops the whole run (`partial`,
+//! `stopped_on: stock-timeout`): nothing more is sent to stock, items in progress are left for
+//! a later run, and the stock target is paused ([`CWD_TIMEOUT_PAUSE`] for chainweb-data,
+//! [`ORACLE_TIMEOUT_PAUSE`] for the stock GraphQL indexer). A 429 or a refused connection stays
+//! retryable on a later run. The run also stops as `partial` after `max_consecutive_failures`
+//! failures in a row on one target. `complete` means nothing is left to retry.
 //!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
 //! (stock-confirmed, node-verified) from the stored bodies.
@@ -50,6 +55,10 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// No request starts at chainweb-data for this long after one of its requests timed out: its
 /// Postgres query keeps running after the harness gives up.
 pub const CWD_TIMEOUT_PAUSE: Duration = Duration::from_secs(60);
+/// The same for the stock GraphQL indexer, whose server keeps running the abandoned query too.
+pub const ORACLE_TIMEOUT_PAUSE: Duration = Duration::from_secs(120);
+/// What `stopped_on` says after a stock timeout or 502/503/504 stopped the run.
+pub const STOPPED_ON_STOCK_TIMEOUT: &str = "stock-timeout";
 /// The most the oracle may be asked per second, whatever `--rps-oracle` says (the cap of every
 /// other compare path, `Target::all`).
 pub const ORACLE_MAX_RPS: f64 = 1.0;
@@ -66,7 +75,7 @@ pub struct Opts {
     pub bound_height: Option<u64>,
     pub max_items: usize,
     pub per_shape: usize,
-    /// Widest height window (blocks) a list or search may ask stock for.
+    /// Most heights a `blocksFromHeight` may ask stock for (1 to 20).
     pub max_window: u64,
     /// The same for the built-in edge shapes.
     pub edge_window: u64,
@@ -388,13 +397,38 @@ fn timed_out(a: &Value) -> bool {
     a.get("timeout").and_then(Value::as_bool) == Some(true)
 }
 
-/// Per-target failure tracking shared by every item in progress: a pause after trouble
-/// (chainweb-data: [`CWD_TIMEOUT_PAUSE`] after a timeout; any target: the run mode's pause after
-/// [`BACKOFF_AFTER`] failures in a row, doubling up to [`BACKOFF_MAX`]) and the count of
-/// failures in a row that stops the run.
+/// A stock answer treated like a timeout: the client gave up, or a proxy in front of stock did
+/// (502, 504). The query most likely keeps running on the server; it is never asked again.
+pub fn stock_gave_up(a: &Value) -> bool {
+    timed_out(a)
+        || a.get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|s| s == 502 || s == 504)
+}
+
+/// A stock answer that stops the run at once: [`stock_gave_up`], or a 503.
+fn stock_stop(a: &Value) -> bool {
+    stock_gave_up(a) || a.get("status").and_then(Value::as_u64) == Some(503)
+}
+
+/// The kinds whose load is the point of the stock allowlist.
+fn is_stock(kind: TargetKind) -> bool {
+    matches!(
+        kind,
+        TargetKind::ChainwebData | TargetKind::GraphqlOracle | TargetKind::KdaTxsViaCwd
+    )
+}
+
+/// Per-target failure tracking shared by every item in progress: a pause after trouble (a
+/// stock target after one timeout, 502, 503 or 504: [`CWD_TIMEOUT_PAUSE`] for chainweb-data,
+/// [`ORACLE_TIMEOUT_PAUSE`] for the stock GraphQL indexer; any target: the run mode's pause
+/// after [`BACKOFF_AFTER`] failures in a row, doubling up to [`BACKOFF_MAX`]), the count of
+/// failures in a row that stops the run, and the stop after the first stock timeout.
 pub struct Health {
     max_consecutive: u32,
     inner: std::sync::Mutex<HashMap<String, TargetHealth>>,
+    /// Set by the first stock timeout or 502/503/504: what happened. Nothing more goes to stock.
+    halted: std::sync::Mutex<Option<String>>,
 }
 
 struct TargetHealth {
@@ -422,7 +456,14 @@ impl Health {
         Health {
             max_consecutive,
             inner: std::sync::Mutex::new(HashMap::new()),
+            halted: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Why the run must stop sending to stock, once a stock target timed out or answered
+    /// 502/503/504.
+    pub fn halted(&self) -> Option<String> {
+        self.halted.lock().expect("health").clone()
     }
 
     /// How long a request to `name` must still wait.
@@ -434,6 +475,17 @@ impl Health {
 
     /// Records one answer from `t`.
     pub fn note(&self, t: &Target, a: &Value, now: Instant) {
+        if is_stock(t.kind) && stock_stop(a) {
+            let what = match a.get("status").and_then(Value::as_u64) {
+                Some(s) if !timed_out(a) => format!("{}: status {s}", t.name),
+                _ => format!("{}: timeout", t.name),
+            };
+            let mut h = self.halted.lock().expect("health");
+            if h.is_none() {
+                tracing::error!("{what}: stopping the run, nothing more is sent to stock");
+                *h = Some(what);
+            }
+        }
         let mut g = self.inner.lock().expect("health");
         let h = g.entry(t.name.clone()).or_insert_with(TargetHealth::new);
         if !failed(a) {
@@ -445,8 +497,12 @@ impl Health {
         h.consecutive += 1;
         h.since_pause += 1;
         let mut pause = Duration::ZERO;
-        if t.kind == TargetKind::ChainwebData && timed_out(a) {
-            pause = CWD_TIMEOUT_PAUSE;
+        if is_stock(t.kind) && stock_stop(a) {
+            pause = if t.kind == TargetKind::GraphqlOracle {
+                ORACLE_TIMEOUT_PAUSE
+            } else {
+                CWD_TIMEOUT_PAUSE
+            };
         }
         if h.since_pause >= BACKOFF_AFTER {
             pause = pause.max(h.next_pause);
@@ -475,9 +531,13 @@ impl Health {
     }
 }
 
-async fn send(t: &Target, r: &Req, health: &Health) -> Value {
+async fn send(t: &Target, r: &Req, health: &Health) -> Option<Value> {
     if let Some(d) = health.pause_left(&t.name, Instant::now()) {
         tokio::time::sleep(d).await;
+    }
+    // After the first stock timeout nothing more is sent to stock (checked after the pause).
+    if is_stock(t.kind) && health.halted().is_some() {
+        return None;
     }
     let t0 = now_ms();
     let res = match r {
@@ -496,7 +556,7 @@ async fn send(t: &Target, r: &Req, health: &Health) -> Value {
     };
     let a = answer(t, t0, res);
     health.note(t, &a, Instant::now());
-    a
+    Some(a)
 }
 
 /// What became of one item.
@@ -507,6 +567,9 @@ pub enum Outcome {
     Immature(Value),
     /// A side failed (error, 429, 5xx): `retry.jsonl`; the item is asked again on a rerun.
     Failed(Value),
+    /// Not asked (the run is stopping after a stock timeout): nothing is written, the item
+    /// stays to do.
+    Skipped,
 }
 
 /// Captures one item: ours first, the maturity check, then stock. `prior_failures` is how many
@@ -520,7 +583,12 @@ pub async fn capture_one(
     health: &Health,
     prior_failures: u32,
 ) -> Outcome {
-    let ours = send(&pair.ours, &it.request, health).await;
+    if health.halted().is_some() {
+        return Outcome::Skipped;
+    }
+    let Some(ours) = send(&pair.ours, &it.request, health).await else {
+        return Outcome::Skipped;
+    };
     let mut rec = serde_json::to_value(it).unwrap_or(Value::Null);
     rec["bound_height"] = json!(bound.height);
     rec["confirmations"] = json!(bound.confirmations);
@@ -542,7 +610,9 @@ pub async fn capture_one(
         rec["attempt"] = json!(attempt);
         return Outcome::Failed(rec);
     }
-    let stock = send(&pair.stock, &it.request, health).await;
+    let Some(stock) = send(&pair.stock, &it.request, health).await else {
+        return Outcome::Skipped;
+    };
     // The maturity gate reads heights in ours' answer; an answer without one (a key or hash
     // selection with no height field, a "not found" that a later block can fill in) was not
     // checked, and T8 should treat it with `last_seen_ms` in mind.
@@ -555,9 +625,10 @@ pub async fn capture_one(
     rec["heights_visible"] = json!(ours_height.is_some() || stock_height.is_some());
     rec["stock_over_bound"] = json!(stock_height.is_some_and(|h| h > bound.height));
     let bad = failed(&ours) || failed(&stock);
-    // A timeout on stock most likely means an expensive query that keeps running on its server
-    // (the harness giving up does not cancel it): asking again would only start another one.
-    let stock_timeout = timed_out(&stock);
+    // A timeout on stock (or a 502/504 from a proxy in front of it) most likely means an
+    // expensive query that keeps running on its server (the harness giving up does not cancel
+    // it): asking again would only start another one.
+    let stock_timeout = stock_gave_up(&stock);
     rec["ours"] = ours;
     rec["stock"] = stock;
     if bad {
@@ -686,6 +757,24 @@ pub(super) fn file_summary(path: &Path) -> anyhow::Result<Value> {
     }))
 }
 
+/// Ids of `retry.jsonl` lines whose stock side timed out or answered 502/504.
+pub(super) fn stock_timeout_ids(path: &Path) -> anyhow::Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    let Ok(f) = std::fs::File::open(path) else {
+        return Ok(out);
+    };
+    for line in BufReader::new(f).lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(&line?) {
+            if v.get("stock").is_some_and(stock_gave_up) {
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Failed attempts per id in `retry.jsonl`.
 fn attempts_in(path: &Path) -> anyhow::Result<HashMap<String, u32>> {
     let mut out = HashMap::new();
@@ -786,6 +875,11 @@ pub fn plan(
     let mut shapes: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     for it in &picked {
         *per_family.entry(it.family.clone()).or_default() += 1;
+        stats
+            .per_family
+            .entry(it.family.clone())
+            .or_default()
+            .selected += 1;
         shapes
             .entry(it.family.clone())
             .or_default()
@@ -817,10 +911,7 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
 
 async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::Result<()> {
     anyhow::ensure!(o.concurrency >= 1, "concurrency must be at least 1");
-    anyhow::ensure!(
-        o.max_window >= 1 && o.edge_window >= 1,
-        "max-window and edge-window must be at least 1"
-    );
+    Bound::check_windows(o.max_window, o.edge_window)?;
     anyhow::ensure!(
         o.max_consecutive_failures >= 1,
         "max-consecutive-failures must be at least 1"
@@ -901,7 +992,16 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
             window: o.max_window,
             edge_window: o.edge_window,
         };
-        let (items, _stats, meta) = plan(&o, bound, &pairs)?;
+        let (items, stats, meta) = plan(&o, bound, &pairs)?;
+        if o.plan_only {
+            // For the operator to check before anything is sent.
+            println!(
+                "plan: {} items selected (bound {}); per family:\n{}",
+                items.len(),
+                bound.height,
+                stats.per_family_text()
+            );
+        }
         let mut f = std::io::BufWriter::new(open_private(&plan_path, false)?);
         for it in &items {
             serde_json::to_writer(&mut f, it)?;
@@ -980,16 +1080,20 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         .into_iter()
         .filter(|it| !done.contains(&it.id))
         .collect();
-    // A plan written by an older build can hold requests stock must not be sent (open windows,
-    // cursors): refuse to resume it until `golden prune` has dropped them.
+    // A plan written by an older build can hold requests that are not on the stock allowlist:
+    // refuse to resume it until `golden prune` has dropped them.
+    // An item whose stock side already timed out (a retry line written by an older build) is
+    // not asked again either.
+    let timed_out_ids = stock_timeout_ids(&retry_path)?;
     let unsafe_items = todo
         .iter()
-        .filter(|it| select::unsafe_for_stock(it, bound).is_some())
+        .filter(|it| {
+            select::unsafe_for_stock(it, bound).is_some() || timed_out_ids.contains(&it.id)
+        })
         .count();
     anyhow::ensure!(
         unsafe_items == 0,
-        "{unsafe_items} planned items are unbounded or scan-shaped for stock under the current \
-         rules: run `kda-compare golden prune --out {}` first",
+        "{unsafe_items} planned items are not on the stock allowlist: run `kda-compare golden prune --out {}` first",
         o.out.display()
     );
     tracing::info!(
@@ -1069,6 +1173,7 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
     tokio::pin!(stop);
     let mut interrupted = false;
     let mut stopped_on: Option<String> = None;
+    let mut stop_detail: Option<String> = None;
     loop {
         let next = tokio::select! {
             n = stream.next() => n,
@@ -1108,6 +1213,7 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
                 }
                 immature.write_all(format!("{rec}\n").as_bytes())?;
             }
+            Outcome::Skipped => {}
             Outcome::Failed(rec) => {
                 n_failed += 1;
                 if failed(&rec["ours"]) {
@@ -1122,6 +1228,15 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         let n: u64 = counts.values().sum::<u64>() + n_imm;
         if n.is_multiple_of(500) {
             tracing::info!(captured = n, "progress");
+        }
+        if let Some(what) = health.halted() {
+            tracing::error!(
+                "{what}: stopped on the first stock timeout or 502/503/504 (partial); check \
+                 stock's health before a rerun"
+            );
+            stopped_on = Some(STOPPED_ON_STOCK_TIMEOUT.to_string());
+            stop_detail = Some(what);
+            break;
         }
         if let Some((name, n)) = health.tripped() {
             tracing::error!(
@@ -1196,6 +1311,7 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         "failed_to_retry": n_failed,
         "persistent_failures": n_persistent,
         "stopped_on": stopped_on,
+        "stop_detail": stop_detail,
         "interrupted": interrupted,
     }));
     manifest["runs"] = Value::Array(runs);

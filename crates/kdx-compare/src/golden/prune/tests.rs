@@ -40,28 +40,26 @@ fn read_lines(p: &std::path::Path) -> Vec<Value> {
 fn opts(out: &std::path::Path) -> PruneOpts {
     PruneOpts {
         out: out.to_path_buf(),
-        max_window: 1000,
-        edge_window: 100,
+        max_window: 20,
+        edge_window: 1,
         dry_run: false,
     }
 }
 
-/// A directory shaped like an old run: a plan of seven items, one of them captured, retry lines
-/// for two, and a manifest.
+const RK: &str = "lTjYomhACHE1zjaDYonuzTbftEuLzvHLMMA9w24HV9I";
+
+/// A directory shaped like an old run: a plan of eight items, one of them captured, retry lines
+/// (one recording a stock timeout, one a 504), and a manifest.
 fn old_run() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let out = d.path();
     std::fs::create_dir(out.join("families")).unwrap();
     let items = [
-        // Safe: pinned by key.
+        // On the allowlist: one request key.
+        item("keep-key", "log", Req::rest(&format!("/txs/tx?requestkey={RK}"))),
+        // Planned by the older build as safe (both bounds, narrow); not on the allowlist.
         item(
-            "keep-key",
-            "log",
-            Req::rest("/txs/tx?requestkey=lTjYomhACHE1zjaDYonuzTbftEuLzvHLMMA9w24HV9I"),
-        ),
-        // Safe: both bounds, narrow.
-        item(
-            "keep-window",
+            "drop-window",
             "log",
             Req::rest("/txs/account/a?minheight=3500&maxheight=3600"),
         ),
@@ -86,17 +84,22 @@ fn old_run() -> tempfile::TempDir {
                 json!({}),
             ),
         ),
-        // Unsafe by the new rules but already captured: stays.
+        // On the allowlist, but stock already timed out on it: never asked again.
+        item("drop-timeout", "log", Req::rest(&format!("/txs/txs?requestkey={RK}"))),
+        // Not on the allowlist but already captured: stays.
         item(
             "captured-open",
             "log",
             Req::rest("/txs/account/b?maxheight=4000"),
         ),
-        // An edge within the edge window.
+        // An edge within the edge window (one height).
         item(
             "keep-edge",
             "edge",
-            Req::rest("/txs/events?modulename=x&minheight=4000&maxheight=4000"),
+            Req::gql(
+                "{ blocksFromHeight(startHeight: 4000, endHeight: 4000, chainIds: [\"0\"]) { edges { node { hash } } } }",
+                json!({}),
+            ),
         ),
     ];
     let lines: Vec<Value> = items
@@ -113,7 +116,9 @@ fn old_run() -> tempfile::TempDir {
         &[
             json!({"id": "drop-open", "attempt": 1}),
             json!({"id": "drop-open", "attempt": 2}),
-            json!({"id": "keep-key", "attempt": 1}),
+            json!({"id": "keep-key", "attempt": 1, "stock": {"status": 500}}),
+            json!({"id": "drop-timeout", "attempt": 1, "stock": {"error": "timed out", "timeout": true}}),
+            json!({"id": "captured-open", "attempt": 1, "stock": {"status": 504}}),
         ],
     );
     write_lines(&out.join("manifest.json").with_extension("tmp"), &[]);
@@ -136,41 +141,58 @@ fn ids(p: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
-fn prune_drops_unbounded_items_and_keeps_captured_and_safe_ones() {
+fn prune_drops_items_off_the_allowlist_or_timed_out_and_keeps_captured_ones() {
     let d = old_run();
     let out = d.path();
     let rep = prune(&opts(out)).unwrap();
-    assert_eq!(rep.plan_before, 7);
-    assert_eq!(rep.plan_after, 4);
-    assert_eq!(rep.dropped_total(), 3);
+    assert_eq!(rep.plan_before, 8);
+    assert_eq!(rep.plan_after, 3);
+    assert_eq!(rep.dropped_total(), 5);
     assert_eq!(rep.captured_kept, 1);
-    assert!(rep
-        .dropped
-        .keys()
-        .all(|k| k.contains("unbounded-for-stock")));
+    assert_eq!(rep.dropped["f: stock timed out on an earlier run"], 1);
+    assert_eq!(
+        rep.dropped
+            .keys()
+            .filter(|k| k.contains(select::NOT_ALLOWED))
+            .map(|k| rep.dropped[k])
+            .sum::<u64>(),
+        4
+    );
     assert_eq!(
         ids(&out.join("plan.jsonl")),
-        ["keep-key", "keep-window", "captured-open", "keep-edge"]
+        ["keep-key", "captured-open", "keep-edge"]
     );
     // The captured record is untouched.
     assert_eq!(ids(&out.join("families/f.jsonl")), ["captured-open"]);
-    // Retry: the dropped item's lines are gone, the kept one's stays.
+    // Retry: the dropped items' lines and every stock timeout (504 too) are gone.
     assert_eq!(ids(&out.join("retry.jsonl")), ["keep-key"]);
-    assert_eq!((rep.retry_before, rep.retry_after), (3, 1));
+    assert_eq!((rep.retry_before, rep.retry_after), (5, 1));
     // The dropped plan lines are kept with their reason.
     let pruned = read_lines(&out.join("pruned.jsonl"));
-    assert_eq!(pruned.len(), 3);
-    assert!(pruned.iter().all(|p| p["reason"]
-        .as_str()
-        .unwrap()
-        .contains("unbounded-for-stock")));
+    assert_eq!(pruned.len(), 5);
+    assert!(pruned.iter().all(|p| p["reason"].as_str().is_some()));
     // The manifest says what happened and is no longer `complete`.
     let m: Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(m["status"], "partial");
-    assert_eq!(m["prunes"][0]["plan_before"], 7);
-    assert_eq!(m["prunes"][0]["plan_after"], 4);
-    assert_eq!(m["files"]["plan.jsonl"]["lines"], 4);
+    assert_eq!(m["prunes"][0]["plan_before"], 8);
+    assert_eq!(m["prunes"][0]["plan_after"], 3);
+    assert_eq!(m["files"]["plan.jsonl"]["lines"], 3);
+}
+
+#[test]
+fn prune_drops_a_stock_timeout_retry_line_even_when_nothing_else_changes() {
+    let d = old_run();
+    let out = d.path();
+    prune(&opts(out)).unwrap();
+    // A new timeout line for a captured item: only the retry list changes.
+    let mut lines = read_lines(&out.join("retry.jsonl"));
+    lines.push(json!({"id": "captured-open", "attempt": 2, "stock": {"timeout": true}}));
+    write_lines(&out.join("retry.jsonl"), &lines);
+    let rep = prune(&opts(out)).unwrap();
+    assert_eq!(rep.dropped_total(), 0);
+    assert_eq!((rep.retry_before, rep.retry_after), (2, 1));
+    assert_eq!(ids(&out.join("retry.jsonl")), ["keep-key"]);
 }
 
 #[test]
@@ -183,7 +205,7 @@ fn prune_is_idempotent_and_dry_run_writes_nothing() {
         ..opts(out)
     })
     .unwrap();
-    assert_eq!(dry.dropped_total(), 3);
+    assert_eq!(dry.dropped_total(), 5);
     assert_eq!(std::fs::read(out.join("plan.jsonl")).unwrap(), before);
     assert!(!out.join("pruned.jsonl").exists());
     prune(&opts(out)).unwrap();
@@ -197,29 +219,38 @@ fn prune_is_idempotent_and_dry_run_writes_nothing() {
 fn prune_judges_edges_by_the_edge_window() {
     let d = old_run();
     let out = d.path();
-    // A kept edge of 100 blocks passes the default edge window and not a narrower one.
+    // An edge of two heights passes an edge window of 2 and not the default of 1.
     let mut lines = read_lines(&out.join("plan.jsonl"));
     lines.push(
         serde_json::to_value(item(
-            "edge-100",
+            "edge-2",
             "edge",
-            Req::rest("/txs/events?modulename=x&minheight=3900&maxheight=4000"),
+            Req::gql(
+                "{ blocksFromHeight(startHeight: 3999, endHeight: 4000, chainIds: [\"0\"]) { edges { node { hash } } } }",
+                json!({}),
+            ),
         ))
         .unwrap(),
     );
     write_lines(&out.join("plan.jsonl"), &lines);
-    let wide = prune(&PruneOpts {
+    let narrow = prune(&PruneOpts {
         dry_run: true,
         ..opts(out)
     })
     .unwrap();
-    let narrow = prune(&PruneOpts {
-        edge_window: 50,
+    let wide = prune(&PruneOpts {
+        edge_window: 2,
         dry_run: true,
         ..opts(out)
     })
     .unwrap();
     assert_eq!(narrow.dropped_total(), wide.dropped_total() + 1);
+    // A window above the cap is refused.
+    assert!(prune(&PruneOpts {
+        max_window: 1000,
+        ..opts(out)
+    })
+    .is_err());
 }
 
 #[test]

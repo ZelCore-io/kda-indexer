@@ -164,13 +164,14 @@ enum Cmd {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum GoldenCmd {
-    /// Replay immutable requests (pinned by request key, block hash, or an upper height bound
-    /// at least `--confirmations` below the tip, plus edge and error shapes) against ours and
-    /// stock (chainweb-data for REST, the stock GraphQL indexer for GraphQL) and store the raw
-    /// answers in `--out` (plan.jsonl, families/<family>.jsonl, immature.jsonl,
-    /// manifest.json, retry.jsonl). Running it again on the same `--out` resumes and asks again
-    /// for items whose answer was an error, a timeout, 429 or 5xx. docs/operations.md
-    /// "Golden capture".
+    /// Replay immutable requests on the stock allowlist (REST `/txs/tx` and `/txs/txs` by one
+    /// request key; GraphQL `transaction` by request key, `block` by hash, short
+    /// `blocksFromHeight` ranges; plus edge shapes) against ours and stock (chainweb-data for
+    /// REST, the stock GraphQL indexer for GraphQL) and store the raw answers in `--out`
+    /// (plan.jsonl, families/<family>.jsonl, immature.jsonl, manifest.json, retry.jsonl). The
+    /// first stock timeout or 502/503/504 stops the run. Running it again on the same `--out`
+    /// resumes and asks again for items whose answer was an error, 429 or a 5xx other than
+    /// 502/504; a stock timeout is never asked again. docs/operations.md "Golden capture".
     Capture {
         /// Output directory (private data; keep it outside the repository).
         #[arg(long)]
@@ -201,10 +202,8 @@ enum GoldenCmd {
         /// at most.
         #[arg(long, default_value_t = 300)]
         per_shape: usize,
-        /// Widest height window (blocks) a list, search or account history may ask stock
-        /// for: both `minheight`/`maxheight` (GraphQL `minHeight`/`maxHeight`) are required,
-        /// a missing one is added within this window, a request wider than it, or paged with
-        /// a cursor without both bounds, is left out as `unbounded-for-stock`.
+        /// Most heights (`endHeight - startHeight + 1`, 1 to 20) a GraphQL `blocksFromHeight`
+        /// may ask stock for; a wider one is left out.
         #[arg(long, default_value_t = kdx_compare::golden::select::DEFAULT_MAX_WINDOW)]
         max_window: u64,
         /// The same for the built-in edge shapes.
@@ -227,7 +226,8 @@ enum GoldenCmd {
         /// transport error, a timeout, status 429 or 5xx). A rerun resumes.
         #[arg(long, default_value_t = 10)]
         max_consecutive_failures: u32,
-        /// Write the plan and the manifest, send nothing but the tip reads.
+        /// Write the plan and the manifest, print the selected and excluded counts per family
+        /// with the reasons, and send nothing but the tip reads.
         #[arg(long)]
         plan_only: bool,
         /// Ours' `/metrics` URL, for the build sha (`kdx_build_info`).
@@ -243,9 +243,9 @@ enum GoldenCmd {
         #[arg(long)]
         gql_stock: Option<String>,
     },
-    /// Drop the planned items the current rules keep away from stock (open or too wide
-    /// height windows, cursors) from `plan.jsonl` and `retry.jsonl` of an existing `--out`,
-    /// so it can be resumed. Captured records stay; dropped plan lines go to `pruned.jsonl`.
+    /// Drop the planned items that are not on the stock allowlist, or whose stock side timed
+    /// out on an earlier run, from `plan.jsonl` and `retry.jsonl` of an existing `--out`, so
+    /// it can be resumed. Captured records stay; dropped plan lines go to `pruned.jsonl`.
     /// Sends nothing; needs no config. Not while a capture runs in the directory.
     Prune {
         /// The capture's output directory.

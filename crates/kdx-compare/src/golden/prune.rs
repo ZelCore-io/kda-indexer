@@ -1,7 +1,8 @@
-//! `kda-compare golden prune`: drops the planned items the current rules keep away from stock
-//! (open or too wide height windows, cursors, scan-shaped edge shapes) from the plan and the
-//! retry list of an existing output directory, so a capture started with an older build can be
-//! resumed safely. Records already captured (`families/`, `immature.jsonl`) are never touched,
+//! `kda-compare golden prune`: drops the planned items that are not on the stock allowlist, and
+//! the items whose stock side already timed out (or answered 502/504) on an earlier run, from
+//! the plan and the retry list of an existing output directory, so a capture started with an
+//! older build can be resumed safely. Every retry line that records such a stock timeout goes
+//! too. Records already captured (`families/`, `immature.jsonl`) are never touched,
 //! and neither are the plan lines of the items they belong to. The dropped plan lines go to
 //! `pruned.jsonl` with the reason. Nothing is sent anywhere.
 //!
@@ -14,7 +15,10 @@ use std::path::PathBuf;
 use anyhow::Context;
 use serde_json::{json, Value};
 
-use super::capture::{file_summary, ids_in, now_ms, open_private, write_private, FORMAT};
+use super::capture::{
+    file_summary, ids_in, now_ms, open_private, stock_gave_up, stock_timeout_ids, write_private,
+    FORMAT,
+};
 use super::select::{self, Bound, Item};
 
 #[derive(Debug, Clone)]
@@ -46,10 +50,7 @@ impl PruneReport {
 
 /// Prunes the plan and retry list in `o.out`.
 pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
-    anyhow::ensure!(
-        o.max_window >= 1 && o.edge_window >= 1,
-        "max-window and edge-window must be at least 1"
-    );
+    Bound::check_windows(o.max_window, o.edge_window)?;
     let manifest_path = o.out.join("manifest.json");
     let plan_path = o.out.join("plan.jsonl");
     let retry_path = o.out.join("retry.jsonl");
@@ -81,6 +82,8 @@ pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
         }
     }
     ids_in(&o.out.join("immature.jsonl"), &mut done)?;
+    // Items stock already timed out on: never asked again.
+    let timed_out = stock_timeout_ids(&retry_path)?;
 
     let mut rep = PruneReport::default();
     let mut kept_lines: Vec<String> = Vec::new();
@@ -101,7 +104,12 @@ pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
             kept_lines.push(line);
             continue;
         }
-        match select::unsafe_for_stock(&it, bound) {
+        let why = select::unsafe_for_stock(&it, bound).or_else(|| {
+            timed_out
+                .contains(&it.id)
+                .then(|| format!("{}: stock timed out on an earlier run", it.family))
+        });
+        match why {
             None => kept_lines.push(line),
             Some(why) => {
                 *rep.dropped.entry(why.clone()).or_default() += 1;
@@ -112,7 +120,8 @@ pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
     }
     rep.plan_after = kept_lines.len();
 
-    // Retry lines of dropped items go; the others stay as they are (their attempt counts too).
+    // Retry lines of dropped items go, and so does every line that records a stock timeout; the
+    // others stay as they are (their attempt counts too).
     let mut kept_retry: Vec<String> = Vec::new();
     if let Ok(f) = std::fs::File::open(&retry_path) {
         for line in BufReader::new(f).lines() {
@@ -121,7 +130,9 @@ pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
                 continue; // a cut line
             };
             rep.retry_before += 1;
-            if v["id"].as_str().is_some_and(|id| dropped_ids.contains(id)) {
+            if v["id"].as_str().is_some_and(|id| dropped_ids.contains(id))
+                || v.get("stock").is_some_and(stock_gave_up)
+            {
                 continue;
             }
             kept_retry.push(line);
@@ -129,7 +140,7 @@ pub fn prune(o: &PruneOpts) -> anyhow::Result<PruneReport> {
     }
     rep.retry_after = kept_retry.len();
 
-    if o.dry_run || rep.dropped_total() == 0 {
+    if o.dry_run || (rep.dropped_total() == 0 && rep.retry_after == rep.retry_before) {
         return Ok(rep);
     }
     let join = |v: &[String]| {
