@@ -121,6 +121,15 @@ async fn account_rows_are_proven_on_the_node() {
     r["toAccount"] = json!("k:z");
     let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
     assert_eq!(o.class, "node-row-diff");
+    // A row the node proves whole, but of another account than the one asked.
+    let (o, _) = check(
+        node_with(&[&t]),
+        "/txs/account/k:other?token=coin",
+        json!([account_row(&t)]),
+        None,
+    )
+    .await;
+    assert_eq!(o.class, "node-row-diff");
     // A tx the node does not know at all.
     let (o, _) = check(node_with(&[]), ACCOUNT, json!([account_row(&t)]), None).await;
     assert_eq!(o.class, "node-row-diff");
