@@ -346,7 +346,6 @@ mod tests {
             "kdatxs-missing-node",
             "kdatxs-events-node",
             "oracle-orphan",
-            "oracle-gap",
         ] {
             let e = al.entries.iter().find(|e| e.id == id).expect(id);
             assert_eq!(e.status, super::Status::Accepted, "{id}");
@@ -359,6 +358,18 @@ mod tests {
                 e.owner_note
             );
             assert!(e.owner_note.contains('#'), "{id}: {}", e.owner_note);
+        }
+        // Flipped back to PROPOSED when their meaning changed (ours' rows proven field by
+        // field on the node), each note saying so.
+        for id in ["oracle-gap", "oracle-orphan-rows"] {
+            let e = al.entries.iter().find(|e| e.id == id).expect(id);
+            assert_eq!(e.status, super::Status::Proposed, "{id}");
+            assert!(
+                e.owner_note.starts_with("PROPOSED again") && e.ruling.contains("Back to PROPOSED"),
+                "{id}: {} / {}",
+                e.ruling,
+                e.owner_note
+            );
         }
         let w = al
             .entries

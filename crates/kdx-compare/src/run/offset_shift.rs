@@ -304,6 +304,68 @@ pub(crate) fn obligations(p: &ShiftPages) -> Obligations {
     }
 }
 
+/// Whether an event row can belong to the `/txs/events` page `path_and_query` asks for, and
+/// carries only fields the node proof covers (its identity and `orphan_rows::EVENT_PROVEN`).
+/// The node proof shows a row is a true event, not that the query selects it, so the row
+/// must be selected under stock's semantics (chainweb-data `eventSearchCond`, kdx-api
+/// `compat/events.rs`), read only where that reading is exact: `requestkey` and `chain`
+/// exact, the height bounds inclusive, `modulename` the row's module (its qualified name
+/// less the last segment) exactly; `name` (a `LIKE '%name%'` on the qualified name) a plain
+/// term (no `%`, `_` or `\`) the row's name holds; `param` (a `LIKE` on the params' JSON
+/// text) a term of letters, digits, `:`, `.` and `-` only that one of the row's string
+/// params holds (such a term is unchanged by JSON escaping, so it is then in the text);
+/// `search` (either of those) a plain term the name holds, or a `param` term a string param
+/// holds; `blockhash` the row's `blockHash` exactly (selected whether or not stock reads
+/// it); `limit`, `offset` and `next` select no row. Any other parameter, a parameter given
+/// twice, or a `+` in the query (form decoding reads it as a space, which stock's server
+/// need not) refuses.
+pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
+    let known = |k: &str| {
+        super::orphan_rows::INTRINSIC.contains(&k) || super::orphan_rows::EVENT_PROVEN.contains(&k)
+    };
+    if r.as_object().is_none_or(|m| m.keys().any(|k| !known(k))) {
+        return false;
+    }
+    let q = path_and_query.split_once('?').map_or("", |(_, q)| q);
+    if q.contains('+') {
+        return false;
+    }
+    let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+    let h = row_height(r);
+    let plain = |t: &str| !t.contains(['%', '_', '\\']);
+    let param_term = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-'))
+    };
+    let in_params = |t: &str| {
+        r.get("params")
+            .and_then(Value::as_array)
+            .is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|p| p.contains(t))))
+    };
+    let mut seen = HashSet::new();
+    url::form_urlencoded::parse(q.as_bytes()).all(|(k, v)| {
+        if !seen.insert(k.to_string()) {
+            return false;
+        }
+        match k.as_ref() {
+            "requestkey" => r.get("requestKey").and_then(Value::as_str) == Some(v.as_ref()),
+            "chain" => row_chain(r).is_some_and(|c| c.to_string() == v),
+            "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
+            "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
+            "name" => plain(&v) && name.contains(v.as_ref()),
+            "modulename" => name.rsplit_once('.').is_some_and(|(m, _)| m == v),
+            "param" => param_term(&v) && in_params(&v),
+            "search" => {
+                (plain(&v) && name.contains(v.as_ref())) || (param_term(&v) && in_params(&v))
+            }
+            "blockhash" => r.get("blockHash").and_then(Value::as_str) == Some(v.as_ref()),
+            "limit" | "offset" | "next" => true,
+            _ => false,
+        }
+    })
+}
+
 /// Settles the shift with the node's answers: `canon` holds the canonical hash per (chain,
 /// height) read for [`Obligations::stock_unknown`] (missing or `None`: not settled), and
 /// `verified` the keys of [`Obligations::ours_only`] rows the node confirmed. Any proof
@@ -509,7 +571,7 @@ impl Ctx {
     /// fresh, as [`Ctx::canon_cached`] reads it, but the whole header: the row checks need its
     /// `creationTime`), from `cache` or one read while `checks` is below ORPHAN_CHECKS and the
     /// caps allow it; `None` when a cap is spent or a read fails.
-    async fn canon_header(
+    pub(crate) async fn canon_header(
         &self,
         cache: &mut CanonCache,
         checks: &mut usize,
@@ -528,7 +590,8 @@ impl Ctx {
         Some(v)
     }
 
-    /// Ours' event rows the node confirms one by one: `/poll` puts the request key in the
+    /// Ours' event rows the node confirms one by one (each a row of the query's page, with no
+    /// field the proof does not cover: [`event_row_fits_query`]): `/poll` puts the request key in the
     /// row's block at the row's height, the tx's event at the row's `idx` has the row's
     /// (qualified) name, params and `moduleHash` (name and params by strict JSON equality:
     /// numbers as exact decimals, never f64; strings byte for byte), and the node's canonical
@@ -565,6 +628,9 @@ impl Ctx {
                 }
             }
             for r in rs {
+                if !event_row_fits_query(&req.path_and_query, r) {
+                    continue;
+                }
                 let (Some(rk), Some(bh), Some(h), Some(idx)) = (
                     s(r, "requestKey"),
                     s(r, "blockHash"),

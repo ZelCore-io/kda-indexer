@@ -880,7 +880,14 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
         data (never in the code): on the row's chain for `balance`; on every chain of the
         current graph for `totalBalance` (20 reads on mainnet, a failed read never taken as
         no row). Each read that finds a row must answer at a height at or above ours' tip
-        (the freshness rule of `graphql-unknown-block-hash`), else "the node is behind". An
+        (the freshness rule of `graphql-unknown-block-hash`), else "the node is behind". A
+        node behind ours (a row read below ours' tip, or a chain with no row below it on
+        the cut) is read once more after a wait of 3 s (`BALANCE_BEHIND_WAIT`), on reads
+        reserved anew from the same caps (the compare's node read cap, the run's balance
+        cap and node budget); the value compared is the second read's, which must itself
+        be at or above ours' tip. Behind on both reads, or no reads left for the second,
+        the candidate refuses. (Seen in production 2026-12-03: a correct balance refused
+        with the node one block behind.) An
         answer of no row carries no height, so on `totalBalance` a chain with no row adds 0
         only when the node's cut, read before the chain reads (or the run's cached cut when
         its lowest chain is already at or above ours' tip), puts that chain at or above
@@ -976,6 +983,48 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
 
    Any read error, 5xx, timeout or spent cap in either class leaves the answers as they
    were, and the request stays `unexplained`.
+
+   The older orphan rules prove ours' rows the same way (`crates/kdx-compare/src/run/orphan_rows.rs`):
+    - **`oracle-orphan-rows`** (account, events, `/v1/txs`; PROPOSED again). Stock rows in a
+      block off the node's canonical branch move under `/orphans` as before. Ours' rows whose
+      only stock copies moved are no longer removed on ours' block alone (a tx whose canonical
+      execution moved another amount, failed, or emitted no such transfer would have hidden a
+      row ours carried over from the orphan). They are paired with stock's orphan copies by
+      request key and `idx` (one to one, every row of the request key on both sides) and
+      proven on the node: `requestKey`, `chain` and `idx` equal to stock's copy; `blockHash`
+      and `height` by `/poll` `metaData` and the canonical header on a fresh cut's branch;
+      `blockTime` as that header's `creationTime` to the microsecond; a transfer's `token`,
+      `fromAccount`, `toAccount` and `amount` (exact decimal) as the `/poll` TRANSFER event at
+      its `idx`, `crossChainAccount` and `crossChainId` as joined from the `/poll` events; an
+      event's `name`, `params` and `moduleHash` as the `/poll` event at its `idx` (strict
+      JSON). A coinbase transfer (no request key to poll) is proven by the canonical block's
+      payload: its coinbase output pays the row's `toAccount` exactly the row's amount.
+      Any other field, `/v1/txs` rows (the tx's whole output: `gas`, `logs`, `txid`,
+      `metadata`, ...) and coinbase event rows refuse. A refusal keeps ours' rows and puts
+      stock's copies back. At most 50 rows a compare, within the compare's node read cap and
+      the run's node budget.
+    - **After a refusal** no other rule takes ours' row out on its block alone, even when a
+      page edge then cuts stock's put-back copy (the node-gap cut, `ours-limit-edge`, the
+      lag window or the `/v1/txs` limit edge). `cwd-missing-node` (`node_confirms`) proves
+      each account row field by field on the `/poll` entry it already reads: `height` and
+      `blockTime` as `metaData`'s, and the TRANSFER at its `idx` with its accounts, exact
+      amount and cross-chain fields; any other field and coinbase rows refuse.
+      `kdatxs-missing-node` and `kdatxs-gap` (no field proof for a `/v1/txs` row) refuse a
+      row whose request key kda-txs lists anywhere on its page as fetched. A row ours lists
+      twice settles nothing on the node-gap arm or the `/txs/search` arm (each copy would
+      pass on its own). So the record fails unless the node proves ours' row.
+    - **`oracle-gap`** (`/txs/search`; PROPOSED again). A row only ours lists, at or below
+      chainweb-data's tip, leaves only when `/poll` puts it in ours' block, that block is
+      canonical, and its fields are proven: `result` as the `/poll` outcome, `continuation`
+      as the `/poll` one, `height` as `/poll`'s `blockHeight` when reported, `blockTime` (when
+      the row has one) as the canonical header's `creationTime`, and, when chainweb-data
+      lists the tx in an orphaned block, `code`, `sender`, `creationTime`, `initialCode` and
+      `previousSteps` equal to that copy. Any other field refuses.
+    - **`orphan-rows-txs`** (`split_by_node`). A stock row is an orphan only when the node's
+      canonical block at its chain and height, on a fresh cut's branch, is another block.
+      A row the node cannot settle (a failed cut or branch read, a spent cap, a height above
+      the cut) is undecided and stays in the compare: on `/txs/txs` a row ours lacks, on
+      `/txs/tx` the 404 stays a difference. Either fails the record.
 
    Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
    `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision

@@ -711,10 +711,15 @@ kind = "{b_kind}"
 
 const ACCT: &str = "k:5fd26d23";
 
+/// The block time of every `acct_row` (2026-12-03T09:00:00.123456Z), in microseconds as
+/// the node's `/poll` `metaData.blockTime` gives it.
+pub(super) const ACCT_TIME_US: u64 = 1_796_288_400_123_456;
+
 pub(super) fn acct_row(rk: &str, h: u64, amount: &str) -> Value {
     json!({"requestKey": rk, "blockHash": format!("c{h}"), "chain": 9, "height": h, "idx": 0,
         "amount": amount, "fromAccount": if rk == "<coinbase>" { "" } else { "x" },
-        "toAccount": ACCT, "token": "coin"})
+        "toAccount": ACCT, "token": "coin", "blockTime": "2026-12-03T09:00:00.123456Z",
+        "crossChainAccount": null, "crossChainId": null})
 }
 
 /// The node of #1854's shape on chain 9: u1 in its block with an event naming the account,
@@ -725,15 +730,17 @@ pub(super) fn rest_node() -> NodeMock {
         "u1".into(),
         (
             9,
-            json!({"reqKey": "u1", "metaData": {"blockHash": "c7000105"},
-                "events": [{"name": "TRANSFER", "params": ["x", ACCT, 1.5]}]}),
+            json!({"reqKey": "u1", "metaData": {"blockHash": "c7000105",
+                    "blockHeight": 7_000_105u64, "blockTime": ACCT_TIME_US},
+                "events": [{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+                    "params": ["x", ACCT, 1.5]}]}),
         ),
     );
     node.headers.insert(
         (9, 7_000_104),
         vec![
             json!({"hash": "c7000104", "height": 7_000_104, "chainId": 9,
-            "payloadHash": "P104"}),
+            "payloadHash": "P104", "creationTime": ACCT_TIME_US}),
         ],
     );
     let cb = json!({"reqKey": "cb", "events": [{"name": "TRANSFER", "module": {"name": "coin"},
@@ -1650,7 +1657,13 @@ async fn i_rest_a_self_transfer_listed_twice_is_two_rows() {
         let mut rows = vec![u1.clone(), u1];
         rows.extend(a.as_array().unwrap()[2..].iter().cloned());
         let a = Value::Array(rows);
-        let nu = node_server(rest_node()).await;
+        let mut node = rest_node();
+        if selfx {
+            // The node's TRANSFER is the self-transfer ours lists (the field proof).
+            node.polls.get_mut("u1").unwrap().1["events"][0]["params"] =
+                json!([ACCT, ACCT, 0.000031]);
+        }
+        let nu = node_server(node).await;
         let cfg = rest_cfg(
             &nu,
             "http://127.0.0.1:9",
@@ -2764,4 +2777,44 @@ async fn stock_self_transfer_count_rereads_ours_count_after_a_live_walk() {
     // The same with ours' count right on the re-read: explained.
     let (un, _, note) = st_walk_served(after, 40, 40, stock, 44, false, cap).await;
     assert!(un.is_empty(), "{un:?} {note}");
+}
+
+/// The coinbase part of `e2b_rest_rules_combine_row_by_row` (explained as given) with one
+/// field of ours' coinbase row wrong: the node's block, payee and amount still hold, but the
+/// row's `blockTime`, `idx`, cross-chain side or an extra field are not the node's, so the
+/// record is a diff. RED (allowlisted) with `node_pays_coinbase`'s field checks reverted.
+#[tokio::test]
+async fn coinbase_only_ours_lists_is_proven_field_by_field() {
+    let mut bad = Vec::new();
+    let cases: [(&str, &str, Value); 4] = [
+        (
+            "blockTime",
+            "blockTime",
+            json!("2026-12-03T09:00:01.123456Z"),
+        ),
+        ("idx", "idx", json!(1)),
+        ("cross-chain", "crossChainId", json!(3)),
+        ("extra field", "memo", json!("x")),
+    ];
+    for (case, k, v) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, b) = acct_pair(7_000_099);
+        a[1][k] = v;
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (reads_server(vec![a]).await, reads_server(vec![b]).await);
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(ACCT_REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        if o.class != "diff" {
+            bad.push(format!(
+                "{case}: want diff, got {} {:?}",
+                o.class, o.allowlist_ids
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -3261,14 +3261,18 @@ impl Ctx {
             let Some(account) = row.get("accountName").and_then(Value::as_str) else {
                 continue;
             };
+            // The node read proves the account exists with the key in its guard, nothing
+            // else: a row with any other field (a balance, a guard, chain accounts) stays.
+            let proven = |k: &str| matches!(k, "accountName" | "fungibleName");
+            if row.as_object().is_none_or(|m| m.keys().any(|k| !proven(k))) {
+                continue;
+            }
             if !coin(row.get("fungibleName")) {
                 continue;
             }
-            let chain = match text_decimal(row.get("chainId")) {
-                Some(c) => c.parse::<u8>().ok(),
-                None => self.gql_key_chain(ta, account, pk).await,
-            };
-            let Some(chain) = chain else {
+            // The chain ours lists the key's account on (a row naming its own `chainId`
+            // refused above: that field is not proven).
+            let Some(chain) = self.gql_key_chain(ta, account, pk).await else {
                 continue;
             };
             // The referee's run cap counts this read; spent, the row stays.

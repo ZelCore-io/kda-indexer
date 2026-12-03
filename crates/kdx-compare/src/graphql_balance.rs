@@ -72,6 +72,14 @@ use crate::target::Target;
 /// naming the cap.
 pub const BALANCE_NODE_READS: usize = 200;
 
+/// How long a candidate waits before it reads a node that was behind ours' tip once more (a
+/// block on mainnet takes about 30 s per chain, so a node one block behind has usually caught
+/// up within a few seconds of ours, which ingests the same block from a node).
+#[cfg(not(test))]
+pub(crate) const BALANCE_BEHIND_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+pub(crate) const BALANCE_BEHIND_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// Where ours' balance leaf sits, read from the operation's document ([`place_balance`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Placed {
@@ -450,75 +458,69 @@ impl Ctx {
             .as_u64()
             .or_else(|| tip.as_str()?.parse().ok())
             .ok_or_else(|| format!("ours' tip is not a height: {tip}"))?;
-        let fresh = |chain: u8, h: u64| -> Result<(), String> {
-            if h < tip {
+        // 2. The node's balance. A node behind ours' tip is read again once, after a short
+        // wait, on reads reserved anew from the same caps; still behind, it refuses.
+        let n = chains.len() + usize::from(total);
+        let mut got = self
+            .balance_node_value(&chains, total, &module, &account, tip, &mut r, st)
+            .await;
+        let mut retried = None;
+        if let Err(Behind::Yes(why)) = &got {
+            let why = why.clone();
+            drop(r);
+            tokio::time::sleep(BALANCE_BEHIND_WAIT).await;
+            let mut r2 = self
+                .balance_reserve(n, st)
+                .map_err(|w| format!("{why}; no reads left to read it again: {w}"))?;
+            got = self
+                .balance_node_value(&chains, total, &module, &account, tip, &mut r2, st)
+                .await;
+            if let Err(Behind::Yes(again)) = &got {
                 return Err(format!(
-                    "the node is behind: chain {chain} read at height {h}, ours' tip at {tip}"
+                    "{again} (read again after {BALANCE_BEHIND_WAIT:?}: {why})"
                 ));
             }
-            Ok(())
-        };
-        // 2. and 3. The node's balance, and ours exactly equal to it.
-        let (node, again_q, again_vars, ptr) = if !total {
-            let chain = chains[0];
-            let (text, h) = self
-                .balance_read(chain, &module, &account, &mut r, st)
-                .await?
-                .ok_or_else(|| format!("chain {chain}: the node has no {module} row"))?;
-            fresh(chain, h)?;
-            let node = canonical_f64(text.trim())
-                .ok_or_else(|| format!("chain {chain}: the node's balance {text:?}"))?;
-            if num_f64(&ours) != Some(node) {
-                return Err(format!(
-                    "ours is not the node's balance {text} rounded once (chain {chain}, \
-                     height {h})"
-                ));
-            }
-            (
-                json!(text),
-                "query ($a: String!, $c: String!, $m: String) { fungibleChainAccount(\
-                 accountName: $a, chainId: $c, fungibleName: $m) { balance } }",
-                json!({"a": account, "c": chain.to_string(), "m": module}),
-                "/fungibleChainAccount/balance",
-            )
-        } else {
-            // The node's height per chain before the chain reads: a chain with no row adds 0
-            // only at or above ours' tip.
-            let heights = self.balance_heights(&chains, tip, &mut r, st).await?;
-            let mut texts = Vec::new();
-            for &ch in &chains {
-                match self.balance_read(ch, &module, &account, &mut r, st).await? {
-                    Some((text, h)) => {
-                        fresh(ch, h)?;
-                        texts.push(text);
-                    }
-                    None => {
-                        let h = heights.get(&ch).copied().unwrap_or(0);
-                        if h < tip {
-                            return Err(format!(
-                                "the node is behind: chain {ch} has no {module} row, and its \
-                                 height before the read was {h}, below ours' tip {tip}"
-                            ));
-                        }
-                    }
+            retried = Some(why);
+        }
+        let node_val = got.map_err(|e| match e {
+            Behind::Yes(w) | Behind::No(w) => w,
+        })?;
+        // 3. Ours exactly equal to the node's value (the last read, at or past ours' tip).
+        let (node, again_q, again_vars, ptr) = match node_val {
+            NodeValue::Chain(text, h) => {
+                let chain = chains[0];
+                let node = canonical_f64(text.trim())
+                    .ok_or_else(|| format!("chain {chain}: the node's balance {text:?}"))?;
+                if num_f64(&ours) != Some(node) {
+                    return Err(format!(
+                        "ours is not the node's balance {text} rounded once (chain {chain}, \
+                         height {h})"
+                    ));
                 }
+                (
+                    json!(text),
+                    "query ($a: String!, $c: String!, $m: String) { fungibleChainAccount(\
+                     accountName: $a, chainId: $c, fungibleName: $m) { balance } }",
+                    json!({"a": account, "c": chain.to_string(), "m": module}),
+                    "/fungibleChainAccount/balance",
+                )
             }
-            let sum = exact_sum(texts.iter().map(String::as_str))
-                .ok_or_else(|| format!("the node's balances do not sum: {texts:?}"))?;
-            let text = format!("{}e{}", if sum.1.is_empty() { "0" } else { &sum.1 }, sum.2);
-            if ours_dec != sum {
-                return Err(format!(
-                    "ours is not the node's exact sum {text} over {} chains",
-                    chains.len()
-                ));
+            NodeValue::Total(sum, texts) => {
+                let text = format!("{}e{}", if sum.1.is_empty() { "0" } else { &sum.1 }, sum.2);
+                if ours_dec != sum {
+                    return Err(format!(
+                        "ours is not the node's exact sum {text} over {} chains ({texts:?})",
+                        chains.len()
+                    ));
+                }
+                (
+                    json!(text),
+                    "query ($a: String!, $m: String) { fungibleAccount(accountName: $a, \
+                     fungibleName: $m) { totalBalance } }",
+                    json!({"a": account, "m": module}),
+                    "/fungibleAccount/totalBalance",
+                )
             }
-            (
-                json!(text),
-                "query ($a: String!, $m: String) { fungibleAccount(accountName: $a, \
-                 fungibleName: $m) { totalBalance } }",
-                json!({"a": account, "m": module}),
-                "/fungibleAccount/totalBalance",
-            )
         };
         // 4. Ours again, after the node read: unchanged.
         let again = self.balance_ours(ta, again_q, again_vars, ptr, st).await?;
@@ -536,8 +538,92 @@ impl Ctx {
             "ours_again": again,
             "node": node,
             "ours_tip": tip,
+            "node_behind_first": retried,
         }))
     }
+
+    /// The node's balance (module notes, step 2): one chain's text and the height it was read
+    /// at, or the exact sum over every chain. `Behind::Yes` when a read is below ours' `tip`
+    /// (a row read below it, or a chain with no row whose height before the reads was), every
+    /// other failure `Behind::No`.
+    #[allow(clippy::too_many_arguments)]
+    async fn balance_node_value(
+        &self,
+        chains: &[u8],
+        total: bool,
+        module: &str,
+        account: &str,
+        tip: u64,
+        r: &mut Reserved<'_>,
+        st: &mut Reads,
+    ) -> Result<NodeValue, Behind> {
+        let fresh = |chain: u8, h: u64| -> Result<(), Behind> {
+            if h < tip {
+                return Err(Behind::Yes(format!(
+                    "the node is behind: chain {chain} read at height {h}, ours' tip at {tip}"
+                )));
+            }
+            Ok(())
+        };
+        if !total {
+            let chain = chains[0];
+            let (text, h) = self
+                .balance_read(chain, module, account, r, st)
+                .await
+                .map_err(Behind::No)?
+                .ok_or_else(|| {
+                    Behind::No(format!("chain {chain}: the node has no {module} row"))
+                })?;
+            fresh(chain, h)?;
+            return Ok(NodeValue::Chain(text, h));
+        }
+        // The node's height per chain before the chain reads: a chain with no row adds 0
+        // only at or above ours' tip.
+        let heights = self
+            .balance_heights(chains, tip, r, st)
+            .await
+            .map_err(Behind::No)?;
+        let mut texts = Vec::new();
+        for &ch in chains {
+            match self
+                .balance_read(ch, module, account, r, st)
+                .await
+                .map_err(Behind::No)?
+            {
+                Some((text, h)) => {
+                    fresh(ch, h)?;
+                    texts.push(text);
+                }
+                None => {
+                    let h = heights.get(&ch).copied().unwrap_or(0);
+                    if h < tip {
+                        return Err(Behind::Yes(format!(
+                            "the node is behind: chain {ch} has no {module} row, and its \
+                             height before the read was {h}, below ours' tip {tip}"
+                        )));
+                    }
+                }
+            }
+        }
+        let sum = exact_sum(texts.iter().map(String::as_str))
+            .ok_or_else(|| Behind::No(format!("the node's balances do not sum: {texts:?}")))?;
+        Ok(NodeValue::Total(sum, texts))
+    }
+}
+
+/// The node's balance read for one candidate.
+enum NodeValue {
+    /// One chain: the balance text and the height the node read it at.
+    Chain(String, u64),
+    /// Every chain: the exact sum and the row texts.
+    Total((bool, String, i64), Vec<String>),
+}
+
+/// Why the node's balance read failed: the node behind ours' tip (read once more), or
+/// anything else (refused at once).
+enum Behind {
+    Yes(String),
+    No(String),
 }
 
 #[cfg(test)]

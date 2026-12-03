@@ -234,7 +234,7 @@ pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value 
 }
 
 /// chainweb-data reports a signer without capabilities as `clist: []`; the cmd omits the key.
-fn signers_with_clist(mut signers: Value) -> Value {
+pub(crate) fn signers_with_clist(mut signers: Value) -> Value {
     if let Value::Array(xs) = &mut signers {
         for s in xs {
             if let Value::Object(m) = s {
