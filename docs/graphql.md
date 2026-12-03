@@ -778,7 +778,7 @@ agreed with ours every time:
 | `result.transactionId` of a failed tx | `null` (the node has no tx id for it) | `"0"` |
 | `result.goodResult` when the node's result data is the empty string | `"\"\""` | `null` |
 | numbers inside `goodResult`, `continuation`, `Event.parameters` and capability `args` | the node's decimal text | another text for the same value (more or fewer fraction digits); equal as decimals |
-| `result.badResult` of a failed tx | the node's stored error: no `callStack`, `info` as the node serves it (`<toplevel>:0`) | the error as produced at execution time: with a `callStack`, and a source position in `info` (117 records) |
+| `result.badResult` of a failed tx | the error in the block payload's output, as stored; for these records it has no `callStack` and `info` `<toplevel>:0` (older Pact 4 outputs keep a `callStack` and a source position) | the error as produced at execution time: with a `callStack`, and a source position in `info` (117 records) |
 
 The failed-tx class is accepted by a ruling of 2026-11-19, with the node as the reference; the others
 were read on the node per record or on samples when each rule was made. Floats are listed

@@ -7915,17 +7915,27 @@ async fn e1_n_ours_in_the_nodes_block_order_reversed() {
 async fn e1_nc_failed_tx_error_info_before_judging_the_row() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = NodeMock::default();
-    for rk in ["t0", "t1"] {
-        let (k, mut v) = h7_poll(rk, "B100", 100, json!([]));
-        v.1["result"] = json!({"status": "failure", "error": {"info": "<toplevel>:0",
-            "message": "boom", "type": "TxFailure"}});
+    let err = json!({"info": "<toplevel>:0", "message": "boom", "type": "TxFailure"});
+    let (t0, t1) = (fullrow::key("t0"), fullrow::key("t1"));
+    let outs: Vec<Value> = [&t0, &t1]
+        .iter()
+        .map(|rk| {
+            json!({"reqKey": rk, "gas": 1, "logs": null, "events": [], "metaData": null,
+            "continuation": null, "txId": null,
+            "result": {"status": "failure", "error": err}})
+        })
+        .collect();
+    let blk = fullrow::install_block(&mut node, 0, 100, &outs);
+    for rk in [&t0, &t1] {
+        let (k, mut v) = h7_poll(rk, &blk, 100, json!([]));
+        v.1["result"] = json!({"status": "failure", "error": err});
         node.polls.insert(k, v);
     }
     let ctx = gql_ctx(node, dir.path()).await;
     let tx = |rk: &str, info: &str, message: &str| {
         let bad = json!({"info": info, "message": message, "type": "TxFailure"}).to_string();
         json!({"cursor": "c", "node": {"hash": rk, "result": {"badResult": bad,
-            "block": {"hash": "B100", "height": 100, "chainId": "0"}}}})
+            "block": {"hash": blk, "height": 100, "chainId": "0"}}}})
     };
     let settle = |a: Vec<Value>, b: Vec<Value>| {
         let ctx = &ctx;
@@ -7943,15 +7953,131 @@ async fn e1_nc_failed_tx_error_info_before_judging_the_row() {
             .await
         }
     };
-    let t0 = tx("t0", "<toplevel>:0", "boom");
+    let r0 = tx(&t0, "<toplevel>:0", "boom");
     // Ours' t1 with info "": the accepted equivalence, so the node holds it: an oracle gap.
-    let (d, note) = settle(vec![t0.clone(), tx("t1", "", "boom")], vec![t0.clone()]).await;
+    let (d, note) = settle(vec![r0.clone(), tx(&t1, "", "boom")], vec![r0.clone()]).await;
     assert!(only_hits(&d) && !d.is_empty(), "{d:?} {note:?}");
     // Another message: a diff, but not "not canonical" (the node's block is the row's).
-    let (d, note) = settle(vec![t0.clone(), tx("t1", "", "other")], vec![t0.clone()]).await;
+    let (d, note) = settle(vec![r0.clone(), tx(&t1, "", "other")], vec![r0.clone()]).await;
     assert!(!only_hits(&d), "{d:?}");
     let all = format!("{d:?} {note:?}");
     assert!(!all.contains("not canonical"), "{all}");
+}
+
+/// An ours-only tx row's `goodResult`/`badResult` is judged against the block payload's
+/// output, not `/poll` (seen live 2026-12-03: for older txs `/poll` drops a guard's `refInfo`,
+/// and gives a failure `callStack: []` and `info: "<toplevel>:0"`). Ours equal to the payload
+/// output while `/poll` is cut down: the node holds the row, an oracle gap. Ours equal to the
+/// cut-down `/poll` but not to the payload output: still a difference. No payload output to
+/// read: never settled as the node's.
+#[tokio::test]
+async fn e1_nc_tx_result_is_the_payload_outputs_not_a_cut_down_poll() {
+    let (ok0, ok1, bad1) = (
+        fullrow::key("ok0"),
+        fullrow::key("ok1"),
+        fullrow::key("bad1"),
+    );
+    let guard = |refs: bool| {
+        let mut g = json!({"fun": "coin.gas-only", "args": ["k:a"]});
+        if refs {
+            g["args"] = json!(["k:a", {"refSpec": [{"name": "fungible-v2"}],
+                "refName": {"name": "flux", "namespace": "runonflux"}}]);
+        }
+        json!({"guard": g})
+    };
+    let err = |full: bool| {
+        if full {
+            json!({"callStack": ["coin.transfer"], "info": "<interactive>:0:12881",
+                "message": "boom", "type": "TxFailure"})
+        } else {
+            json!({"callStack": [], "info": "<toplevel>:0", "message": "boom",
+                "type": "TxFailure"})
+        }
+    };
+    let out = |rk: &str, res: Value| {
+        json!({"reqKey": rk, "gas": 1, "logs": null, "events": [], "metaData": null,
+            "continuation": null, "txId": null, "result": res})
+    };
+    let good = |full: bool| json!({"status": "success", "data": guard(full)});
+    let bad = |full: bool| json!({"status": "failure", "error": err(full)});
+    let node_with = |payload: bool| {
+        let mut node = NodeMock::default();
+        let blk = if payload {
+            let outs = [
+                out(&ok0, good(true)),
+                out(&ok1, good(true)),
+                out(&bad1, bad(true)),
+            ];
+            fullrow::install_block(&mut node, 0, 100, &outs)
+        } else {
+            fullrow::key("block 0 100")
+        };
+        for (rk, res) in [
+            (&ok0, good(false)),
+            (&ok1, good(false)),
+            (&bad1, bad(false)),
+        ] {
+            let (k, mut v) = h7_poll(rk, &blk, 100, json!([]));
+            v.1["result"] = res;
+            node.polls.insert(k, v);
+        }
+        (node, blk)
+    };
+    let row = |blk: &str, rk: &str, res: &Value| {
+        let mut r = json!({"block": {"hash": blk, "height": 100, "chainId": "0"}});
+        match res["status"].as_str() {
+            Some("success") => r["goodResult"] = json!(res["data"].to_string()),
+            _ => r["badResult"] = json!(res["error"].to_string()),
+        }
+        json!({"cursor": "c", "node": {"hash": rk, "result": r}})
+    };
+    let settle = |node: NodeMock, a: Vec<Value>, b: Vec<Value>| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = gql_ctx(node, dir.path()).await;
+        let mut a = h7_page("transactions", false, a);
+        let mut b = h7_page("transactions", false, b);
+        let (d, _) = ctx
+            .gql_settle(
+                &ctx.targets["a"],
+                &serde_json::Map::new(),
+                &mut a,
+                &mut b,
+                7_000_000,
+                false,
+            )
+            .await;
+        only_hits(&d) && !d.is_empty()
+    };
+    let blk = fullrow::key("block 0 100");
+    let r0 = row(&blk, &ok0, &good(true));
+    // Ours' success and failure equal to the payload output, /poll cut down: the node's.
+    for (rk, res) in [(&ok1, good(true)), (&bad1, bad(true))] {
+        let (n, _) = node_with(true);
+        assert!(
+            settle(n, vec![r0.clone(), row(&blk, rk, &res)], vec![r0.clone()]).await,
+            "{rk}: ours equal to the payload output"
+        );
+    }
+    // Ours equal to the cut-down /poll, not to the payload output: a difference.
+    for (rk, res) in [(&ok1, good(false)), (&bad1, bad(false))] {
+        let (n, _) = node_with(true);
+        assert!(
+            !settle(n, vec![r0.clone(), row(&blk, rk, &res)], vec![r0.clone()]).await,
+            "{rk}: ours equal to the cut-down /poll only"
+        );
+    }
+    // No payload to read: not settled as the node's.
+    let (n, blk) = node_with(false);
+    let r0 = row(&blk, &ok0, &good(true));
+    assert!(
+        !settle(
+            n,
+            vec![r0.clone(), row(&blk, &ok1, &good(true))],
+            vec![r0.clone()]
+        )
+        .await,
+        "no payload output"
+    );
 }
 
 /// Ours' longer read pages on by `endCursor` until it passes our boundary

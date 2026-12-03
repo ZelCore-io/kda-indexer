@@ -802,7 +802,8 @@ pub fn event_matches(n: &Value, ev: &Value, oracle: bool) -> bool {
         && sel(n, "moduleHash").is_none_or(|x| ev.get("moduleHash") == Some(x))
 }
 
-/// Whether the node's entry `p` (a `/poll` entry or a coinbase output) is the tx row `n`:
+/// Whether the node's entry `p` (a `/poll` entry whose `result` is the block payload
+/// output's, [`Ctx::h7_payload_result`], or a coinbase output) is the tx row `n`:
 /// the result fields the row selects that the entry holds (status and data, gas, transaction
 /// id, continuation, event count). A failure's error is compared on ours only
 /// (the oracle's error text has its own shape).
@@ -4541,7 +4542,10 @@ impl Ctx {
                 Err(w) => return Verdict::unknown(w),
             }
         };
-        if let Some(p) = polled {
+        if let Some(mut p) = polled {
+            if let Err(w) = self.h7_payload_result(chain, &rk, id, n, &mut p, st).await {
+                return Verdict::unknown(w);
+            }
             // A row in another block than the node's, without a height: the node's height of
             // its block decides whether that block is an orphan at the key's height.
             let pb = p.pointer("/metaData/blockHash").and_then(Value::as_str);
@@ -4597,6 +4601,62 @@ impl Ctx {
             }
         }
         coinbase_verdict(id, n, h, hd.as_ref(), payload.as_ref(), oracle)
+    }
+
+    /// A tx row whose `goodResult` or `badResult` is not null: `p`'s `result` becomes the
+    /// block payload output's for `rk` ([`crate::run::orphan_rows::payload_output`]), its bytes
+    /// recomputed up to the canonical header's `payloadHash` ([`Ctx::node_payload_tx`]), so
+    /// [`tx_matches`] compares the row with the committed result. Never `/poll`'s: for older
+    /// txs it re-renders the result lossily (a guard argument without its `refInfo`; a failure
+    /// with `callStack: []` and `info: "<toplevel>:0"`). Read only where [`poll_verdict_at`]
+    /// compares content (the row's block and height, when set, are `/poll`'s). `Err`: the
+    /// output could not be read or proven, and the row stays undecided (never compared with
+    /// `/poll`, never a match).
+    async fn h7_payload_result(
+        &self,
+        chain: u8,
+        rk: &str,
+        id: &RowId,
+        n: &Value,
+        p: &mut Value,
+        st: &mut Reads,
+    ) -> Result<(), String> {
+        let selects = n.get("result").filter(|r| r.is_object()).is_some_and(|r| {
+            ["goodResult", "badResult"]
+                .iter()
+                .any(|k| r.get(*k).is_some_and(|x| !x.is_null()))
+        });
+        if id.kind != Some(Kind::Tx) || !selects {
+            return Ok(());
+        }
+        let pb = p
+            .pointer("/metaData/blockHash")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let Some(ph) = p.pointer("/metaData/blockHeight").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        if id.block.as_ref().is_some_and(|b| Some(b) != pb.as_ref())
+            || id.height.is_some_and(|h| h != ph)
+        {
+            return Ok(());
+        }
+        let why = |w: String| format!("payload: {w}");
+        let hd = self
+            .h7_canonical(chain, ph, st)
+            .await
+            .map_err(why)?
+            .ok_or_else(|| why("no canonical header at the poll's height".into()))?;
+        if pb.is_none() || hd.get("hash").and_then(Value::as_str) != pb.as_deref() {
+            return Err(why("the poll's block is not the cut branch's".into()));
+        }
+        let tx = self
+            .node_payload_tx(chain, &hd, rk, st)
+            .await
+            .map_err(why)?;
+        let out = crate::run::orphan_rows::payload_output(&tx, rk).map_err(why)?;
+        p["result"] = out.get("result").cloned().unwrap_or(Value::Null);
+        Ok(())
     }
 
     /// The node's canonical header at `(chain, h)` (on the cut's branch) and its payload, when

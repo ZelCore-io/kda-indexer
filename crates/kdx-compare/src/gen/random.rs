@@ -106,6 +106,39 @@ pub fn decode_checked(header: &Value, payload: &Value) -> anyhow::Result<Decoded
     Ok(b)
 }
 
+/// The payload's outputs are the ones its header commits to: the outputs root recomputed from
+/// the served coinbase and tx output bytes is the payload's `outputsHash`, and
+/// `payload_root(transactionsHash, that root)` is the header's `payloadHash`. The transactions
+/// side takes the payload's claimed root (a legacy block serves a re-encoded `cmd` that does not
+/// rehash; each `cmd` is bound to its request key on its own), so this proves the outputs, not
+/// the served transactions.
+pub fn outputs_committed(b: &DecodedBlock) -> anyhow::Result<()> {
+    use kdx_decode::merkle::{outputs_root, payload_root};
+    let out = outputs_root(&b.coinbase_bytes, b.txs.iter().map(|t| &t.output_bytes));
+    if out != b.outputs_hash {
+        anyhow::bail!("the payload's outputs do not hash to its outputsHash");
+    }
+    if payload_root(&b.transactions_hash, &out) != b.header.payload_hash {
+        anyhow::bail!("the payload's roots do not hash to the header's payloadHash");
+    }
+    Ok(())
+}
+
+/// Tx `rk` of the payload of header `hd`: decoded, checked ([`decode_checked`]) and with its
+/// outputs bound to the header's `payloadHash` ([`outputs_committed`]).
+pub fn payload_tx_committed(
+    hd: &Value,
+    payload: &Value,
+    rk: &str,
+) -> Result<kdx_decode::DecodedTx, String> {
+    let b = decode_checked(hd, payload).map_err(|e| format!("{e:#}"))?;
+    outputs_committed(&b).map_err(|e| format!("{e:#}"))?;
+    b.txs
+        .into_iter()
+        .find(|t| t.hash.to_b64url() == rk)
+        .ok_or_else(|| format!("the block's payload has no tx {rk}"))
+}
+
 /// Canonical header plus decoded payload at `(chain, height)`.
 pub async fn fetch_block(
     node: &NodeClient,

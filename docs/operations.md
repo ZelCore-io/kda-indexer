@@ -774,7 +774,13 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    graph for the whole range (wider, or an empty `chainIds`: `node-unprovable`), and each pair
    ours lacks is a difference only once the node's canonical header there is read within the
    read cap. `transactions(blockHash)` on a block off the node's canonical branch is
-   `node-unprovable`. Each `events` row is also checked against the node's event at its
+   `node-unprovable`. A tx row's `goodResult` and `badResult`, and a `/v1/txs` row's `result`
+   and `success` (`node-rows`), are checked against the block payload's output for the key,
+   its bytes recomputed up to the canonical header's `payloadHash`, never against `/poll`:
+   for older txs `/poll` re-renders the result lossily (a guard argument without `refInfo`; a
+   failure with `callStack: []` and `info: "<toplevel>:0"`). An output that does not read or
+   does not hash to the header leaves the row unsettled (`node-unprovable` on `node-rows`),
+   never a match. Each `events` row is also checked against the node's event at its
    index in its transaction (`/poll`: name, parameters, module hash); the list is complete
    only for a first page without `after`, `before`, `last` or `first` (variable defaults
    included) of canonical blocks, against the events of `qualifiedEventName` in the block

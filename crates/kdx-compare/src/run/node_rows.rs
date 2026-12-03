@@ -56,7 +56,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::offset_shift::{block_time_is, event_matches_node, event_selection, EventNodeDiff};
 use super::orphan_rows::{
-    exec_cmd, summary_row_proof, v1tx_row_proof, EVENT_PROVEN, INTRINSIC, TRANSFER_PROVEN,
+    exec_cmd, payload_output, summary_row_proof, v1tx_row_proof, EVENT_PROVEN, INTRINSIC,
+    TRANSFER_PROVEN,
 };
 use super::*;
 
@@ -133,6 +134,27 @@ pub(crate) enum RowVerdict {
     Unavailable(String),
     /// The item's cap or the run's budget is spent.
     Budget(String),
+}
+
+/// A `/v1/txs` row's verdict from [`v1tx_row_proof`]. A payload output that does not read
+/// ([`payload_output`]: `Null`, or not the key's) is not compared: unchecked
+/// (`node-unprovable`), never a node-diff and never a match.
+pub(super) fn v1tx_verdict(
+    r: &Value,
+    p: &Value,
+    hd: &Value,
+    tx: &kdx_decode::DecodedTx,
+    rk: &str,
+    account: &str,
+    ns: &str,
+) -> RowVerdict {
+    if let Err(w) = payload_output(tx, rk) {
+        return RowVerdict::Unchecked(w);
+    }
+    match v1tx_row_proof(r, p, hd, tx, account, ns) {
+        Ok(()) => RowVerdict::Match(Selection::Selected),
+        Err(w) => RowVerdict::Mismatch(w),
+    }
 }
 
 impl RowVerdict {
@@ -402,10 +424,7 @@ impl Ctx {
                     return RowVerdict::Unchecked(w);
                 }
                 if req.route == RouteKind::V1Txs {
-                    return match v1tx_row_proof(r, p, &hd, &tx, account, ns) {
-                        Ok(()) => RowVerdict::Match(Selection::Selected),
-                        Err(w) => RowVerdict::Mismatch(w),
-                    };
+                    return v1tx_verdict(r, p, &hd, &tx, rk, account, ns);
                 }
                 if let Err(w) = summary_row_proof(r, p, Some(&hd), None, &tx) {
                     return RowVerdict::Mismatch(w);

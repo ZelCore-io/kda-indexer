@@ -23,6 +23,56 @@ fn h32(tag: &str) -> String {
     blake2b_256(tag.as_bytes()).to_b64url()
 }
 
+/// The `outputsHash` of a payload with coinbase output `cb` and tx outputs `outs` (served as
+/// their JSON text), and the `payloadHash` it makes with the claimed `transactionsHash`
+/// `h32("txs")`: the roots the node's payload read recomputes
+/// ([`crate::gen::random::outputs_committed`]).
+pub(super) fn committed_roots(cb: &Value, outs: &[&Value]) -> (String, String) {
+    use kdx_decode::merkle::{outputs_root, payload_root};
+    let out = outputs_root(
+        cb.to_string().as_bytes(),
+        outs.iter().map(|o| o.to_string().into_bytes()),
+    );
+    let txs = kdx_types::Hash32::from_b64url(&h32("txs")).expect("a hash");
+    (out.to_b64url(), payload_root(&txs, &out).to_b64url())
+}
+
+/// A test request key or block hash: 32 bytes, base64url.
+pub(super) fn key(tag: &str) -> String {
+    h32(tag)
+}
+
+/// Block `key("block {chain} {height}")`, the canonical one at (chain, height) on the node's
+/// branch, its payload holding one tx per output of `outs` (the tx's hash its output's
+/// `reqKey`), the outputs bound to the header's `payloadHash`. Returns the block hash.
+pub(super) fn install_block(node: &mut NodeMock, chain: u8, height: u64, outs: &[Value]) -> String {
+    let enc = |v: &Value| b64url_encode(v.to_string().as_bytes());
+    let block = h32(&format!("block {chain} {height}"));
+    let cb = json!({"gas": 0, "result": {"status": "success", "data": "ok"},
+        "reqKey": h32("cb"), "logs": null, "events": [], "metaData": null,
+        "continuation": null, "txId": null});
+    let (out_root, ph) = committed_roots(&cb, &outs.iter().collect::<Vec<_>>());
+    let rows: Vec<Value> = outs
+        .iter()
+        .map(|o| {
+            let tx = json!({"hash": o["reqKey"], "sigs": [], "cmd": "{}"});
+            json!([enc(&tx), enc(o)])
+        })
+        .collect();
+    let miner = json!({"account": "k:m", "predicate": "keys-all", "public-keys": ["m"]});
+    let header = json!({"nonce": "1", "creationTime": TX_TIME_US, "parent": h32("parent"),
+        "adjacents": {"1": h32("adj")}, "target": h32("target"), "payloadHash": ph,
+        "chainId": chain, "weight": h32("weight"), "height": height,
+        "chainwebVersion": "mainnet01", "epochStart": 1, "featureFlags": 0, "hash": block});
+    let payload = json!({"transactions": rows, "minerData": enc(&miner),
+        "transactionsHash": h32("txs"), "outputsHash": out_root, "payloadHash": ph,
+        "coinbase": enc(&cb)});
+    node.canon.insert((chain, height), block.clone());
+    node.branch.insert((chain, height), header);
+    node.payloads.insert(ph, payload);
+    block
+}
+
 /// One user tx the node serves in full on (chain, height).
 #[derive(Clone)]
 pub(super) struct NodeTx {
@@ -60,7 +110,6 @@ impl NodeTx {
         let text = cmd.to_string();
         let rk = blake2b_256(text.as_bytes()).to_b64url();
         let block = h32(&format!("block {chain} {height}"));
-        let ph = h32(&format!("payload {chain} {height}"));
         let events = json!([{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
             "params": [ACCT, "k:z", 1.5], "moduleHash": "mh"}]);
         let out = json!({"gas": 5, "result": {"status": "success", "data": "Write succeeded"},
@@ -70,6 +119,7 @@ impl NodeTx {
             "reqKey": h32("cb"), "logs": null, "events": [], "metaData": null,
             "continuation": null, "txId": null});
         let enc = |v: &Value| b64url_encode(v.to_string().as_bytes());
+        let (outs, ph) = committed_roots(&cb, &[&out]);
         let tx = json!({"hash": rk, "sigs": [{"sig": "s1"}], "cmd": text});
         let miner = json!({"account": "k:m", "predicate": "keys-all", "public-keys": ["m"]});
         let header = json!({"nonce": "1", "creationTime": TX_TIME_US, "parent": h32("parent"),
@@ -77,7 +127,7 @@ impl NodeTx {
             "chainId": chain, "weight": h32("weight"), "height": height,
             "chainwebVersion": "mainnet01", "epochStart": 1, "featureFlags": 0, "hash": block});
         let payload = json!({"transactions": [[enc(&tx), enc(&out)]], "minerData": enc(&miner),
-            "transactionsHash": h32("txs"), "outputsHash": h32("outs"), "payloadHash": ph,
+            "transactionsHash": h32("txs"), "outputsHash": outs, "payloadHash": ph,
             "coinbase": enc(&cb)});
         Self {
             rk,
@@ -294,6 +344,65 @@ async fn kdatxs_gap_proves_ours_row_whole_on_the_node() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The tx's payload with its output's result data replaced by `data`, every hash kept.
+fn tampered(t: &NodeTx, data: &str) -> Value {
+    let mut out = t.out.clone();
+    out["result"]["data"] = json!(data);
+    let mut p = t.payload.clone();
+    p["transactions"][0][1] = json!(b64url_encode(out.to_string().as_bytes()));
+    p
+}
+
+/// PR #123 M1: the payload output a row is proven against is the one the canonical header
+/// commits to. A payload whose output bytes do not hash to its `outputsHash`, or whose roots
+/// do not hash to the header's `payloadHash`, does not read: never a match. RED (Ok) with
+/// [`crate::gen::random::outputs_committed`] not called.
+#[test]
+fn a_payload_output_the_header_does_not_commit_to_does_not_read() {
+    use crate::gen::random::payload_tx_committed;
+    let (_, t) = v1_node();
+    assert!(payload_tx_committed(&t.header, &t.payload, &t.rk).is_ok());
+    let p = tampered(&t, "Write tampered");
+    let e = payload_tx_committed(&t.header, &p, &t.rk).unwrap_err();
+    assert!(e.contains("outputsHash"), "{e}");
+    // The payload's own outputsHash and payloadHash claims follow the tampered output; the
+    // header's payloadHash does not.
+    let mut out = t.out.clone();
+    out["result"]["data"] = json!("Write tampered");
+    let cb: Value = serde_json::from_slice(
+        &kdx_types::hash::b64url_decode(t.payload["coinbase"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let (outs, ph) = committed_roots(&cb, &[&out]);
+    let mut p2 = p.clone();
+    p2["outputsHash"] = json!(outs);
+    let mut ctl = p2.clone();
+    ctl["payloadHash"] = json!(ph);
+    let mut hd = t.header.clone();
+    hd["payloadHash"] = json!(ph);
+    assert!(payload_tx_committed(&hd, &ctl, &t.rk).is_ok(), "control");
+    // The payload keeps the header's payloadHash, so `decode_checked` reads it and only the
+    // recomputed roots tell it apart. RED (Ok) with that comparison in `outputs_committed` off.
+    assert_eq!(p2["payloadHash"], t.header["payloadHash"]);
+    let e = payload_tx_committed(&t.header, &p2, &t.rk).unwrap_err();
+    assert!(e.contains("header's payloadHash"), "{e}");
+}
+
+/// PR #123 M1 through the `kdatxs-gap` arm: the node serves a payload whose output was
+/// altered under the header's hashes, and ours' row equals the altered output. Not proven:
+/// a diff, never the allowlisted gap. RED (allowlisted) with the node's payload read back to
+/// `decode_checked` alone.
+#[tokio::test]
+async fn kdatxs_gap_refuses_an_output_the_header_does_not_commit_to() {
+    let (mut node, t) = v1_node();
+    let ph = t.header["payloadHash"].as_str().unwrap().to_string();
+    node.payloads.insert(ph, tampered(&t, "Write tampered"));
+    let mut row = t.v1_row();
+    row["result"] = json!("Write tampered");
+    let (class, ids) = kdatxs_gap(node, row, cwd_tx(&t, &t.block)).await;
+    assert_eq!(class, "diff", "{ids:?}");
 }
 
 /// L4: a continuation row ours lists (its `initialCode` and `previousSteps` come from the
