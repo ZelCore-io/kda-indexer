@@ -1366,14 +1366,18 @@ impl Ctx {
             };
             return Err(Fail::unprovable(why));
         };
-        // The fields ours' own errors name (`path` ["networkInfo", <field>, ...]).
+        // The top-level fields ours' own errors name (`path` exactly ["networkInfo", <field>]).
+        // A deeper path opens only its leaf: the per-element loop below already leaves any
+        // key but `chainId`, `blocksCount` and `__typename` open, and those two are non-null
+        // in ours' schema (an error on them nulls `networkInfo` itself). So the rest of the
+        // field, such as each chain's `blocksCount`, is still proven.
         let named: BTreeSet<&str> = own
             .into_iter()
             .flat_map(|o| o.errors.iter())
             .filter_map(|e| {
                 let p = e.get("path")?.as_array()?;
-                (p.first()?.as_str()? == "networkInfo").then_some(())?;
-                p.get(1)?.as_str()
+                (p.len() == 2 && p[0].as_str()? == "networkInfo").then_some(())?;
+                p[1].as_str()
             })
             .collect();
         self.h7_take(st).map_err(Fail::unprovable)?;

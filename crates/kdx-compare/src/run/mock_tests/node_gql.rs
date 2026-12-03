@@ -1301,6 +1301,25 @@ async fn t6c_net_info_own_error_partial() {
 }
 
 #[tokio::test]
+async fn t6c_net_info_own_error_nested() {
+    // A nested own error (one chain's `transactionCount` not ready) opens only that leaf:
+    // chain 0's `blocksCount` 50 behind is still a difference.
+    let nested = |lag: u64| {
+        let mut v = ni_answer(200, lag);
+        v["data"]["networkInfo"]["countersOfEachChain"][0]["transactionCount"] = Value::Null;
+        let mut e = ni_err(&[Some("NOT_AVAILABLE")], 200, v["data"].clone());
+        e["errors"][0]["path"] =
+            json!(["networkInfo", "countersOfEachChain", 0, "transactionCount"]);
+        e
+    };
+    let o = case(Some(ni_node()), same(nested(50)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("blocksCount"), "{}", note(&o));
+    let o = case(Some(ni_node()), same(nested(0)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
 async fn t6c_net_info_node_down() {
     let o = case(None, same(ni_answer(200, 0)), NI_DOC, json!({})).await;
     assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
