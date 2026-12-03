@@ -398,6 +398,12 @@ its doc.
   or a normal compare (REST). The same GraphQL gate applies where stock did not answer at
   all (transport error, timeout, or a 5xx that is not JSON, class `b-error`), `pactQuery`
   included.
+  Two exceptions on `block(hash:)` and `transaction(requestKey:)` roots whose argument is
+  not 43 characters of base64url: ours refusing with `BAD_USER_INPUT` and null data is the
+  allowlisted hit `/~graphql-malformed-input` (`graphql-malformed-input-both-refuse`), and
+  ours answering non-null data at any such root, whatever the other roots, is the unchecked
+  diff, never `oracle-fault`
+  ([operations.md](operations.md#hourly-validation)).
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data
@@ -478,6 +484,22 @@ wrong. Each entry names the function and the read in `node_read`:
   connections): by hash when selected (the node's canonical block there must be ours'),
   else only copies equal on every selected field, with the node holding a canonical block
   there (two blocks at one chain and height cannot both be canonical);
+- shifted offset pages: chainweb-data's `/txs/events` offset pages repeat and skip rows at
+  page boundaries (its order is height only) and list orphans, so its page at an offset
+  starts at another row than ours (`cwd-offset-shift`,
+  [operations.md](operations.md#hourly-validation)). The pages around the offset are
+  refetched on both sides, and the edge comes from chainweb-data's last fetched page, full
+  or short. What is checked, exactly:
+  - a row of ours that chainweb-data lacks (above the edge, or on ours' page but not on
+    chainweb-data's) is read on the node: block, height, the event's name, params and module
+    hash, and the canonical header with its time;
+  - a chainweb-data row ours does not list must be in a block the node's canonical header
+    does not name;
+  - a row that leaves the compare while both sides list it (on another page of the other
+    side) must equal the other side's copy on every field. Its other side's copy is matched
+    by request key, block and `idx` and is not read on the node;
+  - rows both sides list on the compared page, orphans included, stay in the compare as
+    usual and are not read on the node;
 - missing rows: stock lacks rows the node's `/poll` puts in a canonical block
   (`cwd-missing-node`, `cwd-missing-node-coinbase`, `cwd-events-missing-node`,
   `kdatxs-missing-node`, `kdatxs-events-node`, `oracle-gap`, `graphql-r75-h7-unindexed`,

@@ -734,6 +734,75 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    A re-check that answers `ours-error` makes the request `ours-error`; any other re-check
    (stock failed, not compared, still different, no answer) keeps it `unexplained`.
 
+   `allowlisted` covers verified classes too: a rule settles the difference against the node
+   and the record keeps a visible hit (`/~...`) that one allowlist entry names. Each accepts
+   only where ours is shown correct; any failed proof leaves the request `unexplained`. Two
+   such classes (both PROPOSED in `compare/allowlist.toml`):
+
+   - **`cwd-offset-shift`** (`/~cwd-offset-shift`, `crates/kdx-compare/src/run/offset_shift.rs`).
+     A `/txs/events` page with `offset` and `limit` (no `next`) against chainweb-data, whose
+     rows still differ after the other rules. chainweb-data sorts by height only, so its
+     offset queries repeat rows at page boundaries and skip as many, and it lists orphaned
+     blocks' events; both shift every later page. The rule refetches both sides' pages
+     before the offset and the page after it (at most 4 extra chainweb-data GETs, at its
+     rate; an offset deeper than 3 pages is not tried) and reads the node. It accepts only
+     when all of these hold:
+     - Ours, over all its fetched rows, is in its order (height desc, request key desc, idx
+       asc) with no repeated (chain, request key, idx).
+     - Both compared pages lie above the edge. The edge is the higher of chainweb-data's
+       lowest height on its last non-empty fetched page (full or short) and ours' lowest
+       height on its next page when that page is full. A short chainweb-data page is not
+       taken to mean it listed everything: a short or cut answer, or chainweb-data lacking
+       the rows below some height, also ends its list, and its lowest height may then be
+       listed only in part.
+     - Every chainweb-data row above the edge that ours does not list is in a block that is
+       not the node's canonical header at that chain and height.
+     - At each height above the edge, chainweb-data's canonical rows, repeats counted, are
+       no more than ours'.
+     - Every row ours lists that chainweb-data lacks (above the edge, or on the compared
+       page) is on the node: `/poll` in that block and height, the event at that `idx` with
+       that name, params and `moduleHash`, and the canonical header there, whose
+       `creationTime` equals the row's `blockTime` to the microsecond. Name and params are
+       compared by strict JSON equality (`json_exact_eq` in `crates/kdx-compare/src/diff.rs`):
+       numbers as exact decimals (never f64), strings byte for byte (no ISO time matched at
+       the coarser fraction), arrays in order, objects on the same keys. A value the node
+       writes in another form (Pact's `{"decimal": ..}`) is not confirmed. Coinbase rows
+       never pass.
+     - Every row that leaves the compare and both sides list (on another page of the other
+       side) equals the other side's copy on every field, after the compare's normalisation
+       (the chainweb-data compare's path: numbers as exact decimals, never f64), and its
+       `params` also by strict JSON equality.
+
+     Not covered: cursor pages (a `next` in our format is chainweb-data's 5xx,
+     `oracle-fault`), and page sets holding two coinbase rows at one `idx` on one chain.
+     Ours' repeat check keys rows by (chain, request key, idx), and coinbase rows of
+     different blocks share the request key `<coinbase>`, so such a set is refused as a
+     repeat (a known coverage gap that fails closed).
+
+     Assumed, not checked: chainweb-data's rows within one answer are in height order
+     (its SQL `ORDER BY height DESC`), and its page, prefix pages and next page come from
+     one snapshot. The page is the primary fetch, taken before the others are refetched. A
+     row chainweb-data inserts in between leaves one position unseen above the page and
+     adds one repeat at the page/next boundary. The traced variants are all refused (the
+     new row is an unknown canonical row, ours repeats a row, or the slot count refuses);
+     hiding a missing row of ours would also need ours to hold a node-verified row that
+     chainweb-data lacks at exactly that height.
+   - **`graphql-malformed-input-both-refuse`** (`/~graphql-malformed-input`,
+     `malformed_input_both_refuse` in `crates/kdx-compare/src/graphql.rs`). Every root of the
+     operation is `block(hash:)` or `transaction(requestKey:)` with a string argument
+     (literal or variable) that is not 43 characters of unpadded base64url; ours answered a
+     2xx with null data and every error coded `BAD_USER_INPUT`; stock gave no data and at
+     least one error. Anything else stays `/~oracle-fault-ours-unchecked`. Ours answering
+     non-null data at any top-level field root with such an argument is that unchecked diff
+     too, never `oracle-fault`, whatever the operation's other roots. A root inside a
+     fragment (`{ ...F }` or an inline fragment) is not looked into: such a record goes to
+     `oracle-fault`, as it did before this class (a known gap).
+
+   Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
+   `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision
+   only, as the whole kda-txs compare does by design (kda-txs writes doubles), so a digit of
+   ours wrong past f64 on a kda-txs pair is not caught there.
+
    The replay runs after the request was served, up to an hour later. It checks the same
    request's answer now, not the bytes that were served: what moved with the tip in between is
    what the timing class and the re-check absorb.

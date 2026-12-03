@@ -1416,6 +1416,54 @@ impl Ctx {
                 ev_gap = gap;
             }
         }
+        // chainweb-data's /txs/events offset pages: it orders by height only, so each offset
+        // query may order a height's rows differently (a walk repeats rows at page boundaries
+        // and skips as many), and it lists events of orphaned blocks; both move every later
+        // page (seen 2026-12-03: name=DISPATCH-ID&limit=250&offset=250, 8 repeats in 946 rows,
+        // and an orphan copy at 7259615 of an event the node has at 7259616). Rows that still
+        // differ are settled by refetching the pages around the offset on both sides
+        // (`offset_shift`, at most SHIFT_STOCK_PAGES extra chainweb-data GETs) with node reads;
+        // when every proof holds, the explained rows leave both sides as the visible hit
+        // /~cwd-offset-shift. Any failed proof leaves the compare as it was.
+        let mut shift_hit: Option<DiffEntry> = None;
+        if req.route == RouteKind::Events
+            && tb.kind == crate::config::TargetKind::ChainwebData
+            && sa == 200
+            && sb == 200
+            && pa.pages.len() == 1
+            && pb.pages.len() == 1
+            && !page_cut
+            && ev_gap.is_empty()
+            && offset_shift::offset_paging(&req.path_and_query).is_some()
+            && (!only_keys_in_first(&va, &vb).is_empty()
+                || !only_keys_in_first(&vb, &va).is_empty())
+        {
+            let page = |p: &Paged| {
+                p.pages[0]
+                    .json()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+            };
+            if let Ok((v, gets)) = self
+                .cwd_offset_shift(req, ta, tb, page(&pa), page(&pb))
+                .await
+            {
+                let keys = |rows: &[Value]| -> std::collections::HashSet<RowKey> {
+                    rows.iter().map(row_key).collect()
+                };
+                let (a_out, b_out) = (
+                    keys(&v.ours_only),
+                    keys(&[v.stock_only.as_slice(), v.orphans.as_slice()].concat()),
+                );
+                if let Value::Array(xa) = &mut va {
+                    xa.retain(|r| !a_out.contains(&row_key(r)));
+                }
+                if let Value::Array(xb) = &mut vb {
+                    xb.retain(|r| !b_out.contains(&row_key(r)));
+                }
+                shift_hit = Some(offset_shift::shift_entry(&v, gets));
+            }
+        }
         // Where the node agrees with A, an oracle that differs is at
         // fault. Seen live: chainweb-data answers short account pages without a Chainweb-Next
         // (7590fd61... chain 0: 7 rows of 50; 6d87fd6e... heights 1151496-1153496: no rows, A
@@ -1699,6 +1747,7 @@ impl Ctx {
             });
         }
         d.extend(composed);
+        d.extend(shift_hit);
         if !ev_gap.is_empty() {
             let first: Vec<Value> = ev_gap
                 .iter()
@@ -3335,64 +3384,22 @@ impl Ctx {
         out
     }
 
-    /// Event rows (`/txs/events` shape) confirmed on the node: a user tx is in the row's
-    /// block on `/poll` with an event of the row's name and params; a coinbase row's block is
-    /// the node's canonical block at its (chain, height).
+    /// Event rows (`/txs/events` shape) confirmed on the node, every one by
+    /// [`Ctx::node_events_at_idx`]: `/poll` has the tx in the row's block at the row's height,
+    /// the tx's event at the row's `idx` has the row's name and params (strict JSON equality,
+    /// [`crate::diff::json_exact_eq`]) and `moduleHash`, and the node's canonical header at the
+    /// row's (chain, height) is that block, its `creationTime` the row's `blockTime`. Any
+    /// failed read, a coinbase row (no request key to poll), a row without the fields to check
+    /// or two rows sharing (request key, block, idx) refuses them all. Header reads share one
+    /// canonical-header budget.
     async fn node_confirms_events(&self, req: &Request, rows: &[Value]) -> bool {
-        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
-        let mut by_chain: HashMap<u8, Vec<&Value>> = HashMap::new();
-        let mut cache = HashMap::new();
+        let keys: Vec<RowKey> = rows.iter().map(row_key).collect();
+        if keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len() {
+            return false;
+        }
         let mut checks = 0usize;
-        for r in rows {
-            let (Some(rk), Some(bh), Some(c), Some(h)) = (
-                s(r, "requestKey"),
-                s(r, "blockHash"),
-                row_chain(r),
-                row_height(r),
-            ) else {
-                return false;
-            };
-            if rk == "<coinbase>" {
-                let canon = self.canon_cached(&mut cache, &mut checks, c, h).await;
-                if canon.flatten().as_deref() != Some(bh.as_str()) {
-                    return false;
-                }
-            } else {
-                by_chain.entry(c).or_default().push(r);
-            }
-        }
-        for (c, rs) in by_chain {
-            let mut rks: Vec<String> = rs.iter().filter_map(|r| s(r, "requestKey")).collect();
-            rks.sort();
-            rks.dedup();
-            let mut res = serde_json::Map::new();
-            for chunk in rks.chunks(NODE_POLL_CHUNK) {
-                self.count_request(req.route.as_str(), "node", 1);
-                let Ok(m) = self.node.poll(c, chunk).await else {
-                    return false;
-                };
-                res.extend(m);
-            }
-            for r in rs {
-                let rk = s(r, "requestKey").unwrap_or_default();
-                let Some(v) = res.get(&rk) else {
-                    return false;
-                };
-                if v.pointer("/metaData/blockHash").and_then(Value::as_str)
-                    != s(r, "blockHash").as_deref()
-                {
-                    return false;
-                }
-                let mut want = json!({"name": r.get("name"), "params": r.get("params")});
-                numbers_as_f64(&mut want);
-                let mut evs = oracle::v1txs_events(v);
-                numbers_as_f64(&mut evs);
-                if !evs.as_array().is_some_and(|a| a.contains(&want)) {
-                    return false;
-                }
-            }
-        }
-        true
+        let ok = self.node_events_at_idx(req, rows, &mut checks).await;
+        keys.iter().all(|k| ok.contains(k))
     }
 
     /// `/txs/recent` rows of B whose request key A lists in another block, when the node's
@@ -4011,6 +4018,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 }
 
 mod compose;
+mod offset_shift;
 
 #[cfg(test)]
 mod mock_tests;

@@ -6,6 +6,14 @@
 //!
 //! Routes are named `graphql:<operation file stem>` (captured stems carry the document hash,
 //! because clients reuse operation names for different documents).
+//!
+//! Known gap of the malformed-input check ([`malformed_hash_root_keys`], allowlist
+//! `graphql-malformed-input-both-refuse`): it reads only the operation's top-level field
+//! roots. A root inside a fragment spread or an inline fragment (`{ ...F lastBlockHeight }`
+//! with `F` holding `block(hash: "k:x")`) is not looked into, so ours answering data there is
+//! not singled out: the record goes to `oracle-fault`, as it did before the class. It never
+//! accepts such an operation (a fragment root is not a [`HASH_ARGS`] field, so
+//! [`malformed_hash_roots`] is `None`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -1113,6 +1121,118 @@ fn oracle_gave_no_data(b: &Answer) -> bool {
     }
 }
 
+/// Visible hit of a malformed hash argument both sides refuse (allowlist
+/// `graphql-malformed-input-both-refuse`).
+pub const MALFORMED_INPUT_PATH: &str = "/~graphql-malformed-input";
+
+/// Root fields whose argument must be a 32-byte hash: (field, argument).
+const HASH_ARGS: &[(&str, &str)] = &[("block", "hash"), ("transaction", "requestKey")];
+
+/// A 32-byte hash as Chainweb writes it: 43 characters of unpadded base64url.
+pub(crate) fn hash_shaped(s: &str) -> bool {
+    s.len() == 43
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The response keys of the operation's roots when every root is a [`HASH_ARGS`] field whose
+/// hash argument is provably malformed: a string (literal, or a variable's value in `vars`)
+/// that is not [`hash_shaped`]. `None` otherwise: another root, the argument absent, not a
+/// plain string, or hash-shaped, or a document that does not parse.
+pub(crate) fn malformed_hash_roots(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec<String>> {
+    malformed_hash_root_each(op, vars)?.into_iter().collect()
+}
+
+/// The response keys of the operation's roots that are a [`HASH_ARGS`] field with a provably
+/// malformed hash argument (as in [`malformed_hash_roots`]), whatever its other roots are.
+/// Empty when the document does not parse or no root is one. Top-level field roots only: a
+/// root inside a fragment is not looked into (module docs).
+pub(crate) fn malformed_hash_root_keys(op: &GqlOp, vars: &Map<String, Value>) -> Vec<String> {
+    malformed_hash_root_each(op, vars)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Per root of the operation, in order: its response key when it is a [`HASH_ARGS`] field
+/// whose hash argument is provably malformed, else `None`. `None` overall when the document
+/// does not parse, the operation is not found, or it has no root.
+fn malformed_hash_root_each(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec<Option<String>>> {
+    use async_graphql_parser::types::{DocumentOperations, Selection};
+    let doc = async_graphql_parser::parse_query(&op.query).ok()?;
+    let o = match (&doc.operations, op.operation_name.as_deref()) {
+        (DocumentOperations::Single(o), _) => o,
+        (DocumentOperations::Multiple(ops), Some(n)) => {
+            ops.iter().find(|(k, _)| k.as_str() == n).map(|(_, o)| o)?
+        }
+        (DocumentOperations::Multiple(ops), None) if ops.len() == 1 => ops.values().next()?,
+        (DocumentOperations::Multiple(_), None) => return None,
+    };
+    let items = &o.node.selection_set.node.items;
+    if items.is_empty() {
+        return None;
+    }
+    let each = items
+        .iter()
+        .map(|s| {
+            let Selection::Field(f) = &s.node else {
+                return None;
+            };
+            let name = f.node.name.node.as_str();
+            let (_, arg) = HASH_ARGS.iter().find(|(field, _)| *field == name)?;
+            // The argument as written: `$v` names a variable, `"..."` is a string literal
+            // (read as JSON; a block string or an escape JSON does not share is not read).
+            let text = f.node.get_argument(arg)?.node.to_string();
+            let value = match text.strip_prefix('$') {
+                Some(v) => vars.get(v)?.as_str()?.to_string(),
+                None if text.starts_with('"') && !text.starts_with("\"\"\"") => {
+                    serde_json::from_str::<String>(&text).ok()?
+                }
+                None => return None,
+            };
+            (!hash_shaped(&value)).then(|| f.node.response_key().node.to_string())
+        })
+        .collect();
+    Some(each)
+}
+
+/// Both sides refused a malformed hash argument ([`malformed_hash_roots`]): ours answered a 2xx
+/// whose `data` is null or null at every key, with errors all coded `BAD_USER_INPUT`, and the
+/// oracle gave no data with at least one error. Ours answering any data, any other error
+/// code, or no error is not this.
+pub(crate) fn malformed_input_both_refuse(
+    a: &Answer,
+    b: &Answer,
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+) -> bool {
+    if malformed_hash_roots(op, vars).is_none() {
+        return false;
+    }
+    let ours_null = match a.body.get("data") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => m.values().all(Value::is_null),
+        Some(_) => false,
+    };
+    let codes = a.error_codes();
+    let ours_errors = a
+        .body
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    (200..300).contains(&a.status)
+        && ours_null
+        && ours_errors > 0
+        && codes.len() == ours_errors
+        && codes.iter().all(|c| c == "BAD_USER_INPUT")
+        && oracle_gave_no_data(b)
+        && b.body
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|e| !e.is_empty())
+}
+
 impl Answer {
     fn error_codes(&self) -> Vec<String> {
         self.body
@@ -1964,7 +2084,38 @@ impl Ctx {
         if (b.status >= 500 || b.error_codes().iter().any(|c| c == "INTERNAL_SERVER_ERROR"))
             && oracle_gave_no_data(&b)
         {
-            if !answered_well(&a, op) {
+            // A malformed hash argument both sides refuse (ours with BAD_USER_INPUT): the
+            // visible hit /~graphql-malformed-input (allowlist
+            // `graphql-malformed-input-both-refuse`), checked locally on the argument.
+            if malformed_input_both_refuse(&a, &b, op, vars) {
+                return self.gql_one_entry(
+                    MALFORMED_INPUT_PATH,
+                    op,
+                    vars,
+                    ta,
+                    &tb.name,
+                    &a,
+                    Some(b.status),
+                    &b.raw,
+                    "malformed hash argument; ours BAD_USER_INPUT, oracle server error".into(),
+                );
+            }
+            // Ours answering anything else to a malformed hash argument is never the oracle's
+            // fault alone: another error, or data for a key no block or tx can have. That is
+            // checked per root: any root with a malformed hash argument that ours answers with
+            // non-null data, whatever the operation's other roots.
+            let data_for_malformed = malformed_hash_root_keys(op, vars).iter().any(|k| {
+                a.body
+                    .get("data")
+                    .and_then(|d| d.get(k))
+                    .is_some_and(|v| !v.is_null())
+            });
+            if !answered_well(&a, op) || data_for_malformed {
+                let note = if data_for_malformed {
+                    "oracle server error; ours answered data for a malformed hash argument"
+                } else {
+                    "oracle server error; ours did not answer well"
+                };
                 return self.gql_oracle_fault_unchecked(
                     op,
                     vars,
@@ -1973,7 +2124,7 @@ impl Ctx {
                     &a,
                     Some(b.status),
                     &b.raw,
-                    "oracle server error; ours did not answer well".into(),
+                    note.into(),
                 );
             }
             return self.gql_record(
@@ -2011,8 +2162,36 @@ impl Ctx {
         b_raw: &str,
         note: String,
     ) -> Outcome {
+        self.gql_one_entry(
+            ORACLE_FAULT_OURS_UNCHECKED_PATH,
+            op,
+            vars,
+            ta,
+            b_name,
+            a,
+            b_status,
+            b_raw,
+            note,
+        )
+    }
+
+    /// A record of the one entry `path` (ours' and the oracle's statuses), classified by the
+    /// allowlist.
+    #[allow(clippy::too_many_arguments)]
+    fn gql_one_entry(
+        &self,
+        path: &str,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        b_name: &str,
+        a: &Answer,
+        b_status: Option<u16>,
+        b_raw: &str,
+        note: String,
+    ) -> Outcome {
         let d = vec![DiffEntry {
-            path: ORACLE_FAULT_OURS_UNCHECKED_PATH.into(),
+            path: path.into(),
             kind: DiffKind::Changed,
             a: Some(json!(a.status)),
             b: Some(json!(b_status)),
@@ -4091,6 +4270,146 @@ pub fn page_data(v: &Value) -> Result<Value, PageError> {
 
 #[cfg(test)]
 mod tests {
+    /// The malformed-input rule's argument check: only `block(hash:)` and
+    /// `transaction(requestKey:)` roots, every root, a string that is not 43 base64url chars.
+    #[test]
+    fn malformed_hash_roots_need_every_root_and_a_provably_bad_string() {
+        use serde_json::json;
+        let op = |q: &str| super::parse_op("Q", q, false).unwrap();
+        let vars = |h: &str| -> serde_json::Map<String, serde_json::Value> {
+            [("h".to_string(), json!(h))].into_iter().collect()
+        };
+        let good = "QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(super::hash_shaped(good));
+        for bad in [
+            "k:22fbc926",
+            "",
+            "QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+            "a b",
+        ] {
+            assert!(!super::hash_shaped(bad), "{bad}");
+        }
+        let blk = op("query Q($h: String!) { block(hash: $h) { height } }");
+        assert_eq!(
+            super::malformed_hash_roots(&blk, &vars("k:22fbc926")),
+            Some(vec!["block".to_string()])
+        );
+        assert_eq!(super::malformed_hash_roots(&blk, &vars(good)), None);
+        // A missing variable, or one that is not a string: not provable.
+        assert_eq!(
+            super::malformed_hash_roots(&blk, &serde_json::Map::new()),
+            None
+        );
+        let lit = op(r#"query Q { b: block(hash: "k:22fbc926") { height } }"#);
+        assert_eq!(
+            super::malformed_hash_roots(&lit, &serde_json::Map::new()),
+            Some(vec!["b".to_string()])
+        );
+        let tx = op("query Q($h: String!) { transaction(requestKey: $h) { hash } }");
+        assert!(super::malformed_hash_roots(&tx, &vars("not-a-key")).is_some());
+        // Another root beside it, or another field's argument: not this rule.
+        let two = op("query Q($h: String!) { block(hash: $h) { height } lastBlockHeight }");
+        assert_eq!(super::malformed_hash_roots(&two, &vars("k:x")), None);
+        let other = op("query Q($h: String!) { account(accountName: $h) { balance } }");
+        assert_eq!(super::malformed_hash_roots(&other, &vars("k:x")), None);
+        // Per root: the malformed root's key in a mixed operation, none for a well-formed hash
+        // or another field.
+        assert_eq!(
+            super::malformed_hash_root_keys(&two, &vars("k:x")),
+            vec!["block".to_string()]
+        );
+        assert!(super::malformed_hash_root_keys(&two, &vars(good)).is_empty());
+        assert!(super::malformed_hash_root_keys(&other, &vars("k:x")).is_empty());
+        let mixed = op(
+            r#"query Q($h: String!) { a: block(hash: $h) { height } t: transaction(requestKey: "QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") { hash } }"#,
+        );
+        assert_eq!(
+            super::malformed_hash_root_keys(&mixed, &vars("k:x")),
+            vec!["a".to_string()]
+        );
+    }
+
+    /// Ours must refuse with `BAD_USER_INPUT` only and null data; the oracle must give no data
+    /// and an error.
+    #[test]
+    fn malformed_input_both_refuse_needs_ours_bad_user_input_and_no_data() {
+        use serde_json::json;
+        let op = super::parse_op(
+            "Q",
+            "query Q($h: String!) { block(hash: $h) { height } }",
+            false,
+        )
+        .unwrap();
+        let vars: serde_json::Map<String, serde_json::Value> =
+            [("h".to_string(), json!("k:22fbc926"))]
+                .into_iter()
+                .collect();
+        let ans = |status: u16, body: serde_json::Value| super::Answer {
+            body,
+            status,
+            raw: String::new(),
+            ms: Vec::new(),
+        };
+        let err = |code: &str| json!([{"message": "m", "extensions": {"code": code}}]);
+        let stock = ans(
+            200,
+            json!({"data": {"block": null}, "errors": err("INTERNAL_SERVER_ERROR")}),
+        );
+        let ours = ans(
+            200,
+            json!({"data": {"block": null}, "errors": err("BAD_USER_INPUT")}),
+        );
+        assert!(super::malformed_input_both_refuse(
+            &ours, &stock, &op, &vars
+        ));
+        // Ours answering data, another code, a mixed list, no error, or a 4xx.
+        for bad in [
+            ans(200, json!({"data": {"block": {"height": 1}}})),
+            ans(
+                200,
+                json!({"data": {"block": null}, "errors": err("INTERNAL_SERVER_ERROR")}),
+            ),
+            ans(
+                200,
+                json!({"data": null, "errors": [{"message": "m", "extensions":
+                {"code": "BAD_USER_INPUT"}}, {"message": "x"}]}),
+            ),
+            ans(200, json!({"data": {"block": null}})),
+            ans(
+                400,
+                json!({"data": {"block": null}, "errors": err("BAD_USER_INPUT")}),
+            ),
+        ] {
+            assert!(
+                !super::malformed_input_both_refuse(&bad, &stock, &op, &vars),
+                "{}",
+                bad.body
+            );
+        }
+        // The oracle giving data, or no error.
+        let with_data = ans(
+            200,
+            json!({"data": {"block": {"height": 1}}, "errors": err("X")}),
+        );
+        assert!(!super::malformed_input_both_refuse(
+            &ours, &with_data, &op, &vars
+        ));
+        let no_err = ans(500, json!({"data": null}));
+        assert!(!super::malformed_input_both_refuse(
+            &ours, &no_err, &op, &vars
+        ));
+        // A hash-shaped argument.
+        let shaped: serde_json::Map<String, serde_json::Value> = [(
+            "h".to_string(),
+            json!("QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )]
+        .into_iter()
+        .collect();
+        assert!(!super::malformed_input_both_refuse(
+            &ours, &stock, &op, &shaped
+        ));
+    }
+
     /// A replayed client document is parsed as GraphQL, so a `# kdx:`
     /// comment does not change its kind; a mutation or subscription anywhere in the document
     /// is not replayed; `operationName` selects one of several queries and is sent along.
