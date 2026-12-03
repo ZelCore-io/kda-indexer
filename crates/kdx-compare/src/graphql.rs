@@ -3662,8 +3662,38 @@ impl Ctx {
         op: &GqlOp,
         vars: &Map<String, Value>,
     ) -> Result<Value, Outcome> {
+        self.gql_a_data_as(ta, op, vars, None).await
+    }
+
+    /// [`Ctx::gql_a_data`]; with `own_errors` set, an answer below 500 that carries `errors`
+    /// (ours' own error, such as `NOT_AVAILABLE`) is that class (the node lane's
+    /// `node-unprovable`), not `a-error`.
+    pub(crate) async fn gql_a_data_as(
+        &self,
+        ta: &Target,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        own_errors: Option<&str>,
+    ) -> Result<Value, Outcome> {
         match self.gql_fetch(ta, op, vars, 0, true).await {
             Ok(a) if a.status < 500 && a.body.get("errors").is_none() => Ok(a.body["data"].clone()),
+            Ok(a) if a.status < 500 && own_errors.is_some() => Err(self.gql_record(
+                op,
+                vars,
+                ta,
+                "node",
+                Some(&a),
+                None,
+                "",
+                Vec::new(),
+                own_errors.unwrap_or_default(),
+                &[],
+                Some(format!(
+                    "ours' own error (HTTP {} errors {:?}): not node-checkable",
+                    a.status,
+                    a.error_codes()
+                )),
+            )),
             Ok(a) => Err(self.gql_record(
                 op,
                 vars,

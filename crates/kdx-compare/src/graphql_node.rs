@@ -8,6 +8,8 @@
 //! | `transactions(blockHash)` | the block's canonicity on the cut's branch first (a block off it: unprovable, its rows not refuted as orphans); then every row as above, and the list exact: the request keys of the block's payload, with a complete first page (never for `after`, `before` or `last`); `totalCount` when it is the number of rows listed |
 //! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and the list complete only for a complete first page (never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
 //! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours and at most [`LAST_HEIGHT_ABOVE`] below it; a difference is checked again after a short wait |
+//! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll`, the event at its index on name, parameters and `moduleHash`, the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index, each listed once; `totalCount` when it is the number of rows listed |
+//! | `networkInfo` | `networkId`, `nodeChains` and `numberOfChains` against the node's `/info`; `countersOfEachChain` `chainId` against the cut's chains and `blocksCount` against the cut's height less the chain's genesis height, within [`MAX_TIP_SKEW`] below and [`LAST_HEIGHT_ABOVE`] above (a difference checked again after a short wait); every other field unprovable, and ours' own errors (`errors` below HTTP 500) unprovable |
 //! | `pactQuery` | each item's `status`, `result` and `error` against the node's own `/local` of the same code and data ([`query_cmd`]); code that reads the command's metadata is not checked, and ours' own server errors (`[ERROR][...]`, `"{}"`, [`pact_server_error`]) are unprovable, never compared as Pact errors |
 //!
 //! Classes: `match` only when every selected field is proven. [`NODE_DIFF`]: the node refutes
@@ -23,15 +25,15 @@
 //! A root shape not in the table gets no node outcome (the pair is not run for it). No
 //! allowlist applies.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
 use crate::graphql::{GqlOp, VarDefault, PACT_ROOTS};
 use crate::graphql_replica::MAX_TIP_SKEW;
 use crate::graphql_window::{
-    block_request_keys, decide, payload_members, prepare_in, root_args, same_value, Filter, Reads,
-    Rejection, Verdict, Window,
+    block_request_keys, decide, event_matches, payload_members, prepare_in, root_args, row_id,
+    same_value, Filter, Reads, Rejection, Verdict, Window,
 };
 use crate::report::{DiffEntry, DiffKind};
 use crate::run::{Ctx, Outcome, REPLICA_TIP_MARGIN};
@@ -105,6 +107,9 @@ pub(crate) enum Shape {
     Blocks,
     LastHeight,
     Pact,
+    /// `events` of one block, by hash or at one height.
+    Events,
+    NetInfo,
     /// A shape of ours the node cannot check (why): [`NODE_UNPROVABLE`].
     Unprovable(String),
 }
@@ -141,8 +146,23 @@ pub(crate) fn shape(op: &GqlOp, vars: &Map<String, Value>) -> Option<Shape> {
         "blocksFromHeight" if f.min_height.is_some() => unchecked(Shape::Blocks),
         "lastBlockHeight" => Shape::LastHeight,
         r if r == PACT_ROOTS[0] => Shape::Pact,
+        "events" if f.event.is_some() && one_block(&f) => unchecked(Shape::Events),
+        "networkInfo" => Shape::NetInfo,
         _ => return None,
     })
+}
+
+/// Whether an `events` filter names one block (its hash, or one height) and nothing else the
+/// node's block could not decide.
+fn one_block(f: &Filter) -> bool {
+    let only = f.account.is_none()
+        && f.fungible.is_none()
+        && f.params.is_none()
+        && f.rk.is_none()
+        && f.public_key.is_none();
+    let by_height = matches!((f.min_height, f.max_height), (Some(a), Some(b)) if a == b);
+    only && ((f.block.is_some() && f.min_height.is_none() && f.max_height.is_none())
+        || (f.block.is_none() && by_height))
 }
 
 /// One check's result: final, or a near-tip difference to check once more.
@@ -157,6 +177,8 @@ struct RowsProof {
     open: Vec<String>,
     /// Each row's (chain, height, request key, coinbase), from the row or the node.
     rows: Vec<RowAt>,
+    /// Each row's index (`orderIndex` or its id), in `rows`' order.
+    idx: Vec<Option<i64>>,
 }
 
 /// A row's (chain, height, request key, coinbase), from the row or the node.
@@ -268,11 +290,16 @@ pub(crate) fn with_defaults(
 /// literal or a non-null variable): its last page lists only part of the list, so the list's
 /// completeness is never claimed for it.
 fn paged(op: &GqlOp, root: &str, vars: &Map<String, Value>) -> bool {
+    paged_by(op, root, vars, &["after", "before", "last"])
+}
+
+/// Whether the request names any of `args` (as a literal or a non-null variable).
+fn paged_by(op: &GqlOp, root: &str, vars: &Map<String, Value>, args: &[&str]) -> bool {
     root_args(&op.query, root)
         .into_iter()
         .flatten()
         .any(|(n, v)| {
-            matches!(n.as_str(), "after" | "before" | "last")
+            args.contains(&n.as_str())
                 && match v.strip_prefix('$') {
                     Some(var) => vars.get(var).is_some_and(|x| !x.is_null()),
                     None => v.trim() != "null",
@@ -317,7 +344,7 @@ impl Ctx {
             Check::Done(o) => return Some(*o),
             Check::Race(d, why) => (d, why),
         };
-        if sh == Shape::LastHeight {
+        if matches!(sh, Shape::LastHeight | Shape::NetInfo) {
             // The node a block or two behind ours catches up before the second check.
             tokio::time::sleep(LAST_HEIGHT_RECHECK).await;
         }
@@ -391,7 +418,9 @@ impl Ctx {
                 w,
             )));
         }
-        let data = match self.gql_a_data(ta, op, vars).await {
+        // `networkInfo`: ours' own error (not ready, `/info` not read yet) is no answer to prove.
+        let own = (*sh == Shape::NetInfo).then_some(NODE_UNPROVABLE);
+        let data = match self.gql_a_data_as(ta, op, vars, own).await {
             Ok(d) => d,
             Err(o) => return Check::Done(Box::new(o)),
         };
@@ -424,6 +453,8 @@ impl Ctx {
             Shape::Blocks => self.nc_blocks(ta, op, vars, &data, &cut, &mut st).await,
             Shape::LastHeight => Self::nc_last_height(&data, &cut),
             Shape::Pact => self.nc_pact(op, vars, &data, &mut st).await,
+            Shape::Events => self.nc_events(ta, op, vars, &data, &cut, &mut st).await,
+            Shape::NetInfo => self.nc_net_info(&data, &cut, &mut st).await,
             Shape::Unprovable(_) => unreachable!("handled above"),
         };
         match r {
@@ -463,6 +494,7 @@ impl Ctx {
                     refuted: Vec::new(),
                     open: vec![w],
                     rows: Vec::new(),
+                    idx: Vec::new(),
                 }
             }
         };
@@ -513,10 +545,12 @@ impl Ctx {
                 )
             })
             .collect();
+        let idx = prep.a.iter().map(|r| r.id.index).collect();
         RowsProof {
             refuted,
             open,
             rows,
+            idx,
         }
     }
 
@@ -985,6 +1019,505 @@ impl Ctx {
         Ok(())
     }
 
+    /// The rows' events against the node's: for each row with its request key, index and chain,
+    /// in the block asked by the node's `/poll` (read once, cached), the transaction's event
+    /// at that index must be one of `qname` and agree on every field the row selects (name,
+    /// qualified name, parameters, module hash). A difference near the node's tip is a race.
+    async fn nc_event_at_index(
+        &self,
+        edges: &[Value],
+        f: &Filter,
+        qname: &str,
+        cut: &HashMap<u8, u64>,
+        st: &mut Reads,
+    ) -> Option<Fail> {
+        let mut bad = Vec::new();
+        let mut near = false;
+        let one_chain = f.chains.as_ref().filter(|c| c.len() == 1).map(|c| c[0]);
+        for (i, e) in edges.iter().enumerate() {
+            let id = row_id(e);
+            let (Some(rk), Some(ix)) = (id.rk.as_deref(), id.index) else {
+                continue;
+            };
+            let Some(chain) = id.chain.or(one_chain) else {
+                continue;
+            };
+            if id.coinbase {
+                continue;
+            }
+            // A read that fails or is capped leaves the row to the row proof.
+            let Ok(Some(p)) = self.h7_poll(chain, rk, st).await else {
+                continue;
+            };
+            let pb = p.pointer("/metaData/blockHash").and_then(Value::as_str);
+            let ph = p.pointer("/metaData/blockHeight").and_then(Value::as_u64);
+            let in_block = match &f.block {
+                Some(b) => pb == Some(b.as_str()),
+                None => ph.is_some() && ph == f.min_height,
+            };
+            if !in_block || id.block.as_deref().is_some_and(|b| Some(b) != pb) {
+                continue;
+            }
+            let Some(evs) = p.get("events").and_then(Value::as_array) else {
+                continue;
+            };
+            let n = e.get("node").unwrap_or(&Value::Null);
+            let ev = usize::try_from(ix).ok().and_then(|x| evs.get(x));
+            let ok = ev.is_some_and(|ev| {
+                event_qname(ev).as_deref() == Some(qname) && event_matches(n, ev, false)
+            });
+            if !ok {
+                near |= near_tip(cut, Some(chain), ph);
+                bad.push(
+                    json!({"edge": i, "chain": chain, "requestKey": rk, "index": ix,
+                    "node": ev.cloned()}),
+                );
+                if bad.len() >= MISSING_SAMPLES {
+                    break;
+                }
+            }
+        }
+        if bad.is_empty() {
+            return None;
+        }
+        let why = format!(
+            "{} row(s) are not the node's {qname} event at their index in their transaction",
+            bad.len()
+        );
+        let d = vec![entry(
+            "/data/events/edges",
+            DiffKind::Changed,
+            None,
+            Some(json!(bad)),
+        )];
+        Some(if near {
+            Fail::Race(d, why)
+        } else {
+            Fail::Class(NODE_DIFF, d, why)
+        })
+    }
+
+    /// `events` of one block (by hash) or of one height: every row proven, then the list
+    /// against the node's events of `qualifiedEventName` in each block's payload outputs.
+    #[allow(clippy::too_many_arguments)]
+    async fn nc_events(
+        &self,
+        ta: &Target,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        data: &Value,
+        cut: &HashMap<u8, u64>,
+        st: &mut Reads,
+    ) -> Result<(), Fail> {
+        let root = "events";
+        let path = "/data/events/edges";
+        let conn = data
+            .get(root)
+            .and_then(Value::as_object)
+            .ok_or_else(|| Fail::unprovable("no `events` connection in ours' data".into()))?;
+        let extra = unproven_root_fields(conn);
+        let Some(edges) = conn.get("edges").and_then(Value::as_array).cloned() else {
+            return Err(Fail::unprovable("no edges selected".into()));
+        };
+        let p = self.nc_rows(ta, op, vars, root, &edges, st).await;
+        let rows_then = |p: &RowsProof, fail: Fail| -> Fail {
+            // A refutation wins over a read left open; never over a non-canonical block.
+            Self::nc_rows_result(p, cut, path).err().unwrap_or(fail)
+        };
+        let f = Filter::of(Some(op.query.as_str()), Some(root), vars);
+        let qname = f.event.clone().unwrap_or_default();
+        // Each row against the node's event at its index in its transaction.
+        if let Some(fail) = self.nc_event_at_index(&edges, &f, &qname, cut, st).await {
+            return Err(fail);
+        }
+        // The blocks asked, each canonical on the node's cut: (chain, height, header).
+        let mut blocks: Vec<(u8, u64, Value)> = Vec::new();
+        if let Some(block) = &f.block {
+            let mut chains: Vec<u8> = p.rows.iter().filter_map(|r| r.0).collect();
+            if chains.is_empty() {
+                chains = match &f.chains {
+                    Some(c) => c.clone(),
+                    None => cut.keys().copied().collect(),
+                };
+            }
+            chains.sort_unstable();
+            chains.dedup();
+            let mut at = None;
+            for c in chains {
+                match self.h7_block_height(c, block, st).await {
+                    Ok(Some(h)) => {
+                        at = Some((c, h));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(w) => {
+                        return Err(rows_then(&p, Fail::Class(open_class(&w), Vec::new(), w)))
+                    }
+                }
+            }
+            if let Some((chain, h)) = at {
+                match self.h7_canonical(chain, h, st).await {
+                    Ok(Some(hd)) => {
+                        if hd.get("hash").and_then(Value::as_str) != Some(block.as_str()) {
+                            return Err(Fail::unprovable(
+                                "the block is not canonical on the node's cut: its events are \
+                                 not node-checkable"
+                                    .into(),
+                            ));
+                        }
+                        blocks.push((chain, h, hd));
+                    }
+                    Ok(None) => {
+                        return Err(rows_then(
+                            &p,
+                            Fail::unprovable(format!(
+                                "chain {chain} height {h}: no canonical header (above the cut)"
+                            )),
+                        ))
+                    }
+                    Err(w) => {
+                        return Err(rows_then(&p, Fail::Class(open_class(&w), Vec::new(), w)))
+                    }
+                }
+            }
+        } else {
+            let h = f.min_height.unwrap_or_default();
+            let graph = self.graph.chains_at(h);
+            let mut chains: Vec<u8> = match &f.chains {
+                Some(c) => c.clone(),
+                None => graph.to_vec(),
+            };
+            chains.sort_unstable();
+            chains.dedup();
+            if chains.is_empty() {
+                return Err(Fail::unprovable(
+                    "no chain asked: the height's blocks are not node-checkable".into(),
+                ));
+            }
+            if let Some(c) = chains.iter().find(|c| !graph.contains(c)) {
+                return Err(rows_then(
+                    &p,
+                    Fail::unprovable(format!("chain {c} is not in the chain graph at height {h}")),
+                ));
+            }
+            for c in chains {
+                match self.h7_canonical(c, h, st).await {
+                    Ok(Some(hd)) => blocks.push((c, h, hd)),
+                    Ok(None) => {
+                        return Err(rows_then(
+                            &p,
+                            Fail::unprovable(format!(
+                                "chain {c} height {h}: no canonical header (above the cut)"
+                            )),
+                        ))
+                    }
+                    Err(w) => {
+                        return Err(rows_then(&p, Fail::Class(open_class(&w), Vec::new(), w)))
+                    }
+                }
+            }
+        }
+        Self::nc_rows_result(&p, cut, path)?;
+        if !extra.is_empty() {
+            return Err(Fail::unprovable(format!(
+                "root fields the node does not decide: {}",
+                extra.join(", ")
+            )));
+        }
+        if paged_by(op, root, vars, &["after", "before", "last", "first"]) {
+            return Err(Fail::unprovable(
+                "every row proven; a page from a cursor, from the end or of a set size \
+                 (`after`, `before`, `last`, `first`) lists part of the block: the list's \
+                 completeness is not claimed"
+                    .into(),
+            ));
+        }
+        if conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) != Some(&Value::Bool(false)) {
+            return Err(Fail::unprovable(
+                "the page is cut or `hasNextPage` is not selected: the list's completeness is \
+                 not node-checkable"
+                    .into(),
+            ));
+        }
+        // Ours' rows: per (chain, request key) the count and indices; per chain the coinbase's.
+        let mut ours_tx: BTreeMap<(u8, String), Vec<Option<i64>>> = BTreeMap::new();
+        let mut ours_cb: BTreeMap<u8, usize> = BTreeMap::new();
+        for ((c, _, rk, cb), ix) in p.rows.iter().zip(&p.idx) {
+            let Some(c) = c else {
+                return Err(Fail::unprovable("a row without its chain".into()));
+            };
+            if *cb {
+                *ours_cb.entry(*c).or_default() += 1;
+                continue;
+            }
+            let Some(rk) = rk else {
+                return Err(Fail::unprovable("a row without its request key".into()));
+            };
+            ours_tx.entry((*c, rk.clone())).or_default().push(*ix);
+        }
+        let mut node_tx: BTreeMap<(u8, String), Vec<i64>> = BTreeMap::new();
+        let mut node_cb: BTreeMap<u8, usize> = BTreeMap::new();
+        let mut near = blocks.is_empty();
+        for (chain, h, hd) in &blocks {
+            near |= near_tip(cut, Some(*chain), Some(*h));
+            let ph = hd
+                .get("payloadHash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Fail::unprovable("the header has no payload hash".into()))?;
+            let payload = match self.h7_payload(*chain, ph, st).await {
+                Ok(p) => p,
+                Err(w) => return Err(Fail::Class(open_class(&w), Vec::new(), w)),
+            };
+            let (txs, cb) = block_events(&payload, &qname).map_err(Fail::unprovable)?;
+            node_cb.insert(*chain, cb);
+            for (rk, ix) in txs {
+                node_tx.insert((*chain, rk), ix);
+            }
+        }
+        let (mut missing, mut more) = (Vec::new(), Vec::new());
+        for (k, want) in &node_tx {
+            let got = ours_tx.get(k).map_or(&[][..], Vec::as_slice);
+            let by_index = !got.is_empty() && got.iter().all(Option::is_some);
+            let lacks = got.len() < want.len()
+                || (by_index && want.iter().any(|w| !got.contains(&Some(*w))));
+            if lacks {
+                missing.push(json!({"chain": k.0, "requestKey": k.1, "indices": want}));
+            }
+        }
+        for (k, got) in &ours_tx {
+            let want = node_tx.get(k).map_or(0, Vec::len);
+            // More rows than the node's events (an event listed twice, or one the block
+            // lacks); a repeated index with an equal count leaves a node index missing above.
+            if got.len() > want {
+                more.push(
+                    json!({"chain": k.0, "requestKey": k.1, "rows": got.len(), "node": want}),
+                );
+            }
+        }
+        for c in node_cb
+            .keys()
+            .chain(ours_cb.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let (want, got) = (
+                node_cb.get(c).copied().unwrap_or(0),
+                ours_cb.get(c).copied().unwrap_or(0),
+            );
+            if got < want {
+                missing.push(json!({"chain": c, "coinbase": want}));
+            } else if got > want {
+                more.push(json!({"chain": c, "coinbase": want, "rows": got}));
+            }
+        }
+        if !missing.is_empty() || !more.is_empty() {
+            let why = format!(
+                "the node's blocks hold {} {qname} event(s) ours does not list and ours lists {} \
+                 the blocks do not hold (or twice)",
+                missing.len(),
+                more.len()
+            );
+            missing.truncate(MISSING_SAMPLES);
+            more.truncate(MISSING_SAMPLES);
+            let mut d = Vec::new();
+            if !missing.is_empty() {
+                d.push(entry(path, DiffKind::Missing, None, Some(json!(missing))));
+            }
+            if !more.is_empty() {
+                d.push(entry(path, DiffKind::Extra, Some(json!(more)), None));
+            }
+            return Err(if near {
+                Fail::Race(d, why)
+            } else {
+                Fail::Class(NODE_DIFF, d, why)
+            });
+        }
+        if let Some(tc) = conn.get("totalCount") {
+            if as_u64(tc) != Some(edges.len() as u64) {
+                return Err(Fail::unprovable(format!(
+                    "totalCount {tc} is not the {} rows listed: its convention is not node-checkable",
+                    edges.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `networkInfo`: the fields the node's `/info` and cut prove; the rest unprovable.
+    async fn nc_net_info(
+        &self,
+        data: &Value,
+        cut: &HashMap<u8, u64>,
+        st: &mut Reads,
+    ) -> Result<(), Fail> {
+        let ni = data
+            .get("networkInfo")
+            .and_then(Value::as_object)
+            .ok_or_else(|| Fail::unprovable("no `networkInfo` object in ours' data".into()))?;
+        self.h7_take(st).map_err(Fail::unprovable)?;
+        let info = self.node.info().await.map_err(|e| {
+            Fail::Class(
+                NODE_UNREACHABLE,
+                Vec::new(),
+                format!("info read failed: {e}"),
+            )
+        })?;
+        let raw = &info.raw;
+        let mut open: Vec<String> = Vec::new();
+        let (mut diff, mut race): (Vec<DiffEntry>, Vec<DiffEntry>) = (Vec::new(), Vec::new());
+        let mut why: Vec<String> = Vec::new();
+        for (k, a) in ni {
+            let p = format!("/data/networkInfo/{k}");
+            match k.as_str() {
+                "__typename" => {}
+                "networkId" => {
+                    if a.as_str() != Some(info.chainweb_version.as_str()) {
+                        why.push(format!(
+                            "networkId {a}, the node's {}",
+                            info.chainweb_version
+                        ));
+                        diff.push(entry(
+                            &p,
+                            DiffKind::Changed,
+                            Some(a.clone()),
+                            Some(json!(info.chainweb_version)),
+                        ));
+                    }
+                }
+                "nodeChains" => {
+                    let sorted = |v: &Value| -> Option<Vec<String>> {
+                        let mut out = v
+                            .as_array()?
+                            .iter()
+                            .map(|c| c.as_str().map(str::to_string))
+                            .collect::<Option<Vec<_>>>()?;
+                        out.sort_unstable();
+                        Some(out)
+                    };
+                    match raw.get("nodeChains").and_then(sorted) {
+                        None => open.push("nodeChains (the node's /info has none)".into()),
+                        Some(n) if sorted(a).as_ref() != Some(&n) => {
+                            why.push(format!("nodeChains {a}, the node's {n:?}"));
+                            diff.push(entry(
+                                &p,
+                                DiffKind::Changed,
+                                Some(a.clone()),
+                                Some(json!(n)),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                "numberOfChains" => match raw.get("nodeNumberOfChains").and_then(as_u64) {
+                    None => open.push("numberOfChains (the node's /info has none)".into()),
+                    Some(n) if as_u64(a) != Some(n) => {
+                        why.push(format!("numberOfChains {a}, the node's {n}"));
+                        diff.push(entry(
+                            &p,
+                            DiffKind::Changed,
+                            Some(a.clone()),
+                            Some(json!(n)),
+                        ));
+                    }
+                    Some(_) => {}
+                },
+                "countersOfEachChain" => {
+                    let Some(items) = a.as_array() else {
+                        open.push(format!("{k}: not a list"));
+                        continue;
+                    };
+                    let genesis: HashMap<String, u64> = raw
+                        .get("nodeGenesisHeights")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| {
+                            Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))
+                        })
+                        .collect();
+                    let mut ids: Vec<String> = Vec::new();
+                    for (i, it) in items.iter().enumerate() {
+                        let Some(it) = it.as_object() else {
+                            open.push(format!("{k}/{i}: not an object"));
+                            continue;
+                        };
+                        if let Some(o) = it.keys().find(|x| {
+                            !matches!(x.as_str(), "chainId" | "blocksCount" | "__typename")
+                        }) {
+                            open.push(format!("{k}.{o}"));
+                        }
+                        let id = it.get("chainId").and_then(Value::as_str);
+                        if let Some(id) = id {
+                            ids.push(id.to_string());
+                        }
+                        let Some(bc) = it.get("blocksCount") else {
+                            continue;
+                        };
+                        let chain = id.and_then(|c| c.parse::<u8>().ok());
+                        let (Some(chain), Some(id)) = (chain, id) else {
+                            open.push(format!("{k}/{i}/blocksCount: no chain to read it on"));
+                            continue;
+                        };
+                        let (Some(top), Some(g)) = (cut.get(&chain), genesis.get(id)) else {
+                            open.push(format!(
+                                "{k}/{i}/blocksCount: the node's cut or genesis height of chain {chain} is not known"
+                            ));
+                            continue;
+                        };
+                        let node = (top + 1).saturating_sub(*g);
+                        let Some(ours) = as_u64(bc) else {
+                            open.push(format!("{k}/{i}/blocksCount: not a number"));
+                            continue;
+                        };
+                        if ours > node.saturating_add(LAST_HEIGHT_ABOVE)
+                            || node.saturating_sub(ours) > MAX_TIP_SKEW
+                        {
+                            why.push(format!(
+                                "chain {chain} blocksCount {ours}, the node's {node} (tolerance: \
+                                 ours at most {MAX_TIP_SKEW} below and {LAST_HEIGHT_ABOVE} above)"
+                            ));
+                            race.push(entry(
+                                &format!("/data/networkInfo/{k}/{i}/blocksCount"),
+                                DiffKind::Changed,
+                                Some(json!(ours)),
+                                Some(json!(node)),
+                            ));
+                        }
+                    }
+                    if items.iter().any(|it| it.get("chainId").is_some()) {
+                        ids.sort_unstable();
+                        let mut node: Vec<String> = cut.keys().map(u8::to_string).collect();
+                        node.sort_unstable();
+                        if ids != node {
+                            why.push(format!("{k} chains {ids:?}, the node's cut {node:?}"));
+                            race.push(entry(
+                                &format!("/data/networkInfo/{k}"),
+                                DiffKind::Changed,
+                                Some(json!(ids)),
+                                Some(json!(node)),
+                            ));
+                        }
+                    }
+                }
+                other => open.push(other.to_string()),
+            }
+        }
+        // A refutation wins over a field left open.
+        if !diff.is_empty() {
+            diff.extend(race);
+            return Err(Fail::Class(NODE_DIFF, diff, why.join("; ")));
+        }
+        if !race.is_empty() {
+            return Err(Fail::Race(race, why.join("; ")));
+        }
+        if !open.is_empty() {
+            return Err(Fail::unprovable(format!(
+                "fields the node does not prove: {}",
+                open.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     async fn nc_pact(
         &self,
         op: &GqlOp,
@@ -1164,6 +1697,66 @@ impl Ctx {
     }
 }
 
+/// The node's events named `qname` (`module.NAME`, the namespace in the module's name) in one
+/// block's payload outputs: per transaction request key, the indices of those events in its
+/// own event list; and how many of them the coinbase holds. An output that does not read is
+/// an error (why): the block's events are then not node-checkable.
+pub(crate) fn block_events(
+    payload: &Value,
+    qname: &str,
+) -> Result<(BTreeMap<String, Vec<i64>>, usize), String> {
+    let decode = |b64: Option<&str>| -> Result<Value, String> {
+        let raw = b64
+            .and_then(|x| kdx_types::hash::b64url_decode(x).ok())
+            .ok_or("a payload output that does not decode")?;
+        serde_json::from_slice(&raw).map_err(|_| "a payload output that is not JSON".to_string())
+    };
+    let named = |o: &Value| -> Result<Vec<i64>, String> {
+        let evs = match o.get("events") {
+            None | Some(Value::Null) => return Ok(Vec::new()),
+            Some(Value::Array(a)) => a,
+            Some(_) => return Err("an output whose events are not a list".into()),
+        };
+        Ok(evs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| event_qname(e).as_deref() == Some(qname))
+            .filter_map(|(i, _)| i64::try_from(i).ok())
+            .collect())
+    };
+    let cb = decode(payload.get("coinbase").and_then(Value::as_str))
+        .map_err(|w| format!("the coinbase: {w}"))?;
+    let coinbase = named(&cb)?.len();
+    let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for t in payload
+        .get("transactions")
+        .and_then(Value::as_array)
+        .ok_or("the payload holds no transaction list")?
+    {
+        let o = decode(t.get(1).and_then(Value::as_str))?;
+        let rk = o
+            .get("reqKey")
+            .and_then(Value::as_str)
+            .ok_or("an output without its request key")?;
+        let ix = named(&o)?;
+        if !ix.is_empty() {
+            out.entry(rk.to_string()).or_default().extend(ix);
+        }
+    }
+    Ok((out, coinbase))
+}
+
+/// A node event's qualified name: `namespace.module.NAME`, or `module.NAME`.
+fn event_qname(e: &Value) -> Option<String> {
+    let m = e.get("module")?;
+    let module = m.get("name")?.as_str()?;
+    let name = e.get("name")?.as_str()?;
+    Some(match m.get("namespace").and_then(Value::as_str) {
+        Some(ns) => format!("{ns}.{module}.{name}"),
+        None => format!("{module}.{name}"),
+    })
+}
+
 /// Why a node check is not `match`.
 enum Fail {
     /// A final class, its diff and why.
@@ -1217,6 +1810,27 @@ mod tests {
         assert_eq!(shape(&acct, &vars(json!({"accountName": "a"}))), None);
         let two = op("{ lastBlockHeight networkInfo { networkHost } }");
         assert_eq!(shape(&two, &Map::new()), None);
+        assert_eq!(
+            shape(&op("{ networkInfo { networkId } }"), &Map::new()),
+            Some(Shape::NetInfo)
+        );
+        // Events of one block (by hash, or at one height); a height range is no block.
+        let ev = op("query($q: String!, $b: String, $lo: Int, $hi: Int, $a: String) { events(qualifiedEventName: $q, blockHash: $b, minHeight: $lo, maxHeight: $hi, accountName: $a) { edges { node { name } } } }");
+        let q = |v: Value| shape(&ev, &vars(v));
+        assert_eq!(
+            q(json!({"q": "coin.TRANSFER", "b": "B"})),
+            Some(Shape::Events)
+        );
+        assert_eq!(
+            q(json!({"q": "coin.TRANSFER", "lo": 5, "hi": 5})),
+            Some(Shape::Events)
+        );
+        assert_eq!(q(json!({"q": "coin.TRANSFER", "lo": 5, "hi": 6})), None);
+        assert_eq!(
+            q(json!({"q": "coin.TRANSFER", "b": "B", "lo": 5, "hi": 5})),
+            None
+        );
+        assert_eq!(q(json!({"b": "B"})), None);
         assert_eq!(
             shape(&op("{ lastBlockHeight }"), &Map::new()),
             Some(Shape::LastHeight)

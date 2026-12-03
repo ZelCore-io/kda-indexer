@@ -764,16 +764,25 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
 
    GraphQL node checks (the `["<ours>", "node"]` pair in replay,
    `crates/kdx-compare/src/graphql_node.rs`): `transaction(requestKey)`,
-   `transactions(blockHash)`, `blocksFromHeight`, `lastBlockHeight` and `pactQuery` are checked
-   against the node with the window referee's row proofs, the block payload's request keys,
-   the node's cut and the node's own `/local`. A list is claimed complete only for a complete
+   `transactions(blockHash)`, `blocksFromHeight`, `lastBlockHeight`, `pactQuery`, `events` of
+   one block (`blockHash`, or `minHeight` equal to `maxHeight`) and `networkInfo` are checked
+   against the node with the window referee's row proofs, the block payload's request keys
+   and event outputs, the node's cut, its `/info` and its own `/local`. A list is claimed complete only for a complete
    first page: a page from `after`, `before` or `last` has its rows proven and is
    `node-unprovable`. `blocksFromHeight` completeness is checked only for a range below the
    node's cut of at most 2,000 (chain, height) pairs on distinct chains that are in the chain
    graph for the whole range (wider, or an empty `chainIds`: `node-unprovable`), and each pair
    ours lacks is a difference only once the node's canonical header there is read within the
    read cap. `transactions(blockHash)` on a block off the node's canonical branch is
-   `node-unprovable`. `lastBlockHeight` allows ours 3 blocks above the node's highest chain and
+   `node-unprovable`. Each `events` row is also checked against the node's event at its
+   index in its transaction (`/poll`: name, parameters, module hash); the list is complete
+   only for a first page without `after`, `before`, `last` or `first` (variable defaults
+   included) of canonical blocks, against the events of `qualifiedEventName` in the block
+   payload's outputs, the coinbase's included. `networkInfo` proves `networkId`, `nodeChains`
+   and `numberOfChains` against `/info`, and `countersOfEachChain` `chainId` and `blocksCount`
+   against the cut (ours at most 20 blocks below and 3 above, checked again 10 s later);
+   every other field, and ours' own error answer, is `node-unprovable`.
+   `lastBlockHeight` allows ours 3 blocks above the node's highest chain and
    checks a difference again 10 s later. `pactQuery` answers that are ours' own server errors
    (`[ERROR][...]` size limits, `"{}"` node failures) are `node-unprovable`. A variable not
    sent takes its definition's default (`$x: T = value`), as ours runs it; a default that
