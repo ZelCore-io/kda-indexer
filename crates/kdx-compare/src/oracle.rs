@@ -170,8 +170,21 @@ pub fn header_fields(header: &Value) -> Map<String, Value> {
     m
 }
 
+/// The block payload output of `tx` when it stands for the `/poll` entry `poll`: an object
+/// (the caller's payload read leaves it `null` when the header does not commit to the
+/// payload's outputs, [`crate::gen::random::outputs_committed`]) for the same request key.
+pub fn bound_output<'a>(poll: &Value, tx: Option<&'a DecodedTx>) -> Option<&'a Value> {
+    let rk = poll.get("reqKey").and_then(Value::as_str)?;
+    tx.filter(|t| t.output.is_object() && t.out_req_key.as_deref() == Some(rk))
+        .map(|t| &t.output)
+}
+
 /// Node `/poll` entry + canonical header (+ the payload tx, for the command fields) ->
-/// projection.
+/// projection. The `result` and the `events` are the Merkle-bound payload output's
+/// ([`bound_output`]) when it reads: `/poll` re-renders older txs' outputs (a module
+/// reference's `refSpec` sorted, a guard without `refInfo`, a failure with `callStack: []`).
+/// Else they are `/poll`'s, and the caller treats a difference only that rendering can make
+/// as unprovable.
 pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value {
     let hf = header_fields(header);
     let mut m = Map::new();
@@ -179,18 +192,14 @@ pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value 
     for k in ["blockHash", "height", "chain", "blockTime"] {
         m.insert(k.into(), hf.get(k).cloned().unwrap_or(Value::Null));
     }
-    m.insert("result".into(), get(poll, "result"));
+    let out = bound_output(poll, tx);
+    m.insert("result".into(), get(out.unwrap_or(poll), "result"));
     m.insert("gas".into(), get(poll, "gas"));
     m.insert("logs".into(), get(poll, "logs"));
     m.insert("txid".into(), get(poll, "txId"));
     m.insert("continuation".into(), get(poll, "continuation"));
-    // The events: the block payload output's when it reads and is this key's (`/poll`
-    // re-renders module-reference params: a `refSpec` sorted); else `/poll`'s.
-    let rk = poll.get("reqKey").and_then(Value::as_str);
-    let src = tx
-        .filter(|t| t.output.is_object() && rk.is_some() && t.out_req_key.as_deref() == rk)
-        .map_or(poll, |t| &t.output);
-    let events = src
+    let events = out
+        .unwrap_or(poll)
         .get("events")
         .and_then(Value::as_array)
         .map(|evs| {

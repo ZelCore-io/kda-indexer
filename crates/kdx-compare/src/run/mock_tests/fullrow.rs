@@ -187,17 +187,41 @@ impl NodeTx {
     pub(super) fn exec(chain: u8, height: u64, code: &str) -> Self {
         let payload = json!({"exec": {"code": code, "data": {"ks": {"keys": ["ab"],
             "pred": "keys-all"}}}});
-        Self::build(chain, height, payload, Some(code))
+        Self::build(chain, height, payload, Some(code), |_| {})
+    }
+
+    /// [`NodeTx::exec`] with its block payload output edited by `edit` before the block's
+    /// hashes are computed (the `/poll` entry starts as a copy of that output).
+    pub(super) fn exec_with(
+        chain: u8,
+        height: u64,
+        code: &str,
+        edit: impl FnOnce(&mut Value),
+    ) -> Self {
+        let payload = json!({"exec": {"code": code, "data": {"ks": {"keys": ["ab"],
+            "pred": "keys-all"}}}});
+        Self::build(chain, height, payload, Some(code), edit)
+    }
+
+    /// The block's payload, as the node serves it.
+    pub(super) fn payload_mut(&mut self) -> &mut Value {
+        &mut self.payload
     }
 
     /// A continuation (step 1 of pact `P`) sent by [`ACCT`], with the same transfer.
     pub(super) fn cont(chain: u8, height: u64) -> Self {
         let payload = json!({"cont": {"pactId": "P", "step": 1, "rollback": false,
             "data": {}, "proof": null}});
-        Self::build(chain, height, payload, None)
+        Self::build(chain, height, payload, None, |_| {})
     }
 
-    fn build(chain: u8, height: u64, payload: Value, code: Option<&str>) -> Self {
+    fn build(
+        chain: u8,
+        height: u64,
+        payload: Value,
+        code: Option<&str>,
+        edit: impl FnOnce(&mut Value),
+    ) -> Self {
         let cmd = json!({"payload": payload, "meta": {"chainId": chain.to_string(),
             "sender": ACCT, "gasLimit": 1000, "gasPrice": 0.00000001, "ttl": 28800,
             "creationTime": CREATED}, "signers": [{"pubKey": "ab"}],
@@ -207,9 +231,10 @@ impl NodeTx {
         let block = h32(&format!("block {chain} {height}"));
         let events = json!([{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
             "params": [ACCT, "k:z", 1.5], "moduleHash": "mh"}]);
-        let out = json!({"gas": 5, "result": {"status": "success", "data": "Write succeeded"},
+        let mut out = json!({"gas": 5, "result": {"status": "success", "data": "Write succeeded"},
             "reqKey": rk, "logs": "L1", "events": events, "metaData": null,
             "continuation": null, "txId": 7});
+        edit(&mut out);
         let cb = json!({"gas": 0, "result": {"status": "success", "data": "ok"},
             "reqKey": h32("cb"), "logs": null, "events": [], "metaData": null,
             "continuation": null, "txId": null});

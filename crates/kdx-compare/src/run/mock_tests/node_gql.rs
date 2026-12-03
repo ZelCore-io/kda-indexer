@@ -1328,3 +1328,90 @@ async fn t6c_net_info_tip_race() {
     let o = case(Some(ni_node()), same(ni_answer(200, 30)), NI_DOC, json!({})).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }
+
+/// A module reference as an event param: `/poll` sorts its `refSpec`, the block payload output
+/// keeps the order the node committed.
+fn ev_modref(spec: [&str; 2]) -> Value {
+    json!({"refSpec": [{"name": spec[0], "namespace": null}, {"name": spec[1], "namespace": null}],
+        "refName": {"name": "tok", "namespace": "ns"}})
+}
+
+const MR_COMMITTED: [&str; 2] = ["fungible-xchain-v1", "fungible-v2"];
+const MR_SORTED: [&str; 2] = ["fungible-v2", "fungible-xchain-v1"];
+
+/// [`ev_node`] with `e1`'s TRANSFER carrying a modref: `/poll` in `MR_SORTED` order, the
+/// payload output in `MR_COMMITTED` order. `payload`: `Ok` serves the payload, `Err(false)`
+/// none, `Err(true)` one whose outputs the header does not commit to.
+fn ev_node_modref(payload: Result<(), bool>) -> NodeMock {
+    let ev = |spec| {
+        json!([{"name": "TRANSFER", "module": {"name": "coin"},
+            "params": ["s", "r", ev_modref(spec)], "moduleHash": "MH"}])
+    };
+    let mut node = NodeMock {
+        tip: 200,
+        ..NodeMock::default()
+    };
+    for (rk, e) in [(E1, ev(MR_SORTED)), (E2, json!([xfer("a", "b", 2.0)]))] {
+        let (k, v) = h7_poll(rk, BK, 100, e);
+        node.polls.insert(k, v);
+    }
+    node.headers.insert(
+        (0, 100),
+        vec![json!({"hash": BK, "height": 100, "chainId": 0})],
+    );
+    fullrow::commit_polls(
+        &mut node,
+        &HashMap::from([(E1.to_string(), ev(MR_COMMITTED))]),
+        json!([]),
+    );
+    match payload {
+        Ok(()) => {}
+        Err(false) => node.payloads.clear(),
+        Err(true) => {
+            use kdx_types::hash::{b64url_decode, b64url_encode};
+            for p in node.payloads.values_mut() {
+                for t in p["transactions"].as_array_mut().unwrap() {
+                    let raw = b64url_decode(t[1].as_str().unwrap()).unwrap();
+                    let mut out: Value = serde_json::from_slice(&raw).unwrap();
+                    out["logs"] = json!("tampered");
+                    t[1] = json!(b64url_encode(out.to_string().as_bytes()));
+                }
+            }
+        }
+    }
+    node
+}
+
+/// PR #124 M1 (`nc_event_at_index`): an `events(blockHash)` row is proven on the block
+/// payload output's event, never on `/poll`'s re-rendering. Ours equal to the payload, `/poll`
+/// sorting the `refSpec`: a match (RED, node-diff, with the event read from `/poll`). Ours in
+/// `/poll`'s order: a node-diff (RED, match, likewise). No payload (`node-unreachable`) or one
+/// the header does not commit to (`node-unprovable`): never a match.
+#[tokio::test]
+async fn events_rows_are_proven_on_the_payload_output_not_poll() {
+    let p = |spec| serde_json::to_string(&json!(["s", "r", ev_modref(spec)])).unwrap();
+    let (pc, ps) = (p(MR_COMMITTED), p(MR_SORTED));
+    let a = same(ev_answer(&[(E1, &pc), (E2, P2)], false));
+    let o = case(Some(ev_node_modref(Ok(()))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, "match", "ours = payload: {}", note(&o));
+    let a = same(ev_answer(&[(E1, &ps), (E2, P2)], false));
+    let o = case(Some(ev_node_modref(Ok(()))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "ours = /poll: {}", note(&o));
+    let other = p(["fungible-v2", "other"]);
+    let a = same(ev_answer(&[(E1, &other), (E2, P2)], false));
+    let o = case(Some(ev_node_modref(Ok(()))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "a real diff: {}", note(&o));
+    for params in [&pc, &ps] {
+        let a = same(ev_answer(&[(E1, params), (E2, P2)], false));
+        let o = case(Some(ev_node_modref(Err(false))), a, EV_DOC, ev_vars()).await;
+        assert_eq!(o.class, NODE_UNREACHABLE, "no payload: {}", note(&o));
+        let a = same(ev_answer(&[(E1, params), (E2, P2)], false));
+        let o = case(Some(ev_node_modref(Err(true))), a, EV_DOC, ev_vars()).await;
+        assert_eq!(
+            o.class,
+            NODE_UNPROVABLE,
+            "uncommitted payload: {}",
+            note(&o)
+        );
+    }
+}

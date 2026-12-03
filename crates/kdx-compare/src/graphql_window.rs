@@ -4638,7 +4638,12 @@ impl Ctx {
             .and_then(Value::as_str)
             .map(str::to_string);
         let Some(ph) = p.pointer("/metaData/blockHeight").and_then(Value::as_u64) else {
-            return Ok(());
+            // An event row is never compared on `/poll`'s events: undecided.
+            return if event {
+                Err("payload: the poll has no block height".into())
+            } else {
+                Ok(())
+            };
         };
         if id.block.as_ref().is_some_and(|b| Some(b) != pb.as_ref())
             || id.height.is_some_and(|h| h != ph)

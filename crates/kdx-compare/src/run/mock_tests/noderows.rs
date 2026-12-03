@@ -711,3 +711,210 @@ async fn rows_checked_and_rows_refused_by_the_budget_is_not_a_match() {
     );
     assert_eq!(o.class, "node-unprovable", "{line}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The compat/node pair of `/txs/tx`: result and events from the bound payload output (PR #124
+// fix round 1, M2/M3/L1)
+
+fn tx_path(t: &NodeTx) -> String {
+    format!("/txs/tx?requestkey={}", t.rk)
+}
+
+/// The payload output of `t`'s one tx edited by `f`, every hash kept: the header no longer
+/// commits to it.
+fn tamper_output(t: &mut NodeTx, f: impl FnOnce(&mut Value)) {
+    use kdx_types::hash::{b64url_decode, b64url_encode};
+    let p = t.payload_mut();
+    let enc = p["transactions"][0][1].as_str().unwrap().to_string();
+    let mut out: Value = serde_json::from_slice(&b64url_decode(&enc).unwrap()).unwrap();
+    f(&mut out);
+    p["transactions"][0][1] = json!(b64url_encode(out.to_string().as_bytes()));
+}
+
+/// The failure an older tx committed, and `/poll`'s cut-down rendering of it.
+fn full_failure() -> Value {
+    json!({"status": "failure", "error": {"message": "boom", "type": "TxFailure",
+        "callStack": ["(coin.transfer \"k:5fd26d23\" \"k:z\" 1.5)"], "info": "coin:12:4"}})
+}
+
+fn cut_failure() -> Value {
+    json!({"status": "failure", "error": {"message": "boom", "type": "TxFailure",
+        "callStack": [], "info": "<toplevel>:0"}})
+}
+
+/// An older failed tx: its payload output holds the full failure, its `/poll` entry the cut
+/// one. Ours' row is the payload's.
+fn older_failed() -> (NodeTx, NodeMock, Value) {
+    let t = NodeTx::exec_with(0, H, CODE, |o| {
+        o["result"] = full_failure();
+        o["txId"] = Value::Null;
+    });
+    let mut node = node_with(&[&t]);
+    node.polls.get_mut(&t.rk).unwrap().1["result"] = cut_failure();
+    let mut row = t.v1_row();
+    row["success"] = json!(false);
+    row["result"] = full_failure()["error"].clone();
+    row["txid"] = Value::Null;
+    (t, node, row)
+}
+
+/// A guard result as the payload commits it, and `/poll`'s rendering without `refInfo`.
+fn full_guard() -> Value {
+    json!({"status": "success", "data": {"fun": "ns.m.g", "args": [{"refName":
+        {"name": "tok", "namespace": "ns"}, "refInfo": {"refSpec": ["fungible-v2"]}}]}})
+}
+
+fn cut_guard() -> Value {
+    json!({"status": "success", "data": {"fun": "ns.m.g", "args": [{"refName":
+        {"name": "tok", "namespace": "ns"}}]}})
+}
+
+/// M2: on the compat/node pair the result is the Merkle-bound payload output's, never
+/// `/poll`'s cut-down rendering of an older tx. Ours equal to the payload: a match (RED with
+/// `from_poll` taking `result` from `/poll`: a diff for the guard, the visible
+/// `failed-tx-callstack`/`failed-tx-error-info` hits for the failure). Ours equal to `/poll`'s
+/// cut-down guard: a diff. Ours equal to the cut-down failure: those allowlist entries'
+/// visible hits (they cover `/result/error/callStack` and `info` on every pair), never a match.
+#[tokio::test]
+async fn tx_pair_result_is_the_payload_outputs_not_polls() {
+    let t = NodeTx::exec(0, H, CODE);
+    let (o, _) = check(node_with(&[&t]), &tx_path(&t), t.v1_row(), None).await;
+    assert_eq!(o.class, "match", "control: {:?}", o.record);
+    let (t, node, row) = older_failed();
+    let (o, _) = check(node, &tx_path(&t), row.clone(), None).await;
+    assert_eq!(o.class, "match", "ours = payload failure: {:?}", o.record);
+    let (t, node, mut row) = older_failed();
+    row["result"] = cut_failure()["error"].clone();
+    let (o, _) = check(node, &tx_path(&t), row, None).await;
+    assert_eq!(o.class, "allowlisted", "ours = /poll's cut-down failure");
+    let mut ids = o.allowlist_ids.clone();
+    ids.sort();
+    assert_eq!(ids, ["failed-tx-callstack", "failed-tx-error-info"]);
+    let guard = || {
+        let t = NodeTx::exec_with(0, H, CODE, |o| o["result"] = full_guard());
+        let mut node = node_with(&[&t]);
+        node.polls.get_mut(&t.rk).unwrap().1["result"] = cut_guard();
+        (t, node)
+    };
+    let (t, node) = guard();
+    let mut row = t.v1_row();
+    row["result"] = full_guard()["data"].clone();
+    let (o, _) = check(node, &tx_path(&t), row.clone(), None).await;
+    assert_eq!(o.class, "match", "ours = payload guard: {:?}", o.record);
+    let (_, node) = guard();
+    row["result"] = cut_guard()["data"].clone();
+    let (o, _) = check(node, &tx_path(&t), row, None).await;
+    assert_eq!(o.class, "diff", "ours = /poll's cut-down guard");
+}
+
+/// M2 + L1: a payload output the header does not commit to is not read; the result is then
+/// `/poll`'s, and a result difference it alone can make is `node-unprovable` (never a match,
+/// never a diff). The tampered output equal to ours: RED (match) with `payload_tx` back to
+/// `decode_checked` alone. A difference outside the result, or in the status, stays a diff.
+#[tokio::test]
+async fn tx_pair_unbound_payload_leaves_poll_result_differences_unprovable() {
+    let (_, _, row) = older_failed();
+    let built = |t: &NodeTx| {
+        let mut node = node_with(&[t]);
+        node.polls.get_mut(&t.rk).unwrap().1["result"] = cut_failure();
+        node
+    };
+    // The committed output is the cut one here, so the tampered (full) output differs.
+    let mut t2 = NodeTx::exec_with(0, H, CODE, |o| {
+        o["result"] = cut_failure();
+        o["txId"] = Value::Null;
+    });
+    tamper_output(&mut t2, |o| o["result"] = full_failure());
+    let (o, _) = check(built(&t2), &tx_path(&t2), row.clone(), None).await;
+    assert_eq!(o.class, "node-unprovable", "{:?}", o.record);
+    let paths: Vec<String> = o
+        .record
+        .as_ref()
+        .unwrap()
+        .diff
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    assert!(paths.iter().all(|p| p.starts_with("/result/")), "{paths:?}");
+    // A wrong gas besides: a diff.
+    let mut bad = row.clone();
+    bad["gas"] = json!(6);
+    let (o, _) = check(built(&t2), &tx_path(&t2), bad, None).await;
+    assert_eq!(o.class, "diff");
+    // Ours says success where the node says failure: a diff.
+    let mut bad = t2.v1_row();
+    bad["txid"] = Value::Null;
+    let (o, _) = check(built(&t2), &tx_path(&t2), bad, None).await;
+    assert_eq!(o.class, "diff");
+}
+
+/// A module reference as an event param: `/poll` sorts its `refSpec`.
+fn modref(spec: [&str; 2]) -> Value {
+    json!({"refSpec": [{"name": spec[0], "namespace": null}, {"name": spec[1], "namespace": null}],
+        "refName": {"name": "tok", "namespace": "ns"}})
+}
+
+const COMMITTED: [&str; 2] = ["fungible-xchain-v1", "fungible-v2"];
+const SORTED: [&str; 2] = ["fungible-v2", "fungible-xchain-v1"];
+
+/// A tx whose TRANSFER carries a modref committed in `COMMITTED` order; `/poll` serves it
+/// in `SORTED` order.
+fn modref_tx() -> (NodeTx, NodeMock) {
+    let t = NodeTx::exec_with(0, H, CODE, |o| {
+        o["events"][0]["params"] = json!([ACCT, "k:z", modref(COMMITTED)]);
+    });
+    let mut node = node_with(&[&t]);
+    node.polls.get_mut(&t.rk).unwrap().1["events"][0]["params"] =
+        json!([ACCT, "k:z", modref(SORTED)]);
+    (t, node)
+}
+
+fn modref_row(t: &NodeTx, spec: [&str; 2]) -> Value {
+    let mut row = t.v1_row();
+    row["events"] = json!([{"name": "coin.TRANSFER", "params": [ACCT, "k:z", modref(spec)]}]);
+    row
+}
+
+/// M2 (the `from_poll` events source) and M3 (the exact compare): ours' events equal to the
+/// payload's, `/poll` sorting the `refSpec`: a match (RED, diff, with `from_poll` taking the
+/// events from `/poll`). Ours serving the `refSpec` in another order than the payload's, on
+/// `/txs/tx` and on `/txs/txs`: a diff (RED, match, with the pair comparing the `refSpec` as
+/// a set). Another interface: a diff.
+#[tokio::test]
+async fn tx_pair_compares_events_exactly_against_the_payload() {
+    let (t, node) = modref_tx();
+    let (o, _) = check(node, &tx_path(&t), modref_row(&t, COMMITTED), None).await;
+    assert_eq!(o.class, "match", "ours = payload: {:?}", o.record);
+    let (t, node) = modref_tx();
+    let (o, _) = check(node, &tx_path(&t), modref_row(&t, SORTED), None).await;
+    assert_eq!(o.class, "diff", "ours = /poll's order");
+    let txs = format!("/txs/txs?requestkey={}", t.rk);
+    let (_, node) = modref_tx();
+    let (o, _) = check(node, &txs, json!([modref_row(&t, COMMITTED)]), None).await;
+    assert_eq!(o.class, "match", "/txs/txs ours = payload: {:?}", o.record);
+    let (_, node) = modref_tx();
+    let (o, _) = check(node, &txs, json!([modref_row(&t, SORTED)]), None).await;
+    assert_eq!(o.class, "diff", "/txs/txs ours = /poll's order");
+    let (_, node) = modref_tx();
+    let (o, _) = check(
+        node,
+        &tx_path(&t),
+        modref_row(&t, ["fungible-v2", "other"]),
+        None,
+    )
+    .await;
+    assert_eq!(o.class, "diff", "another interface");
+}
+
+/// M3 without a bound payload: the events are `/poll`'s, whose `refSpec` order is not the
+/// node's: an order-only difference is `node-unprovable`, never a match.
+#[tokio::test]
+async fn tx_pair_refspec_order_on_poll_alone_is_unprovable() {
+    let (mut t, _) = modref_tx();
+    tamper_output(&mut t, |o| o["logs"] = json!("L2"));
+    let mut node = node_with(&[&t]);
+    node.polls.get_mut(&t.rk).unwrap().1["events"][0]["params"] =
+        json!([ACCT, "k:z", modref(SORTED)]);
+    let (o, _) = check(node, &tx_path(&t), modref_row(&t, COMMITTED), None).await;
+    assert_eq!(o.class, "node-unprovable", "{:?}", o.record);
+}

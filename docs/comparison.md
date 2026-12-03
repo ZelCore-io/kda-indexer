@@ -697,6 +697,19 @@ budget is spent: not compared). A row the query provably does not select, or one
 ours' contract, is `node-diff`; a row whose selection cannot be told here is never counted
 as proven.
 
+- **`/txs/tx` and `/txs/txs`.** The same pair compares the request key's row against the
+  node's projection: `/poll` places it, the canonical header gives the block fields, the
+  signed command in that block's `payloadWithOutputs` the command fields, and `result` and
+  `events` come from the payload's output, its bytes recomputed up to the header's
+  `payloadHash`. `/poll` serves them only when that output does not read or does not hash to
+  the header. Ours' events are compared exactly there, a module reference's `refSpec` order
+  included. When the result and events are `/poll`'s, a difference only its re-rendering can
+  make (in `result` other than its status, or a `refSpec` order) is `node-unprovable`, never
+  a match and never a diff. Every other pair compares a `refSpec` as a set (`normalize`):
+  the stock pairs (chainweb-data, kda-txs and stock against the node), whose order is a
+  stock-compat matter, and the referees whose other side is `/poll` or a stock row (offset
+  shift, events gap, orphan pair, the kda-txs tie-break).
+
 - **Read budget.** `node_rows_reads_per_hour` (compare config, default 3,000) bounds the
   node reads of the REST row checks only: `kda-compare run` refills it each hour, and one
   `replay-batch` (one hourly check) has it once. It is their own budget: the GraphQL window
