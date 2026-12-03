@@ -1085,8 +1085,11 @@ could not run (or "busy"), 3 = inconclusive.
 Output: a short summary on stdout (pass or fail, counts per class, a line per route, the chain
 line, up to five difference examples marked `NEW` when that route and set of differing fields
 was not seen in an earlier hour, and the reasons for a fail), and the full report as
-`<out_dir>/hourly-<hour>.json`. `<out_dir>/hourly-state.json` carries the restart counters,
-the drain level and the newest 5,000 differences seen to the next run. The report holds
+`<out_dir>/hourly-<hour>.json`. `stock-unconfirmed` items are listed apart
+(`replay.unconfirmed_examples`, up to 20, at most three printed) with their own saved
+signatures, so they never push out an unexplained example or mark one `seen`.
+`<out_dir>/hourly-state.json` carries the restart counters, the drain level and the newest
+5,000 differences seen (and, separately, 5,000 stock-unconfirmed ones) to the next run. The report holds
 request paths and GraphQL variables: both files are written mode 0640; keep them on the host.
 
 ### Coverage by family
@@ -1123,6 +1126,40 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 - **INCONCLUSIVE**, never PASS: a dry run; the compare config unreadable; any unattributed
   outcome; the deadline hit or an item not run; a coverage floor missed; or `peer-error` plus
   `peer-lagging` items at 10% or more of the items with a replica pair (at least 1).
+- Node row checks: on the node pair (`["compat", "node"]`), `/txs/account`, `/txs/events`,
+  `/v1/txs`, `/txs/search` and `/txs/recent` are checked row by row on the node (kda-compare
+  `run/node_rows.rs`): up to 25 rows per item (evenly spaced above that, and fewer where each
+  row's proof needs the block, so the item fits its read cap), their request keys polled in
+  batches per chain, each row in the node's canonical chain in its block at its height, then
+  the route's proof (the TRANSFER or event at the row's `idx`, the whole `/v1/txs` row on the
+  signed command, the search or recent summary fields, the search term in the proven code).
+  A proven row must also be one the query selects: a row on another chain, of another token
+  or account, outside `minheight`/`maxheight`, or whose event name, module, request key or
+  block fails the filter is a mismatch; a row whose selection cannot be told here (a LIKE
+  pattern, a `param` or `search` term, an unknown parameter, a `+`) is unchecked. A row that
+  breaks ours' contract (no request key, chain, height, `blockHash` or `idx`, a field the
+  route does not list, an event without `moduleHash`) is a mismatch. A row or field the node
+  cannot prove (a coinbase row, a continuation's history, a re-encoded legacy command) is
+  unchecked, never equal.
+  `/txs/recent` is also checked complete for the heights above its lowest listed one (at
+  most 3, not within 5 heights of the node's cut). On live traffic this window is nearly
+  always at the tip, so it rarely runs: completeness of `/txs/recent` is carried by the E1
+  probes. Its outcome per item is counted in `v2.families.node.rows` (`window_checked`,
+  `window_tip`, and `window_none`, `window_wide`, `window_cap`, `window_budget`,
+  `window_unavailable` for the other skips) and printed as `v2 recent window: ran <n> ...,
+  skipped near the tip <t>, skipped otherwise <o> (...)`.
+  Classes (shared with the GraphQL node pairs): `node-diff` is unexplained;
+  `node-unreachable` (a node read failed) and `node-unprovable` (nothing provable, e.g. an
+  empty list or only rows whose selection cannot be told; ours not 2xx, counted as
+  `ours_not_2xx`; or the read budget spent: `node_rows_item_reads`, 60 per item, or the REST row
+  checks' own `node_rows_reads_per_hour`, 3,000, counted as `budget`; the GraphQL window
+  referee does not draw on it) are not compared, so they count as
+  attempted but not compared toward the node floor; in v2 they count toward coverage only
+  when A is ours. The rows checked against the rows listed are in `v2.families.node.rows`
+  (per route and total) and in the summary line `v2 node rows: checked <n> of <listed> listed
+  ...`. v1 reads these outcomes as well: `node-diff` fails v1 too, and a node `match` adds to
+  v1's compared count for these routes during the shadow window (the loud direction,
+  intended).
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
   v2 pairs at least 200. Probe and golden families are not built yet (`implemented: false`)
@@ -1131,10 +1168,15 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
-`floor-node`, `floor-total`, `peer-unavailable`. The summary ends with one line
+`floor-node`, `floor-total`, `peer-unavailable`. The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.
+
+The v2 block is also written alone, with the hour and the v1 status, to
+`<out_dir>/hourly-v2-<hour>.json` (mode 0640). The summary then compares v1 with v2 for this
+hour and the 23 before it whose files are in `out_dir` (`v1_v2` in the report): `v1/v2 last
+<n> hour(s): agree <a>, differ <d>, no v2 <x>`, and one line per hour where they differ.
 
 ### The hourly wrapper
 

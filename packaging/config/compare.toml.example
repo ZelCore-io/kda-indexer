@@ -6,6 +6,10 @@ timeout_ms = 30000
 follow_depth = 3        # pages followed via Chainweb-Next
 min_depth = 10          # sample heights at min(tip) - 10
 node_max_rps = 50       # node oracle and generator requests (own limit)
+node_rows_reads_per_hour = 3000   # node reads of the REST row checks only (their own budget; the
+                                  # GraphQL window referee never draws on it); `run` refills it
+                                  # hourly; spent = not compared
+node_rows_item_reads = 60         # node reads of one item's REST row check at most
 allowlist = "/usr/share/kda-indexer/compare/allowlist.toml"
 seeds = "/usr/share/kda-indexer/compare/seeds/mainnet01.toml"
 # replay = "/var/lib/kda-indexer/compare-mainnet01/replay.tsv"   # from `kda-compare replay-import`

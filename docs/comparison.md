@@ -669,13 +669,43 @@ can name a host, never clear a difference.
   balance rows, the drain and not ready are still to come. The hourly check's v2 verdict
   counts `peer-lagging` and `peer-error` items separately and is INCONCLUSIVE when they reach
   10% of the items with a replica pair (docs/operations.md, "v2 verdict (shadow)").
-  The design's `hourly-v2-*.json` files and the v1/v2 comparison report are deferred to T6;
-  until then v2 is read from the `v2` block of the hourly report and the `v2=` log line.
+  v2 is written to `hourly-v2-<hour>.json` beside the hourly report, and the summary compares
+  v1 with v2 per hour over the last 24 hours (docs/operations.md, "v2 verdict (shadow)").
 - **The REST referee is capped** at 200 refereed differences per run (each at most seven node
   reads). Past the cap a difference stays `node-undecided`.
 - **The hourly check clears a re-checked difference only when the pair that differed now
   compares equal** (or allowlisted). A re-check where that pair fails, lags or is not compared
   leaves the difference unexplained.
+
+## Node checks of REST lists
+
+On the node pair (`["compat", "node"]`), the rows of ours' `/txs/account`, `/txs/events`,
+`/v1/txs`, `/txs/search` and `/txs/recent` answers are checked on the node itself
+(docs/operations.md, "Node row checks"). Classes, shared with the GraphQL node pairs:
+`node-diff` (ours provably differs from the node: unexplained), `node-unreachable` (the
+node is down or errors: not compared) and `node-unprovable` (cannot be proven, or the read
+budget is spent: not compared). A row the query provably does not select, or one that breaks
+ours' contract, is `node-diff`; a row whose selection cannot be told here is never counted
+as proven.
+
+- **Read budget.** `node_rows_reads_per_hour` (compare config, default 3,000) bounds the
+  node reads of the REST row checks only: `kda-compare run` refills it each hour, and one
+  `replay-batch` (one hourly check) has it once. It is their own budget: the GraphQL window
+  referee never draws on it and keeps its behaviour from before these checks (bounded by its
+  per-compare cap only, no run-wide cap), so a spent row budget never turns a window
+  difference the referee explains into an unexplained one. `node_rows_item_reads` (default
+  60) bounds one item's row check; fewer rows are sampled where each needs its block.
+  Hitting either is `node-unprovable`, never equal, also when some of the item's rows were
+  checked before the budget ran out.
+- **Ours not 2xx.** A 5xx from ours (or a failed fetch) is `a-error`, ours' error, before
+  any row check. A 1xx, 3xx or 4xx is `node-unprovable`, counted as `ours_not_2xx`. A 4xx
+  from ours on a request the access log recorded as 2xx is therefore only counted as
+  `ours_not_2xx`, not failed; comparing the replay's status against the access-log status
+  (2xx then, 4xx now: ours' error) is a follow-up.
+- **`/txs/recent` completeness is opportunistic** in the replay: the window above ours'
+  lowest listed height is skipped within 5 heights of the node's tip, which is where live
+  answers nearly always are. Each item's window outcome is counted in the hourly row stats;
+  completeness itself is carried by the E1 probes.
 
 ## What is not compared
 

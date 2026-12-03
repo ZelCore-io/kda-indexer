@@ -48,6 +48,8 @@ min_compared = 200       # ... or below this many, whichever is higher
 #
 #   network = "mainnet01"
 #   rate_rps = 4.0
+#   node_rows_reads_per_hour = 3000    # node reads of the REST row checks in one hourly run
+#   node_rows_item_reads = 60          # per item of the REST row checks
 #   allowlist = "/usr/share/kda-indexer/compare/allowlist.toml"
 #   out_dir = "/var/lib/kda-indexer/hourly/compare"
 #   pairs = [["compat", "cwd"], ["compat", "kdatxs"], ["compat", "node"], ["gql", "oracle"]]
@@ -85,6 +87,8 @@ min_compared = 200       # ... or below this many, whichever is higher
 #
 #   network = "mainnet01"
 #   rate_rps = 4.0
+#   node_rows_reads_per_hour = 3000    # node reads of the REST row checks in one hourly run
+#   node_rows_item_reads = 60          # per item of the REST row checks
 #   allowlist = "/usr/share/kda-indexer/compare/allowlist.toml"
 #   out_dir = "/var/lib/kda-indexer/hourly/compare"
 #   pairs = [["compat", "cwd"], ["compat", "kdatxs"], ["compat", "node"]]

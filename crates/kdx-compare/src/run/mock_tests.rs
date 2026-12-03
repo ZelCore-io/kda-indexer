@@ -23,6 +23,7 @@ mod fullrow;
 mod g;
 mod h;
 mod h2;
+mod noderows;
 mod orph;
 mod referee;
 mod replica_gql;

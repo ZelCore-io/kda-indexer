@@ -1,6 +1,7 @@
 """Tests for the v2 shadow verdict of scripts/hourly_check.py and the T5 carried items:
 stock 400 on our cursor, the item-level re-check guard, stock failing on the re-check."""
 import importlib.machinery
+import io
 import importlib.util
 import collections
 import itertools
@@ -514,7 +515,9 @@ class V2ClassSpace(unittest.TestCase):
                         if tags else all(cls(o) in clears for o in scope)))
         if not cleared:
             return got in NOT_PASSING
-        if any(role(o) is None and cls(o) != "unexplained" for o in fo):
+        # n1: an outcome of no known pair keeps the item unattributed, its own cleared
+        # difference included.
+        if any(role(o) is None for o in fo):
             return got == "unattributed"
         return got == "timing"
 
@@ -619,8 +622,10 @@ class StockUnconfirmed(unittest.TestCase):
             self.assertEqual(len(rep["reasons"]), 1)
             self.assertIn("not re-confirmed", rep["reasons"][0])
             self.assertIn("stock-unconfirmed=1", H.summary_text(rep))
-            # m2: it leaves a trace for triage: an example, marked, and its signature.
-            ex = rep["replay"]["examples"]
+            # m2: it leaves a trace for triage: an example, marked, and its signature (i1: in
+            # its own list, not among the unexplained examples).
+            self.assertEqual(rep["replay"]["examples"], [])
+            ex = rep["replay"]["unconfirmed_examples"]
             self.assertEqual(len(ex), 1)
             route = ex[0]["route"]
             self.assertEqual(ex[0]["class"], H.UNCONFIRMED)
@@ -659,3 +664,193 @@ class StockBadCursor(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def unconfirmed_or_real(n_unconfirmed):
+    """Items below `n_unconfirmed` are stock-unconfirmed, item `n_unconfirmed` is a real
+    unexplained difference on the node pair, the rest equal. All differences share one
+    signature (no record)."""
+    def ans(i, again):
+        if i < n_unconfirmed:
+            return tagged(i, ("compat/cwd", "b-error" if again else "diff"), ("compat/node", "match"),
+                          ("compat/peer", "match"))
+        if i == n_unconfirmed:
+            return tagged(i, ("compat/cwd", "match"), ("compat/node", "diff"), ("compat/peer", "match"))
+        return tagged(i, ("compat/cwd", "match"), ("compat/node", "match"), ("compat/peer", "match"))
+    return ans
+
+
+class UnconfirmedExamplesApart(unittest.TestCase):
+    """i1: stock-unconfirmed examples have their own cap and their own saved signatures."""
+
+    def test_a_burst_never_pushes_out_a_real_example(self):
+        with Hour(60, unconfirmed_or_real(30)) as rep:
+            self.assertEqual(rep["replay"]["classes"].get(H.UNCONFIRMED), 30)
+            real = rep["replay"]["examples"]
+            self.assertEqual(len(real), 1)
+            self.assertEqual(real[0]["class"], "unexplained")
+            self.assertEqual(len(rep["replay"]["unconfirmed_examples"]), H.UNCONFIRMED_EXAMPLES_KEPT)
+            text = H.summary_text(rep)
+            self.assertIn("\n  NEW " + real[0]["route"] + " ", text)
+
+    def test_their_signatures_never_mark_a_real_one_seen(self):
+        # The unconfirmed item comes first and has the same signature as the real one.
+        with Hour(5, unconfirmed_or_real(1)) as rep:
+            sig = rep["replay"]["examples"][0]["signature"]
+            self.assertEqual(rep["replay"]["unconfirmed_examples"][0]["signature"], sig)
+            self.assertTrue(rep["replay"]["examples"][0]["new"])
+            self.assertTrue(rep["replay"]["unconfirmed_examples"][0]["new"])
+
+    def test_saved_apart(self):
+        h = Hour(5, unconfirmed_or_real(1))
+        with h:
+            with open(os.path.join(h.d.name, "hourly-state.json")) as f:
+                state = json.load(f)
+            sig = h.rep["replay"]["examples"][0]["signature"]
+            self.assertEqual(state["signatures"], [sig])
+            self.assertEqual(state["unconfirmed_signatures"], [sig])
+
+
+class UntaggedClearedStaysUnattributed(unittest.TestCase):
+    """n1: an untagged item whose only outcome is a difference that clears is unattributed."""
+
+    def test_rule(self):
+        for first, again in [(untagged(0, "diff"), untagged(0, "match")),
+                             (tagged(0, ("compat/odd", "diff")), tagged(0, ("compat/odd", "match")))]:
+            v = H.with_recheck(first, again, ROLES)
+            self.assertTrue(v["recheck_v2_clears"])
+            self.assertEqual(H.v2_final_class(v, ROLES), "unattributed")
+        # A tagged v2 pair that clears is still timing.
+        v = H.with_recheck(tagged(0, ("compat/node", "diff")), tagged(0, ("compat/node", "match")), ROLES)
+        self.assertEqual(H.v2_final_class(v, ROLES), "timing")
+
+    def test_hour(self):
+        with Hour(250, lambda i, again: untagged(i, "match" if (again or i) else "diff")) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("unattributed"), 250)
+            self.assertNotIn("timing", rep["v2"]["classes"])
+
+
+def node_rows_outcome(cls, **rows):
+    return {"pair": "compat/node", "class": cls, "allowlist": [], "rows": rows}
+
+
+class NodeRowChecks(unittest.TestCase):
+    """T6b: the node pair's row-check classes and their row stats."""
+
+    def test_classes(self):
+        for cls, v1, v2 in [("node-unreachable", "not-compared", "not-compared"),
+                            ("node-unprovable", "not-compared", "not-compared"),
+                            ("node-diff", "unexplained", "unexplained"),
+                            ("match", "equal", "equal")]:
+            o = node_rows_outcome(cls, listed=3)
+            self.assertEqual(H.outcome_class(o), v1, cls)
+            self.assertEqual(H.v2_outcome_class(o, ROLES), v2, cls)
+        # Not compared on a node pair: no node coverage; the item does not count as compared.
+        fam, tot = H.v2_families([("not-compared", {"node": {"not-compared"}})], 1)
+        self.assertEqual((fam["node"]["attempted"], fam["node"]["compared"], tot["compared"]), (1, 0, 0))
+
+    def test_stats_summed_on_node_pairs_only(self):
+        def ans(i, again):
+            line = tagged(i, ("compat/peer", "match"))
+            line["outcomes"].append(node_rows_outcome("match", listed=40, sampled=25, checked=24, unchecked=1))
+            # A stock-vs-node pair's stats never count (no role).
+            line["outcomes"].append(dict(node_rows_outcome("match", listed=99, checked=99), pair="cwd/node"))
+            return line
+        with Hour(250, ans) as rep:
+            rows = rep["v2"]["families"]["node"]["rows"]
+            self.assertEqual(rows["total"]["listed"], 250 * 40)
+            self.assertEqual(rows["total"]["checked"], 250 * 24)
+            self.assertEqual(rows["total"]["unchecked"], 250)
+            self.assertIn("v2 node rows: checked 6000 of 10000 listed", H.summary_text(rep))
+
+    def test_window_outcomes_budget_and_ours_status_are_counted(self):
+        windows = ["checked", "tip", "tip", "cap", "budget", "none", "wide", "unavailable", "odd", None]
+
+        def ans(i, again):
+            line = tagged(i, ("compat/peer", "match"))
+            w = windows[i % len(windows)]
+            rows = dict(listed=5, sampled=5, checked=4, budget=1)
+            if w:
+                rows["window"] = w
+            if i % 10 == 9:
+                rows["ours_status"] = 404
+            line["outcomes"].append(node_rows_outcome("match", **rows))
+            return line
+        with Hour(250, ans) as rep:
+            tot = rep["v2"]["families"]["node"]["rows"]["total"]
+            self.assertEqual(tot["budget"], 250)
+            self.assertEqual((tot["window_checked"], tot["window_tip"], tot["window_cap"],
+                              tot["window_budget"], tot["window_none"], tot["window_wide"],
+                              tot["window_unavailable"], tot["window_other"]),
+                             (25, 50, 25, 25, 25, 25, 25, 25))
+            self.assertEqual(tot["ours_not_2xx"], 25)
+            text = H.summary_text(rep)
+            self.assertIn("v2 recent window: ran 25 (blocks 0, missing 0), skipped near the tip 50, "
+                          "skipped otherwise 150 (none 25 wide 25 cap 25 budget 25 unavailable 25)", text)
+            self.assertIn("budget 250", text)
+            self.assertIn("ours not 2xx 25", text)
+
+    def test_unavailable_hour_is_not_a_pass_on_node(self):
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "node-unreachable"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+            self.assertIn("floor-node", codes(rep))
+
+    def test_row_diff_fails_both(self):
+        def ans(i, again):
+            c = "node-diff" if i == 0 else "match"
+            return tagged(i, ("compat/peer", "match"), ("compat/node", c))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+
+
+class V2FileAndComparison(unittest.TestCase):
+    """T5 carry-over: `hourly-v2-<hour>.json` beside the hourly JSON, and v1 against v2 per
+    hour in the report text."""
+
+    def test_compare_reads_earlier_hours(self):
+        with tempfile.TemporaryDirectory() as d:
+            for hour, v1, v2 in [("2026-11-27T10", "PASS", "PASS"), ("2026-11-27T11", "PASS", "INCONCLUSIVE"),
+                                 ("2026-11-27T09", "FAIL", None)]:
+                with open(os.path.join(d, "hourly-%s.json" % hour), "w") as f:
+                    json.dump({"status": v1}, f)
+                if v2:
+                    with open(os.path.join(d, "hourly-v2-%s.json" % hour), "w") as f:
+                        json.dump({"status": v2}, f)
+            rep = {"hour": "2026-11-27T12", "status": "FAIL", "v2": {"status": "FAIL"}}
+            cmp = H.v1_v2_compare(d, rep)
+            self.assertEqual([r["hour"] for r in cmp["hours"]],
+                             ["2026-11-27T12", "2026-11-27T11", "2026-11-27T10", "2026-11-27T09"])
+            self.assertEqual((cmp["agree"], cmp["differ"], cmp["v1_only"]), (2, 1, 1))
+            text = H.v1_v2_text(cmp)
+            self.assertIn("v1/v2 last 4 hour(s): agree 2, differ 1, no v2 1", text)
+            self.assertIn("2026-11-27T11  v1 PASS  v2 INCONCLUSIVE", text)
+            self.assertNotIn("2026-11-27T10  v1", text)
+            self.assertEqual(len(H.v1_v2_compare(d, rep, hours=2)["hours"]), 2)
+
+    def test_main_writes_both_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "h.toml")
+            with open(conf, "w") as f:
+                f.write('log = "x"\ncompare_config = "c"\nout_dir = %s\n' % json.dumps(d))
+            rep = {"hour": "2026-11-27T12", "status": "PASS", "sampled": 3, "lines": 3, "skipped_local": 0,
+                   "replay": {"classes": {}, "per_route": {}, "examples": [], "not_run": 0},
+                   "follow": {"chains": {}}, "served_lag_max": 0, "reasons": [],
+                   "v2": {"status": "INCONCLUSIVE", "classes": {}, "reasons": ["floor-total: x"],
+                          "families": {"node": {}, "differential": {}}, "total": {"compared": 0}}}
+            with open(os.path.join(d, "hourly-2026-11-27T11.json"), "w") as f:
+                json.dump({"status": "PASS"}, f)
+            out = io.StringIO()
+            with mock.patch.object(H, "run", lambda *a, **k: json.loads(json.dumps(rep))), \
+                    mock.patch.object(H, "hour_window", lambda h: (0, 1, "2026-11-27T12")), \
+                    mock.patch("sys.stdout", out):
+                self.assertEqual(H.main(["--config", conf]), 0)
+            with open(os.path.join(d, "hourly-v2-2026-11-27T12.json")) as f:
+                v2 = json.load(f)
+            self.assertEqual((v2["hour"], v2["status"], v2["v1_status"]), ("2026-11-27T12", "INCONCLUSIVE", "PASS"))
+            with open(os.path.join(d, "hourly-2026-11-27T12.json")) as f:
+                self.assertEqual(json.load(f)["v1_v2"]["differ"], 1)
+            self.assertIn("v1/v2 last 2 hour(s): agree 0, differ 1, no v2 1", out.getvalue())
+            self.assertIn("2026-11-27T12  v1 PASS  v2 INCONCLUSIVE", out.getvalue())

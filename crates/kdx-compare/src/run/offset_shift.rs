@@ -326,10 +326,21 @@ pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
     if r.as_object().is_none_or(|m| m.keys().any(|k| !known(k))) {
         return false;
     }
+    event_selection(path_and_query, r) == Selection::Selected
+}
+
+/// [`Selection`] of an event row by the `/txs/events` query `path_and_query`, with the
+/// readings of [`event_row_fits_query`]. `Excluded` (the row provably fails a filter):
+/// `requestkey`, `chain`, `modulename` or `blockhash` not the row's; a height bound
+/// violated; a plain `name` term the row's name does not hold. `NotProvable`: a `name` with
+/// LIKE syntax, a `param` or `search` term not found as described (it may still match the
+/// params' JSON text), any other parameter, one given twice, a value that does not parse,
+/// or a `+` in the query (for the text filters).
+pub(crate) fn event_selection(path_and_query: &str, r: &Value) -> Selection {
+    use Selection::{Excluded, NotProvable, Selected};
     let q = path_and_query.split_once('?').map_or("", |(_, q)| q);
-    if q.contains('+') {
-        return false;
-    }
+    let plus = q.contains('+');
+    let rk = r.get("requestKey").and_then(Value::as_str).unwrap_or("");
     let name = r.get("name").and_then(Value::as_str).unwrap_or("");
     let h = row_height(r);
     let plain = |t: &str| !t.contains(['%', '_', '\\']);
@@ -343,27 +354,102 @@ pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|p| p.contains(t))))
     };
+    // A text filter: `ok` selects; otherwise excluded, unless the query has a `+`.
+    let text = |k: &str, ok: bool| {
+        if ok {
+            Selected
+        } else if plus {
+            NotProvable(format!("{k} with a + in the query"))
+        } else {
+            Excluded(format!("ours' row {rk} fails {k}"))
+        }
+    };
     let mut seen = HashSet::new();
-    url::form_urlencoded::parse(q.as_bytes()).all(|(k, v)| {
+    let mut out = if plus {
+        NotProvable("a + in the query".into())
+    } else {
+        Selected
+    };
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
         if !seen.insert(k.to_string()) {
-            return false;
+            return NotProvable(format!("{k} given twice"));
         }
-        match k.as_ref() {
-            "requestkey" => r.get("requestKey").and_then(Value::as_str) == Some(v.as_ref()),
-            "chain" => row_chain(r).is_some_and(|c| c.to_string() == v),
-            "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
-            "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
-            "name" => plain(&v) && name.contains(v.as_ref()),
-            "modulename" => name.rsplit_once('.').is_some_and(|(m, _)| m == v),
-            "param" => param_term(&v) && in_params(&v),
-            "search" => {
-                (plain(&v) && name.contains(v.as_ref())) || (param_term(&v) && in_params(&v))
+        let one = match k.as_ref() {
+            "requestkey" => text("requestkey", Some(v.as_ref()) == Some(rk)),
+            "chain" => match (v.parse::<u8>(), row_chain(r)) {
+                (Ok(q), Some(c)) if q == c && c.to_string() == v => Selected,
+                (Ok(q), Some(c)) if q == c => NotProvable(format!("chain={v}")),
+                (Ok(q), Some(c)) => Excluded(format!("ours' row {rk} is on chain {c}, not {q}")),
+                _ => NotProvable(format!("chain={v}")),
+            },
+            "minheight" | "maxheight" => super::height_bound(&k, &v, h, rk),
+            "name" if plain(&v) => text("name", name.contains(v.as_ref())),
+            "name" => NotProvable("a LIKE pattern in name".into()),
+            "modulename" => text(
+                "modulename",
+                name.rsplit_once('.').is_some_and(|(m, _)| m == v),
+            ),
+            "param" if param_term(&v) && in_params(&v) => Selected,
+            "param" => NotProvable("param".into()),
+            "search"
+                if (plain(&v) && name.contains(v.as_ref()))
+                    || (param_term(&v) && in_params(&v)) =>
+            {
+                Selected
             }
-            "blockhash" => r.get("blockHash").and_then(Value::as_str) == Some(v.as_ref()),
-            "limit" | "offset" | "next" => true,
-            _ => false,
-        }
-    })
+            "search" => NotProvable("search".into()),
+            "blockhash" => text(
+                "blockhash",
+                r.get("blockHash").and_then(Value::as_str) == Some(v.as_ref()),
+            ),
+            "limit" | "offset" | "next" => Selected,
+            _ => NotProvable(format!("parameter {k}")),
+        };
+        out = out.and(one);
+    }
+    out
+}
+
+/// Why ours' event row is not the node's event at `idx` of its `/poll` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventNodeDiff {
+    /// The node's tx has no event at `idx`.
+    NoEvent,
+    /// Name or params differ.
+    NameParams,
+    /// The node's event carries no `moduleHash`: not provable.
+    NodeNoModuleHash,
+    /// Ours' row carries no `moduleHash`: ours breaks its contract.
+    OursNoModuleHash,
+    ModuleHash,
+}
+
+/// The one event rule of the node checks (the offset-shift referee and the node rows
+/// check): ours' row `r` is the event at `idx` of the node's `/poll` result `poll`. Name and
+/// params compared strictly ([`crate::diff::json_exact_eq`]: numbers as exact decimals,
+/// never f64; strings byte for byte, so no ISO time matched at the coarser fraction); a
+/// value the node writes in a form ours does not (Pact's `{"decimal": ..}`) differs, so it
+/// fails closed. The module hash: the `/poll` event carries it (`oracle::v1txs_events`
+/// drops it); both sides must carry it and agree.
+pub(crate) fn event_matches_node(r: &Value, poll: &Value, idx: u64) -> Result<(), EventNodeDiff> {
+    let i = usize::try_from(idx).map_err(|_| EventNodeDiff::NoEvent)?;
+    let want = json!({"name": r.get("name"), "params": r.get("params")});
+    let evs = oracle::v1txs_events(poll);
+    let ev = evs.get(i).ok_or(EventNodeDiff::NoEvent)?;
+    if !crate::diff::json_exact_eq(&want, ev) {
+        return Err(EventNodeDiff::NameParams);
+    }
+    let node_mh = poll
+        .get("events")
+        .and_then(|e| e.get(i))
+        .and_then(|e| e.get("moduleHash"))
+        .and_then(Value::as_str)
+        .ok_or(EventNodeDiff::NodeNoModuleHash)?;
+    match r.get("moduleHash").and_then(Value::as_str) {
+        None => Err(EventNodeDiff::OursNoModuleHash),
+        Some(m) if m != node_mh => Err(EventNodeDiff::ModuleHash),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Settles the shift with the node's answers: `canon` holds the canonical hash per (chain,
@@ -645,26 +731,7 @@ impl Ctx {
                 {
                     continue;
                 }
-                // Name and params compared strictly ([`crate::diff::json_exact_eq`]: numbers
-                // as exact decimals, never f64; strings byte for byte, so no ISO time matched
-                // at the coarser fraction). A value the node writes in a form ours does not
-                // (Pact's `{"decimal": ..}`) is not confirmed: fails closed.
-                let want = json!({"name": r.get("name"), "params": r.get("params")});
-                let evs = oracle::v1txs_events(v);
-                if !evs
-                    .get(idx as usize)
-                    .is_some_and(|ev| crate::diff::json_exact_eq(&want, ev))
-                {
-                    continue;
-                }
-                // The module hash: the `/poll` event carries it (`oracle::v1txs_events`
-                // drops it); either side without one is not confirmed.
-                let node_mh = v
-                    .get("events")
-                    .and_then(|e| e.get(idx as usize))
-                    .and_then(|e| e.get("moduleHash"))
-                    .and_then(Value::as_str);
-                if node_mh.is_none() || node_mh != r.get("moduleHash").and_then(Value::as_str) {
+                if event_matches_node(r, v, idx).is_err() {
                     continue;
                 }
                 let Some(Some(hd)) = self.canon_header(cache, checks, c, h).await else {

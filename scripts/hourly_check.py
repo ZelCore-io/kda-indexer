@@ -112,6 +112,21 @@ DEFAULTS = {
     "min_compared": 200,
 }
 SIGNATURES_KEPT = 5000
+# Examples kept per report: unexplained ones, and separately the stock-unconfirmed ones (their
+# own cap and their own saved signatures, so a burst of them never pushes out or marks `seen`
+# a real unexplained example).
+EXAMPLES_KEPT = 20
+UNCONFIRMED_EXAMPLES_KEPT = 20
+# The node row stats kda-compare prints per node-pair outcome (`rows`), summed per route.
+ROW_STATS = ("listed", "sampled", "checked", "mismatched", "unchecked", "unavailable", "budget",
+             "selection_unchecked", "window_blocks", "window_missing")
+# The `/txs/recent` completeness window's outcome per item (`rows.window`), counted as
+# `window_<outcome>`: `checked` ran; `tip` skipped near the node's tip; the others skipped for
+# another reason (`none`/`wide`: no window of 1 to 3 heights in ours' answer, `cap`: the item's
+# read cap left no room, `budget`: the run's node read budget ran out, `unavailable`: a node
+# read failed). `ours_not_2xx` counts items where ours did not answer 2xx (not compared).
+WINDOW_OUTCOMES = ("checked", "tip", "none", "wide", "cap", "budget", "unavailable")
+ROW_COUNTS = ROW_STATS + tuple("window_" + w for w in WINDOW_OUTCOMES) + ("window_other", "ours_not_2xx")
 
 # Harness outcome classes (kda-compare) -> hourly classes. Anything else is a difference.
 EQUAL = {"match"}
@@ -140,7 +155,13 @@ STOCK = {"b-error", "oracle-fault"}
 # server fault; once stock is gone nothing else catches a fault of ours on every host, so it
 # fails the hour rather than lowering coverage); replica-diff, replica-tip-unsettled and
 # peer-not-our-build.
-NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging"}
+# The node pairs' classes (shared by the REST row checks, kda-compare `node_rows`, and the
+# GraphQL node pairs): `node-unreachable` (a node read failed) and `node-unprovable` (nothing
+# the node can prove, e.g. an empty list or coinbase rows only, a selection that cannot be
+# told, ours not 2xx, or the node read budget spent) are not compared; `node-diff` (a row the
+# node contradicts, or a `/txs/recent` window missing a tx) is unexplained like any other class.
+NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
+                "node-unreachable", "node-unprovable"}
 CONFIG = {"replica-identity-unread", "replica-same-instance"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
@@ -404,6 +425,18 @@ def sample(entries, budget, per_route, seed):
     return chosen, routes, skipped
 
 
+def add_row_stats(acc, rows):
+    """Adds one node-pair outcome's `rows` to the per-route counts `acc` (ROW_COUNTS)."""
+    for k in ROW_STATS:
+        x = rows.get(k)
+        acc[k] += x if isinstance(x, int) and not isinstance(x, bool) else 0
+    w = rows.get("window")
+    if isinstance(w, str):
+        acc["window_" + w if w in WINDOW_OUTCOMES else "window_other"] += 1
+    if rows.get("ours_status") is not None:
+        acc["ours_not_2xx"] += 1
+
+
 def outcome_class(o):
     """The hourly class of one pair's outcome in a `replay-batch` verdict line."""
     c = o.get("class")
@@ -594,6 +627,10 @@ def v2_final_class(v, roles):
         # The differences become timing; the item's other outcomes keep their class, so an
         # unattributed outcome still makes the hour INCONCLUSIVE.
         rest = {v2_outcome_class(o, roles) for o in v.get("outcomes") or []} - {"unexplained"}
+        # An outcome of no known pair (untagged, or a pair of no role) stays unattributed even
+        # when its own difference cleared: it adds no v2 coverage either way.
+        if any(role_of(o, roles) is None for o in v.get("outcomes") or []):
+            rest.add("unattributed")
         return next(c for c in V2_ORDER if c in rest | {"timing"})
     for bad in ("config-error", "ours-error"):
         if c2 == bad:
@@ -965,6 +1002,9 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         state = {}
     # Oldest first; a signature seen again moves to the end, so the newest are kept.
     seen = dict.fromkeys(s for s in state.get("signatures", []) if isinstance(s, str))
+    seen_unconfirmed = dict.fromkeys(s for s in state.get("unconfirmed_signatures", []) if isinstance(s, str))
+    rep["replay"]["unconfirmed_examples"] = []
+    node_rows = {}
     if dry:
         rep["replay"]["dry_run"] = True
     if not dry and items:
@@ -1004,14 +1044,22 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             rep["v2"]["classes"][c2] = rep["v2"]["classes"].get(c2, 0) + 1
             pr = rep["v2"]["per_route"].setdefault(it["route"], {})
             pr[c2] = pr.get(c2, 0) + 1
+            if v is not None and not v.get("skip"):
+                for o in v.get("outcomes") or []:
+                    if role_of(o, roles) == "node" and isinstance(o.get("rows"), dict):
+                        acc = node_rows.setdefault(it["route"], dict.fromkeys(ROW_COUNTS, 0))
+                        add_row_stats(acc, o["rows"])
             if c in ("unexplained", UNCONFIRMED):
                 sig = signature(it["route"], v)
-                new = sig not in seen
-                seen.pop(sig, None)
-                seen[sig] = True
-                if len(rep["replay"]["examples"]) < 20:
+                sigs, examples, cap = ((seen, rep["replay"]["examples"], EXAMPLES_KEPT) if c == "unexplained"
+                                       else (seen_unconfirmed, rep["replay"]["unconfirmed_examples"],
+                                             UNCONFIRMED_EXAMPLES_KEPT))
+                new = sig not in sigs
+                sigs.pop(sig, None)
+                sigs[sig] = True
+                if len(examples) < cap:
                     rec = next((o.get("record") for o in v.get("outcomes") or [] if o.get("record")), {}) or {}
-                    rep["replay"]["examples"].append({
+                    examples.append({
                         "route": it["route"], "new": new, "signature": sig, "class": c,
                         "request": it.get("path") or (it.get("query", "")[:200] + " " + json.dumps(it.get("variables"))[:200]),
                         "pair": "%s/%s" % (rec.get("a_target"), rec.get("b_target")),
@@ -1054,9 +1102,13 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
     rep["status"], rep["reasons"] = verdict(rep, cfg)
     rep["pass"] = rep["status"] == "PASS"
     rep["v2"]["families"], rep["v2"]["total"] = v2_families(v2_items, rep["sampled"])
+    rep["v2"]["families"]["node"]["rows"] = {
+        "per_route": node_rows,
+        "total": {k: sum(r[k] for r in node_rows.values()) for k in ROW_COUNTS}}
     rep["v2"]["status"], rep["v2"]["reasons"] = v2_verdict(rep, cfg)
     if not dry:
         state = {"signatures": list(seen)[-SIGNATURES_KEPT:],
+                 "unconfirmed_signatures": list(seen_unconfirmed)[-SIGNATURES_KEPT:],
                  "last": {"hour": label, "unit": unit,
                           "dirty_rows": m["dirty_rows"] if m else None,
                           "http_5xx": dict(m["http_5xx"]) if m else {}}}
@@ -1090,7 +1142,7 @@ def summary_text(rep):
         mm = rep["metrics"]
         out.append("metrics: drain dirty rows %s (delta %s)  5xx delta %s  request log %s" % (
             mm["dirty_rows"], mm["dirty_rows_delta"], mm["http_5xx_delta"] or "{}", mm["request_log"]))
-    for e in rep["replay"]["examples"][:5]:
+    for e in rep["replay"]["examples"][:5] + rep["replay"].get("unconfirmed_examples", [])[:3]:
         out.append("  %s%s %s [%s] %s :: %s" % (
             "NEW" if e["new"] else "seen",
             " " + UNCONFIRMED if e.get("class") == UNCONFIRMED else "",
@@ -1103,7 +1155,76 @@ def summary_text(rep):
             "%s=%d" % (k, v2["classes"][k]) for k in V2_ORDER + ["not-run"] if v2["classes"].get(k)))
         for r in v2["reasons"]:
             out.append("  v2 reason: " + r)
+        rows = ((v2.get("families") or {}).get("node") or {}).get("rows") or {}
+        tot = rows.get("total") or {}
+        if tot.get("listed") or tot.get("window_blocks") or tot.get("ours_not_2xx"):
+            out.append("v2 node rows: checked %d of %d listed (sampled %d, mismatched %d, unchecked %d, "
+                       "unavailable %d, budget %d, selection unchecked %d, ours not 2xx %d)" % tuple(
+                           tot.get(k, 0) for k in ("checked", "listed", "sampled", "mismatched", "unchecked",
+                                                   "unavailable", "budget", "selection_unchecked",
+                                                   "ours_not_2xx")))
+            other = sum(tot.get("window_" + w, 0) for w in WINDOW_OUTCOMES if w not in ("checked", "tip"))
+            other += tot.get("window_other", 0)
+            out.append("v2 recent window: ran %d (blocks %d, missing %d), skipped near the tip %d, skipped "
+                       "otherwise %d (%s)" % (
+                           tot.get("window_checked", 0), tot.get("window_blocks", 0), tot.get("window_missing", 0),
+                           tot.get("window_tip", 0), other,
+                           " ".join("%s %d" % (w, tot.get("window_" + w, 0))
+                                    for w in WINDOW_OUTCOMES if w not in ("checked", "tip"))))
         out.append(v2_line(rep))
+    if rep.get("v1_v2"):
+        out.append(v1_v2_text(rep["v1_v2"]))
+    return "\n".join(out)
+
+
+V1_V2_HOURS = 24
+
+
+def v2_report(rep):
+    """The `hourly-v2-<hour>.json` document: the v2 block with the hour, beside the v1 verdict
+    it shadows."""
+    return dict(rep.get("v2") or {}, hour=rep["hour"], sampled=rep.get("sampled", 0),
+                v1_status=rep.get("status"))
+
+
+def v1_v2_compare(out_dir, rep, hours=V1_V2_HOURS):
+    """v1 against v2 per hour: this hour and the last `hours` - 1 whose `hourly-<hour>.json`
+    and `hourly-v2-<hour>.json` are in `out_dir`. {"hours": [{hour, v1, v2, agree}],
+    "agree", "differ", "v1_only"}. An hour without its v2 file reads v2 `NONE`."""
+    rows = {rep["hour"]: (rep.get("status"), (rep.get("v2") or {}).get("status") or "NONE")}
+    try:
+        names = os.listdir(out_dir)
+    except OSError:
+        names = []
+    for n in sorted(names, reverse=True):
+        m = re.fullmatch(r"hourly-(\d{4}-\d\d-\d\dT\d\d)\.json", n)
+        if not m or m.group(1) in rows or len(rows) >= hours:
+            continue
+        hour = m.group(1)
+        try:
+            with open(os.path.join(out_dir, n)) as f:
+                v1 = json.load(f).get("status")
+        except (OSError, ValueError, AttributeError):
+            continue
+        try:
+            with open(os.path.join(out_dir, "hourly-v2-%s.json" % hour)) as f:
+                v2 = json.load(f).get("status") or "NONE"
+        except (OSError, ValueError, AttributeError):
+            v2 = "NONE"
+        rows[hour] = (v1, v2)
+    out = [{"hour": h, "v1": a, "v2": b, "agree": a == b} for h, (a, b) in sorted(rows.items(), reverse=True)]
+    return {"hours": out, "agree": sum(r["agree"] for r in out),
+            "differ": sum(not r["agree"] and r["v2"] != "NONE" for r in out),
+            "v1_only": sum(r["v2"] == "NONE" for r in out)}
+
+
+def v1_v2_text(cmp):
+    """`v1/v2 last <n> hours: agree <a>, differ <d>, no v2 <x>` and one line per differing hour."""
+    out = ["v1/v2 last %d hour(s): agree %d, differ %d, no v2 %d" % (
+        len(cmp["hours"]), cmp["agree"], cmp["differ"], cmp["v1_only"])]
+    for r in cmp["hours"]:
+        if not r["agree"]:
+            out.append("  %s  v1 %s  v2 %s" % (r["hour"], r["v1"], r["v2"]))
     return "\n".join(out)
 
 
@@ -1135,6 +1256,9 @@ def main(argv=None):
             print("busy: another hourly check holds %s" % lock_path, file=sys.stderr)
             return 2
         rep = run(cfg, label, start, end, a.dry_run, deadline)
+        rep["v1_v2"] = v1_v2_compare(cfg["out_dir"], rep)
+        write_private(os.path.join(cfg["out_dir"], "hourly-v2-%s.json" % label),
+                      json.dumps(v2_report(rep), indent=1, sort_keys=True))
         write_private(os.path.join(cfg["out_dir"], "hourly-%s.json" % label),
                       json.dumps(rep, indent=1, sort_keys=True))
     finally:
