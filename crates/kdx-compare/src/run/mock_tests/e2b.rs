@@ -529,6 +529,8 @@ async fn e2b_x_transaction_context_refuses_nested_mixed_and_foreign_rows() {
 /// chain takes its key; a differing key or chain gets no context value (the why stays
 /// "selects no chain" / "selects no requestKey"). A nested `crossChainTransfer`'s own key and
 /// chain are never the row's: the row's identity is read from its top-level fields only.
+/// Without `cmd.meta.chainId` in the answer the row's own key finds no chain; without `hash`
+/// the transaction's key is the `requestKey` variable.
 #[tokio::test]
 async fn e2b_x_transaction_transfer_naming_the_transactions_own_key_or_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -631,6 +633,26 @@ async fn e2b_x_transaction_transfer_naming_the_transactions_own_key_or_chain() {
         tx(row)
     })
     .await;
+    let n = hit(&d);
+    assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
+
+    // 5. The row names the transaction's own key, but the answer selects no
+    // `cmd.meta.chainId` (and the row no chain): there is no chain to take.
+    let no_chain = |row: Value| {
+        json!({"transaction": {"hash": "t1",
+            "result": {"transfers": {"edges": [{"node": row}]}}}})
+    };
+    let d = settle(&|a| no_chain(live(a, "t1"))).await;
+    stays(&d, "ours' row selects no chain");
+
+    // 6. The live row shape with the transaction's `hash` not selected: the transaction's
+    // key is the `requestKey` variable alone, and the row names it.
+    let no_hash = |row: Value| {
+        json!({"transaction": {"cmd": {"meta": {"chainId": "0"}},
+            "result": {"transfers": {"edges": [{"node": row}]}}}})
+    };
+    let d = settle(&|a| no_hash(live(a, "t1"))).await;
+    assert!(c3_unexplained(&ctx, &d).is_empty(), "{d:?}");
     let n = hit(&d);
     assert_eq!((&n["requestKey"], &n["chain"]), (&json!("t1"), &json!(0)));
 }
