@@ -618,7 +618,7 @@ async fn probe_designed_shedding_is_not_compared_and_a_real_5xx_is_ours_error() 
     let cases: [(u16, &str, &str); 6] = [
         (503, HEAVY_BUSY, "node-unprovable"),
         (504, SEARCH_WAIT_TIMEOUT, "node-unprovable"),
-        (503, "too many requests in flight", "a-error"),
+        (503, crate::probe::IN_FLIGHT_BUSY, "node-unprovable"),
         (503, "", "a-error"),
         (504, "request deadline exceeded", "a-error"),
         (500, "internal error", "a-error"),
@@ -649,6 +649,12 @@ fn shed_markers_are_ours_texts() {
     let search = include_str!("../../../../kdx-api/src/search.rs");
     assert!(server.contains(&format!("{:?}", crate::probe::HEAVY_BUSY)));
     assert!(search.contains(&format!("{:?}", crate::probe::SEARCH_WAIT_TIMEOUT)));
+    assert!(server.contains(&format!(
+        "IN_FLIGHT_BUSY: &str = {:?}",
+        crate::probe::IN_FLIGHT_BUSY
+    )));
+    let gql = include_str!("../../../../kdx-graphql/src/error.rs");
+    assert!(gql.contains(&format!("Code::Limit => {:?}", crate::probe::GQL_LIMIT)));
     assert!(crate::probe::is_shed(
         503,
         crate::probe::HEAVY_BUSY.as_bytes()
@@ -826,4 +832,39 @@ async fn probe_never_asks_a_genesis_height() {
         assert_eq!(l["skip"], json!("genesis"), "{l}");
     }
     assert!(crate::probe::parse_at("20:5").is_err());
+}
+
+#[tokio::test]
+async fn probe_graphql_limit_is_refused_and_other_errors_are_ours_error() {
+    let err = |codes: &[Option<&str>]| {
+        let es: Vec<Value> = codes
+            .iter()
+            .map(|c| match c {
+                Some(c) => json!({"message": "x", "extensions": {"code": c}}),
+                None => json!({"message": "x"}),
+            })
+            .collect();
+        json!({"data": null, "errors": es}).to_string()
+    };
+    let cases: [(String, &str); 5] = [
+        (err(&[Some("LIMIT")]), "node-unprovable"),
+        (err(&[Some("LIMIT"), Some("LIMIT")]), "node-unprovable"),
+        (err(&[Some("LIMIT"), Some("INTERNAL")]), "a-error"),
+        (err(&[Some("INTERNAL_SERVER_ERROR")]), "a-error"),
+        (err(&[None]), "a-error"),
+    ];
+    for (body, want) in cases {
+        let o = ours_for(&usual());
+        fault(&o, "gql events", 200, &body);
+        let l = one(o).await;
+        assert_eq!(class_of(&l, "gql/node"), want, "{body}: {l}");
+        let refused = u64::from(want == "node-unprovable");
+        assert_eq!(stat(&l, "gql/node", "refused"), refused, "{body}: {l}");
+        assert_eq!(
+            stat(&l, "gql/node", "ours_error"),
+            1 - refused,
+            "{body}: {l}"
+        );
+        assert_eq!(class_of(&l, "compat/node"), "match", "{l}");
+    }
 }

@@ -53,10 +53,13 @@
 //! re-check key was `unasked`, or the budget ran out), `match` (every planned query answered
 //! in full and every row equal). A diff found in an incomplete pair is still `node-diff`.
 //!
-//! **Designed load shedding** is not an answer to judge: ours' heavy-pool 503 and its
-//! search-gate 504, each told by its exact body text ([`HEAVY_BUSY`], [`SEARCH_WAIT_TIMEOUT`],
-//! the texts of `kdx-api`'s `server::HEAVY_BUSY` and `search::WAIT_TIMEOUT`), counted as
-//! `shed`, after one retry [`ProbeOpts::shed_retry_ms`] later. Any other 5xx is ours failing.
+//! **Designed load shedding** is not an answer to judge: ours' heavy-pool and in-flight 503s
+//! and its search-gate 504, each told by its exact body text ([`HEAVY_BUSY`],
+//! [`IN_FLIGHT_BUSY`], [`SEARCH_WAIT_TIMEOUT`], the texts of `kdx-api`'s `server::HEAVY_BUSY`,
+//! `server::IN_FLIGHT_BUSY` and `search::WAIT_TIMEOUT`), counted as `shed`, after one retry
+//! [`ProbeOpts::shed_retry_ms`] later. Any other 5xx, a bare 503 included, is ours failing.
+//! On GraphQL, an answer whose every error has code [`GQL_LIMIT`] (ours' cap or busy slot) is
+//! `refused`; any other GraphQL error is ours failing.
 //! Heavy REST queries (an event name with a LIKE wildcard: `_`, `%`, `\`, which ours runs on
 //! the heavy pool) are paced [`ProbeOpts::heavy_pace_ms`] apart so the probe does not shed
 //! itself. GraphQL `totalCount` is not asked: completeness comes from paging every row.
@@ -109,6 +112,10 @@ pub const SHED_RETRY_MS: u64 = 1000;
 /// ours' heavy-pool 503 body (`kdx-api` `server::HEAVY_BUSY`): designed load shedding.
 pub const HEAVY_BUSY: &str =
     "this client already runs a heavy request and has others waiting: retry when they are done";
+/// ours' in-flight cap 503 body (`kdx-api` `server::IN_FLIGHT_BUSY`): designed load shedding.
+pub const IN_FLIGHT_BUSY: &str = "too many requests in flight";
+/// ours' GraphQL refusal code for a cap or a busy slot (`kdx-graphql` `error::Code::Limit`).
+pub const GQL_LIMIT: &str = "LIMIT";
 /// ours' search-gate 504 body (`kdx-api` `search::WAIT_TIMEOUT`): designed load shedding.
 pub const SEARCH_WAIT_TIMEOUT: &str =
     "request deadline exceeded while waiting for this client's earlier searches";
@@ -847,10 +854,20 @@ enum Fetch {
 pub(crate) fn is_shed(status: u16, body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     match status {
-        503 => text.trim() == HEAVY_BUSY,
+        503 => text.trim() == HEAVY_BUSY || text.trim() == IN_FLIGHT_BUSY,
         504 => text.trim() == SEARCH_WAIT_TIMEOUT,
         _ => false,
     }
+}
+
+/// ours' designed GraphQL refusal: a non-empty `errors` whose every error has
+/// `extensions.code` exactly [`GQL_LIMIT`].
+pub(crate) fn is_gql_limit(errors: &Value) -> bool {
+    errors.as_array().is_some_and(|a| {
+        !a.is_empty()
+            && a.iter()
+                .all(|e| e.pointer("/extensions/code").and_then(Value::as_str) == Some(GQL_LIMIT))
+    })
 }
 
 /// A heavy REST query: an event name ours reads as a LIKE pattern (`kdx-api`
@@ -968,6 +985,13 @@ async fn gql_rows(
             t.queries += 1;
             match target.post_json(&body).await {
                 Ok(c) if (200..300).contains(&c.status) => match c.json() {
+                    // ours' designed LIMIT refusal (a cap or a busy slot): not an answer.
+                    Some(v) if v.get("errors").is_some_and(is_gql_limit) => {
+                        return (
+                            Fetch::Refused(format!("{field}: LIMIT {}", v["errors"])),
+                            false,
+                        );
+                    }
                     Some(v) if v.get("errors").is_some_and(|e| !e.is_null()) => {
                         return (
                             Fetch::Failed(format!("{field}: errors {}", v["errors"])),

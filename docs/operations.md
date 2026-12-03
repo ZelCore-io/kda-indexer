@@ -1229,10 +1229,11 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   differing pairs only, nothing capped: the block clears to timing only when it still has the
   same hash, each of those queries was asked (`probe.asked`) and answered in full, and each
   differing pair is now equal. Another pair matching never clears a diff. Ours failing
-  (transport, a 5xx other than designed load shedding, GraphQL errors) is `a-error`
-  (`ours-error`). A pair is `match` only when every planned query answered in full; a pair
-  where ours refused a query (4xx, 429), shed it by design (the heavy-pool 503 and the
-  search-gate 504, told by their exact body texts, after one retry 1 s later), an answer did
+  (transport, a 5xx other than designed load shedding, a bare 503 included, GraphQL errors
+  other than `LIMIT`) is `a-error` (`ours-error`). A pair is `match` only when every planned
+  query answered in full; a pair where ours refused a query (4xx, 429, or a GraphQL answer
+  whose every error has code `LIMIT`), shed it by design (the heavy-pool and in-flight 503s
+  and the search-gate 504, told by their exact body texts, after one retry 1 s later), an answer did
   not end within 5 pages (`partial`), queries were capped, or the budget ran out is
   `node-unprovable`. Such blocks count as `incomplete`: not compared and not in the floor.
   `node-unreachable` (a node read failed) and `node-unprovable` (a payload the decoder cannot
