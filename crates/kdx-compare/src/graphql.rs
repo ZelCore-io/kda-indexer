@@ -115,6 +115,17 @@ pub enum OpKind {
 pub struct VarDef {
     pub name: String,
     pub required: bool,
+    /// The definition's default value (`$x: T = value`), applied when the variable is not sent.
+    pub default: VarDefault,
+}
+
+/// A variable definition's default value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VarDefault {
+    None,
+    Value(Value),
+    /// Declared, but not read as JSON (`parse_op`'s text scan, or a value JSON cannot hold).
+    Unresolved,
 }
 
 #[derive(Debug, Clone)]
@@ -186,10 +197,14 @@ pub fn parse_op(stem: &str, text: &str, captured: bool) -> anyhow::Result<GqlOp>
                 continue;
             };
             let (name, ty) = rest.split_once(':').context("variable without a type")?;
-            let ty = ty.split('=').next().unwrap_or("").trim();
+            let (ty, default) = match ty.split_once('=') {
+                Some((t, _)) => (t.trim(), VarDefault::Unresolved),
+                None => (ty.trim(), VarDefault::None),
+            };
             vars.push(VarDef {
                 name: name.trim().to_string(),
                 required: ty.ends_with('!'),
+                default,
             });
         }
     }
@@ -307,6 +322,14 @@ pub(crate) fn replay_op(query: &str, operation_name: Option<&str>) -> Result<Gql
         .map(|v| VarDef {
             name: v.node.name.node.to_string(),
             required: !v.node.var_type.node.nullable,
+            default: match &v.node.default_value {
+                None => VarDefault::None,
+                Some(d) => d
+                    .node
+                    .clone()
+                    .into_json()
+                    .map_or(VarDefault::Unresolved, VarDefault::Value),
+            },
         })
         .collect();
     let roots: Vec<String> = op

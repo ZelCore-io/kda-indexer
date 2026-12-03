@@ -70,6 +70,16 @@ rate_rps = 1000.0
 
 /// One replay of `doc` with `vars` through the node pair: its one outcome.
 async fn case(node: Option<NodeMock>, a: Side, doc: &str, vars: Value) -> Outcome {
+    case_timed(node, a, doc, vars).await.0
+}
+
+/// [`case`], with the time the replay itself took (the servers' and `Ctx`'s setup left out).
+async fn case_timed(
+    node: Option<NodeMock>,
+    a: Side,
+    doc: &str,
+    vars: Value,
+) -> (Outcome, std::time::Duration) {
     let dir = tempfile::tempdir().unwrap();
     let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let nu = match node {
@@ -79,10 +89,12 @@ async fn case(node: Option<NodeMock>, a: Side, doc: &str, vars: Value) -> Outcom
     let ctx = ctx_on(nu, a, dir.path()).await;
     down.store(true, Ordering::Relaxed);
     let vars = vars.as_object().cloned().unwrap_or_default();
+    let t = std::time::Instant::now();
     let (skip, mut out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
+    let took = t.elapsed();
     assert_eq!(skip, None);
     assert_eq!(out.len(), 1);
-    out.remove(0)
+    (out.remove(0), took)
 }
 
 fn note(o: &Outcome) -> String {
@@ -457,8 +469,13 @@ async fn t6a_last_height_ours_a_little_ahead() {
     }
     // 4 above at first, within the margin when checked again after the wait: timing.
     let a = ours(lbh(json!(204)), lbh(json!(202)));
-    let o = case(Some(tip_node(200)), a, LBH_DOC, json!({})).await;
+    let (o, took) = case_timed(Some(tip_node(200)), a, LBH_DOC, json!({})).await;
     assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+    // L5: the second check waits (10 s in a run, injected shorter under test).
+    assert!(
+        took >= crate::graphql_node::LAST_HEIGHT_RECHECK,
+        "the recheck took {took:?}, less than the wait"
+    );
 }
 
 #[tokio::test]
@@ -740,4 +757,115 @@ async fn t6a_pact_ours_server_errors_are_unprovable() {
     let a = same(pq(PREC, "error", None, Some("ERROR: boom")));
     let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+// Review round 2
+
+/// `blocksFromHeight` with a defaulted variable: `$<def>` declared, `<arg>: $<name>` passed.
+fn bl_defaulted(def: &str, arg: &str) -> String {
+    format!(
+        "query Q($startHeight: Int!, $endHeight: Int, {def}) {{ blocksFromHeight(startHeight: \
+         $startHeight, endHeight: $endHeight, {arg}) {{ pageInfo {{ hasNextPage }} edges {{ \
+         node {{ hash height chainId }} }} }} }}"
+    )
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_last_is_a_page() {
+    // M4: `$last: Int = 1` not sent: ours applies the default and lists the last block only.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $last: Int = 1"#,
+        "chainIds: $chainIds, last: $last",
+    );
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_after_is_a_page() {
+    // M4 (the review's probe): `$after: String = "c1"` not sent.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $after: String = "c1""#,
+        "chainIds: $chainIds, after: $after",
+    );
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // Its rows are still proven.
+    let a = same(bl_answer(&[("X101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_chain_ids() {
+    // M4 (the review's probe): `$chainIds: [String!] = ["0"]` not sent. The node holds the
+    // other chains' blocks too, so reading every chain would be a false difference.
+    let mut node = bl_node(200);
+    for c in 1..=9u8 {
+        for h in 100..=101 {
+            node.canon.insert((c, h), format!("C{c}-{h}"));
+        }
+    }
+    let doc = bl_defaulted(r#"$chainIds: [String!] = ["0"]"#, "chainIds: $chainIds");
+    let a = same(bl_answer(&[("H100", 100), ("H101", 101)]));
+    let vars = json!({"startHeight": 100, "endHeight": 101});
+    let o = case(Some(node), a, &doc, vars).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_sent_variable_overrides_its_default() {
+    // M4: a sent variable wins over its default, `null` included: `after: null` is a first
+    // page, so ours lacking a block of the range is a difference.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $after: String = "c1""#,
+        "chainIds: $chainIds, after: $after",
+    );
+    let mut v = range(Some(101));
+    v["after"] = Value::Null;
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, v).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A sent chain list wins over the default: chain 1 asked, ours lists chain 0's block.
+    let doc = bl_defaulted(r#"$chainIds: [String!] = ["0"]"#, "chainIds: $chainIds");
+    let mut node = bl_node(200);
+    node.canon.insert((1, 100), "C1-100".into());
+    let a = same(bl_answer(&[("H100", 100)]));
+    let vars = json!({"startHeight": 100, "endHeight": 100, "chainIds": ["1"]});
+    let o = case(Some(node), a, &doc, vars).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(
+        note(&o).contains("outside the query's chain"),
+        "{}",
+        note(&o)
+    );
+}
+
+#[tokio::test]
+async fn t6a_blocks_gap_proof_stops_after_the_samples() {
+    // L6: 31 canonical blocks missing from ours; the proof stops after 10 proven gaps.
+    let mut node = bl_node(200);
+    for h in 100..=130 {
+        node.canon.insert((0, h), format!("H{h}"));
+    }
+    let calls = node.calls.clone();
+    let o = case(
+        Some(node),
+        same(bl_empty()),
+        BL_DOC,
+        bl_vars(&["0"], 100, 130),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("lacks 10 "), "{}", note(&o));
+    assert!(note(&o).contains("21 more not read"), "{}", note(&o));
+    let reads = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.contains("header"))
+        .count();
+    assert!(reads <= 20, "{reads} header reads");
 }

@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
-use crate::graphql::{GqlOp, PACT_ROOTS};
+use crate::graphql::{GqlOp, VarDefault, PACT_ROOTS};
 use crate::graphql_replica::MAX_TIP_SKEW;
 use crate::graphql_window::{
     block_request_keys, decide, payload_members, prepare_in, root_args, same_value, Filter, Reads,
@@ -84,11 +84,15 @@ const MISSING_SAMPLES: usize = 10;
 /// `lastBlockHeight`: ours may stand this many blocks above the node's highest chain (ours may
 /// ingest from another node, a few seconds ahead).
 pub const LAST_HEIGHT_ABOVE: u64 = 3;
-/// `lastBlockHeight`: the wait before its second check, so a node a block behind catches up.
+/// `lastBlockHeight`: the wait before its second check, in seconds, so a node a block behind
+/// catches up.
+pub const LAST_HEIGHT_RECHECK_SECS: u64 = 10;
+/// [`LAST_HEIGHT_RECHECK_SECS`] as the replay waits it; tests inject a shorter wait.
 #[cfg(not(test))]
-const LAST_HEIGHT_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LAST_HEIGHT_RECHECK: std::time::Duration =
+    std::time::Duration::from_secs(LAST_HEIGHT_RECHECK_SECS);
 #[cfg(test)]
-const LAST_HEIGHT_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+pub(crate) const LAST_HEIGHT_RECHECK: std::time::Duration = std::time::Duration::from_millis(200);
 /// `pactQuery`'s command, as ours sends it (`@kadena/client` `dirtyReadClient` defaults).
 const PACT_GAS_LIMIT: u64 = 2500;
 const PACT_TTL: u64 = 600;
@@ -232,6 +236,34 @@ fn arg_value(op: &GqlOp, root: &str, vars: &Map<String, Value>, name: &str) -> O
     }
 }
 
+/// The variables as ours runs the operation: each variable not sent takes its definition's
+/// default value (a variable sent as `null` stays `null`). A default not read as JSON is an
+/// error (why): the request is then not node-checked.
+pub(crate) fn with_defaults(
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let mut out = vars.clone();
+    for d in &op.vars {
+        if out.contains_key(&d.name) {
+            continue;
+        }
+        match &d.default {
+            VarDefault::None => {}
+            VarDefault::Value(v) => {
+                out.insert(d.name.clone(), v.clone());
+            }
+            VarDefault::Unresolved => {
+                return Err(format!(
+                    "the default value of ${} is not resolved: a defaulted variable",
+                    d.name
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the request pages from a cursor or from the end (`after`, `before` or `last`, as a
 /// literal or a non-null variable): its last page lists only part of the list, so the list's
 /// completeness is never claimed for it.
@@ -268,7 +300,18 @@ impl Ctx {
         op: &GqlOp,
         vars: &Map<String, Value>,
     ) -> Option<Outcome> {
-        let sh = shape(op, vars)?;
+        // The node checks the request as ours runs it: with the operation's variable defaults.
+        let (vars, sh) = match with_defaults(op, vars) {
+            Ok(v) => {
+                let sh = shape(op, &v)?;
+                (v, sh)
+            }
+            Err(w) => {
+                shape(op, vars)?;
+                (vars.clone(), Shape::Unprovable(w))
+            }
+        };
+        let vars = &vars;
         let first = self.node_check(ta, op, vars, &sh).await;
         let (d, why) = match first {
             Check::Done(o) => return Some(*o),
@@ -802,7 +845,7 @@ impl Ctx {
             )));
         }
         // Bounded before any work: a wide range is not proven complete.
-        let pairs = u128::from(end - start + 1) * chains.len() as u128;
+        let pairs = (u128::from(end - start) + 1) * chains.len() as u128;
         if pairs > u128::from(BLOCKS_PAIRS_MAX) {
             return Err(Fail::unprovable(format!(
                 "{pairs} (chain, height) pairs, more than the {BLOCKS_PAIRS_MAX} a range is \
@@ -855,9 +898,9 @@ impl Ctx {
                 match self.h7_canonical(*c, h, st).await {
                     Ok(Some(_)) => {
                         proven += 1;
-                        if samples.len() < MISSING_SAMPLES {
-                            samples.push(json!({"chain": c, "height": h}));
-                        }
+                        samples.push(json!({"chain": c, "height": h}));
+                        // One proven gap decides; the samples are enough for the note.
+                        stop = samples.len() >= MISSING_SAMPLES;
                     }
                     Ok(None) => {
                         open.get_or_insert_with(|| {
@@ -875,8 +918,9 @@ impl Ctx {
         if proven > 0 {
             let rest = missing - proven;
             let more = match &open {
-                Some(w) if rest > 0 => format!("; {rest} more not proven ({w})"),
-                _ => String::new(),
+                _ if rest == 0 => String::new(),
+                Some(w) => format!("; {rest} more not proven ({w})"),
+                None => format!("; {rest} more not read"),
             };
             return Err(Fail::Class(
                 NODE_DIFF,
@@ -1212,6 +1256,7 @@ mod tests {
         assert!(pact_server_error("{}"));
         assert!(!pact_server_error("with-read: row not found"));
         assert_eq!(LAST_HEIGHT_ABOVE, 3);
+        assert_eq!(LAST_HEIGHT_RECHECK_SECS, 10);
         assert_eq!(BLOCKS_PAIRS_MAX, 2000);
         let b = query_cmd("mainnet01", "1", "(+ 1 2)", &json!({}), 7);
         let cmd: Value = serde_json::from_str(b["cmd"].as_str().unwrap()).unwrap();
@@ -1222,6 +1267,23 @@ mod tests {
             b["hash"],
             json!(kdx_types::hash::blake2b_256(b["cmd"].as_str().unwrap().as_bytes()).to_b64url())
         );
+    }
+
+    #[test]
+    fn variable_defaults() {
+        // M4: a variable not sent takes its default; a sent one (null included) keeps its value.
+        let o = op(
+            r#"query Q($a: Int = 5, $b: String = "x", $c: [String!] = ["0"], $d: Int) { lastBlockHeight }"#,
+        );
+        let v = with_defaults(&o, &vars(json!({"b": null}))).unwrap();
+        assert_eq!(Value::Object(v), json!({"a": 5, "b": null, "c": ["0"]}));
+        let v = with_defaults(&o, &vars(json!({"a": 7, "c": ["1"]}))).unwrap();
+        assert_eq!(Value::Object(v), json!({"a": 7, "b": "x", "c": ["1"]}));
+        // A default not read as JSON: an error, so the request is node-unprovable.
+        let t = crate::graphql::parse_op("t", "query Q($a: Int = 5) { lastBlockHeight }", false)
+            .unwrap();
+        assert!(with_defaults(&t, &vars(json!({}))).is_err());
+        assert!(with_defaults(&t, &vars(json!({"a": 1}))).is_ok());
     }
 
     #[test]

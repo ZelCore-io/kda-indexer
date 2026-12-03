@@ -775,7 +775,9 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    read cap. `transactions(blockHash)` on a block off the node's canonical branch is
    `node-unprovable`. `lastBlockHeight` allows ours 3 blocks above the node's highest chain and
    checks a difference again 10 s later. `pactQuery` answers that are ours' own server errors
-   (`[ERROR][...]` size limits, `"{}"` node failures) are `node-unprovable`.
+   (`[ERROR][...]` size limits, `"{}"` node failures) are `node-unprovable`. A variable not
+   sent takes its definition's default (`$x: T = value`), as ours runs it; a default that
+   cannot be read is `node-unprovable`. A gap proof stops after 10 proven gaps.
 
    Classes, shared with the REST node checks: `node-diff` (provably differs) is `unexplained`;
    `node-unreachable` (the node is down or erroring) and `node-unprovable` (cannot be proven,
