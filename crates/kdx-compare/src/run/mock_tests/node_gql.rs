@@ -592,8 +592,13 @@ async fn t6a_other_shapes_get_no_node_outcome() {
     let (skip, out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
     assert_eq!(skip, Some("no-pair"));
     assert!(out.is_empty());
-    let (skip, out) =
-        crate::graphql::replay_one(&ctx, "{ networkInfo { networkHost } }", None, Map::new()).await;
+    let (skip, out) = crate::graphql::replay_one(
+        &ctx,
+        "{ graphConfiguration { minimumBlockDepth } }",
+        None,
+        Map::new(),
+    )
+    .await;
     assert_eq!(skip, Some("tip-only"));
     assert!(out.is_empty());
 }
@@ -868,4 +873,465 @@ async fn t6a_blocks_gap_proof_stops_after_the_samples() {
         .filter(|c| c.contains("header"))
         .count();
     assert!(reads <= 20, "{reads} header reads");
+}
+
+// ---------------------------------------------------------------------------------------------
+// events in one block
+
+const EV_DOC: &str = "query Q($qualifiedEventName: String!, $blockHash: String) \
+    { events(qualifiedEventName: $qualifiedEventName, blockHash: $blockHash) \
+    { totalCount pageInfo { hasNextPage } edges { node { requestKey orderIndex name \
+    qualifiedName parameters moduleHash chainId block { hash height } } } } }";
+
+const EVH_DOC: &str = "query Q($qualifiedEventName: String!, $chainId: String, \
+    $minHeight: Int, $maxHeight: Int, $first: Int) { events(qualifiedEventName: \
+    $qualifiedEventName, chainId: $chainId, minHeight: $minHeight, maxHeight: $maxHeight, \
+    first: $first) { pageInfo { hasNextPage } edges { node { requestKey orderIndex name \
+    qualifiedName parameters moduleHash chainId block { hash height } } } } }";
+
+fn b64(v: &Value) -> String {
+    kdx_types::hash::b64url_encode(v.to_string().as_bytes())
+}
+
+fn xfer(from: &str, to: &str, amt: f64) -> Value {
+    json!({"name": "TRANSFER", "module": {"name": "coin"}, "params": [from, to, amt],
+        "moduleHash": "MH"})
+}
+
+/// The node at `tip`: block `B100` on chain 0, canonical, its transactions `e1` (a coin
+/// TRANSFER, then another module's event) and `e2` (a coin TRANSFER); the coinbase holds
+/// `cb` events. Each output is in the block's payload.
+fn ev_node(tip: u64, cb: Value) -> NodeMock {
+    let evs = [
+        (
+            "e1",
+            json!([xfer("s", "r", 1.5), {"name": "OTHER", "module": {"name": "m"},
+            "params": [], "moduleHash": "MM"}]),
+        ),
+        ("e2", json!([xfer("a", "b", 2.0)])),
+    ];
+    let mut node = NodeMock {
+        tip,
+        ..NodeMock::default()
+    };
+    for (rk, e) in &evs {
+        let (k, v) = h7_poll(rk, "B100", 100, e.clone());
+        node.polls.insert(k, v);
+    }
+    h7_back_cmds(&mut node, CT, &[]);
+    let txs: Vec<Value> = evs
+        .iter()
+        .map(|(rk, e)| {
+            json!([
+                b64(&json!({"hash": rk})),
+                b64(&json!({"reqKey": rk, "events": e}))
+            ])
+        })
+        .collect();
+    node.payloads.insert(
+        "PB100".into(),
+        json!({"transactions": txs, "coinbase": b64(&json!({"reqKey": "cb", "events": cb}))}),
+    );
+    node
+}
+
+fn ev_row(rk: &str, idx: u64, params: &str) -> Value {
+    json!({"node": {"requestKey": rk, "orderIndex": idx, "name": "TRANSFER",
+        "qualifiedName": "coin.TRANSFER", "parameters": params, "moduleHash": "MH",
+        "chainId": "0", "block": {"hash": "B100", "height": 100}}})
+}
+
+fn ev_answer(rows: &[(&str, &str)], more: bool) -> Value {
+    let edges: Vec<Value> = rows.iter().map(|(rk, p)| ev_row(rk, 0, p)).collect();
+    json!({"data": {"events": {"totalCount": edges.len(),
+        "pageInfo": {"hasNextPage": more}, "edges": edges}}})
+}
+
+const P1: &str = r#"["s","r",1.5]"#;
+const P2: &str = r#"["a","b",2.0]"#;
+
+fn ev_vars() -> Value {
+    json!({"qualifiedEventName": "coin.TRANSFER", "blockHash": "B100"})
+}
+
+fn evh_vars(first: Option<u64>) -> Value {
+    json!({"qualifiedEventName": "coin.TRANSFER", "chainId": "0", "minHeight": 100,
+        "maxHeight": 100, "first": first})
+}
+
+#[tokio::test]
+async fn t6c_events_match() {
+    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    // One height on one chain: the same block, canonical at that height.
+    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EVH_DOC, evh_vars(None)).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_events_mismatch() {
+    // An event of the block missing from ours.
+    let a = same(ev_answer(&[("e1", P1)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(
+        note(&o).contains("1 coin.TRANSFER event(s)"),
+        "{}",
+        note(&o)
+    );
+    // Ours' parameters are not the node's event's.
+    let a = same(ev_answer(&[("e1", r#"["s","r",9.5]"#), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // The node's event at ours' index is another module's.
+    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    v["data"]["events"]["edges"][0]["node"]["orderIndex"] = json!(1);
+    let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A row that selects only its place: the node's event there is another module's.
+    let doc = "query Q($qualifiedEventName: String!, $blockHash: String) \
+        { events(qualifiedEventName: $qualifiedEventName, blockHash: $blockHash) \
+        { edges { node { id chainId } } } }";
+    let row = |rk: &str, i: u64| {
+        let id = format!("Event:[\"B100\",\"{i}\",\"{rk}\"]");
+        json!({"node": {"id": crate::graphql::base64_std(id.as_bytes()), "chainId": "0"}})
+    };
+    let v = json!({"data": {"events": {"edges": [row("e1", 1), row("e2", 0)]}}});
+    let o = case(Some(ev_node(200, json!([]))), same(v), doc, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("at their index"), "{}", note(&o));
+    // Ours' module hash is not the node's.
+    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    v["data"]["events"]["edges"][1]["node"]["moduleHash"] = json!("XX");
+    let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // The coinbase's TRANSFER missing from ours (at one height too).
+    let cb = json!([xfer("", "miner", 1.0)]);
+    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, cb.clone())), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, cb)), a, EVH_DOC, evh_vars(None)).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // The same event listed twice, without its index.
+    let mut v = ev_answer(&[("e1", P1), ("e1", P1), ("e2", P2)], false);
+    for e in v["data"]["events"]["edges"].as_array_mut().unwrap() {
+        e["node"].as_object_mut().unwrap().remove("orderIndex");
+    }
+    let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // The same event listed twice.
+    let a = same(ev_answer(&[("e1", P1), ("e1", P1), ("e2", P2)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_events_unprovable() {
+    // A root field the node does not decide.
+    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    v["data"]["events"]["pageInfo"]["hasPreviousPage"] = json!(false);
+    let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("hasPreviousPage"), "{}", note(&o));
+    // A count that is not the rows listed.
+    let mut v = ev_answer(&[("e1", P1), ("e2", P2)], false);
+    v["data"]["events"]["totalCount"] = json!(3);
+    let o = case(Some(ev_node(200, json!([]))), same(v), EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A block off the node's canonical branch: its events are not node-checkable.
+    let mut node = ev_node(200, json!([]));
+    node.canon.insert((0, 100), "Q100".into());
+    node.headers
+        .entry((0, 100))
+        .or_default()
+        .push(json!({"hash": "Q100", "height": 100, "chainId": 0, "payloadHash": "PQ"}));
+    let a = same(ev_answer(&[], false));
+    let o = case(Some(node), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("not canonical"), "{}", note(&o));
+    // An empty chain id, and an argument the harness does not check.
+    let o = case(
+        Some(ev_node(200, json!([]))),
+        same(ev_answer(&[], false)),
+        EVH_DOC,
+        json!({"qualifiedEventName": "coin.TRANSFER", "chainId": "x", "minHeight": 100,
+            "maxHeight": 100}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_events_node_down() {
+    let a = same(ev_answer(&[("e1", P1), ("e2", P2)], false));
+    let o = case(None, a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_events_tip_race() {
+    // The block two under the node's tip: ours lacked e2, then lists it.
+    let a = ours(
+        ev_answer(&[("e1", P1)], false),
+        ev_answer(&[("e1", P1), ("e2", P2)], false),
+    );
+    let o = case(Some(ev_node(102, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+    // Still lacking it on the second check: a difference.
+    let a = same(ev_answer(&[("e1", P1)], false));
+    let o = case(Some(ev_node(102, json!([]))), a, EV_DOC, ev_vars()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_events_paging() {
+    // `first`: the rows are proven, the list's completeness is not claimed.
+    let a = same(ev_answer(&[("e1", P1)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, EVH_DOC, evh_vars(Some(1))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A `first` from the variable's default, as ours runs it.
+    let doc = EVH_DOC.replace("$first: Int)", "$first: Int = 1)");
+    let mut vars = evh_vars(None);
+    vars.as_object_mut().unwrap().remove("first");
+    let a = same(ev_answer(&[("e1", P1)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, &doc, vars).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // `after`: the same, and a wrong row on that page is still a difference.
+    let doc = "query Q($qualifiedEventName: String!, $blockHash: String, $after: String) \
+        { events(qualifiedEventName: $qualifiedEventName, blockHash: $blockHash, after: $after) \
+        { pageInfo { hasNextPage } edges { node { requestKey orderIndex name qualifiedName \
+        parameters chainId block { hash height } } } } }";
+    let mut vars = ev_vars();
+    vars["after"] = json!("c");
+    let a = same(ev_answer(&[("e2", P2)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, doc, vars.clone()).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    let a = same(ev_answer(&[("e2", P1)], false));
+    let o = case(Some(ev_node(200, json!([]))), a, doc, vars).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// networkInfo
+
+const NI_DOC: &str = "query { networkInfo { networkId nodeChains numberOfChains \
+    countersOfEachChain { chainId blocksCount } } }";
+
+/// Ours' `networkInfo` for a node at `tip` (chains 10-19 from height 100), chain 0's count
+/// `lag` blocks behind.
+fn ni_answer(tip: u64, lag: u64) -> Value {
+    let counters: Vec<Value> = (0..20u64)
+        .map(|c| {
+            let n = tip + 1 - if c < 10 { 0 } else { 100 };
+            json!({"chainId": c.to_string(), "blocksCount": if c == 0 { n - lag } else { n }})
+        })
+        .collect();
+    let ids: Vec<String> = (0..20u8).rev().map(|c| c.to_string()).collect();
+    json!({"data": {"networkInfo": {"networkId": "mainnet01", "nodeChains": ids,
+        "numberOfChains": 20, "countersOfEachChain": counters}}})
+}
+
+fn ni_node() -> NodeMock {
+    NodeMock {
+        tip: 200,
+        ..NodeMock::default()
+    }
+}
+
+#[tokio::test]
+async fn t6c_net_info_match() {
+    let o = case(Some(ni_node()), same(ni_answer(200, 0)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    // Within the tolerance: ours a block ahead, or a few behind.
+    let o = case(Some(ni_node()), same(ni_answer(200, 5)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_mismatch() {
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["networkId"] = json!("testnet04");
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("networkId"), "{}", note(&o));
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["nodeChains"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["numberOfChains"] = json!(19);
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A chain missing from the counters, still missing when checked again.
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["countersOfEachChain"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // Ours far ahead of the node's chain 3.
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["countersOfEachChain"][3]["blocksCount"] = json!(250);
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_unprovable() {
+    // A field the node does not hold: unprovable, never equal.
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["transactionCount"] = json!(5);
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("transactionCount"), "{}", note(&o));
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["countersOfEachChain"][0]["totalGasUsedInKda"] = json!("1.0");
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // Ours' own error (the node's /info not read yet): no answer to prove.
+    let err = json!({"data": null, "errors": [{"message": "networkId: not read",
+        "extensions": {"code": "NOT_AVAILABLE"}}]});
+    let o = case(Some(ni_node()), same(err), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A refutation wins over a field left open.
+    let mut v = ni_answer(200, 0);
+    v["data"]["networkInfo"]["transactionCount"] = json!(5);
+    v["data"]["networkInfo"]["networkId"] = json!("testnet04");
+    let o = case(Some(ni_node()), same(v), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+/// An error answer of ours to `networkInfo`: `codes` (`None`: no code), HTTP `status`.
+fn ni_err(codes: &[Option<&str>], status: u16, data: Value) -> Value {
+    let errors: Vec<Value> = codes
+        .iter()
+        .map(|c| match c {
+            Some(c) => json!({"message": "failed", "extensions": {"code": c}}),
+            None => json!({"message": "failed"}),
+        })
+        .collect();
+    json!({"__status": status, "data": data, "errors": errors})
+}
+
+#[tokio::test]
+async fn t6c_net_info_own_error_codes() {
+    // Only HTTP 200 with every code NOT_AVAILABLE or TIMEOUT is ours' own "not ready".
+    for c in ["NOT_AVAILABLE", "TIMEOUT"] {
+        let o = case(
+            Some(ni_node()),
+            same(ni_err(&[Some(c)], 200, Value::Null)),
+            NI_DOC,
+            json!({}),
+        )
+        .await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{c}: {}", note(&o));
+    }
+    // Anything else is a fault of ours.
+    let faults: [(&[Option<&str>], u16); 6] = [
+        (&[Some("INTERNAL")], 200),
+        (&[Some("INTERNAL_SERVER_ERROR")], 200),
+        (&[Some("BAD_USER_INPUT")], 200),
+        (&[None], 200),
+        (&[Some("NOT_AVAILABLE"), Some("INTERNAL")], 200),
+        (&[Some("NOT_AVAILABLE")], 503),
+    ];
+    for (codes, status) in faults {
+        let o = case(
+            Some(ni_node()),
+            same(ni_err(codes, status, Value::Null)),
+            NI_DOC,
+            json!({}),
+        )
+        .await;
+        assert_eq!(o.class, "a-error", "{codes:?} HTTP {status}: {}", note(&o));
+    }
+    // A 4xx is ours' first-page fault: `diff`, as in every node lane, never unprovable.
+    let a = same(ni_err(&[Some("NOT_AVAILABLE")], 400, Value::Null));
+    let o = case(Some(ni_node()), a, NI_DOC, json!({})).await;
+    assert_eq!(o.class, "diff", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_own_error_partial() {
+    // NOT_AVAILABLE nulls `transactionCount` only: the other fields are still proven.
+    let partial = |network: &str| {
+        let mut v = ni_answer(200, 0);
+        v["data"]["networkInfo"]["networkId"] = json!(network);
+        v["data"]["networkInfo"]["transactionCount"] = Value::Null;
+        let mut e = ni_err(&[Some("NOT_AVAILABLE")], 200, v["data"].clone());
+        e["errors"][0]["path"] = json!(["networkInfo", "transactionCount"]);
+        e
+    };
+    let o = case(
+        Some(ni_node()),
+        same(partial("testnet04")),
+        NI_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("networkId"), "{}", note(&o));
+    // Every provable field right: the nulled field is open.
+    let o = case(
+        Some(ni_node()),
+        same(partial("mainnet01")),
+        NI_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("transactionCount"), "{}", note(&o));
+    // A field the error's path names is open even when ours did not null it.
+    let mut e = partial("mainnet01");
+    e["errors"][0]["path"] = json!(["networkInfo", "networkId"]);
+    e["data"]["networkInfo"]["networkId"] = json!("testnet04");
+    e["data"]["networkInfo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("transactionCount");
+    let o = case(Some(ni_node()), same(e), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_own_error_nested() {
+    // A nested own error (one chain's `transactionCount` not ready) opens only that leaf:
+    // chain 0's `blocksCount` 50 behind is still a difference.
+    let nested = |lag: u64| {
+        let mut v = ni_answer(200, lag);
+        v["data"]["networkInfo"]["countersOfEachChain"][0]["transactionCount"] = Value::Null;
+        let mut e = ni_err(&[Some("NOT_AVAILABLE")], 200, v["data"].clone());
+        e["errors"][0]["path"] =
+            json!(["networkInfo", "countersOfEachChain", 0, "transactionCount"]);
+        e
+    };
+    let o = case(Some(ni_node()), same(nested(50)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("blocksCount"), "{}", note(&o));
+    let o = case(Some(ni_node()), same(nested(0)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_node_down() {
+    let o = case(None, same(ni_answer(200, 0)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_tip_race() {
+    // Ours 30 blocks behind on chain 0, then caught up: timing.
+    let a = ours(ni_answer(200, 30), ni_answer(200, 0));
+    let o = case(Some(ni_node()), a, NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+    // Still behind when checked again: a difference.
+    let o = case(Some(ni_node()), same(ni_answer(200, 30)), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }

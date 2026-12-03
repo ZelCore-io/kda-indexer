@@ -114,8 +114,15 @@ async fn node_server(n: NodeMock) -> String {
             "/info",
             get(|| async {
                 let g = |r: std::ops::Range<u8>| -> Vec<Value> { r.map(|c| json!([c, []])).collect() };
+                // nodeChains, nodeNumberOfChains and nodeGenesisHeights: the facts the
+                // `networkInfo` node check reads (chains 10-19 from height 100 here).
+                let gh: Vec<Value> = (0..20u8)
+                    .map(|c| json!([c.to_string(), if c < 10 { 0 } else { 100 }]))
+                    .collect();
+                let ids: Vec<String> = (0..20u8).map(|c| c.to_string()).collect();
                 Json(json!({"nodeVersion": "mainnet01", "nodePackageVersion": "2.30",
-                    "nodeGraphHistory": [[852054, g(0..20)], [0, g(0..10)]]}))
+                    "nodeGraphHistory": [[852054, g(0..20)], [0, g(0..10)]],
+                    "nodeChains": ids, "nodeNumberOfChains": 20, "nodeGenesisHeights": gh}))
             }),
         )
         .route(
