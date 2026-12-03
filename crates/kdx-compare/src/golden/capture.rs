@@ -289,13 +289,21 @@ pub fn max_height(v: &Value) -> Option<u64> {
 /// The tip a target reports: compat and chainweb-data the highest height of `/txs/recent`,
 /// GraphQL `lastBlockHeight`.
 pub async fn tip(t: &Target) -> Option<u64> {
-    let cap = if t.kind.is_graphql() {
+    tip_of(t, &tip_request(t).await.ok()?)
+}
+
+/// The request [`tip`] sends to `t`.
+async fn tip_request(t: &Target) -> anyhow::Result<HttpCapture> {
+    if t.kind.is_graphql() {
         t.post_json(&json!({ "query": "{ lastBlockHeight }" }))
             .await
-            .ok()?
     } else {
-        t.get("/txs/recent").await.ok()?
-    };
+        t.get("/txs/recent").await
+    }
+}
+
+/// The tip in the answer to [`tip_request`].
+fn tip_of(t: &Target, cap: &HttpCapture) -> Option<u64> {
     if cap.status != 200 {
         return None;
     }
@@ -315,9 +323,14 @@ pub async fn tips(cfg: &CompareConfig, p: &Pairs) -> BTreeMap<String, Option<u64
 
 /// [`tips`] for a run in progress. With `health`, a stock target is read only while holding its
 /// gate, and only if the run is not halted and the target is not paused when the gate is taken.
-/// A request ahead of the read may time out or set a pause: the check is made after waiting
-/// for it, so no tip read reaches a halted or paused stock target. Such a target is absent from
-/// the result.
+/// A target already halted or paused is skipped before the gate, so the read does not queue
+/// behind a request that is sleeping out a pause (up to [`BACKOFF_MAX`]), which would delay
+/// every later target; the check is made again under the gate, because a request ahead of the
+/// read may time out or set a pause meanwhile. No tip read reaches a halted or paused stock
+/// target. Such a target is absent from the result. A stock tip read is one more request to
+/// stock: a failed answer goes to [`Health::note`], so a timeout (or a 502, 503, 504, or a
+/// transport error after the connection) halts or pauses the run as it does for a request. A
+/// good tip answer is not noted.
 async fn tips_except(
     cfg: &CompareConfig,
     p: &Pairs,
@@ -325,17 +338,30 @@ async fn tips_except(
 ) -> BTreeMap<String, Option<u64>> {
     let mut out = BTreeMap::new();
     for t in p.all() {
-        let gate = health.filter(|_| is_stock(t.kind)).map(|h| h.gate(&t.name));
-        let _held = match &gate {
-            Some(g) => Some(g.lock().await),
-            None => None,
+        let Some(h) = health.filter(|_| is_stock(t.kind)) else {
+            out.insert(t.name.clone(), tip(t).await);
+            continue;
         };
-        if let Some(h) = health.filter(|_| is_stock(t.kind)) {
-            if h.halted().is_some() || h.pause_left(&t.name, Instant::now()).is_some() {
-                continue;
-            }
+        let quiet =
+            |h: &Health| h.halted().is_some() || h.pause_left(&t.name, Instant::now()).is_some();
+        if quiet(h) {
+            continue;
         }
-        out.insert(t.name.clone(), tip(t).await);
+        let gate = h.gate(&t.name);
+        let _held = gate.lock().await;
+        if quiet(h) {
+            continue;
+        }
+        let t0 = now_ms();
+        let res = tip_request(t).await;
+        let found = res.as_ref().ok().and_then(|c| tip_of(t, c));
+        // Only a failed read is noted: a good tip answer says nothing about the requests'
+        // failures in a row, and must not reset their count.
+        let a = answer(t, t0, res);
+        if failed(&a) {
+            h.note(t, &a, Instant::now());
+        }
+        out.insert(t.name.clone(), found);
     }
     let node = match cfg.node_client() {
         Ok(n) => n
@@ -1214,6 +1240,13 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
                 tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                 // Nothing goes to a halted or paused stock target, not even a tip read: each
                 // stock target is checked under its gate, just before its read.
+                // Ours' build first: a read that waits on a stock target's gate must not hold
+                // back the label of the records.
+                if let Some(u) = &metrics {
+                    if let Some(b) = crate::golden::capture::ours_build(u).await {
+                        *bb.write().await = Some(b);
+                    }
+                }
                 let mut t = tb.read().await.clone();
                 t.extend(tips_except(&cfg, &pairs, Some(&*health)).await);
                 for p in [&pairs.rest, &pairs.gql].into_iter().flatten() {
@@ -1229,11 +1262,6 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
                     }
                 }
                 *tb.write().await = t;
-                if let Some(u) = &metrics {
-                    if let Some(b) = crate::golden::capture::ours_build(u).await {
-                        *bb.write().await = Some(b);
-                    }
-                }
             }
         })
     };

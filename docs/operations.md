@@ -845,8 +845,10 @@ A GraphQL document must have one query operation (or `operationName`) and exactl
 field; aliases do not change what is checked, and fragments are followed. The operation name
 `IntrospectionQuery` is refused (stock skips its own cost check for it). The selection under
 the root may only use fields read from the row already found or objects read by key or hash,
-none of them with arguments. Breadth is limited after fragments are expanded: at most 64 selected
-fields in all, counted after identical selections are merged. The same response key naming the
+none of them with arguments, except `first` on the two connections of a transaction's result
+(below). Breadth is limited after fragments are expanded: at most 96 selected fields in all
+(the explorer's transaction page selects 77), counted after identical selections are merged.
+The same response key naming the
 same field twice under one parent is one selection, as GraphQL merges it (the `__typename` Apollo
 adds to every fragment, or a union's members each selecting `data`). A second response key onto a
 field already selected (an alias), or one key used for two fields, is refused, so aliases cannot
@@ -854,13 +856,27 @@ multiply a field (`signers` included):
 
 | Under | Allowed fields |
 |---|---|
-| `Transaction` | `hash`, `id`, `cmd`, `result`, `sigs { sig }` |
+| `Transaction` | `hash`, `id`, `cmd`, `result`, `sigs { sig }`, `orphanedTransactions { id hash }` |
 | `cmd` | `networkId`, `nonce`, `meta { chainId creationTime gasLimit gasPrice sender ttl }`, `payload { code data pactId proof rollback step }`, `signers { address id orderIndex pubkey scheme clist { args name } }` |
-| `result` | `badResult`, `goodResult`, `gas`, `height`, `logs`, `continuation`, `transactionId`, `status`, `block` |
+| `result` | `badResult`, `goodResult`, `gas`, `height`, `logs`, `continuation`, `transactionId`, `status`, `eventCount`, `block`, `events(first)`, `transfers(first)` |
+| `events(first)` | `totalCount`, `pageInfo`, `edges { cursor node { id name moduleName orderIndex parameterText parameters qualifiedName requestKey chainId height } }` |
+| `transfers(first)` | `totalCount`, `pageInfo`, `edges { cursor node { id amount creationTime moduleHash moduleName orderIndex receiverAccount requestKey senderAccount tokenId chainId height blockHash crossChainTransfer } }` |
+| `crossChainTransfer` | the transfer's leaves above, `block` (a `Block`), `transaction { hash id result { badResult goodResult gas logs continuation transactionId eventCount status } }` |
 | `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `canonical`, `parent` |
 | `blocksFromHeight` | `edges { cursor node }`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` |
 
-Evidence for the two newest entries (stock source, schema and resolvers):
+`first` is accepted only on `events` and `transfers` of a transaction's result: absent or null
+(stock's own default page of 20) or an integer from 1 to 20, inline or from a variable or the
+operation's default. Stock has no ceiling on `first` (`LIMIT first + 1`), so 21 or more, 0, a
+negative or a non-integer is refused, as are `last`, `after`, `before` and any other argument. The
+same connection selected twice must resolve to the same `first`; an alias of it is refused, as
+for every field. These connections hang only under `transaction(requestKey)`: they are not
+reachable from `block`, `blocksFromHeight`, an orphan, the counterpart transaction or any
+other root, and `Block.transactions`, `Block.events` and the root `events` and `transfers` stay
+out. `crossChainTransfer` has no `crossChainTransfer`, `cmd`, `events` or `transfers` of its own.
+
+Evidence for the newest entries (stock source, schema and resolvers; plain `EXPLAIN` on
+production, every plan an index scan, no sequential scan, highest cost about 90):
 
 - `cmd.signers`: the resolver calls `getSigners({ transactionId })`, which is `SELECT ... FROM
   "Signers" s JOIN "Transactions" t ON s."transactionId" = t.id WHERE t.id = $1`. Its production
@@ -873,10 +889,34 @@ Evidence for the two newest entries (stock source, schema and resolvers):
   the schema (the SQL column alias `publicKey` is not a field).
 - `Block.canonical`: a plain column of the block row already loaded (`buildBlockOutput`), with no
   field resolver. It is allowed wherever a `Block` is reachable.
+- `orphanedTransactions`, `sigs`, `eventCount`, `logs`, `continuation`: no resolver of their own;
+  they are columns of the rows the `transaction(requestKey)` root query already reads
+  (`transactions_requestkey_idx`, `Blocks_pkey`, `transactiondetails_transactionid_idx`: three
+  index scans, cost 8.5). Only `id` and `hash` of an orphan are allowed, so no per-orphan
+  `cmd` or `result` resolver runs.
+- `... on TransactionMempoolInfo { status }`: stock's union resolver always returns
+  `TransactionResult`, so the fragment never applies and runs nothing.
+- `result.events(first)`: `Events` joined to `Transactions` and `Blocks` by transaction id, with
+  `LIMIT first + 1`. Plan: `Transactions_pkey`, `Blocks_pkey`, `events_transactionid_idx`
+  (cost 74). `totalCount` is `Transactions.num_events` by `Transactions_pkey`. The event leaves are
+  built in memory (`qualifiedName` is `module.name`, `parameterText` is the JSON of `params`);
+  `Event.block` and `Event.transaction` have resolvers and stay out.
+- `result.transfers(first)`: `Transfers` joined by transaction id with `LIMIT first + 1`. Plan:
+  `Transactions_pkey`, `Blocks_pkey`, `transfers_transactionid_idx` (cost 74). `totalCount` is a
+  count of one transaction's transfers: `Transactions_pkey` and `transfers_transactionid_idx`
+  (cost 54). The transfer leaves are built in memory.
+- `crossChainTransfer`: runs only for a page row with an empty sender or receiver (otherwise null,
+  no query), once per such row, so at most 20 per request. Plan:
+  `transactiondetails_transactionid_idx` for the pact id, then `transactiondetails_pactid_idx`, `transfers_transactionid_idx`,
+  `Transactions_pkey`, `Blocks_pkey` (cost 58). Its `block` is a `Blocks` read by hash
+  (`blocks_hash_idx`, one row, the lookup of the `block(hash)` root) and its `transaction` a
+  read by `Transfers_pkey`, `Transactions_pkey`, `Blocks_pkey` and `transactiondetails_transactionid_idx` (cost 11); the
+  `result` leaves are columns of that row.
 
-`__typename` is allowed anywhere. Not allowed under a root: every connection
-(`Block.transactions`, `Block.events`, `TransactionResult.events`, `TransactionResult.transfers`),
-`crossChainTransfer`, `eventCount`, anything read now (`balance`, accounts), and
+`__typename` is allowed anywhere. Not allowed under a root: every other connection
+(`Block.transactions`, `Block.events`, the connections above under any parent but a pinned
+transaction's own result), the `block` and `transaction` of a page's event or transfer node,
+anything read now (`balance`, accounts), and
 the two block fields stock resolves with a call to its node for every block: `minerAccount` (a
 Pact `/local`) and `powHash` (an HTTP fetch without a timeout).
 
@@ -906,7 +946,9 @@ logs; the filter then runs on unique requests only. The pick is stratified: fami
 route, GraphQL root fields) take turns, and inside a family its shapes (parameter names;
 GraphQL document and variable names) take turns, one item per turn, so every shape gets an
 item before any shape gets a second. `--per-shape` (default 300) and `--max-items` (default
-30,000) cap it. `--plan-only` prints, per family, the items selected, the candidates on the
+30,000) cap it; both are applied when the plan is made, so pass `--max-items` (and
+`--per-shape`) to the `--plan-only` run, whose `plan.jsonl` is then the one to check.
+`--plan-only` prints, per family, the items selected, the candidates on the
 allowlist, and the ones left out by reason (also in `manifest.json` under
 `plan.filter.per_family`).
 
@@ -934,8 +976,11 @@ timeout, because the request may have reached stock: it is final, stops the run 
 sent again (the harness does not retry a failed send to a stock target either). A 503 stops
 the run but its item stays retryable; a 429, a refused connection or another 5xx is retried on
 a later run. The tip refresher sends nothing to a stock target that is halted or paused: it
-takes the target's gate, as a request does, and checks the halt and the pause under it, so a
-request ahead of the read that times out or sets a pause is seen. Any target is also paused for
+skips such a target before taking its gate (so it does not queue behind a request sleeping out a
+pause), then takes the gate, as a request does, and checks the halt and the pause again under
+it, so a request ahead of the read that times out or sets a pause is seen. A stock tip read that
+fails (a timeout, a 502, 503 or 504, a transport error after the connection) is noted like a
+failed request: it halts the run or pauses the target. Any target is also paused for
 120 s, doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
 `--max-consecutive-failures` (10) failures in a row on one target the run stops with status
 `partial`. Status is `complete` only when the whole plan is done and nothing is left to retry
@@ -1021,7 +1066,7 @@ and check stock's health between slices.
      /usr/bin/kda-compare --config <compare config gql-only> golden capture \
      --out <golden dir>/run-2 --log <request log> --seeds <seeds file> \
      --ours-metrics http://127.0.0.1:<metrics port>/metrics \
-     --max-window 20 --edge-window 1 --plan-only
+     --max-window 20 --edge-window 1 --max-items <n> --plan-only
    ```
 
    Read the per-family printout (selected, allowlisted, excluded by reason) and

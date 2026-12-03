@@ -13,7 +13,9 @@
 //!   1, the end at or below the capture bound, at most `Bound::window` heights (never above
 //!   [`MAX_HEIGHT_SPAN`]) and an explicit list of chain ids. The selection under the root may
 //!   only use the fields of `child`: columns of the row read and objects read by key or hash,
-//!   no list or connection, no argument.
+//!   no list or connection and no argument, except what hangs under `transaction(requestKey)`:
+//!   `signers`, and a result's `events(first)` and `transfers(first)` (at most 20, an index
+//!   scan by transaction id) with their `crossChainTransfer`.
 //!
 //! Everything else is left out with its reason (`<family>: <why>`): events, transfers,
 //! transactions lists, searches, account histories, cursors, `minimumDepth`, empty or malformed
@@ -337,15 +339,41 @@ enum Ty {
     BlockConnection,
     BlockEdge,
     PageInfo,
+    /// `Transaction.orphanedTransactions`: the same request key in other blocks, `id` and `hash`
+    /// only (an orphan's `cmd` and `result` would run their resolvers once per orphan).
+    OrphanTx,
+    /// `TransactionResult.events(first)`, only under the pinned transaction's own result.
+    TxEventConn,
+    TxEventEdge,
+    TxEvent,
+    /// `TransactionResult.transfers(first)`, only under the pinned transaction's own result.
+    TxTransferConn,
+    TxTransferEdge,
+    TxTransfer,
+    /// `Transfer.crossChainTransfer`: the counterpart transfer, read by pact id.
+    CrossTransfer,
+    /// `CrossTransfer.transaction`: reads the counterpart transaction by its transfer id.
+    CrossTx,
+    /// The result of [`Ty::CrossTx`]: columns only, no `events`, `transfers` or `block`.
+    CrossResult,
 }
+
+/// The most `first` a connection under a pinned transaction may ask for: stock's own default
+/// page, so an absent or null `first` costs the same (`LIMIT 21`).
+const MAX_CONNECTION_FIRST: u64 = 20;
 
 /// The fields stock may be asked for under an allowlisted root: `Some(None)` a leaf (a column
 /// of the row already read), `Some(Some(t))` an object read by primary key or hash, `None` not
-/// allowed. No connection is reachable (a block's `transactions` or `events`, a result's
-/// `events` or `transfers`, `crossChainTransfer`, `eventCount`); the one list is a transaction's
+/// allowed. Types are parent-aware: [`Ty::TxResult`] is reachable only from the `transaction`
+/// root, so a result's `events` and `transfers` (the connections of [`takes_first`]) can never
+/// hang under a `block`, `blocksFromHeight` or any other root, and `Block.transactions`,
+/// `Block.events` and the root `events` and `transfers` stay out. The lists are a transaction's
 /// `signers` (stock reads it by the transaction's primary key: an index scan of `Transactions_pkey`
 /// and of `signers_transaction_id_idx`, about three rows, and no field of a `Signer` or of its
-/// `clist` has a resolver of its own). Nor is any field read now (`balance`, accounts), nor a
+/// `clist` has a resolver of its own), and the two bounded connections of its result: events by
+/// `events_transactionid_idx` and transfers by `transfers_transactionid_idx` (index scans
+/// bounded by `first`, at most 20), `crossChainTransfer` by `transactiondetails_pactid_idx`,
+/// then `Blocks` by hash and `Transfers_pkey`. Nor is any field read now (`balance`, accounts), nor a
 /// field stock resolves with a call to its node per block (`minerAccount`, a Pact `/local`;
 /// `powHash`, an HTTP fetch without a timeout).
 fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
@@ -358,6 +386,8 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (Transaction, "cmd") => Some(Command),
         (Transaction, "result") => Some(TxResult),
         (Transaction, "sigs") => Some(Sig),
+        (Transaction, "orphanedTransactions") => Some(OrphanTx),
+        (OrphanTx, "id" | "hash") => None,
         (Command, "networkId" | "nonce") => None,
         (Command, "meta") => Some(Meta),
         (Command, "signers") => Some(Signer),
@@ -371,9 +401,42 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (
             TxResult,
             "badResult" | "goodResult" | "gas" | "height" | "logs" | "continuation"
-            | "transactionId" | "status",
+            | "transactionId" | "status" | "eventCount",
         ) => None,
         (TxResult, "block") => Some(Block),
+        (TxResult, "events") => Some(TxEventConn),
+        (TxEventConn, "totalCount") => None,
+        (TxEventConn, "pageInfo") => Some(PageInfo),
+        (TxEventConn, "edges") => Some(TxEventEdge),
+        (TxEventEdge, "cursor") => None,
+        (TxEventEdge, "node") => Some(TxEvent),
+        (
+            TxEvent,
+            "id" | "name" | "moduleName" | "orderIndex" | "parameterText" | "parameters"
+            | "qualifiedName" | "requestKey" | "chainId" | "height",
+        ) => None,
+        (TxResult, "transfers") => Some(TxTransferConn),
+        (TxTransferConn, "totalCount") => None,
+        (TxTransferConn, "pageInfo") => Some(PageInfo),
+        (TxTransferConn, "edges") => Some(TxTransferEdge),
+        (TxTransferEdge, "cursor") => None,
+        (TxTransferEdge, "node") => Some(TxTransfer),
+        (
+            TxTransfer | CrossTransfer,
+            "id" | "amount" | "creationTime" | "moduleHash" | "moduleName" | "orderIndex"
+            | "receiverAccount" | "requestKey" | "senderAccount" | "tokenId" | "chainId" | "height"
+            | "blockHash",
+        ) => None,
+        (TxTransfer, "crossChainTransfer") => Some(CrossTransfer),
+        (CrossTransfer, "block") => Some(Block),
+        (CrossTransfer, "transaction") => Some(CrossTx),
+        (CrossTx, "hash" | "id") => None,
+        (CrossTx, "result") => Some(CrossResult),
+        (
+            CrossResult,
+            "badResult" | "goodResult" | "gas" | "logs" | "continuation" | "transactionId"
+            | "eventCount" | "status",
+        ) => None,
         (
             Block,
             "hash" | "id" | "height" | "chainId" | "creationTime" | "difficulty" | "epoch"
@@ -387,6 +450,81 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (PageInfo, "hasNextPage" | "hasPreviousPage" | "startCursor" | "endCursor") => None,
         _ => return None,
     })
+}
+
+/// The fields that take an argument, and the one they take: `first` on a transaction result's
+/// `events` and `transfers`. Stock has no ceiling on `first` (`LIMIT first + 1`), so the value
+/// is bounded here: null or absent (stock's default page of 20) or an integer from 1 to
+/// [`MAX_CONNECTION_FIRST`]. `last`, `after`, `before` and every other argument are refused.
+fn takes_first(ty: Ty, field: &str) -> bool {
+    matches!((ty, field), (Ty::TxResult, "events" | "transfers"))
+}
+
+/// The arguments of a field, each resolved through the request variables, then the operation's
+/// defaults (unset is null); `None` when a value cannot be read.
+fn resolve_args(
+    f: &async_graphql_parser::types::Field,
+    variables: &Map<String, Value>,
+    defaults: &Map<String, Value>,
+) -> Vec<(String, Option<Value>)> {
+    f.arguments
+        .iter()
+        .map(|(n, v)| {
+            let resolved = v
+                .node
+                .clone()
+                .into_const_with(|var| {
+                    let j = variables
+                        .get(var.as_str())
+                        .or_else(|| defaults.get(var.as_str()))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    serde_json::from_value(j).map_err(|_| ())
+                })
+                .ok()
+                .and_then(|c| c.into_json().ok());
+            (n.node.to_string(), resolved)
+        })
+        .collect()
+}
+
+/// The `first` of a connection field: `Ok(None)` for null or absent, `Ok(Some(n))` for 1 to
+/// [`MAX_CONNECTION_FIRST`], otherwise why not.
+fn connection_first(
+    ty: Ty,
+    field: &str,
+    f: &async_graphql_parser::types::Field,
+    ctx: &Ctx,
+) -> Result<Option<u64>, String> {
+    let mut first = None;
+    let mut seen = false;
+    for (n, v) in resolve_args(f, ctx.variables, ctx.defaults) {
+        if n != "first" {
+            return Err(format!(
+                "selects {ty:?}.{field} with argument {n} ({NOT_ALLOWED})"
+            ));
+        }
+        if std::mem::replace(&mut seen, true) {
+            return Err(format!("selects {ty:?}.{field} with first given twice"));
+        }
+        first = match v {
+            Some(Value::Null) => None,
+            Some(Value::Number(x)) => match x.as_u64() {
+                Some(n) if (1..=MAX_CONNECTION_FIRST).contains(&n) => Some(n),
+                _ => {
+                    return Err(format!(
+                        "selects {ty:?}.{field} with first not 1 to {MAX_CONNECTION_FIRST}"
+                    ))
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "selects {ty:?}.{field} with first not 1 to {MAX_CONNECTION_FIRST}"
+                ))
+            }
+        };
+    }
+    Ok(first)
 }
 
 /// A GraphQL document stock may be sent: one query operation with exactly one root field,
@@ -474,28 +612,13 @@ fn classify_gql(
         "blocksFromHeight" => &["startHeight", "endHeight", "chainIds", "first"],
         _ => return Err(format!("{family}: root {NOT_ALLOWED}")),
     };
-    let mut args: HashMap<&str, Value> = HashMap::new();
-    for (n, v) in &f.node.arguments {
-        let n = n.node.as_str();
-        if !allowed.contains(&n) {
+    let mut args: HashMap<String, Value> = HashMap::new();
+    for (n, resolved) in resolve_args(&f.node, variables, &defaults) {
+        if !allowed.contains(&n.as_str()) {
             return Err(format!("{family}: argument {n} {NOT_ALLOWED}"));
         }
-        // Variables resolved from the request, then from the defaults; unset is null.
-        let resolved = v
-            .node
-            .clone()
-            .into_const_with(|var| {
-                let j = variables
-                    .get(var.as_str())
-                    .or_else(|| defaults.get(var.as_str()))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                serde_json::from_value(j).map_err(|_| ())
-            })
-            .ok()
-            .and_then(|c| c.into_json().ok())
-            .ok_or_else(|| format!("{family}: argument {n} not readable"))?;
-        if args.insert(n, resolved).is_some() {
+        let resolved = resolved.ok_or_else(|| format!("{family}: argument {n} not readable"))?;
+        if args.insert(n.clone(), resolved).is_some() {
             return Err(format!("{family}: argument {n} given twice"));
         }
     }
@@ -558,7 +681,12 @@ fn classify_gql(
         }
     };
     let mut budget = Budget::default();
-    check_selection(&f.node.selection_set.node, &doc, ty, 0, &mut budget)
+    let ctx = Ctx {
+        doc: &doc,
+        variables,
+        defaults: &defaults,
+    };
+    check_selection(&f.node.selection_set.node, &ctx, ty, 0, &mut budget)
         .map_err(|e| format!("{family}: {e}"))?;
 
     let mut var_names: Vec<&str> = variables
@@ -587,8 +715,9 @@ fn classify_gql(
     })
 }
 
-/// The most fields one document may select, counted after fragments are expanded.
-const MAX_SELECTED_FIELDS: usize = 64;
+/// The most fields one document may select, counted after fragments are expanded. The explorer's
+/// transaction page selects 77 distinct fields once merged, so the cap is 96.
+const MAX_SELECTED_FIELDS: usize = 96;
 /// The most selection items (fields, inline fragments, spreads) one document may visit: a
 /// fragment that spreads others twice over would otherwise be walked exponentially often. This
 /// is a CPU guard, tighter than the field cap: merged duplicates add no fields, so only this
@@ -602,36 +731,46 @@ struct Budget {
     items: usize,
 }
 
+/// The document and the values its arguments resolve through.
+struct Ctx<'a> {
+    doc: &'a async_graphql_parser::types::ExecutableDocument,
+    variables: &'a Map<String, Value>,
+    defaults: &'a Map<String, Value>,
+}
+
 /// What one parent has selected so far, shared by every merged occurrence of it: the field
 /// behind each response key, the field names used (to refuse a second response key onto one
-/// field), and the scope of each field that has a selection.
+/// field), the `first` each connection was selected with, and the scope of each field that has
+/// a selection.
 #[derive(Default)]
 struct Scope {
     keys: HashMap<String, String>,
+    firsts: HashMap<String, Option<u64>>,
     fields: HashSet<String>,
     children: HashMap<String, Scope>,
 }
 
-/// Walks a selection under type `ty`: every field must be on [`child`] and take no argument.
+/// Walks a selection under type `ty`: every field must be on [`child`] and take no argument,
+/// except `first` on the connections of [`takes_first`].
 /// Under one parent (fragments expanded into it) a repeated selection of the same response key
 /// and field is merged, as GraphQL does, and runs once (Apollo adds `__typename` to every
 /// fragment, and union members often select the same leaf). A second response key onto a field
 /// already selected (an alias) is refused, as is a response key reused for another field. Merged
 /// selections count once towards [`MAX_SELECTED_FIELDS`], the most one document may select.
-/// No field takes an argument here, so two selections of one key never differ in arguments.
+/// Two selections of one connection must resolve to the same `first`, or the document is refused.
 fn check_selection(
     set: &async_graphql_parser::types::SelectionSet,
-    doc: &async_graphql_parser::types::ExecutableDocument,
+    ctx: &Ctx,
     ty: Ty,
     depth: usize,
     budget: &mut Budget,
 ) -> Result<(), String> {
-    walk_selection(set, doc, ty, depth, budget, &mut Scope::default())
+    walk_selection(set, ctx, ty, depth, budget, &mut Scope::default())
 }
 
 fn walk_selection(
     set: &async_graphql_parser::types::SelectionSet,
-    doc: &async_graphql_parser::types::ExecutableDocument,
+    ctx: &Ctx,
     ty: Ty,
     depth: usize,
     budget: &mut Budget,
@@ -654,10 +793,20 @@ fn walk_selection(
                 let Some(next) = child(ty, n) else {
                     return Err(format!("selects {ty:?}.{n} ({NOT_ALLOWED})"));
                 };
-                if !f.node.arguments.is_empty() {
+                let first = if takes_first(ty, n) {
+                    Some(connection_first(ty, n, &f.node, ctx)?)
+                } else if !f.node.arguments.is_empty() {
                     return Err(format!("selects {ty:?}.{n} with arguments"));
-                }
+                } else {
+                    None
+                };
                 let key = f.node.response_key().node.as_str();
+                if let Some(first) = first {
+                    if scope.firsts.get(key).is_some_and(|prev| *prev != first) {
+                        return Err(format!("selects {ty:?}.{n} twice with a different first"));
+                    }
+                    scope.firsts.insert(key.to_string(), first);
+                }
                 match scope.keys.get(key) {
                     Some(prev) if prev == n => {}
                     Some(prev) => {
@@ -681,7 +830,7 @@ fn walk_selection(
                         let child_scope = scope.children.entry(key.to_string()).or_default();
                         walk_selection(
                             &f.node.selection_set.node,
-                            doc,
+                            ctx,
                             t,
                             depth + 1,
                             budget,
@@ -696,7 +845,7 @@ fn walk_selection(
             }
             Selection::InlineFragment(i) => walk_selection(
                 &i.node.selection_set.node,
-                doc,
+                ctx,
                 ty,
                 depth + 1,
                 budget,
@@ -704,14 +853,15 @@ fn walk_selection(
             )?,
             Selection::FragmentSpread(fs) => {
                 let n = fs.node.fragment_name.node.as_str();
-                let fd = doc
+                let fd = ctx
+                    .doc
                     .fragments
                     .iter()
                     .find(|(k, _)| k.as_str() == n)
                     .ok_or("unknown fragment")?;
                 walk_selection(
                     &fd.1.node.selection_set.node,
-                    doc,
+                    ctx,
                     ty,
                     depth + 1,
                     budget,

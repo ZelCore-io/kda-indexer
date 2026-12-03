@@ -1277,3 +1277,118 @@ async fn a_tip_read_queued_behind_a_request_sees_the_halt_or_pause_that_request_
     assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), before.0);
     assert_eq!(stock_hits().1, before.1 + 1);
 }
+
+/// A target already halted or paused is skipped before its gate: a request that is sleeping out
+/// a pause holds the gate for up to 15 minutes, and the read must not queue behind it.
+#[tokio::test]
+async fn a_tip_read_does_not_queue_behind_a_halted_or_paused_target() {
+    let e = env().await;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let cwd = p.rest.clone().unwrap().stock;
+    async fn read(
+        cfg: &CompareConfig,
+        p: &Pairs,
+        h: &Health,
+    ) -> Option<BTreeMap<String, Option<u64>>> {
+        tokio::time::timeout(Duration::from_secs(5), tips_except(cfg, p, Some(h)))
+            .await
+            .ok()
+    }
+
+    // Paused cwd, its gate held: the read returns at once with cwd absent, the rest read.
+    let h = Health::new(10);
+    for _ in 0..=BACKOFF_AFTER {
+        h.note(&cwd, &json!({"status": 429}), Instant::now());
+    }
+    let _held = h.gate("cwd").lock_owned().await;
+    let t = read(&e.cfg, &p, &h)
+        .await
+        .expect("the read must not wait for the gate");
+    assert!(!t.contains_key("cwd") && t.contains_key("oracle") && t.contains_key("compat"));
+
+    // Halted, both stock gates held: no stock read, no wait.
+    let h = Health::new(10);
+    h.note(
+        &cwd,
+        &json!({"error": "timed out", "timeout": true}),
+        Instant::now(),
+    );
+    let _held = (
+        h.gate("cwd").lock_owned().await,
+        h.gate("oracle").lock_owned().await,
+    );
+    let t = read(&e.cfg, &p, &h)
+        .await
+        .expect("the read must not wait for the gate");
+    assert!(!t.contains_key("cwd") && !t.contains_key("oracle") && t.contains_key("gql"));
+}
+
+/// A stock tip read that fails is one more failed stock request: it halts the run (timeout, 502,
+/// 503, 504) or counts towards a pause, so a request queued on the gate does not go on to stock.
+#[tokio::test]
+async fn a_failed_stock_tip_read_halts_the_run_like_a_request() {
+    for status in [502u16, 503, 504] {
+        let mut e = env().await;
+        let calls = Calls::default();
+        let c = calls.clone();
+        let url = serve(
+            Router::new().fallback(get(move |OriginalUri(u): OriginalUri| {
+                let c = c.clone();
+                async move {
+                    c.lock().unwrap().push(u.to_string());
+                    (axum::http::StatusCode::from_u16(status).unwrap(), "busy")
+                }
+            })),
+        )
+        .await;
+        e.cfg.targets.get_mut("cwd").unwrap().url = url.parse().unwrap();
+        let p = pairs(&e.cfg, &Opts::default()).unwrap();
+        let h = Health::new(10);
+        let t = tips_except(&e.cfg, &p, Some(&h)).await;
+        assert_eq!(t.get("cwd"), Some(&None), "status {status}");
+        let why = h.halted().unwrap_or_default();
+        assert_eq!(why, format!("cwd: status {status}"));
+        // The run is halted: the next read sends nothing more to either stock target.
+        let n = calls.lock().unwrap().len();
+        let o = e.calls["oracle"].lock().unwrap().len();
+        let t = tips_except(&e.cfg, &p, Some(&h)).await;
+        assert!(!t.contains_key("cwd") && !t.contains_key("oracle"));
+        assert_eq!(calls.lock().unwrap().len(), n);
+        assert_eq!(e.calls["oracle"].lock().unwrap().len(), o);
+    }
+
+    // A timeout halts and pauses the target, for the GraphQL oracle too.
+    let mut e = env().await;
+    let url = serve(Router::new().route(
+        "/graphql",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Json(json!({}))
+        }),
+    ))
+    .await;
+    e.cfg.targets.get_mut("oracle").unwrap().url = format!("{url}/graphql").parse().unwrap();
+    e.cfg.timeout_ms = 200;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let h = Health::new(10);
+    let t = tips_except(&e.cfg, &p, Some(&h)).await;
+    assert_eq!(t.get("oracle"), Some(&None));
+    assert_eq!(h.halted().as_deref(), Some("oracle: timeout"));
+    assert!(h.pause_left("oracle", Instant::now()).is_some());
+
+    // Good answers (and ours, whatever it answers) halt nothing and leave the failure count alone.
+    let e = env().await;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let h = Health::new(2);
+    let oracle = p.gql.clone().unwrap().stock;
+    h.note(&oracle, &json!({"status": 429}), Instant::now());
+    let t = tips_except(&e.cfg, &p, Some(&h)).await;
+    assert_eq!(t.get("oracle"), Some(&Some(TIP)));
+    assert!(h.halted().is_none());
+    h.note(&oracle, &json!({"status": 429}), Instant::now());
+    assert_eq!(
+        h.tripped().map(|x| x.1),
+        Some(2),
+        "a good tip read does not reset the count"
+    );
+}
