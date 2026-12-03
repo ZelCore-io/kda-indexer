@@ -764,7 +764,10 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
        that name, params and `moduleHash`, and the canonical header there, whose
        `creationTime` equals the row's `blockTime` to the microsecond. Name and params are
        compared by strict JSON equality (`json_exact_eq` in `crates/kdx-compare/src/diff.rs`):
-       numbers as exact decimals (never f64), strings byte for byte (no ISO time matched at
+       numbers as exact decimals (never f64; a number whose canonical exponent is past
+       `MAX_DECIMAL_EXP`, 1,000 either way, is not canonical and equals only its own text,
+       so a hostile `1e999999999999` from either side neither matches another value nor
+       sizes an allocation), strings byte for byte (no ISO time matched at
        the coarser fraction), arrays in order, objects on the same keys. A value the node
        writes in another form (Pact's `{"decimal": ..}`) is not confirmed. Coinbase rows
        never pass.
@@ -802,12 +805,28 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      `crates/kdx-compare/src/graphql_window.rs`). The operation's only root is
      `block(hash:)`, its one argument a string of 43 characters of unpadded base64url; ours
      answered a 2xx with `data` holding that root, null, and nothing else, and no errors;
-     stock gave no data and at least one error. The node's header-by-hash route
-     (`GET /chain/{c}/header/{hash}`) must then answer 404 on every chain of its current graph:
-     20 reads at the header rate (1 a second, so about 20 s a record), under the compare's
-     node read cap and the run's budget, never cached. A header on any chain (canonical or
-     not), any other status, a failed read or a cap reached stays
-     `/~oracle-fault-ours-unchecked`, its note saying which chain. `transaction(requestKey:)`
+     stock gave no data and at least one error. The node must then show the hash unknown, in
+     this order:
+     1. Freshness. Ours' `lastBlockHeight` is read after ours answered. The node's cut (read
+        once a run, and again only when ours' tip passes it) must have every chain of its
+        current graph at or above that tip. Otherwise the note says "the node is behind": a
+        stalled or resyncing node 404s blocks ours should hold.
+     2. Positive control. The same header-by-hash route must answer the cut's own header on
+        one chain (a 200 with that hash and height). A wrong network segment, base path or a
+        proxy that 404s every route fails here.
+     3. The route (`GET /chain/{c}/header/{hash}`) answers 404 on every chain of the graph.
+
+     That is about 22 reads at the header rate (1 a second, so about 22 s a record), under the
+     compare's node read cap and the run's budget. A run makes at most 10 such checks
+     (`UNKNOWN_HASH_CHECKS`); past that a record stays unchecked with the cap in its note. A
+     hash proven absent is reused within the run, with no node read, while ours' tip stays at
+     or below the node floor it was proven at. A header on any chain (canonical or not), a node
+     behind ours, a failed control, any other status, a failed read or a cap reached stays
+     `/~oracle-fault-ours-unchecked`, its note saying why.
+
+     Limits: the 404 body is not checked against chainweb's not-found shape (the control
+     covers a route that 404s everything, not one that 404s only some hashes). A node started
+     with fork pruning 404s an orphan it pruned, but stock answers no such block either. `transaction(requestKey:)`
      is not covered: the node's `/poll` answers only from its transaction index for canonical
      blocks, so an empty poll does not prove a request key unknown the way a header 404 does;
      those records stay manual.
@@ -818,14 +837,21 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      (the record's one raw difference is the root `totalCount`, stock's above ours'), on an
      operation whose only root is `transfers` with a string `accountName` and no argument but
      `chainId`, `fungibleName`, `first` and `after`. Both lists walked within the count walk's
-     budget, with no further read. Ours' rows: none above stock's height, each with a
-     decidable identity and none repeated, each naming the account as sender or receiver,
-     as many as ours' count. Stock's walked rows are ours' rows (the same set, repeating only
-     a self-transfer). At least one of ours' rows is a self-transfer, and stock's count less
-     ours' is exactly their number. Anything else, a negative gap, or a list past the budget
+     budget. Ours' rows: none above stock's height, each with a decidable identity that holds
+     its transfer index (without it a self-transfer and its gas transfer share a key) and none
+     repeated, each naming the account as sender or receiver, as many as ours' count. Stock's
+     walked rows, each with its transfer index, are ours' rows (the same set, repeating only a
+     self-transfer, at most once). At least one of ours' rows is a self-transfer, and stock's
+     count less ours' is exactly their number. Live, ours' count is read once more after the
+     walk and must still be the recorded count, so a reorg between the record and the walk
+     cannot pair a count ours has wrong with a list that happens to fit it. A transient wrong
+     count that ours corrects before the re-read, together with such a reorg, is not caught. Anything else, a negative gap, or a list past the budget
      (`/~graphql-count-walk-capped`) stays unexplained. An account above the budget is not
      settled by this class (the 2026-12-03 account lists 2.4 million rows): ours' schema
      offers no self-transfer count, so ours' side cannot be shown right without walking it.
+     In referee mode (stored records) stock's walked rows above the record's height are not
+     set aside, so they refuse ("the oracle lists a row ours does not"): safe, but on an
+     active account the class rarely settles a stored record.
 
    Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
    `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision

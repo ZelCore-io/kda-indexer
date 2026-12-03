@@ -772,6 +772,11 @@ pub struct GqlState {
     pub compare_reads: AtomicUsize,
     /// The client and limiter of the window referee's header-by-hash reads.
     header: std::sync::OnceLock<(reqwest::Client, Arc<crate::target::Limiter>)>,
+    /// Unknown-hash node checks this run may still make
+    /// ([`crate::graphql_window::UNKNOWN_HASH_CHECKS`]).
+    pub unknown_hash_checks: AtomicUsize,
+    /// The run's unknown-hash state (the node's cut, the hashes proven absent).
+    unknown_hash: Mutex<crate::graphql_window::UnknownHash>,
 }
 
 impl GqlState {
@@ -806,7 +811,23 @@ impl GqlState {
             floor_checks: AtomicUsize::new(crate::graphql_window::FLOOR_CHECKS),
             compare_reads: AtomicUsize::new(crate::graphql_window::NODE_READS),
             header: std::sync::OnceLock::new(),
+            unknown_hash_checks: AtomicUsize::new(crate::graphql_window::UNKNOWN_HASH_CHECKS),
+            unknown_hash: Mutex::new(crate::graphql_window::UnknownHash::default()),
         })
+    }
+
+    /// Takes one unknown-hash node check from the run's cap; false once it is spent.
+    pub(crate) fn take_unknown_hash_check(&self) -> bool {
+        self.unknown_hash_checks
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    /// The run's unknown-hash state (held only between awaits).
+    pub(crate) fn unknown_hash_state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::graphql_window::UnknownHash> {
+        self.unknown_hash.lock().expect("unknown hash")
     }
 
     /// The client and limiter (at [`crate::config::HEADER_RPS`], one read in flight) of the
@@ -868,11 +889,11 @@ impl GqlState {
 /// other (BigInt); below it a number/string difference is a real format diff.
 const BIG: u128 = 1 << 53;
 
-fn canon_number(t: &str) -> Value {
-    match decimal_canon(t) {
-        Some((neg, d, e)) => Value::String(format!("#{}{d}e{e}", if neg { "-" } else { "" })),
-        None => Value::String(t.to_string()),
-    }
+/// The canonical form `#<digits>e<exp>` of a number's text; `None` when it is not canonical
+/// (an exponent past [`crate::diff::MAX_DECIMAL_EXP`]).
+fn canon_number(t: &str) -> Option<Value> {
+    decimal_canon(t)
+        .map(|(neg, d, e)| Value::String(format!("#{}{d}e{e}", if neg { "-" } else { "" })))
 }
 
 fn sort_key(node: &Value) -> Vec<String> {
@@ -937,13 +958,21 @@ pub fn normalize_gql(v: &mut Value, count_cap: u64) {
                 normalize_gql(x, count_cap);
             }
         }
-        Value::Number(n) => *v = canon_number(&n.to_string()),
+        // A number that is not canonical stays a number: equal only to the same number text,
+        // never to a string or to another value.
+        Value::Number(n) => {
+            if let Some(c) = canon_number(&n.to_string()) {
+                *v = c;
+            }
+        }
         Value::String(s)
             if s.len() >= 16
                 && s.bytes().all(|b| b.is_ascii_digit())
                 && s.parse::<u128>().is_ok_and(|n| n >= BIG) =>
         {
-            *v = canon_number(&s.clone());
+            if let Some(c) = canon_number(s) {
+                *v = c;
+            }
         }
         _ => {}
     }
@@ -2213,13 +2242,12 @@ impl Ctx {
             // is the unchecked diff: ours' null is then not shown right.
             if let Some(hash) = unknown_block_candidate(&a, &b, op, vars) {
                 let mut st = crate::graphql_window::Reads::default();
-                let (path, note) = match self.node_lacks_block(&hash, &mut st).await {
-                    Ok(chains) => (
+                let (path, note) = match self.node_lacks_block(ta, &hash, &mut st).await {
+                    Ok(why) => (
                         UNKNOWN_BLOCK_HASH_PATH,
                         format!(
                             "block hash no chain holds: ours block null, oracle server error, \
-                             the node's header-by-hash 404 on all {} chains",
-                            chains.len()
+                             {why}"
                         ),
                     ),
                     Err(w) => (
@@ -4150,10 +4178,11 @@ pub(crate) fn reread_agrees(graphql: &str, native: &str) -> bool {
     if same_decimal(graphql, native) {
         return true;
     }
-    match (graphql.trim().parse::<f64>(), native.trim().parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.is_finite() && x == y,
-        _ => false,
-    }
+    // Canonical values only, finite and nonzero when the value is
+    // ([`crate::diff::canonical_f64`]): never an out-of-range exponent or an f64 under- or
+    // overflow.
+    let cf = crate::diff::canonical_f64;
+    matches!((cf(graphql.trim()), cf(native.trim())), (Some(x), Some(y)) if x == y)
 }
 
 fn same_decimal(a: &str, b: &str) -> bool {
@@ -4414,6 +4443,29 @@ pub fn page_data(v: &Value) -> Result<Value, PageError> {
 mod tests {
     /// The malformed-input rule's argument check: only `block(hash:)` and
     /// `transaction(requestKey:)` roots, every root, a string that is not 43 base64url chars.
+    /// M2: a number whose exponent is past MAX_DECIMAL_EXP stays a number in the normalised
+    /// body (equal only to the same text, never to a string or another value), and the native
+    /// re-read never agrees with it at f64.
+    #[test]
+    fn m2_out_of_range_numbers_stay_unequal() {
+        let norm = |t: &str| {
+            let mut v: Value = serde_json::from_str(t).unwrap();
+            normalize_gql(&mut v, u64::MAX);
+            v
+        };
+        let a = norm(r#"{"x": 1e999999999999}"#);
+        assert!(a["x"].is_number(), "{a}");
+        assert_ne!(a, norm(r#"{"x": 10e999999999998}"#));
+        assert_ne!(a, norm(r#"{"x": "1e999999999999"}"#));
+        assert_eq!(a, norm(r#"{"x": 1e999999999999}"#));
+        assert_eq!(norm(r#"{"x": 1.50}"#), norm(r#"{"x": 15e-1}"#));
+        assert!(!reread_agrees("1e-999999999999", "0"));
+        assert!(!reread_agrees("0", "1e-999999999999"));
+        assert!(!reread_agrees("1e-400", "0"));
+        assert!(!reread_agrees("1e999999999999", "1e999999999998"));
+        assert!(reread_agrees("0.1", "0.1000000000000000000001"));
+    }
+
     #[test]
     fn malformed_hash_roots_need_every_root_and_a_provably_bad_string() {
         use serde_json::json;

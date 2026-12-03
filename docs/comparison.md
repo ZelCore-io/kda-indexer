@@ -406,8 +406,9 @@ its doc.
   ([operations.md](operations.md#hourly-validation)). A third on a lone `block(hash:)` root
   whose argument is a well-formed hash: ours answering `block: null` with no error, against
   stock's error with no data, is the allowlisted hit `/~graphql-unknown-block-hash`
-  (`graphql-unknown-block-hash`) only when the node's header-by-hash route answers 404 on
-  every chain; else it stays the unchecked diff. `transaction(requestKey:)` has no such rule.
+  (`graphql-unknown-block-hash`) only when the node is at or above ours' tip on every chain,
+  its header-by-hash route answers its own cut header, and that route answers 404 on every
+  chain; else it stays the unchecked diff. `transaction(requestKey:)` has no such rule.
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data

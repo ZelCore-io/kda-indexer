@@ -61,6 +61,29 @@ pub const WINDOW_PATH: &str = "/~graphql-h7-window-referee";
 pub const ROW_PATH: &str = "/~graphql-h7-row";
 /// The tag that keeps matched rows paired through `normalize_gql`'s tie sort.
 pub const ALIGN_KEY: &str = "kdxH7";
+/// Unknown-hash node checks (`graphql-unknown-block-hash`) one run makes at most. Each holds
+/// the shared header limiter for about 22 reads; past the cap a record stays
+/// `/~oracle-fault-ours-unchecked` (the note names the cap).
+pub const UNKNOWN_HASH_CHECKS: usize = 10;
+
+/// The node's cut as the unknown-hash check last read it: its lowest chain height over the
+/// current graph, and one chain's cut header (the positive control).
+#[derive(Clone, Debug)]
+pub(crate) struct NodeFloor {
+    pub(crate) floor: u64,
+    pub(crate) chain: u8,
+    pub(crate) hash: String,
+    pub(crate) height: u64,
+}
+
+/// A run's unknown-hash state: the node's cut once read, and each hash proven absent with the
+/// node floor of its proof.
+#[derive(Default, Debug)]
+pub(crate) struct UnknownHash {
+    pub(crate) cut: Option<NodeFloor>,
+    pub(crate) proven: HashMap<String, u64>,
+}
+
 /// Node reads per compare at most (single-row reads, both sides together; the orderIndex check, the
 /// `payload.data` matcher and the window referee share it).
 pub const NODE_READS: usize = 300;
@@ -669,8 +692,10 @@ pub fn same_amount(a: &Value, b: &Value, f64_ok: bool) -> bool {
     if matches!((dc(&x), dc(&y)), (Some(p), Some(q)) if p == q) {
         return true;
     }
-    f64_ok
-        && matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(p), Ok(q)) if p.is_finite() && p == q)
+    // One f64 rounding only between canonical values whose f64 is finite and nonzero when
+    // the value is: an out-of-range exponent or an f64 under- or overflow never matches.
+    let cf = crate::diff::canonical_f64;
+    f64_ok && matches!((cf(&x), cf(&y)), (Some(p), Some(q)) if p == q)
 }
 
 fn is_number(v: &Value) -> bool {
@@ -3696,16 +3721,19 @@ fn entry(path: &str, a: Option<Value>, b: Option<Value>) -> DiffEntry {
 /// twice. Settled from ours' whole walked list `wa` (the count walk's, within its row and
 /// byte budget) and the oracle's `wb`, with no read beyond the walk:
 ///
-/// - the oracle's list was walked (`wb`), and its rows, by identity, are ours' rows: the same
-///   set, a repeat in it only of one of ours' self-transfers;
+/// - the oracle's list was walked (`wb`), and its rows, by identity (each with its transfer
+///   index), are ours' rows: the same set, a repeat in it only of one of ours' self-transfers,
+///   and at most once (its sender and receiver copies);
 /// - ours' rows at or below `record_height` (the stored form's bound; live, all) are none above
-///   the oracle's height `max`, each has a decidable identity, none repeats, and ours'
+///   the oracle's height `max`, each has a decidable identity that holds its transfer index
+///   (so a self-transfer and its gas transfer never share a key), none repeats, and ours'
 ///   count `na` is their number;
 /// - each names the account as sender or receiver, both selected as strings;
 /// - at least one is a self-transfer, and `nb - na` is exactly their number.
 ///
 /// Ours' count one off from its list, a row ours lacks or adds (either kind), or a row
-/// whose sender or receiver ours has wrong breaks one of these. `Err`: why not.
+/// whose sender or receiver ours has wrong breaks one of these. Live, the caller also reads
+/// ours' count again after the walk and requires it to be `na` still. `Err`: why not.
 pub(crate) fn stock_self_transfer_count(
     account: &str,
     (na, nb): (u64, u64),
@@ -3744,6 +3772,14 @@ pub(crate) fn stock_self_transfer_count(
         let key = id
             .key()
             .ok_or_else(|| format!("a row of ours has no identity: {}", id.evidence()))?;
+        // Without its index a transfer's key is its transaction's: a self-transfer and its
+        // gas transfer would share one.
+        if !id.indexed() {
+            return Err(format!(
+                "a row of ours selects no transfer index: {}",
+                id.evidence()
+            ));
+        }
         let node = e.get("node").unwrap_or(e);
         let side = |f: &str| node.get(f).and_then(Value::as_str);
         let (Some(from), Some(to)) = (side("senderAccount"), side("receiverAccount")) else {
@@ -3769,21 +3805,36 @@ pub(crate) fn stock_self_transfer_count(
     if rows != na {
         return Err(format!("ours counts {na} and lists {rows} rows"));
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::<String, u32>::new();
     for e in wb {
         let id = prepared_id(e, root);
         let key = id
             .key()
             .ok_or_else(|| format!("a row of the oracle's has no identity: {}", id.evidence()))?;
+        if !id.indexed() {
+            return Err(format!(
+                "a row of the oracle's selects no transfer index: {}",
+                id.evidence()
+            ));
+        }
         if !keys.contains(&key) {
             return Err(format!(
                 "the oracle lists a row ours does not: {}",
                 id.evidence()
             ));
         }
-        if !seen.insert(key.clone()) && !selfx.contains(&key) {
+        // A self-transfer at most twice (its sender and receiver copies); any other row once.
+        let n = seen.entry(key.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 && !selfx.contains(&key) {
             return Err(format!(
                 "the oracle lists a row twice that is not a self-transfer: {}",
+                id.evidence()
+            ));
+        }
+        if *n > 2 {
+            return Err(format!(
+                "the oracle lists a self-transfer more than twice: {}",
                 id.evidence()
             ));
         }
@@ -5099,16 +5150,34 @@ impl Ctx {
             // so each self-transfer twice: settled from ours' walked list and the oracle's.
             Err((capped, why)) if root == "transfers" && nb > na => {
                 let walked = wb.as_ref().ok().map(Vec::as_slice);
-                crate::graphql::self_transfer_account(op, vars)
-                    .and_then(|acct| {
-                        stock_self_transfer_count(&acct, (na, nb), &wa, walked, max, record_height)
-                    })
-                    .map_err(|w| {
-                        (
-                            capped,
-                            format!("{why}; stock self-transfer count not settled: {w}"),
-                        )
-                    })
+                let settled = crate::graphql::self_transfer_account(op, vars).and_then(|acct| {
+                    stock_self_transfer_count(&acct, (na, nb), &wa, walked, max, record_height)
+                });
+                // Live, the walk ran after the record: ours' count is read again after it
+                // and must still be `na`, so a change between the record and the walk (a
+                // reorg) cannot pair a wrong count with a list that happens to match it.
+                let settled = match settled {
+                    Ok(out) if record_height == u64::MAX => {
+                        st.ours += 1;
+                        self.gql_read_why(ta, &op.query, Value::Object(vars.clone()))
+                            .await
+                            .map_err(|e| format!("ours' count re-read failed: {}", e.text))
+                            .and_then(|d| match d.get(root).and_then(|r| r.get("totalCount")) {
+                                Some(n) if n.as_u64() == Some(na) => Ok(out),
+                                Some(n) => Err(format!(
+                                    "ours' count re-read after the walk is {n}, not {na}"
+                                )),
+                                None => Err("ours' count re-read has no totalCount".into()),
+                            })
+                    }
+                    r => r,
+                };
+                settled.map_err(|w| {
+                    (
+                        capped,
+                        format!("{why}; stock self-transfer count not settled: {w}"),
+                    )
+                })
             }
             Err((capped, why)) if root == "transactions" && nb.checked_add(1) == Some(na) => {
                 // The oracle's list, when it could be walked, holds no row ours lacks.
@@ -6053,20 +6122,112 @@ impl Ctx {
         }
     }
 
-    /// No chain of the node holds block `hash`: the header-by-hash route answers 404 on every
-    /// chain of the node's current graph (20 on mainnet), one read a chain under the compare's
-    /// node read cap and the run's budget ([`Ctx::h7_take`]) at the header rate, never cached.
-    /// `Ok`: the chains read. `Err` at the first chain that answers a header (the node holds
-    /// the block there, canonical or not), any other status or failed read, an empty graph, or
-    /// a cap that stops the reads: why.
+    /// No chain of the node holds block `hash`, and the node's 404 means that: the class
+    /// `graphql-unknown-block-hash` (see [`crate::graphql::unknown_block_candidate`]).
+    ///
+    /// 1. Ours' tip is read (`lastBlockHeight`, after ours answered, so at or above ours' tip
+    ///    then). A proof for the same hash earlier in the run is reused when its node floor
+    ///    is at or above that tip (no node read).
+    /// 2. At most [`UNKNOWN_HASH_CHECKS`] node checks a run; past it, `Err` (the cap).
+    /// 3. Freshness: the node's cut (read once a run, again only when ours' tip passes it)
+    ///    has every chain of the current graph at or above ours' tip, so the node holds every
+    ///    block ours can hold; else `Err` (the node behind or resyncing).
+    /// 4. Positive control: the same header-by-hash route answers the cut's own header on one
+    ///    chain (a 200 with that hash and height), so a 404 is not a route that answers 404
+    ///    to everything (a wrong network segment, base path or proxy).
+    /// 5. The route answers 404 on every chain of the graph (20 on mainnet).
+    ///
+    /// Node reads go under the compare's cap and the run's budget ([`Ctx::h7_take`]) at the
+    /// header rate. `Ok`: the note. `Err` at the first failed step, a chain that answers a
+    /// header (the node holds the block there, canonical or not), any other status or failed
+    /// read, or an empty graph: why.
     pub(crate) async fn node_lacks_block(
         &self,
+        ta: &Target,
         hash: &str,
         st: &mut Reads,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<String, String> {
         let chains = self.graph.chains_at(u64::MAX).to_vec();
-        if chains.is_empty() {
+        let Some(&first) = chains.first() else {
             return Err("the node's chain graph names no chain".into());
+        };
+        st.ours += 1;
+        let tip = self
+            .gql_read_why(ta, "query { lastBlockHeight }", json!({}))
+            .await
+            .map_err(|e| format!("ours' tip read failed: {}", e.text))?;
+        let tip = tip
+            .get("lastBlockHeight")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .ok_or_else(|| format!("ours' tip read gave no height: {tip}"))?;
+        let reused = self.gql.unknown_hash_state().proven.get(hash).copied();
+        if let Some(floor) = reused.filter(|f| *f >= tip) {
+            return Ok(format!(
+                "proven earlier in this run: the node's header-by-hash 404 on all {} chains, \
+                 its lowest chain at {floor}, ours' tip {tip}",
+                chains.len()
+            ));
+        }
+        if !self.gql.take_unknown_hash_check() {
+            return Err(format!(
+                "the run's cap of {UNKNOWN_HASH_CHECKS} unknown-hash node checks is reached"
+            ));
+        }
+        let cached = self.gql.unknown_hash_state().cut.clone();
+        let cut = match cached {
+            Some(c) if c.floor >= tip => c,
+            _ => {
+                self.h7_take(st)?;
+                let cut = self
+                    .node
+                    .cut()
+                    .await
+                    .map_err(|e| format!("cut read failed: {e}"))?;
+                let mut floor = u64::MAX;
+                for c in &chains {
+                    let e = cut
+                        .hashes
+                        .get(c)
+                        .ok_or_else(|| format!("the node's cut has no chain {c}"))?;
+                    floor = floor.min(e.height);
+                }
+                let e = &cut.hashes[&first];
+                let c = NodeFloor {
+                    floor,
+                    chain: first,
+                    hash: e.hash.clone(),
+                    height: e.height,
+                };
+                self.gql.unknown_hash_state().cut = Some(c.clone());
+                c
+            }
+        };
+        if cut.floor < tip {
+            return Err(format!(
+                "the node is behind: its lowest chain is at height {}, ours' tip at {tip}",
+                cut.floor
+            ));
+        }
+        self.h7_take(st)?;
+        match self.header_by_hash(cut.chain, &cut.hash).await {
+            Ok(Some(h))
+                if h.get("hash").and_then(Value::as_str) == Some(cut.hash.as_str())
+                    && h.get("height").and_then(Value::as_u64) == Some(cut.height) => {}
+            Ok(Some(h)) => {
+                return Err(format!(
+                    "positive control: the node's header for its cut hash on chain {} is not \
+                     that header: {h}",
+                    cut.chain
+                ))
+            }
+            Ok(None) => {
+                return Err(format!(
+                    "positive control: the node's header-by-hash route answers 404 for its \
+                     own cut header on chain {}",
+                    cut.chain
+                ))
+            }
+            Err(w) => return Err(format!("positive control: chain {}: {w}", cut.chain)),
         }
         for &c in &chains {
             self.h7_take(st)?;
@@ -6081,7 +6242,17 @@ impl Ctx {
                 Err(w) => return Err(format!("chain {c}: {w}")),
             }
         }
-        Ok(chains)
+        self.gql
+            .unknown_hash_state()
+            .proven
+            .insert(hash.to_string(), cut.floor);
+        Ok(format!(
+            "the node's header-by-hash 404 on all {} chains, its lowest chain at {} (ours' tip \
+             {tip}), its own cut header on chain {} found by the same route",
+            chains.len(),
+            cut.floor,
+            cut.chain
+        ))
     }
 
     /// The chain of a row that selects none: ours' block for its block hash, else ours'
@@ -7254,6 +7425,24 @@ mod tests {
     /// the gas payer is the node's FIRST TRANSFER event (the gas transfer), not the last: a tx that
     /// pays gas, then receives a cross-chain transfer or moves a token, is inside the account's
     /// filter; a tx whose first TRANSFER is someone else's is outside it.
+    /// M2: one f64 rounding never matches an exponent past MAX_DECIMAL_EXP or an f64 under- or
+    /// overflow (ours `1e-999999999999` is not the oracle's `0`).
+    #[test]
+    fn m2_same_amount_refuses_out_of_range_at_f64() {
+        let s = |t: &str| json!(t);
+        assert!(!same_amount(&s("1e-999999999999"), &s("0"), true));
+        assert!(!same_amount(&s("0"), &s("1e-999999999999"), true));
+        assert!(!same_amount(&s("1e-400"), &s("2e-400"), true));
+        assert!(!same_amount(&s("1e400"), &s("2e400"), true));
+        assert!(!same_amount(
+            &json!({"decimal": "1e999999999999"}),
+            &s("1e999999999998"),
+            true
+        ));
+        assert!(same_amount(&s("0.1"), &s("0.1000000000000000000001"), true));
+        assert!(same_amount(&s("1.50"), &json!({"decimal": "1.5"}), false));
+    }
+
     #[test]
     fn fix3_h7_gas_payer_is_the_first_transfer() {
         let q = "query Q($accountName: String, $first: Int) { transactions(accountName: \
