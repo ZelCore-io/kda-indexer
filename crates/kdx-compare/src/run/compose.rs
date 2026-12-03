@@ -714,7 +714,7 @@ impl Ctx {
         let (mut va, mut vb) = (raw_a.clone(), raw_b.clone());
         normalize(&route, &mut va);
         normalize(&route, &mut vb);
-        let orphans = self.oracle_orphans(&mut va, &mut vb).await;
+        let orphans = self.oracle_orphans_rows(&route, &mut va, &mut vb).await;
         let limit = if route == RouteKind::V1Txs {
             crate::via_cwd::parse(&rec.request)
                 .limit
@@ -779,7 +779,7 @@ impl Ctx {
 /// The block's coinbase output pays the row exactly: a coin TRANSFER from the
 /// empty account to the row's `toAccount` of the row's amount (exact decimal), and the row
 /// itself is from the empty account.
-fn coinbase_row_matches(payload: &Value, r: &Value) -> Result<(), String> {
+pub(super) fn coinbase_row_matches(payload: &Value, r: &Value) -> Result<(), String> {
     if r.get("fromAccount").and_then(Value::as_str) != Some("") {
         return Err("the row is not from the empty account".into());
     }

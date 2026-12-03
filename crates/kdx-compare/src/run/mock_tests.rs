@@ -79,6 +79,9 @@ pub(super) struct NodeMock {
     pub reorg: HashMap<(u8, u64), String>,
     pub reorg_at_cut: usize,
     pub pre_reorg_top: Option<u64>,
+    /// `/local` answers at these tips in turn (the last one repeats) instead of `tip`: a
+    /// node that catches up between two reads.
+    pub local_tips: Arc<Mutex<Vec<u64>>>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -272,7 +275,8 @@ async fn node_server(n: NodeMock) -> String {
                             if *pc == c {
                                 out.insert(
                                     rk.into(),
-                                    json!({"reqKey": rk, "metaData": {"blockHash": bh}, "events": []}),
+                                    json!({"reqKey": rk, "metaData": {"blockHash": bh}, "events": [],
+                                        "result": {"status": "success"}}),
                                 );
                             }
                         }
@@ -290,7 +294,11 @@ async fn node_server(n: NodeMock) -> String {
                     let code = cmd.pointer("/payload/exec/code").and_then(Value::as_str).unwrap_or("");
                     let acct = cmd.pointer("/payload/exec/data/a").and_then(Value::as_str).unwrap_or("");
                     n.calls.lock().unwrap().push(format!("local {c} {code} {acct}"));
-                    let meta = json!({"blockHeight": n.tip + 1});
+                    let tip = {
+                        let mut t = n.local_tips.lock().unwrap();
+                        if t.len() > 1 { t.remove(0) } else { t.first().copied().unwrap_or(n.tip) }
+                    };
+                    let meta = json!({"blockHeight": tip + 1});
                     if let Some(m) = n.local_error.get(&c) {
                         return Json(json!({"result": {"status": "failure", "error": {"message": m}},
                             "metaData": meta}));
@@ -528,7 +536,7 @@ fn canon_node(chains: &[u8], heights: std::ops::Range<u64>) -> NodeMock {
 }
 
 /// chainweb-data's tip as `/txs/recent` shows it.
-fn recent_at(h: u64) -> Value {
+pub(super) fn recent_at(h: u64) -> Value {
     json!([row("x", 7, h, "any")])
 }
 

@@ -495,7 +495,14 @@ wrong. Each entry names the function and the read in `node_read`:
   `upper`), never the plain `header` range by height, which lists forks too, and never the
   cut the run read at startup or last refreshed: a reorg since then can leave that cut naming
   the orphan, which would hide ours serving it or missing a row of the new canonical block.
-  Heights at least 20 below the run's cut are cached across compares. Two of these settle more than the orphan row:
+  Heights at least 20 below the run's cut are cached across compares. A row the node cannot
+  settle (a failed read, a spent cap, a height above the cut) is never an orphan: it stays in
+  the compare and fails the record. Ours' rows are never removed on ours' block alone: where
+  stock's only copy of ours' row was an orphan (`oracle-orphan-rows`, `oracle-gap`), ours'
+  row is paired with that copy and proven on the node field by field (block, height, time,
+  a transfer's accounts and exact amount, an event's name and params, a search row's result
+  and continuation), else both stay and the record fails
+  ([operations.md](operations.md#hourly-validation)). Two of these settle more than the orphan row:
   - `graphql-orphan-page-shift`: on a one-height `blocksFromHeight` page, stock's orphan
     pushes a canonical block of another chain to its next page. Accepted only when ours'
     blocks are exactly the node's canonical set for the requested chains at that height,

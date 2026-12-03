@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::graphql::H6;
+use crate::normalize::RouteKind;
 use crate::report::DiffEntry;
 
 const H: u64 = 6_457_665;
@@ -777,4 +778,507 @@ async fn reorg_oracle_orphan_blocks_ours_in_the_orphan_is_refused() {
         b.body["data"]["blocksFromHeight"]["edges"],
         json!([hb("Y"), hb("X")])
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// `split_by_node` (review (d)): only a row the node proves off its canonical branch is an
+// orphan. A row the node cannot settle (a failed read, a spent cap, a height above the cut)
+// stays in the compare, and the record fails.
+
+/// A chainweb-data side answering by path and query: `(status, body)`; anything else 404.
+async fn path_side(answers: Vec<(&'static str, u16, Value)>) -> String {
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let answers = answers.clone();
+        async move {
+            let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("");
+            match answers.iter().find(|(p, _, _)| *p == pq) {
+                Some((_, s, b)) => (
+                    axum::http::StatusCode::from_u16(*s).unwrap(),
+                    [("content-type", "application/json")],
+                    b.to_string(),
+                ),
+                None => (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [("content-type", "text/plain")],
+                    "Tx not found".to_string(),
+                ),
+            }
+        }
+    });
+    super::serve(app).await
+}
+
+/// A compat/chainweb-data pair on `node`, each side answering by path and query.
+async fn path_ctx(
+    node: NodeMock,
+    a: Vec<(&'static str, u16, Value)>,
+    b: Vec<(&'static str, u16, Value)>,
+    out: &std::path::Path,
+) -> Ctx {
+    let (nu, au, bu) = (
+        node_server(node).await,
+        path_side(a).await,
+        path_side(b).await,
+    );
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "b"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 5000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+[targets.b]
+url = "{bu}"
+kind = "chainweb_data"
+"#
+    ))
+    .unwrap();
+    Ctx::new(cfg).await.unwrap()
+}
+
+const TXS_RK: &str = "T1";
+const TXS_PATH: &str = "/txs/txs?requestkey=T1";
+const TX_PATH: &str = "/txs/tx?requestkey=T1";
+
+fn txrow(block: &str) -> Value {
+    json!({"requestKey": TXS_RK, "blockHash": block, "chain": 0, "height": RO, "code": "(x)"})
+}
+
+/// The node: `X` canonical at (0, RO), so stock's `Y` there is an orphan when the node can
+/// say so.
+fn split_node() -> NodeMock {
+    let mut node = NodeMock {
+        tip: RO + 10,
+        ..NodeMock::default()
+    };
+    node.canon.insert((0, RO), "X".into());
+    node
+}
+
+/// The ways the node cannot settle stock's `Y`, each set on the node or the context.
+enum Undecided {
+    ReadFails,
+    CapSpent,
+    AboveTheCut,
+}
+
+async fn split_case(path: &'static str, how: Option<Undecided>) -> (String, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = split_node();
+    match how {
+        Some(Undecided::ReadFails) => node.branch_fail = true,
+        Some(Undecided::AboveTheCut) => node.branch_top = Some(RO - 1),
+        _ => {}
+    }
+    let both = json!([txrow("X"), txrow("Y")]);
+    let (a, b) = if path == TXS_PATH {
+        (
+            vec![(TXS_PATH, 200, json!([txrow("X")]))],
+            vec![(TXS_PATH, 200, both)],
+        )
+    } else {
+        (
+            vec![(TX_PATH, 200, txrow("X"))],
+            vec![(TXS_PATH, 200, both)],
+        )
+    };
+    let ctx = path_ctx(node, a, b, dir.path()).await;
+    if matches!(how, Some(Undecided::CapSpent)) {
+        ctx.gql
+            .compare_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let req = Request::new(path.to_string(), crate::gen::Origin::Seed, None);
+    let mut o = ctx.process(&req).await;
+    let o = o.remove(0);
+    let paths = o
+        .record
+        .as_ref()
+        .map(|r| r.diff.iter().map(|e| e.path.clone()).collect())
+        .unwrap_or_default();
+    (o.class, paths)
+}
+
+/// `/txs/txs`: stock lists ours' `X` and a `Y` the node cannot settle. `Y` stays a row ours
+/// lacks and the record fails; only a `Y` the node shows off its branch goes under
+/// `/orphans`. RED with undecided rows put back under `/orphans`.
+#[tokio::test]
+async fn split_txs_undecided_rows_stay_in_the_compare() {
+    let (class, paths) = split_case(TXS_PATH, None).await;
+    assert_eq!(class, "allowlisted", "{paths:?}");
+    for how in [
+        Undecided::ReadFails,
+        Undecided::CapSpent,
+        Undecided::AboveTheCut,
+    ] {
+        let (class, paths) = split_case(TXS_PATH, Some(how)).await;
+        assert_eq!(class, "diff", "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.starts_with("/orphans")),
+            "{paths:?}"
+        );
+    }
+}
+
+/// `/txs/tx` 404 on stock: its `/txs/txs` lists ours' `X` and a `Y` the node cannot settle.
+/// The 404 stays a difference. RED with undecided rows counted as orphans.
+#[tokio::test]
+async fn split_tx_404_undecided_rows_keep_the_difference() {
+    let (class, paths) = split_case(TX_PATH, None).await;
+    assert_eq!(class, "allowlisted", "{paths:?}");
+    for how in [
+        Undecided::ReadFails,
+        Undecided::CapSpent,
+        Undecided::AboveTheCut,
+    ] {
+        let (class, paths) = split_case(TX_PATH, Some(how)).await;
+        assert_ne!(class, "allowlisted", "{paths:?}");
+        assert_ne!(class, "ok", "{paths:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ours' rows whose only stock copy is an orphan (review (b)): proven field by field on the
+// node, never on ours' block alone.
+
+/// The orphan's creationTime (stock's copy carries it), one second before the canonical one.
+const T_ORPH: &str = "2026-12-03T08:59:59.123456Z";
+
+/// The node: chain 0's canonical block at RO is `X` (creationTime T_US); `/poll` puts `t1` in
+/// `X` with `events` (coin TRANSFERs or other events, `/poll` form).
+fn pair_node(events: Value) -> NodeMock {
+    let mut node = NodeMock {
+        tip: RO + 10,
+        ..NodeMock::default()
+    };
+    node.branch.insert(
+        (0, RO),
+        json!({"chainId": 0, "height": RO, "hash": "X", "creationTime": T_US}),
+    );
+    node.polls.insert(
+        "t1".into(),
+        (
+            0,
+            json!({"reqKey": "t1", "result": {"status": "success"}, "events": events,
+                "metaData": {"blockHash": "X", "blockHeight": RO, "blockTime": T_US}}),
+        ),
+    );
+    node
+}
+
+fn transfer_ev(from: &str, to: &str, amount: &str) -> Value {
+    json!({"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+        "params": [from, to, serde_json::from_str::<Value>(amount).unwrap()], "moduleHash": "mh"})
+}
+
+/// A `/txs/account` row of `t1` in `block`.
+fn xrow(block: &str, idx: u64, amount: &str, time: &str) -> Value {
+    json!({"blockHash": block, "requestKey": "t1", "chain": 0, "height": RO, "idx": idx,
+        "token": "coin", "fromAccount": "k:a", "toAccount": "k:b", "crossChainAccount": null,
+        "crossChainId": null, "amount": serde_json::from_str::<Value>(amount).unwrap(),
+        "blockTime": time})
+}
+
+/// A `/txs/events` row of `t1` in `block`.
+fn evrow(block: &str, idx: u64, params: Value, time: &str) -> Value {
+    json!({"name": "coin.TRANSFER", "params": params, "moduleHash": "mh", "chain": 0,
+        "height": RO, "blockTime": time, "blockHash": block, "requestKey": "t1", "idx": idx})
+}
+
+/// `oracle_orphans_rows` on `route`: the stock rows moved, and both sides after.
+async fn pair_run(
+    node: NodeMock,
+    route: RouteKind,
+    ours: Value,
+    stock: Value,
+) -> (Vec<Value>, Value, Value) {
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(node, SideMock::default(), SideMock::default(), out.path()).await;
+    let (mut va, mut vb) = (ours, stock);
+    let moved = ctx.oracle_orphans_rows(&route, &mut va, &mut vb).await;
+    (moved, va, vb)
+}
+
+/// Refused: nothing moves, both sides as they were (the difference fails the record).
+async fn assert_refused(node: NodeMock, route: RouteKind, ours: Value, stock: Value) {
+    let (moved, va, vb) = pair_run(node, route, ours.clone(), stock.clone()).await;
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!((va, vb), (ours, stock));
+}
+
+/// Ours' transfer in the canonical `X`, stock's only copy in the orphan `Y`: ours' row is
+/// proven field by field on the node (block, height, time, the TRANSFER at its idx with the
+/// exact amount), then both leave. The hand-audited live shape.
+#[tokio::test]
+async fn pair_transfer_proven_on_the_node_leaves() {
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    let (moved, va, vb) = pair_run(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.50", T_REST)]),
+        json!([xrow("Y", 0, "1.50", T_ORPH)]),
+    )
+    .await;
+    assert_eq!(moved, vec![xrow("Y", 0, "1.50", T_ORPH)]);
+    assert_eq!((va, vb), (json!([]), json!([])));
+}
+
+/// Ours carried the orphan's amount over to the canonical block, where the tx moved
+/// another: stock's orphan copy agrees with ours, the node does not. Refused. RED with the
+/// amount check reverted.
+#[tokio::test]
+async fn pair_transfer_wrong_amount_is_refused() {
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "2.5", T_REST)]),
+        json!([xrow("Y", 0, "2.5", T_ORPH)]),
+    )
+    .await;
+    // One unit of 1e-12 off is off.
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.000000000001")]));
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.000000000002", T_REST)]),
+        json!([xrow("Y", 0, "1.000000000002", T_ORPH)]),
+    )
+    .await;
+}
+
+/// Ours kept the orphan's blockTime under the canonical block's hash. Refused. RED with the
+/// blockTime check reverted.
+#[tokio::test]
+async fn pair_transfer_wrong_block_time_is_refused() {
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.5", T_ORPH)]),
+        json!([xrow("Y", 0, "1.5", T_ORPH)]),
+    )
+    .await;
+}
+
+/// A phantom transfer: the orphan's execution had a second TRANSFER (idx 1), the canonical
+/// one has none; ours lists both, as stock's orphan copy does. Refused. RED with the event
+/// lookup at idx reverted to any TRANSFER of the tx.
+#[tokio::test]
+async fn pair_phantom_transfer_is_refused() {
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.5", T_REST), xrow("X", 1, "1.5", T_REST)]),
+        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+    )
+    .await;
+    // At idx 1 the node holds another event, not a TRANSFER.
+    let node = pair_node(json!([
+        transfer_ev("k:a", "k:b", "1.5"),
+        {"name": "X_YIELD", "module": {"name": "pact", "namespace": null},
+            "params": ["k:a", "k:b", 1.5], "moduleHash": "mh"}
+    ]));
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.5", T_REST), xrow("X", 1, "1.5", T_REST)]),
+        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+    )
+    .await;
+}
+
+/// Pairing: ours lacking a row stock's orphan copy has, a field the proof does not cover,
+/// another receiver, a failed /poll, a spent read cap. Each refused.
+#[tokio::test]
+async fn pair_transfer_near_misses_are_refused() {
+    let evs = json!([
+        transfer_ev("k:a", "k:b", "1.5"),
+        transfer_ev("k:a", "k:b", "1.5")
+    ]);
+    assert_refused(
+        pair_node(evs.clone()),
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.5", T_REST)]),
+        json!([xrow("Y", 0, "1.5", T_ORPH), xrow("Y", 1, "1.5", T_ORPH)]),
+    )
+    .await;
+    let mut extra = xrow("X", 0, "1.5", T_REST);
+    extra["fee"] = json!(1);
+    let mut extra_b = xrow("Y", 0, "1.5", T_ORPH);
+    extra_b["fee"] = json!(1);
+    assert_refused(
+        pair_node(evs.clone()),
+        RouteKind::Account,
+        json!([extra]),
+        json!([extra_b]),
+    )
+    .await;
+    let mut other = xrow("X", 0, "1.5", T_REST);
+    other["toAccount"] = json!("k:c");
+    let mut other_b = xrow("Y", 0, "1.5", T_ORPH);
+    other_b["toAccount"] = json!("k:c");
+    assert_refused(
+        pair_node(evs.clone()),
+        RouteKind::Account,
+        json!([other]),
+        json!([other_b]),
+    )
+    .await;
+    let mut node = pair_node(evs.clone());
+    node.poll_fail = true;
+    assert_refused(
+        node,
+        RouteKind::Account,
+        json!([xrow("X", 0, "1.5", T_REST)]),
+        json!([xrow("Y", 0, "1.5", T_ORPH)]),
+    )
+    .await;
+}
+
+/// Event rows: proven by name, params and moduleHash at the idx, then both leave; a wrong
+/// param refused. RED with the params check reverted.
+#[tokio::test]
+async fn pair_event_wrong_param_is_refused() {
+    let evs = json!([transfer_ev("k:a", "k:b", "1.5")]);
+    let (moved, va, vb) = pair_run(
+        pair_node(evs.clone()),
+        RouteKind::Events,
+        json!([evrow("X", 0, json!(["k:a", "k:b", 1.5]), T_REST)]),
+        json!([evrow("Y", 0, json!(["k:a", "k:b", 1.5]), T_ORPH)]),
+    )
+    .await;
+    assert_eq!(moved.len(), 1);
+    assert_eq!((va, vb), (json!([]), json!([])));
+    assert_refused(
+        pair_node(evs),
+        RouteKind::Events,
+        json!([evrow("X", 0, json!(["k:a", "k:z", 1.5]), T_REST)]),
+        json!([evrow("Y", 0, json!(["k:a", "k:z", 1.5]), T_ORPH)]),
+    )
+    .await;
+}
+
+/// Coinbase rows have no request key to poll: proven by the canonical block's payload (its
+/// coinbase output pays the row's receiver the row's amount exactly) and header (blockTime),
+/// else refused with both kept. RED with the coinbase output check reverted.
+#[tokio::test]
+async fn pair_coinbase_row_needs_the_payload_proof() {
+    let cb = |block: &str, to: &str, amount: f64, time: &str| {
+        json!({"blockHash": block, "requestKey": "<coinbase>", "chain": 0, "height": RO,
+            "idx": 0, "token": "coin", "fromAccount": "", "toAccount": to,
+            "crossChainAccount": null, "crossChainId": null, "amount": amount,
+            "blockTime": time})
+    };
+    let node = || {
+        let mut node = pair_node(json!([]));
+        node.branch.insert(
+            (0, RO),
+            json!({"chainId": 0, "height": RO, "hash": "X", "creationTime": T_US,
+                "payloadHash": "pX"}),
+        );
+        let out = json!({"result": {"status": "success"}, "events": [{"name": "TRANSFER",
+            "module": {"name": "coin", "namespace": null}, "params": ["", "k:b", 0.9]}]});
+        node.payloads.insert(
+            "pX".into(),
+            json!({"coinbase": kdx_types::hash::b64url_encode(out.to_string().as_bytes())}),
+        );
+        node
+    };
+    let (moved, va, vb) = pair_run(
+        node(),
+        RouteKind::Account,
+        json!([cb("X", "k:b", 0.9, T_REST)]),
+        json!([cb("Y", "k:b", 0.9, T_ORPH)]),
+    )
+    .await;
+    assert_eq!(moved.len(), 1);
+    assert_eq!((va, vb), (json!([]), json!([])));
+    // The orphan's reward carried over: another amount.
+    assert_refused(
+        node(),
+        RouteKind::Account,
+        json!([cb("X", "k:b", 1.1, T_REST)]),
+        json!([cb("Y", "k:b", 1.1, T_ORPH)]),
+    )
+    .await;
+    // The orphan's miner carried over.
+    assert_refused(
+        node(),
+        RouteKind::Account,
+        json!([cb("X", "k:m", 0.9, T_REST)]),
+        json!([cb("Y", "k:m", 0.9, T_ORPH)]),
+    )
+    .await;
+    // The orphan's time.
+    assert_refused(
+        node(),
+        RouteKind::Account,
+        json!([cb("X", "k:b", 0.9, T_ORPH)]),
+        json!([cb("Y", "k:b", 0.9, T_ORPH)]),
+    )
+    .await;
+}
+
+/// `/v1/txs` rows carry the whole tx output: refused, both sides kept.
+#[tokio::test]
+async fn pair_v1txs_rows_are_refused() {
+    let v1 =
+        |block: &str| json!({"requestKey": "t1", "blockHash": block, "chain": 0, "height": RO});
+    assert_refused(
+        pair_node(json!([])),
+        RouteKind::V1Txs,
+        json!([v1("X")]),
+        json!([v1("Y")]),
+    )
+    .await;
+}
+
+/// `/txs/search`, the oracle-gap arm: ours' row in the canonical `X`, stock's orphan copy in
+/// `Y` moved out. Ours' `result` must be the node's /poll outcome: a carried-over `TxFailed`
+/// (the orphan's) is refused. RED with the result check reverted.
+#[tokio::test]
+async fn search_gap_wrong_result_is_refused() {
+    let req = "/txs/search?search=coin.transfer&minheight=6999000&maxheight=7000005&limit=10";
+    let t0 = || super::row("t0", 0, RO - 5, "B5");
+    let run = |result: &'static str| async move {
+        let out = tempfile::tempdir().unwrap();
+        let mut node = NodeMock {
+            tip: RO + 10,
+            ..NodeMock::default()
+        };
+        node.canon.insert((0, RO), "X".into());
+        node.canon.insert((0, RO - 5), "B5".into());
+        node.poll.insert("t1".into(), (0, "X".into()));
+        let mut ours = super::row("t1", 0, RO, "X");
+        ours["result"] = json!(result);
+        let mut stock = super::row("t1", 0, RO, "Y");
+        stock["result"] = json!(result);
+        let a = SideMock {
+            search: json!([ours, t0()]),
+            recent: super::recent_at(RO + 10),
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            search: json!([stock, t0()]),
+            recent: super::recent_at(RO + 10),
+            ..SideMock::default()
+        };
+        let (ctx, _) = setup(node, a, b, out.path()).await;
+        compare(&ctx, req).await
+    };
+    let (class, ids, paths) = run("TxSucceeded").await;
+    assert_eq!(class, "allowlisted", "{ids:?} {paths:?}");
+    let (class, ids, paths) = run("TxFailed").await;
+    assert_eq!(class, "diff", "{ids:?} {paths:?}");
 }

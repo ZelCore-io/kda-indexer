@@ -509,7 +509,7 @@ impl Ctx {
     /// fresh, as [`Ctx::canon_cached`] reads it, but the whole header: the row checks need its
     /// `creationTime`), from `cache` or one read while `checks` is below ORPHAN_CHECKS and the
     /// caps allow it; `None` when a cap is spent or a read fails.
-    async fn canon_header(
+    pub(crate) async fn canon_header(
         &self,
         cache: &mut CanonCache,
         checks: &mut usize,

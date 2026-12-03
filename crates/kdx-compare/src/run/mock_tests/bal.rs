@@ -351,6 +351,145 @@ async fn a_node_behind_ours_refuses() {
     assert!(why.contains("the node is behind"), "{why}");
 }
 
+/// The node one block behind ours on the first read and caught up on the read after the wait:
+/// accepted, the evidence naming the first refusal, and only when ours is the caught-up read's
+/// value exactly. RED with the retry reverted.
+#[tokio::test]
+async fn a_node_behind_then_caught_up_is_accepted_only_when_exact() {
+    let b = "250.123456789012";
+    let url = ours(101, &[b], Arc::default()).await;
+    let node = node_with(&[(3, b)]);
+    *node.local_tips.lock().unwrap() = vec![100, 101];
+    let calls = node.calls.clone();
+    let d = settle(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        |_| {},
+    )
+    .await;
+    let ev = accepted(&d);
+    assert!(
+        ev["node_behind_first"]
+            .as_str()
+            .is_some_and(|w| w.contains("the node is behind")),
+        "{ev}"
+    );
+    let locals = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("local"))
+        .count();
+    assert_eq!(locals, 2);
+    // Caught up, but the node's value is not ours': refused.
+    let url = ours(101, &["250.123456789013"], Arc::default()).await;
+    let node = node_with(&[(3, b)]);
+    *node.local_tips.lock().unwrap() = vec![100, 101];
+    let d = settle(
+        node,
+        &url,
+        chain_answer("250.123456789013"),
+        chain_answer("250.12345678901206"),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(why.contains("ours is not the node's balance"), "{why}");
+    // totalBalance: a chain behind on the first pass, every chain caught up on the second.
+    let rows = [(0u8, "600.000000000001"), (5, "400.123456789012")];
+    let sum = "1000.123456789013";
+    let url = ours(101, &[sum], Arc::default()).await;
+    let mut node = node_with(&rows);
+    node.cut_heights = (0..20).map(|c| (c, 101)).collect();
+    *node.local_tips.lock().unwrap() = vec![100, 101];
+    let d = settle(
+        node,
+        &url,
+        total_answer(sum),
+        total_answer("1000.1234567890129"),
+        |_| {},
+    )
+    .await;
+    accepted(&d);
+}
+
+/// The node behind ours on both reads: refused, after exactly one more read. RED with the
+/// second freshness check reverted.
+#[tokio::test]
+async fn a_node_behind_on_both_reads_refuses() {
+    let b = "250.123456789012";
+    let url = ours(102, &[b], Arc::default()).await;
+    let node = node_with(&[(3, b)]);
+    *node.local_tips.lock().unwrap() = vec![99, 100];
+    let calls = node.calls.clone();
+    let d = settle(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        |_| {},
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(
+        why.contains("the node is behind") && why.contains("read again"),
+        "{why}"
+    );
+    let locals = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("local"))
+        .count();
+    assert_eq!(locals, 2);
+}
+
+/// The read again takes from the same caps: with the run's balance reads spent by the first
+/// read, the node behind refuses without a second read. RED with the retry reading outside
+/// the reservation.
+#[tokio::test]
+async fn the_retry_respects_the_read_budget() {
+    let b = "250.123456789012";
+    let url = ours(101, &[b], Arc::default()).await;
+    let node = node_with(&[(3, b)]);
+    *node.local_tips.lock().unwrap() = vec![100, 101];
+    let calls = node.calls.clone();
+    let (d, left, _) = settle_left(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        |ctx| ctx.gql.balance_reads.store(1, Ordering::Relaxed),
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(why.contains("no reads left to read it again"), "{why}");
+    assert_eq!(left, 0);
+    let locals = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("local"))
+        .count();
+    assert_eq!(locals, 1);
+    // The compare's cap too: one node read per compare.
+    let url = ours(101, &[b], Arc::default()).await;
+    let node = node_with(&[(3, b)]);
+    *node.local_tips.lock().unwrap() = vec![100, 101];
+    let d = settle(
+        node,
+        &url,
+        chain_answer(b),
+        chain_answer("250.12345678901206"),
+        |ctx| ctx.gql.compare_reads.store(1, Ordering::Relaxed),
+    )
+    .await;
+    let why = refused(&d, P);
+    assert!(why.contains("node reads per compare is reached"), "{why}");
+}
+
 /// The balance moved between the reads: ours answered the node's value, then ours' read after
 /// the node read gives another. Refused. RED with the re-read reverted.
 #[tokio::test]
