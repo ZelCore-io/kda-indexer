@@ -846,8 +846,11 @@ field; aliases do not change what is checked, and fragments are followed. The op
 `IntrospectionQuery` is refused (stock skips its own cost check for it). The selection under
 the root may only use fields read from the row already found or objects read by key or hash,
 none of them with arguments. Breadth is limited after fragments are expanded: at most 64 selected
-fields in all, and under one parent a response key or a field name may appear only once (so
-aliases and repeated fragment spreads cannot multiply a field):
+fields in all, counted after identical selections are merged. The same response key naming the
+same field twice under one parent is one selection, as GraphQL merges it (the `__typename` Apollo
+adds to every fragment, or a union's members each selecting `data`). A second response key onto a
+field already selected (an alias), or one key used for two fields, is refused, so aliases cannot
+multiply a field:
 
 | Under | Allowed fields |
 |---|---|
@@ -916,8 +919,8 @@ is not a failed connection (a reset, a connection closed before the answer) is t
 timeout, because the request may have reached stock: it is final, stops the run and is never
 sent again (the harness does not retry a failed send to a stock target either). A 503 stops
 the run but its item stays retryable; a 429, a refused connection or another 5xx is retried on
-a later run. The tip refresher sends nothing to a stock target that is halted or paused. Any target is also paused for 120 s,
-doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
+a later run. The tip refresher sends nothing to a stock target that is halted or paused. Any
+target is also paused for 120 s, doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
 `--max-consecutive-failures` (10) failures in a row on one target the run stops with status
 `partial`. Status is `complete` only when the whole plan is done and nothing is left to retry
 (`retry_pending` 0 in the manifest).
@@ -932,8 +935,8 @@ keep the directory outside the repository and copy it to the other hosts as it i
   at that time, refreshed every five minutes), `last_seen_ms`, `maturity`, `heights_visible`
   (an answer holds a height, so T8 can see an ignored bound), `stock_over_bound`, `attempt` and
   `persistent_failure` on a record that took several attempts, `stock_timeout` when stock
-  timed out or answered 502/504, and `ours` and `stock`, each with `target`, `t` (unix ms), `ms`, `status`, the kept
-  `headers`, the raw `body` (text, or `{"base64": ...}`), `body_sha256` and `max_height`, or
+  timed out or answered 502/504, and `ours` and `stock`, each with `target`, `t` (unix ms),
+  `ms`, `status`, the kept `headers`, the raw `body` (text, or `{"base64": ...}`), `body_sha256` and `max_height`, or
   `error` when the request failed.
 - `immature.jsonl`: items whose answer on ours was newer than the bound (ours only).
 - `pruned.jsonl`: plan lines dropped by `golden prune`, with the reason.
@@ -949,8 +952,10 @@ and skips the ids already written (a line cut by a kill is dropped when the run 
 its item is captured again). If the last run in the manifest stopped on `stock-timeout`, the
 resume is refused, with the time left, until its pause (120 s for the stock GraphQL indexer,
 60 s for chainweb-data, counted from that run's `ended_ms`) has passed; it sends nothing
-meanwhile, and there is no option to skip the wait. Check stock's health before the rerun. The directories are created mode 0750. To plan again,
-use a new `--out`.
+meanwhile, and there is no option to skip the wait. Check stock's health before the rerun. A new
+`--out` does not wait: after a stop, wait out the pause by hand before starting a slice in a new
+directory, and do the same after a run that was killed (it writes no stop). The directories are
+created mode 0750. To plan again, use a new `--out`.
 
 **Resuming a directory planned by an older build (`golden prune`).** A plan written before
 the allowlist can hold requests that are not on it, and `golden capture` refuses to resume it
@@ -1038,7 +1043,8 @@ and check stock's health between slices.
 
 The full run takes roughly 8 to 9 hours per 30,000 items at 0.5 r/s on the oracle, so at
 0.2 r/s plan with a smaller `--max-items`. Disk is typically 1 to 3 GB; the ceiling is
-`max_items` x 2 x the body cap (8 MiB), so check `df` first. If the log rotations together are
+`max_items` x 2 x the body cap (8 MiB), plus `retry.jsonl`, which keeps up to 3 failed attempts
+per item (each with ours' body; error bodies are small in practice), so check `df` first. If the log rotations together are
 larger than the memory limit, the plan step can hit `MemoryMax`: raise it or plan from fewer
 logs.
 

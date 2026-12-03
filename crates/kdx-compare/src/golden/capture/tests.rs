@@ -688,6 +688,47 @@ async fn a_stock_timeout_is_final_and_never_asked_again() {
     assert_eq!(read_jsonl(&o.out.join("families/rest-tx.jsonl")).len(), 1);
 }
 
+/// Four requests are queued for one target at once (`--concurrency 4`) and the target times out
+/// every time. The third timeout sets the pause, and the fourth request, already queued, must
+/// read it instead of starting at once (it used to be checked before the wait for the target's
+/// slot). The pause is 120 s, so the run is cut after a few seconds.
+#[tokio::test]
+async fn a_request_queued_behind_timeouts_waits_for_the_pause_they_set() {
+    let mut e = env().await;
+    e.cfg.timeout_ms = 300;
+    let slow = slow_rest_mock(e.calls["compat"].clone()).await;
+    e.cfg.targets.get_mut("compat").unwrap().url = slow.parse().unwrap();
+    let keys = [
+        OLD,
+        "lTjYomhACHE1zjaDYonuzTbftEuLzvHLMMA9w24HV9A",
+        "lTjYomhACHE1zjaDYonuzTbftEuLzvHLMMA9w24HV9B",
+        "lTjYomhACHE1zjaDYonuzTbftEuLzvHLMMA9w24HV9C",
+    ];
+    let log = e.dir.path().join("four.jsonl");
+    let lines: String = keys
+        .iter()
+        .map(|k| {
+            log_line(
+                "compat",
+                "GET",
+                &format!("/txs/tx?requestkey={k}"),
+                None,
+                false,
+            )
+        })
+        .collect();
+    std::fs::write(&log, lines).unwrap();
+    let mut o = opts(&e, log);
+    o.concurrency = 4;
+    let run = tokio::time::timeout(std::time::Duration::from_secs(4), go(&e.cfg, o)).await;
+    // Still waiting out the pause when the clock ran out (three timeouts take about a second).
+    assert!(
+        run.is_err(),
+        "the fourth request did not wait for the pause"
+    );
+    assert_eq!(hits(&e.calls["compat"], "/txs/tx?requestkey"), 3);
+}
+
 #[tokio::test]
 async fn a_gateway_error_from_stock_stops_the_run_and_502_504_are_final() {
     for (status, final_) in [(502u16, true), (504, true), (503, false)] {

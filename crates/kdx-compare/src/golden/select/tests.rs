@@ -290,20 +290,26 @@ fn gql_selection_breadth_is_limited_after_expansion() {
     assert!(gql(&block("a: hash b: hash"), json!({}))
         .unwrap_err()
         .contains("twice (aliases)"));
-    // The same response key twice (a repeated field, or an alias onto another field's name).
-    assert!(gql(&block("hash hash"), json!({}))
+    // The same response key and field twice is one selection (GraphQL merges it).
+    assert!(gql(&block("hash hash"), json!({})).is_ok());
+    // A response key reused for another field, or a second key onto a field already selected.
+    assert!(gql(&block("hash: height hash"), json!({}))
         .unwrap_err()
-        .contains("response key hash twice"));
+        .contains("response key hash for two different fields"));
     assert!(gql(&block("hash height: hash"), json!({}))
         .unwrap_err()
-        .contains("twice"));
+        .contains("twice (aliases)"));
+    // The same key with arguments is refused for the arguments, whatever the other copy says.
+    assert!(gql(&block("parent parent(x: 1) { hash }"), json!({}))
+        .unwrap_err()
+        .contains("with arguments"));
     assert!(gql(&block("hash id: height"), json!({})).is_ok());
     assert!(gql(&block("h: hash i: height"), json!({})).is_ok());
     // A hundred aliases of one field.
     let many: String = (0..100).map(|i| format!("a{i}: hash ")).collect();
     assert!(gql(&block(&many), json!({})).is_err());
-    // Fragment-spread fan-out: the same fragment spread under one parent, and the same field
-    // reached through two fragments.
+    // Fragments: the same fragment spread twice is merged, but the same field reached through
+    // two fragments under different aliases is fan-out.
     let spread = |n: usize| {
         format!(
             "{{ block(hash: \"{BH}\") {{ {} }} }} fragment F on Block {{ hash }}",
@@ -311,7 +317,8 @@ fn gql_selection_breadth_is_limited_after_expansion() {
         )
     };
     assert!(gql(&spread(1), json!({})).is_ok());
-    assert!(gql(&spread(2), json!({})).unwrap_err().contains("twice"));
+    // The same fragment spread twice is merged.
+    assert!(gql(&spread(2), json!({})).is_ok());
     assert!(gql(
         &format!("{{ block(hash: \"{BH}\") {{ ...F ...G }} }} fragment F on Block {{ hash }} fragment G on Block {{ a: hash }}"),
         json!({})
@@ -328,7 +335,12 @@ fn gql_selection_breadth_is_limited_after_expansion() {
         ));
     }
     doc.push_str("fragment F20 on Block { hash }");
-    assert!(gql(&doc, json!({})).is_err());
+    // Only the item cap stops this one: merged duplicates add no fields, and the nesting stays
+    // within the depth limit.
+    assert_eq!(
+        gql(&doc, json!({})).unwrap_err(),
+        "gql-block: selection has more than 256 items"
+    );
     // More than 64 selected fields in total, with every name distinct under its parent.
     let parents: String = (0..40)
         .map(|i| format!("p{i}: parent {{ hash height }} "))
@@ -343,6 +355,42 @@ fn gql_selection_breadth_is_limited_after_expansion() {
     assert_eq!(
         gql(&block(&deep), json!({})).unwrap_err(),
         "gql-block: selects more than 64 fields"
+    );
+}
+
+#[test]
+fn gql_merged_duplicate_selections_are_allowed() {
+    let tx = |sel: &str| format!("{{ transaction(requestKey: \"{RK}\") {{ {sel} }} }}");
+    // Apollo adds __typename to the operation's fields and to every fragment.
+    let apollo = tx("hash result { __typename ... on TransactionResult { gas __typename } __typename } __typename");
+    assert!(gql(&apollo, json!({})).is_ok());
+    let named = format!(
+        "{{ transaction(requestKey: \"{RK}\") {{ hash ...TxFields }} }} fragment TxFields on Transaction {{ hash __typename }}"
+    );
+    assert!(gql(&named, json!({})).is_ok());
+    // A union payload selecting the same leaf in both members.
+    let union = tx("cmd { payload { ... on ContinuationPayload { data pactId } ... on ExecutionPayload { code data } } }");
+    assert!(gql(&union, json!({})).is_ok());
+    // Merged selections with a sub-selection share one scope: the children merge too.
+    let nested = tx("result { block { hash } } result { block { hash height } }");
+    assert!(gql(&nested, json!({})).is_ok());
+    // Aliases onto a merged field's children are still fan-out.
+    assert!(gql(
+        &tx("result { block { hash } } result { block { a: hash } }"),
+        json!({})
+    )
+    .unwrap_err()
+    .contains("twice (aliases)"));
+    assert!(gql(&tx("a: hash b: hash"), json!({}))
+        .unwrap_err()
+        .contains("twice (aliases)"));
+    // Merged duplicates count once towards the 64-field cap (200 copies of one field are one
+    // field), but every item visited counts towards the 256-item cap.
+    let dup = |n: usize| format!("{{ block(hash: \"{BH}\") {{ {} }} }}", "hash ".repeat(n));
+    assert!(gql(&dup(200), json!({})).is_ok());
+    assert_eq!(
+        gql(&dup(300), json!({})).unwrap_err(),
+        "gql-block: selection has more than 256 items"
     );
 }
 
