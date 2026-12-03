@@ -918,6 +918,59 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
        the node answers "Cannot find module" on the chains without it, a failed read, so
        the candidate refuses (a safe false refusal).
 
+    - **`graphql-orphan-page-shift`** (`/~graphql-orphan-page-shift`, PROPOSED;
+      `gql_orphan_page_shift` in `crates/kdx-compare/src/run/orphan_blocks.rs`). Stock's
+      GraphQL indexer lists an orphan beside a chain's canonical block on
+      `blocksFromHeight(startHeight: H, endHeight: H)`; the extra row pushes another chain's
+      canonical block to its next page (`hasNextPage: true`) and its rows come in no stable
+      order (seen 2026-12-03 at h7457665: chain 2 twice, its orphan marked `canonical:
+      false`, chain 19 on page 2). It runs before the other GraphQL rules and accepts only
+      when all of these hold:
+      - The root is `blocksFromHeight` with `startHeight` = `endHeight`, no filter but
+        `chainIds` and no paging argument but `first`.
+      - Ours lists exactly one block on each requested chain (`chainIds`, or every chain of
+        the graph at H), all at H, and says no next page.
+      - Each of ours' blocks is the node's canonical header at its chain and H, read on the
+        branch of the node's current cut (`POST header/branch` with the cut's hash as
+        `upper`). The plain `GET header?minheight=H&maxheight=H` lists forks too and is never
+        used. Ours' `canonical`, when selected, is `true`.
+      - Every stock row ours lacks is not canonical at its own chain and height on the
+        node. Stock's own `canonical: false` is not taken as proof.
+      - Stock lists no block twice. The blocks of ours its page lacks are no more than its
+        extra rows; with any, its page says it has a next page and, with `first` given, is
+        full.
+      - Every field a block of ours that stock's page lacks (a shifted block) selects is
+        proven by the node's canonical header (`block_fields`: hash, height, chainId,
+        creationTime, epoch, parent, payloadHash, nonce, target, weight, difficulty, powHash,
+        id; `canonical` must be `true`). A shifted block that selects `transactions`,
+        `coinbase`, `minerAccount` or any other field the header cannot prove is refused: no
+        stock copy is on the page to compare it with, and the harness does not fetch stock's
+        next page (a replayed document need not declare `$after`).
+
+      Then stock's extra rows leave its page, ours' shifted blocks leave ours, stock's rows
+      take ours' order and its `hasNextPage` takes ours'. The blocks both sides list still
+      compare on every field, nested lists included. Reads: one cut and one branch read per
+      chain, within the compare's node read cap, the run's node budget and the two orphan
+      classes' own run cap (2,000 reads); at most 20 chains and 5 extra stock rows a compare.
+    - **`cwd-recent-orphan-block`** (`/~cwd-recent-orphan-block`, PROPOSED;
+      `recent_orphan_blocks` in `crates/kdx-compare/src/run/orphan_blocks.rs`).
+      chainweb-data's `/txs/recent` can serve a tx in an orphaned block (seen 2026-12-03:
+      three txs on chain 1 at h7458308 in `WIPHEThW`, a header the node holds off the
+      branch; ours and the node's `/poll` `-wK2DwF6`). For a row both sides list once by
+      request key, a `blockHash` difference is accepted only when both rows name the same
+      chain and height, the node's `/poll` puts the request key in ours' block (at that
+      height when it reports one), and ours' block is the canonical header at that chain and
+      height on the current cut's branch, so stock's block is not. When the rows' `blockTime`
+      differ too, ours' must be that header's `creationTime` to the microsecond. Then stock's
+      row takes ours' `blockHash` (and `blockTime`) and every other field still compares: a
+      row that differs anywhere else stays a diff. At most 10 rows a compare (one `/poll` and
+      one branch read per row, one cut read per compare). It replaces the old `/txs/recent`
+      arm of `orphan-rows-txs`, which swapped in ours' whole row (hiding its other fields)
+      and read canonicity from the run's cut, so a recent row above that cut never settled.
+
+   Any read error, 5xx, timeout or spent cap in either class leaves the answers as they
+   were, and the request stays `unexplained`.
+
    Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
    `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision
    only, as the whole kda-txs compare does by design (kda-txs writes doubles), so a digit of

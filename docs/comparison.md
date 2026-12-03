@@ -489,7 +489,22 @@ wrong. Each entry names the function and the read in `node_read`:
 
 - orphan rows: stock lists rows or counts from non-canonical blocks; the node's canonical header
   at the row's chain and height says another block (`orphan-rows-txs`, `oracle-orphan`,
-  `oracle-orphan-rows`, `graphql-r58-oracle-orphan-dupes`, `graphql-r97-oracle-chain-dupes`).
+  `oracle-orphan-rows`, `graphql-r58-oracle-orphan-dupes`, `graphql-r97-oracle-chain-dupes`,
+  `graphql-orphan-page-shift`, `cwd-recent-orphan-block`). Canonicity is read on the branch of
+  the node's cut (`header/branch` with the cut's hash as `upper`), never the plain `header`
+  range by height, which lists forks too. Two of these settle more than the orphan row:
+  - `graphql-orphan-page-shift`: on a one-height `blocksFromHeight` page, stock's orphan
+    pushes a canonical block of another chain to its next page. Accepted only when ours'
+    blocks are exactly the node's canonical set for the requested chains at that height,
+    every stock row ours lacks is off the branch, and every field of a block stock's page
+    lacks is proven by the node's header (a shifted block selecting `transactions`,
+    `coinbase` or other nested data is refused). The blocks both sides list still compare
+    on every field
+    ([operations.md](operations.md#hourly-validation));
+  - `cwd-recent-orphan-block`: on `/txs/recent`, a `blockHash` (and `blockTime`) difference
+    on a row both sides list is accepted only when the node's `/poll` puts the tx in ours'
+    block and that block is canonical at the row's height; the row's other fields still
+    compare.
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
   ours lists once (block roots only: `blocksFromHeight`, `blocksFromDepth`,

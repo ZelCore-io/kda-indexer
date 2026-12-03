@@ -1,0 +1,486 @@
+//! Stock rows from orphaned blocks, settled on the node: the `blocksFromHeight` page shift
+//! (allowlist `graphql-orphan-page-shift`) and the `/txs/recent` block hash (allowlist
+//! `cwd-recent-orphan-block`).
+//!
+//! Both classes accept a difference only when ours is shown right on the node. Canonicity is
+//! always read on the branch of the node's current cut (`POST header/branch` with the cut's
+//! hash as `upper`, through [`Ctx::canonical_reread`]: one cut read per compare, re-read once
+//! when a height is above it). The plain `GET header?minheight=&maxheight=` range lists forks
+//! too, so it is never used to prove a block canonical. Every node read goes through the node
+//! client and its limiter, counts against the compare's node read cap and the run's node
+//! budget, and first takes one read from this module's own run cap
+//! ([`ORPHAN_CLASS_RUN_READS`]). A read error, a 5xx, a timeout or a spent cap refuses: the
+//! answers are left exactly as they were.
+//!
+//! **The page shift (`blocksFromHeight`).** A request for one height `H` on a set of chains
+//! (`chainIds`, or every chain of the graph at `H` when it has none), on its first page.
+//! The stock GraphQL indexer can list an orphan beside the canonical block of a chain; the
+//! extra row pushes a canonical block of another chain to its next page, and its rows are in
+//! no stable order. Accepted only when:
+//! - ours lists exactly one block per requested chain, all at `H`, and says no next page;
+//! - each of ours' blocks is the node's canonical header at `(chain, H)` on the cut's
+//!   branch, so ours' set of (chain, hash) is the node's canonical set; ours' `canonical`, when
+//!   selected, is `true`;
+//! - every stock row ours lacks is not canonical on the node: the canonical header at its own
+//!   (chain, height) is another block (stock's own `canonical: false` is not enough);
+//! - stock lists no (chain, hash) twice, and the blocks ours lists that stock's page lacks
+//!   (the shifted rows) are no more than stock's extra rows; with any shifted row, stock's page
+//!   says it has a next page (when `hasNextPage` is selected) and, when `first` is given, is
+//!   exactly `first` rows long;
+//! - every field a shifted row of ours selects is proven by the node's canonical header
+//!   ([`crate::graphql_window::block_fields`]: hash, height, chainId, creationTime, epoch,
+//!   parent, payloadHash, nonce, target, weight, difficulty, powHash, id, `__typename`; plus
+//!   `canonical: true`). A shifted row that selects anything the header cannot prove
+//!   (`transactions`, `coinbase`, `minerAccount`, `events`, `neighbors`, ...) refuses: no
+//!   stock copy is on the page to compare it with, and the harness does not fetch stock's next
+//!   page (a replayed document need not declare `$after`).
+//!
+//! Then stock's extra rows leave its page, ours' shifted rows leave ours, stock's rows take
+//! ours' order and stock's `hasNextPage` takes ours'. The rows both sides list stay in the
+//! compare and every field of theirs, nested lists included, is compared as usual.
+//!
+//! **The block hash (`/txs/recent`).** chainweb-data can serve a recent tx in an orphaned
+//! block. For a row both sides list once by request key, a `blockHash` difference is accepted
+//! only when both rows name the same chain and height, the node's `/poll` puts the request key
+//! in ours' block (and at that height when it reports one), and ours' block is the canonical
+//! header at that (chain, height), so stock's block is not. When the rows' `blockTime` differ
+//! too, ours' must be the canonical header's `creationTime` to the microsecond. Then stock's
+//! row takes ours' `blockHash` (and `blockTime`), and every other field still compares: a row
+//! that differs anywhere else stays a diff.
+
+use std::collections::BTreeMap;
+
+use serde_json::Map;
+
+use super::*;
+use crate::graphql::{Answer, GqlOp};
+use crate::graphql_window::{block_fields, root_args, root_selection, text, var_default, Reads};
+
+/// Visible hit of a `blocksFromHeight` page the stock orphan shift explains.
+pub(crate) const ORPHAN_PAGE_SHIFT_PATH: &str = "/~graphql-orphan-page-shift";
+/// Visible hit of `/txs/recent` rows whose stock block is an orphan.
+pub(crate) const RECENT_ORPHAN_BLOCK_PATH: &str = "/~cwd-recent-orphan-block";
+/// Node reads (cut, branch, poll) the two classes may start in one run.
+pub(crate) const ORPHAN_CLASS_RUN_READS: usize = 2_000;
+/// Chains one page-shift compare reads (the graph has 20).
+const SHIFT_MAX_CHAINS: usize = 20;
+/// Stock rows ours lacks that one page-shift compare reads on the node.
+const SHIFT_MAX_EXTRAS: usize = 5;
+/// `/txs/recent` rows one compare tries (its page holds 10).
+const RECENT_MAX_ROWS: usize = 10;
+
+/// A block row of a `blocksFromHeight` page: (chain, height, hash).
+fn block_key(edge: &Value) -> Option<(u8, u64, String)> {
+    let n = edge.get("node")?;
+    let c = text(n.get("chainId")?)?.parse::<u8>().ok()?;
+    let h = text(n.get("height")?)?.parse::<u64>().ok()?;
+    let hash = n.get("hash")?.as_str()?.to_string();
+    Some((c, h, hash))
+}
+
+/// The page's root connection when the answer is exactly `{"data": {"blocksFromHeight":
+/// {edges, pageInfo?}}}` with no errors.
+fn shift_conn(a: &Answer) -> Option<&Map<String, Value>> {
+    if a.status != 200 || a.body.get("errors").is_some() {
+        return None;
+    }
+    let d = a.body.get("data")?.as_object()?;
+    if d.len() != 1 {
+        return None;
+    }
+    let c = d.get("blocksFromHeight")?.as_object()?;
+    c.get("edges")?.as_array()?;
+    c.keys()
+        .all(|k| k == "edges" || k == "pageInfo")
+        .then_some(c)
+}
+
+fn has_next(c: &Map<String, Value>) -> Option<bool> {
+    c.get("pageInfo")?.get("hasNextPage")?.as_bool()
+}
+
+/// The request's height and chains (`chainIds`, else `all` at the height) and its `first`:
+/// `None` unless the root is `blocksFromHeight` with `startHeight` = `endHeight`, no other
+/// filter and no paging argument but `first`.
+pub(crate) fn shift_request(
+    query: &str,
+    vars: &Map<String, Value>,
+    all: impl Fn(u64) -> Vec<u8>,
+) -> Option<(u64, Vec<u8>, Option<u64>)> {
+    let (field, _) = root_selection(query, "blocksFromHeight")?;
+    if field != "blocksFromHeight" {
+        return None;
+    }
+    let mut got: BTreeMap<String, Value> = BTreeMap::new();
+    for (name, value) in root_args(query, "blocksFromHeight")? {
+        let v = match value.strip_prefix('$') {
+            Some(var) => match vars.get(var) {
+                Some(v) => v.clone(),
+                // A default the harness does not read refuses.
+                None if var_default(query, var) => return None,
+                None => Value::Null,
+            },
+            None => serde_json::from_str(&value).ok()?,
+        };
+        if !["startHeight", "endHeight", "chainIds", "first"].contains(&name.as_str()) {
+            return None;
+        }
+        if got.insert(name, v).is_some() {
+            return None;
+        }
+    }
+    let h = got.get("startHeight")?.as_u64()?;
+    if got.get("endHeight")?.as_u64()? != h {
+        return None;
+    }
+    let first = match got.get("first") {
+        None | Some(Value::Null) => None,
+        Some(f) => Some(f.as_u64()?),
+    };
+    let mut chains: Vec<u8> = match got.get("chainIds") {
+        None | Some(Value::Null) => all(h),
+        Some(Value::Array(xs)) => xs
+            .iter()
+            .map(|x| text(x)?.parse::<u8>().ok())
+            .collect::<Option<Vec<u8>>>()?,
+        Some(_) => return None,
+    };
+    chains.sort_unstable();
+    chains.dedup();
+    (!chains.is_empty()).then_some((h, chains, first))
+}
+
+impl Ctx {
+    /// Takes one read from the two classes' run cap; false once it is spent.
+    fn take_orph_read(&self) -> bool {
+        self.orph_reads
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    /// The node's canonical header at `(c, h)` on the current cut's branch, within the caps.
+    async fn orph_canonical(&self, c: u8, h: u64, st: &mut Reads) -> Result<Value, String> {
+        if !self.take_orph_read() {
+            return Err("the orphan classes' run cap is reached".into());
+        }
+        self.canonical_reread(c, h, st).await.ok_or_else(|| {
+            format!(
+                "no canonical header at chain {c} height {h} (read failed, cap or above the cut)"
+            )
+        })
+    }
+
+    /// The page-shift class on an oracle pair's answers (module docs). Returns its visible hit
+    /// when it settled the page, after rewriting both answers; `None` (answers untouched) when
+    /// the shape does not apply or a proof fails.
+    pub(crate) async fn gql_orphan_page_shift(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        a: &mut Answer,
+        b: &mut Answer,
+        st: &mut Reads,
+    ) -> Option<DiffEntry> {
+        let (ca, cb) = (shift_conn(a)?, shift_conn(b)?);
+        let edges = |c: &Map<String, Value>| c["edges"].as_array().cloned().unwrap_or_default();
+        let (ea, eb) = (edges(ca), edges(cb));
+        // Only a stock row ours lacks starts the class (no reads otherwise).
+        let ours: Vec<(u8, u64, String)> = ea.iter().filter_map(block_key).collect();
+        let theirs: Vec<(u8, u64, String)> = eb.iter().filter_map(block_key).collect();
+        if theirs.iter().all(|k| ours.contains(k)) {
+            return None;
+        }
+        let graph = &self.graph;
+        let (h, chains, first) = shift_request(&op.query, vars, |h| graph.chains_at(h).to_vec())?;
+        let (na, nb) = (has_next(ca), has_next(cb));
+        match self
+            .shift_proof(&ea, &eb, (h, &chains, first), (na, nb), st)
+            .await
+        {
+            Ok((extras, shifted)) => {
+                let key = |e: &Value| block_key(e).expect("checked");
+                let order: Vec<_> = ea
+                    .iter()
+                    .filter(|e| !shifted.contains(&key(e)))
+                    .map(key)
+                    .collect();
+                let mut kept: Vec<Value> = eb
+                    .iter()
+                    .filter(|e| !extras.contains(&key(e)))
+                    .cloned()
+                    .collect();
+                kept.sort_by_key(|e| order.iter().position(|k| *k == key(e)));
+                let ca = a.body.pointer_mut("/data/blocksFromHeight")?;
+                if let Some(Value::Array(x)) = ca.get_mut("edges") {
+                    x.retain(|e| !shifted.contains(&key(e)));
+                }
+                let cb = b.body.pointer_mut("/data/blocksFromHeight")?;
+                cb["edges"] = Value::Array(kept);
+                if let (Some(x), Some(_)) = (na, nb) {
+                    cb["pageInfo"]["hasNextPage"] = Value::Bool(x);
+                }
+                let k = |v: &[(u8, u64, String)]| -> Vec<Value> {
+                    v.iter().map(|(c, h, x)| json!([c, h, x])).collect()
+                };
+                Some(DiffEntry {
+                    path: ORPHAN_PAGE_SHIFT_PATH.into(),
+                    kind: DiffKind::Changed,
+                    a: Some(json!({"height": h, "chains": chains.len(), "shifted": k(&shifted)})),
+                    b: Some(json!({"orphans": k(&extras), "hasNextPage": nb})),
+                })
+            }
+            Err(why) => {
+                tracing::debug!(%why, "graphql orphan page shift refused");
+                None
+            }
+        }
+    }
+
+    /// The page-shift proof: `Ok((stock's extra rows, ours' shifted rows))`, or why not.
+    #[allow(clippy::type_complexity)]
+    async fn shift_proof(
+        &self,
+        ea: &[Value],
+        eb: &[Value],
+        (h, chains, first): (u64, &[u8], Option<u64>),
+        (next_a, next_b): (Option<bool>, Option<bool>),
+        st: &mut Reads,
+    ) -> Result<(Vec<(u8, u64, String)>, Vec<(u8, u64, String)>), String> {
+        if chains.len() > SHIFT_MAX_CHAINS {
+            return Err(format!("{} chains, above the cap", chains.len()));
+        }
+        let ours: Vec<(u8, u64, String)> = ea
+            .iter()
+            .map(|e| block_key(e).ok_or("a row of ours without chainId, height or hash"))
+            .collect::<Result<_, _>>()?;
+        let theirs: Vec<(u8, u64, String)> = eb
+            .iter()
+            .map(|e| block_key(e).ok_or("a stock row without chainId, height or hash"))
+            .collect::<Result<_, _>>()?;
+        // Ours: exactly one block per requested chain, all at the height, no next page.
+        let mut ours_chains: Vec<u8> = ours.iter().map(|k| k.0).collect();
+        ours_chains.sort_unstable();
+        if ours_chains != chains {
+            return Err(format!(
+                "ours lists chains {ours_chains:?}, not one block on each of {chains:?}"
+            ));
+        }
+        if let Some(k) = ours.iter().find(|k| k.1 != h) {
+            return Err(format!("ours lists a block at height {}, not {h}", k.1));
+        }
+        if next_a == Some(true) {
+            return Err("ours says it has a next page".into());
+        }
+        for e in ea {
+            if let Some(c) = e.pointer("/node/canonical") {
+                if c != &Value::Bool(true) {
+                    return Err(format!("ours' row says canonical {c}"));
+                }
+            }
+        }
+        // Stock: no (chain, hash) twice; its extra rows and ours' shifted rows.
+        for (i, k) in theirs.iter().enumerate() {
+            if theirs[..i].contains(k) {
+                return Err(format!("stock lists {k:?} twice"));
+            }
+        }
+        let extras: Vec<(u8, u64, String)> = theirs
+            .iter()
+            .filter(|k| !ours.contains(k))
+            .cloned()
+            .collect();
+        let shifted: Vec<(u8, u64, String)> = ours
+            .iter()
+            .filter(|k| !theirs.contains(k))
+            .cloned()
+            .collect();
+        if extras.len() > SHIFT_MAX_EXTRAS {
+            return Err(format!(
+                "{} stock rows ours lacks, above the cap",
+                extras.len()
+            ));
+        }
+        if shifted.len() > extras.len() {
+            return Err(format!(
+                "stock's page lacks {} of ours' blocks but lists only {} rows ours lacks",
+                shifted.len(),
+                extras.len()
+            ));
+        }
+        if !shifted.is_empty() {
+            if next_b == Some(false) {
+                return Err("stock's page lacks blocks of ours yet says no next page".into());
+            }
+            if first.is_some_and(|f| f != theirs.len() as u64) {
+                return Err("stock's page lacks blocks of ours yet is not full".into());
+            }
+        }
+        // Ours on the node: each block the canonical header at (chain, height).
+        let mut canon: HashMap<(u8, u64), Value> = HashMap::new();
+        for (c, hh, hash) in &ours {
+            let hd = self.orph_canonical(*c, *hh, st).await?;
+            if hd.get("hash").and_then(Value::as_str) != Some(hash.as_str()) {
+                return Err(format!(
+                    "ours' block {hash} on chain {c} is not the canonical one at {hh}"
+                ));
+            }
+            canon.insert((*c, *hh), hd);
+        }
+        // Every stock row ours lacks: not canonical at its own (chain, height).
+        for (c, hh, hash) in &extras {
+            let hd = match canon.get(&(*c, *hh)) {
+                Some(hd) => hd.clone(),
+                None => self.orph_canonical(*c, *hh, st).await?,
+            };
+            if hd.get("hash").and_then(Value::as_str) == Some(hash.as_str()) {
+                return Err(format!(
+                    "stock's row {hash} on chain {c} at {hh} is canonical on the node"
+                ));
+            }
+        }
+        // Every field a shifted row of ours selects, against the canonical header.
+        for k in &shifted {
+            let e = ea
+                .iter()
+                .find(|e| block_key(e).as_ref() == Some(k))
+                .ok_or("a shifted row vanished")?;
+            let mut n = e.get("node").cloned().unwrap_or_default();
+            if let Some(m) = n.as_object_mut() {
+                // Checked `true` above, against the node's branch read.
+                m.remove("canonical");
+            }
+            let hd = &canon[&(k.0, k.1)];
+            if let Err(f) = block_fields(&n, hd, false) {
+                return Err(match f {
+                    crate::graphql_window::Field::Differs(f) => {
+                        format!("ours' shifted block on chain {} differs from the node's header at {f}", k.0)
+                    }
+                    crate::graphql_window::Field::Unchecked(f) => format!(
+                        "ours' shifted block on chain {} selects {f}, which the node's header does not prove",
+                        k.0
+                    ),
+                });
+            }
+        }
+        Ok((extras, shifted))
+    }
+
+    /// The block-hash class on `/txs/recent` rows (module docs): returns its visible hit when
+    /// at least one row of `vb` was settled (and rewritten).
+    pub(crate) async fn recent_orphan_blocks(
+        &self,
+        va: &Value,
+        vb: &mut Value,
+    ) -> Option<DiffEntry> {
+        let (Value::Array(xa), Value::Array(xb)) = (va, &mut *vb) else {
+            return None;
+        };
+        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        let once = |xs: &[Value], rk: &str| {
+            xs.iter()
+                .filter(|r| s(r, "requestKey").as_deref() == Some(rk))
+                .count()
+                == 1
+        };
+        let mut st = Reads::default();
+        let (mut tried, mut done) = (0usize, Vec::new());
+        for i in 0..xb.len() {
+            let Some(rk) = s(&xb[i], "requestKey") else {
+                continue;
+            };
+            if !once(xa, &rk) || !once(xb, &rk) {
+                continue;
+            }
+            let ra = xa
+                .iter()
+                .find(|r| s(r, "requestKey").as_deref() == Some(rk.as_str()))
+                .expect("once");
+            let (Some(abh), Some(bbh)) = (s(ra, "blockHash"), s(&xb[i], "blockHash")) else {
+                continue;
+            };
+            if abh == bbh {
+                continue;
+            }
+            if tried >= RECENT_MAX_ROWS {
+                break;
+            }
+            tried += 1;
+            match self.recent_row_proof(&rk, ra, &xb[i], &mut st).await {
+                Ok(time) => {
+                    let rb = &mut xb[i];
+                    let stock_time = rb.get("blockTime").cloned();
+                    rb["blockHash"] = Value::String(abh.clone());
+                    if time {
+                        rb["blockTime"] = ra.get("blockTime").cloned().unwrap_or_default();
+                    }
+                    done.push(json!({"requestKey": rk, "chain": row_chain(ra),
+                        "height": row_height(ra), "ours": abh, "stock": bbh,
+                        "stockBlockTime": if time { stock_time } else { None }}));
+                }
+                Err(why) => tracing::debug!(%why, rk, "recent orphan block refused"),
+            }
+        }
+        (!done.is_empty()).then(|| DiffEntry {
+            path: RECENT_ORPHAN_BLOCK_PATH.into(),
+            kind: DiffKind::Changed,
+            a: Some(json!({"rows": done.len(), "first": done})),
+            b: None,
+        })
+    }
+
+    /// One `/txs/recent` row's proof: `Ok(true)` when the `blockTime`s differ and ours' is the
+    /// canonical header's.
+    async fn recent_row_proof(
+        &self,
+        rk: &str,
+        ra: &Value,
+        rb: &Value,
+        st: &mut Reads,
+    ) -> Result<bool, String> {
+        let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+            return Err("ours' row has no chain or height".into());
+        };
+        if row_chain(rb) != Some(c) || row_height(rb) != Some(h) {
+            return Err("stock's row is at another chain or height".into());
+        }
+        let ours = ra.get("blockHash").and_then(Value::as_str).unwrap_or("");
+        if !self.take_orph_read() {
+            return Err("the orphan classes' run cap is reached".into());
+        }
+        let p = self
+            .h7_poll(c, rk, st)
+            .await?
+            .ok_or_else(|| format!("the node's /poll does not know {rk} on chain {c}"))?;
+        if p.pointer("/metaData/blockHash").and_then(Value::as_str) != Some(ours) {
+            return Err(format!(
+                "the node's /poll puts {rk} in another block than ours'"
+            ));
+        }
+        if let Some(ph) = p.pointer("/metaData/blockHeight") {
+            if ph.as_u64() != Some(h) {
+                return Err(format!(
+                    "the node's /poll puts {rk} at height {ph}, not {h}"
+                ));
+            }
+        }
+        let hd = self.orph_canonical(c, h, st).await?;
+        if hd.get("hash").and_then(Value::as_str) != Some(ours) {
+            return Err(format!(
+                "ours' block {ours} is not canonical at chain {c} height {h}"
+            ));
+        }
+        let (ta, tb) = (ra.get("blockTime"), rb.get("blockTime"));
+        if ta == tb {
+            return Ok(false);
+        }
+        let us = hd.get("creationTime").and_then(Value::as_u64);
+        if !offset_shift::block_time_is(ta.and_then(Value::as_str), us) {
+            return Err("ours' blockTime is not the canonical header's creationTime".into());
+        }
+        Ok(true)
+    }
+}

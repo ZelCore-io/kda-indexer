@@ -22,6 +22,7 @@ mod e3b;
 mod g;
 mod h;
 mod h2;
+mod orph;
 mod shift;
 
 /// The node: every chain's cut at `tip`, the canonical hash per (chain, height) and the block

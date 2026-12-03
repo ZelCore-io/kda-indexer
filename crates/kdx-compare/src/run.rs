@@ -616,6 +616,9 @@ pub struct Ctx {
     /// across compares once at least CANON_CACHE_DEPTH heights below the chain's cut (the
     /// answer for every (chain, height, hash) question at that place).
     canon: Mutex<HashMap<(u8, u64), String>>,
+    /// Node reads the stock orphan-block classes may still start this run
+    /// ([`orphan_blocks::ORPHAN_CLASS_RUN_READS`]).
+    orph_reads: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
 }
@@ -687,6 +690,7 @@ impl Ctx {
             backoff: Mutex::new((None, BACKOFF_FIRST)),
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
+            orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.
@@ -1295,15 +1299,17 @@ impl Ctx {
         }
         // chainweb-data's /txs/recent can list a tx in an orphaned block (seen live:
         // qTm3DYap... chain 14 height 7395953, chainweb-data block G33Rgc_P beside the canonical
-        // rt2smpaG it also holds; the node and compat rt2smpaG). A row both sides list by
-        // request key in another block goes under /orphans, A's row in its place, when the
-        // node's canonical block there is A's.
+        // rt2smpaG; 2026-12-03, three txs on chain 1 at 7458308 in WIPHEThW, canonical
+        // -wK2DwF6). A row both sides list once by request key takes ours' blockHash (and
+        // blockTime) only when the node's /poll and its cut's branch prove ours' block
+        // (allowlist `cwd-recent-orphan-block`); its other fields still compare.
+        let mut recent_orphan_hit: Option<DiffEntry> = None;
         if req.route == RouteKind::Recent
             && tb.kind == crate::config::TargetKind::ChainwebData
             && sa == 200
             && sb == 200
         {
-            orphans.extend(self.recent_orphans(&va, &mut vb).await);
+            recent_orphan_hit = self.recent_orphan_blocks(&va, &mut vb).await;
         }
         // chainweb-data's transfers table misses some rows whose TRANSFER event it does hold
         // (seen live on chain 0 around heights 1.59M-1.69M). Rows only A lists, when B lists
@@ -1748,6 +1754,7 @@ impl Ctx {
         }
         d.extend(composed);
         d.extend(shift_hit);
+        d.extend(recent_orphan_hit);
         if !ev_gap.is_empty() {
             let first: Vec<Value> = ev_gap
                 .iter()
@@ -3402,44 +3409,6 @@ impl Ctx {
         keys.iter().all(|k| ok.contains(k))
     }
 
-    /// `/txs/recent` rows of B whose request key A lists in another block, when the node's
-    /// canonical block at A's (chain, height) is A's: each is replaced by A's row and returned.
-    async fn recent_orphans(&self, va: &Value, vb: &mut Value) -> Vec<Value> {
-        let (Value::Array(xa), Value::Array(xb)) = (va, &mut *vb) else {
-            return Vec::new();
-        };
-        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
-        let mut cache = HashMap::new();
-        let mut checks = 0usize;
-        let mut moved = Vec::new();
-        for rb in xb.iter_mut() {
-            let Some(ra) = xa.iter().find(|ra| {
-                s(ra, "requestKey").is_some() && s(ra, "requestKey") == s(rb, "requestKey")
-            }) else {
-                continue;
-            };
-            let (Some(abh), Some(bbh), Some(c), Some(h)) = (
-                s(ra, "blockHash"),
-                s(rb, "blockHash"),
-                row_chain(ra),
-                row_height(ra),
-            ) else {
-                continue;
-            };
-            if abh == bbh {
-                continue;
-            }
-            let canon = self
-                .canon_cached(&mut cache, &mut checks, c, h)
-                .await
-                .flatten();
-            if canon.as_deref() == Some(abh.as_str()) {
-                moved.push(std::mem::replace(rb, ra.clone()));
-            }
-        }
-        moved
-    }
-
     /// A row of a genesis block: height 0, or the first height of a chain added later.
     fn is_genesis_row(&self, r: &Value) -> bool {
         let h = r.get("height").and_then(Value::as_u64);
@@ -4019,6 +3988,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 
 mod compose;
 mod offset_shift;
+mod orphan_blocks;
 
 #[cfg(test)]
 mod mock_tests;
@@ -4196,8 +4166,9 @@ mod tests {
 
     /// `/orphans` is credited to the entry whose rule produced it, so
     /// each orphan entry is hit: account, events and /v1/txs to the ACCEPTED
-    /// `oracle-orphan-rows`, /txs/tx (404), /txs/recent and /txs/txs to
-    /// `orphan-rows-txs`; a request neither covers stays a diff.
+    /// `oracle-orphan-rows`, /txs/tx (404) and /txs/txs to `orphan-rows-txs`; a request
+    /// neither covers stays a diff (/txs/recent orphans are `cwd-recent-orphan-block`'s, which
+    /// never moves rows under /orphans).
     #[test]
     fn orphan_entries_are_scoped_so_each_is_hit() {
         let al = crate::allowlist::Allowlist::load(
@@ -4224,7 +4195,7 @@ mod tests {
         assert_eq!(id(RouteKind::Events, events), node_checked);
         assert_eq!(id(RouteKind::V1Txs, "/v1/txs/k:ab/coin/250"), node_checked);
         assert_eq!(id(RouteKind::Tx, "/txs/tx?requestkey=YbvRG1"), txs);
-        assert_eq!(id(RouteKind::Recent, "/txs/recent?limit=50"), txs);
+        assert_eq!(id(RouteKind::Recent, "/txs/recent?limit=50"), None);
         assert_eq!(id(RouteKind::Search, "/txs/search?search=coin"), None);
         // /txs/txs is the request this entry is named for.
         assert_eq!(id(RouteKind::Txs, "/txs/txs?requestkey=YbvRG1"), txs);
