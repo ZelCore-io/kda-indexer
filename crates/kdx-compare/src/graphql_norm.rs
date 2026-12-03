@@ -216,10 +216,14 @@ fn same_json_objects(a: &str, b: &str) -> bool {
     }
 }
 
-/// Structural equality with numbers compared by decimal value.
+/// Structural equality with numbers compared by decimal value. A number with no canonical
+/// decimal value (past the exponent cap) never equals anything, not even another such number.
 fn same_by_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(_), Value::Number(_)) => decimal_value(a) == decimal_value(b),
+        (Value::Number(_), Value::Number(_)) => match (decimal_value(a), decimal_value(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        },
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_by_value(p, q))
         }
@@ -2639,5 +2643,24 @@ mod tests {
         let fa = |rows: Vec<Value>| json!({"data": {"fungibleAccount": {"chainAccounts": rows}}});
         let mut b = fa(vec![row("8")]);
         assert!(missing_chain_rows(&fa(vec![]), &mut b).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod same_by_value_cap_tests {
+    use super::same_by_value;
+    use serde_json::json;
+
+    /// Past the exponent cap two numbers have no decimal value; they must not match.
+    #[test]
+    fn numbers_past_the_exponent_cap_never_match() {
+        let a: serde_json::Value = serde_json::from_str("[1e1001]").unwrap();
+        let b: serde_json::Value = serde_json::from_str("[2e1001]").unwrap();
+        assert!(!same_by_value(&a, &b));
+        assert!(!same_by_value(&a, &a.clone()));
+        assert!(same_by_value(
+            &json!([1.0, {"x": 100}]),
+            &serde_json::from_str("[1, {\"x\": 1e2}]").unwrap()
+        ));
     }
 }
