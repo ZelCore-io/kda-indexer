@@ -757,7 +757,7 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `known-gap` (d) | a known gap the allowlist names | no |
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
-   | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
+   | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened. Listed in the examples (marked `stock-unconfirmed`) with its signature | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
    | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
@@ -1107,9 +1107,14 @@ The report also carries `v2`, the verdict without the stock oracle (checker-afte
 design, section 3), computed next to the verdict above and never setting the exit code. It
 reads only the node pairs (B `node` or `node_local`), the replica pairs (ours against ours on
 another host, with the node referee classes) and the internal pair (GraphQL against the
-native API); the pair roles come from the compare config's `pairs` and target kinds.
-Stock-pair outcomes are ignored, except ours' `a-error` on any pair. An outcome with no `pair`
-tag or a pair of no known role is unattributed: a difference there is unexplained.
+native API); the pair roles come from the compare config's `pairs` and target kinds. A pair
+counts as node or internal only when its A side is one of ours (`kda_indexer_compat`,
+`kda_indexer_graphql`, `kda_indexer_native`): a stock-vs-node pair such as `["cwd", "node"]`
+has no role. Stock-pair outcomes are ignored, except ours' `a-error` on any pair. An outcome
+with no `pair` tag or a pair of no known role is unattributed: a difference there is
+unexplained, and the item stays unattributed even after its difference clears on the
+re-check. On a replica pair, a peer that does not answer (REST `b-error` or `oracle-fault`,
+GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config-error`.
 
 - **FAIL**: any `unexplained` (incl. `host-divergence:*`, `node-undecided`,
   `replica-both-fault`), `ours-error` or `config-error` (`replica-identity-unread`,

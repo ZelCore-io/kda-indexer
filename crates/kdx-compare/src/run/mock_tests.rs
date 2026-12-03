@@ -9499,6 +9499,25 @@ async fn account_oracle_fault_only_on_our_cursor_and_ours_answering_well() {
     );
     let c = run(ours_cursor, (200, ours_rows), (400, r#"{"error":"x"}"#)).await;
     assert!(c != "oracle-fault" && c != "match", "{c}");
+    // The 400 must name the cursor: "Invalid next token" as a substring, any case. A 400 for
+    // any other reason (a limit ours may wrongly accept) stays a compare.
+    for body in ["error: INVALID NEXT TOKEN.", "invalid Next Token: abc"] {
+        assert_eq!(
+            run(ours_cursor, (200, ours_rows), (400, body)).await,
+            "oracle-fault",
+            "{body}"
+        );
+    }
+    for body in [
+        "Invalid limit",
+        "Bad Request",
+        "",
+        "invalid next",
+        "next token",
+    ] {
+        let c = run(ours_cursor, (200, ours_rows), (400, body)).await;
+        assert!(c != "oracle-fault" && c != "match", "{body:?}: {c}");
+    }
     for sb in [401, 403, 404, 409, 422, 429, 499] {
         let c = run(ours_cursor, (200, ours_rows), (sb, "x")).await;
         assert!(c != "oracle-fault" && c != "match", "{sb}: {c}");
@@ -9568,6 +9587,21 @@ async fn events_and_search_oracle_fault_only_on_our_cursor_and_ours_answering_we
         let c =
             rest_compare_class(ours_cursor, (200, "not json"), (400, "Invalid next token")).await;
         assert_ne!(c, "oracle-fault", "{base}");
+        // Only a 400 that names the cursor (substring, any case); any other 400 is compared.
+        assert_eq!(
+            rest_compare_class(
+                ours_cursor,
+                (200, ours_rows),
+                (400, "oops: invalid NEXT token")
+            )
+            .await,
+            "oracle-fault",
+            "{base}"
+        );
+        for body in ["Invalid limit", "Bad Request", ""] {
+            let c = rest_compare_class(ours_cursor, (200, ours_rows), (400, body)).await;
+            assert!(c != "oracle-fault" && c != "match", "{base} {body:?}: {c}");
+        }
         // Ours rejecting the cursor too: a normal compare of two 400s, never this class.
         let c = rest_compare_class(ours_cursor, (400, "bad"), (400, "Invalid next token")).await;
         assert_ne!(c, "oracle-fault", "{base}");

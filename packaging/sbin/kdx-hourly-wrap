@@ -56,7 +56,8 @@ def decide(rep):
                     for r in (follow.get("chains") or {}).values())
     floor_only = len(reasons) == 1 and "below the floor" in reasons[0]
     if not (rep.get("status") == "INCONCLUSIVE" and floor_only and chains_ok and not follow.get("errors")
-            and not c.get("unexplained") and not c.get("ours-error") and not rep.get("restarts")):
+            and not c.get("unexplained") and not c.get("ours-error") and not c.get("stock-unconfirmed")
+            and not rep.get("restarts")):
         return None, "INCONCLUSIVE kept: not only the coverage floor"
     gaps = coverage_gaps(rep)
     if gaps:

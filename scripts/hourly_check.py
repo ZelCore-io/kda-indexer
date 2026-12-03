@@ -173,6 +173,9 @@ PRINT_ORDER = ORDER[:3] + [UNCONFIRMED] + ORDER[3:] + ["not-run"]
 # kda-txs-via-cwd, the GraphQL oracle).
 STOCK_KINDS = {"chainweb_data", "kda_txs", "kda_txs_via_cwd", "graphql_oracle"}
 OUR_PEER_KINDS = {"kda_indexer_compat", "kda_indexer_graphql"}
+# Our own kinds: a pair counts toward ours (node, replica, internal role) only when its A side
+# is one of these. A stock-vs-node or stock-vs-native pair never does.
+OUR_KINDS = OUR_PEER_KINDS | {"kda_indexer_native"}
 
 # The v2 verdict (checker-after-oracles design, section 3), computed in shadow next to the v1
 # verdict above, which stays the one that sets the exit code. v2 reads only the node, replica
@@ -188,9 +191,9 @@ V2_COMPARED = set(COMPARED)
 # Coverage floors (design 3.2). Differential: items where a replica pair compared, at least
 # max(ceil(0.6 x sampled), 1) when anything was sampled. Node: items where a node pair
 # compared, at least min(100, items with a node pair): every one in a small hour. Total: items
-# compared on any v2 pair, at least 200. Peer unavailable: items with `peer-error` or
-# `peer-lagging` at most 10% of the items with a replica pair, and none when that 10% rounds to
-# under 1. The probe (E1) and golden (D) families are not built yet (T7, T8): reported as
+# compared on any v2 pair, at least 200. Peer unavailable: INCONCLUSIVE when the items with
+# `peer-error` or `peer-lagging` reach max(1, ceil(10% of the items with a replica pair)), so a
+# pass needs fewer than that, and with under 10 such items a single lost one is enough. The probe (E1) and golden (D) families are not built yet (T7, T8): reported as
 # `implemented: false` and not part of the floor.
 V2_DIFF_SHARE = 0.6
 V2_NODE_MIN = 100
@@ -484,11 +487,11 @@ def pair_roles(path):
             continue
         a, b = p
         ka, kb = kind(a), ("node" if b == "node" else kind(b))
-        if kb in ("node", "node_local"):
+        if ka in OUR_KINDS and kb in ("node", "node_local"):
             role = "node"
         elif ka in OUR_PEER_KINDS and kb == ka:
             role = "replica"
-        elif kb == "kda_indexer_native":
+        elif ka in OUR_KINDS and kb == "kda_indexer_native":
             role = "internal"
         elif kb in STOCK_KINDS:
             role = "stock"
@@ -540,7 +543,10 @@ def v2_outcome_class(o, roles):
     if o.get("class") in ("peer-error", "peer-lagging"):
         return o["class"]
     if c == "stock-unavailable":
-        return "not-compared"  # the node (or a peer) failed: no answer to compare
+        # B failed: on a replica pair the peer did not answer (REST `b-error`,
+        # `oracle-fault`), counted by the peer-unavailable gate; on a node or internal pair
+        # there is no answer to compare.
+        return "peer-error" if role == "replica" else "not-compared"
     return c
 
 
@@ -554,15 +560,18 @@ def v2_item_class(line, roles):
     return "not-compared"
 
 
-def v2_view(line, roles):
-    """The line with only the outcomes v2 reads (v2 pairs, and ours-error on any pair), for
-    `recheck_clears`. When any outcome is untagged or has no role, the whole line: the
-    re-check must then clear on every pair, stock included."""
-    outs = line.get("outcomes") or []
-    if any(role_of(o, roles) is None for o in outs):
-        return line
-    return dict(line, outcomes=[o for o in outs if role_of(o, roles) in V2_ROLES
-                                or outcome_class(o) == "ours-error"])
+def v2_views(first, again, roles):
+    """`first` and `again` with only the outcomes v2 reads (v2 pairs, and ours-error or
+    config-error on any pair), for `recheck_clears`. When any outcome of either line is
+    untagged or has no role, both whole lines: the re-check must then clear on every pair,
+    stock included."""
+    if any(role_of(o, roles) is None for o in (first.get("outcomes") or []) + (again.get("outcomes") or [])):
+        return first, again
+
+    def view(line):
+        return dict(line, outcomes=[o for o in line.get("outcomes") or [] if role_of(o, roles) in V2_ROLES
+                                    or outcome_class(o) in ("ours-error", "config-error")])
+    return view(first), view(again)
 
 
 def with_recheck(first, again, roles):
@@ -570,20 +579,27 @@ def with_recheck(first, again, roles):
     return dict(first, recheck=item_class(again), recheck_clears=recheck_clears(first, again),
                 recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
                 recheck_v2=v2_item_class(again, roles),
-                recheck_v2_clears=recheck_clears(v2_view(first, roles), v2_view(again, roles)))
+                recheck_v2_clears=recheck_clears(*v2_views(first, again, roles)))
 
 
 def v2_final_class(v, roles):
     """The v2 class of an item's line `v` (None: not run), after its re-check if it had one:
     an unexplained item becomes timing only when the re-check clears on the v2 pairs
-    (`recheck_clears` on `v2_view`), and a re-check where ours failed is ours-error."""
+    (`recheck_clears` on `v2_views`), and a re-check where ours failed, or a pair's config
+    failed, is ours-error or config-error."""
     if v is None:
         return "not-run"
     c2 = v2_item_class(v, roles)
     if c2 == "unexplained" and v.get("recheck_v2_clears") is True:
-        return "timing"
-    if c2 != "config-error" and v.get("recheck_v2") == "ours-error":
-        return "ours-error"
+        # The differences become timing; the item's other outcomes keep their class, so an
+        # unattributed outcome still makes the hour INCONCLUSIVE.
+        rest = {v2_outcome_class(o, roles) for o in v.get("outcomes") or []} - {"unexplained"}
+        return next(c for c in V2_ORDER if c in rest | {"timing"})
+    for bad in ("config-error", "ours-error"):
+        if c2 == bad:
+            break
+        if v.get("recheck_v2") == bad:
+            return bad
     return c2
 
 
@@ -988,7 +1004,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             rep["v2"]["classes"][c2] = rep["v2"]["classes"].get(c2, 0) + 1
             pr = rep["v2"]["per_route"].setdefault(it["route"], {})
             pr[c2] = pr.get(c2, 0) + 1
-            if c == "unexplained":
+            if c in ("unexplained", UNCONFIRMED):
                 sig = signature(it["route"], v)
                 new = sig not in seen
                 seen.pop(sig, None)
@@ -996,7 +1012,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 if len(rep["replay"]["examples"]) < 20:
                     rec = next((o.get("record") for o in v.get("outcomes") or [] if o.get("record")), {}) or {}
                     rep["replay"]["examples"].append({
-                        "route": it["route"], "new": new, "signature": sig,
+                        "route": it["route"], "new": new, "signature": sig, "class": c,
                         "request": it.get("path") or (it.get("query", "")[:200] + " " + json.dumps(it.get("variables"))[:200]),
                         "pair": "%s/%s" % (rec.get("a_target"), rec.get("b_target")),
                         "diff": json.dumps(rec.get("diff"))[:600]})
@@ -1058,7 +1074,8 @@ def summary_text(rep):
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
     for r, pc in sorted(rep["replay"]["per_route"].items()):
         bad = pc.get("unexplained", 0) + pc.get("ours-error", 0) + pc.get("config-error", 0)
-        out.append("  %-4s %-40s %s" % ("ok" if not bad else "FAIL", r,
+        label = "FAIL" if bad else ("INC" if pc.get(UNCONFIRMED) else "ok")
+        out.append("  %-4s %-40s %s" % (label, r,
                                         " ".join("%s=%d" % (k, v) for k, v in sorted(pc.items()))))
     if rep.get("coverage"):
         out.append("coverage: %s  not-run %d  deadline hit %s" % (
@@ -1074,8 +1091,10 @@ def summary_text(rep):
         out.append("metrics: drain dirty rows %s (delta %s)  5xx delta %s  request log %s" % (
             mm["dirty_rows"], mm["dirty_rows_delta"], mm["http_5xx_delta"] or "{}", mm["request_log"]))
     for e in rep["replay"]["examples"][:5]:
-        out.append("  %s %s [%s] %s :: %s" % ("NEW" if e["new"] else "seen", e["route"], e["pair"],
-                                             e["request"][:160], e["diff"][:200]))
+        out.append("  %s%s %s [%s] %s :: %s" % (
+            "NEW" if e["new"] else "seen",
+            " " + UNCONFIRMED if e.get("class") == UNCONFIRMED else "",
+            e["route"], e["pair"], e["request"][:160], e["diff"][:200]))
     for r in rep["reasons"]:
         out.append("  reason: " + r)
     if rep.get("v2", {}).get("status"):

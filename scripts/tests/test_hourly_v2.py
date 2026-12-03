@@ -2,6 +2,7 @@
 stock 400 on our cursor, the item-level re-check guard, stock failing on the re-check."""
 import importlib.machinery
 import importlib.util
+import collections
 import itertools
 import json
 import os
@@ -25,7 +26,9 @@ T0 = 1_795_780_800_000  # 2026-11-27T12:00:00Z
 
 COMPARE = """
 pairs = [["compat", "peer"], ["compat", "cwd"], ["compat", "node"], ["gql", "gpeer"],
-         ["gql", "oracle"], ["gql", "native"], ["bal", "nl"], ["compat", "kt"], ["compat", "odd"]]
+         ["gql", "oracle"], ["gql", "native"], ["bal", "nl"], ["compat", "kt"], ["compat", "odd"],
+         ["cwd", "node"], ["cwd", "native"], ["oracle", "nl"], ["kt", "bal"], ["gql", "nl"],
+         ["bal", "gql"]]
 [targets.compat]
 kind = "kda_indexer_compat"
 [targets.peer]
@@ -51,7 +54,9 @@ kind = "something_new"
 """
 ROLES = {"compat/peer": "replica", "compat/cwd": "stock", "compat/node": "node", "gql/gpeer": "replica",
          "gql/oracle": "stock", "gql/native": "internal", "bal/nl": "node", "compat/kt": "stock",
-         "compat/odd": None}
+         "compat/odd": None, "cwd/node": None, "cwd/native": None, "oracle/nl": None, "kt/bal": None,
+         "gql/nl": "node", "bal/gql": None}
+V2_PAIRS = sorted(p for p, r in ROLES.items() if r in H.V2_ROLES)
 FAILING = ("unexplained", "ours-error", "config-error")
 NOT_PASSING = FAILING + ("unattributed",)
 
@@ -151,6 +156,76 @@ class PairRoles(unittest.TestCase):
                         '[targets.c]\nkind = "chainweb_data"\n[targets.a]\nkind = "kda_indexer_compat"\n'
                         '[targets."b/c"]\nkind = "kda_indexer_compat"\n')
             self.assertEqual(H.pair_roles(p), {"a/b/c": None})
+
+
+    def test_only_our_a_side_counts_toward_ours(self):
+        """M1: node, replica and internal need A to be one of our kinds, for every kind pairing."""
+        kinds = sorted(H.STOCK_KINDS | H.OUR_KINDS | {"node_local", "something_new"})
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.toml")
+            for ka, kb in itertools.product(kinds, kinds + ["NODE"]):
+                b = "node" if kb == "NODE" else "b"
+                body = 'pairs = [["a", "%s"]]\n[targets.a]\nkind = "%s"\n' % (b, ka)
+                if kb != "NODE":
+                    body += '[targets.b]\nkind = "%s"\n' % kb
+                with open(p, "w") as f:
+                    f.write(body)
+                role = H.pair_roles(p)["a/" + b]
+                if role in H.V2_ROLES:
+                    self.assertIn(ka, H.OUR_KINDS, (ka, kb, role))
+                if ka in H.OUR_KINDS and kb in ("NODE", "node_local"):
+                    self.assertEqual(role, "node", (ka, kb))
+                if ka in H.OUR_KINDS and kb == "kda_indexer_native":
+                    self.assertEqual(role, "internal", (ka, kb))
+                if ka in H.OUR_PEER_KINDS and kb == ka:
+                    self.assertEqual(role, "replica", (ka, kb))
+
+
+class StockVsNodeNeverCountsTowardOurs(unittest.TestCase):
+    """M1 (review case): 300 `cwd/node` matches with ours never compared must not pass."""
+
+    def test_stock_vs_node_and_stock_vs_native(self):
+        for pair in ("cwd/node", "cwd/native", "oracle/nl", "kt/bal"):
+            with Hour(300, lambda i, again, pair=pair: tagged(i, (pair, "match"))) as rep:
+                self.assertNotEqual(rep["v2"]["status"], "PASS", (pair, rep["v2"]))
+                fam = rep["v2"]["families"]
+                self.assertEqual((fam["node"]["compared"], fam["internal"]["compared"]), (0, 0), pair)
+                self.assertEqual(rep["v2"]["total"]["compared"], 0, pair)
+                self.assertIn("unattributed", codes(rep), pair)
+        # With ours compared too, the stock-vs-node pair adds nothing: its outcomes are
+        # unattributed, so the hour stays INCONCLUSIVE.
+        with Hour(300, all_good(("cwd/node", "match"))) as rep:
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+            self.assertIn("unattributed", codes(rep))
+
+
+class ReplicaPeerUnavailable(unittest.TestCase):
+    """M2: a replica peer that does not answer (REST `b-error`/`oracle-fault`, GraphQL
+    `peer-error`) is `peer-error`, counted by the peer-unavailable gate."""
+
+    def test_outcome_class(self):
+        for pair in ("compat/peer", "gql/gpeer"):
+            for cls in ("b-error", "oracle-fault", "peer-error"):
+                self.assertEqual(H.v2_outcome_class({"pair": pair, "class": cls}, ROLES), "peer-error",
+                                 (pair, cls))
+            self.assertEqual(H.v2_outcome_class({"pair": pair, "class": "a-error"}, ROLES), "ours-error")
+        for pair in ("compat/node", "gql/native", "bal/nl"):
+            self.assertEqual(H.v2_outcome_class({"pair": pair, "class": "b-error"}, ROLES), "not-compared")
+
+    def test_rest_and_graphql_peer_down_is_inconclusive(self):
+        for pair, other, cls in (("compat/peer", "compat/node", "b-error"),
+                                 ("compat/peer", "compat/node", "oracle-fault"),
+                                 ("gql/gpeer", "gql/nl", "peer-error"),
+                                 ("gql/gpeer", "gql/nl", "b-error")):
+            def ans(k, pair=pair, other=other, cls=cls):
+                return lambda i, again: tagged(i, (pair, cls if i < k else "match"), (other, "match"))
+            with Hour(250, ans(25)) as rep:   # 25 of 250: 10%
+                d = rep["v2"]["families"]["differential"]
+                self.assertEqual(d["peer_error"], 25, (pair, cls))
+                self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", (pair, cls))
+                self.assertEqual(codes(rep), {"peer-unavailable"}, (pair, cls))
+            with Hour(250, ans(24)) as rep:   # under 10%
+                self.assertEqual(rep["v2"]["status"], "PASS", (pair, cls, rep["v2"]["reasons"]))
 
 
 class V2Outcomes(unittest.TestCase):
@@ -333,7 +408,9 @@ class V2NeverHidesADifference(unittest.TestCase):
             for a in self.ANY:
                 got = H.v2_final_class(H.with_recheck(first, untagged(0, a, "match"), ROLES), ROLES)
                 if a in self.CLEARS:
-                    self.assertEqual(got, "timing")
+                    # The difference clears, but untagged outcomes have no known pair: the
+                    # item stays unattributed (INCONCLUSIVE), never PASS.
+                    self.assertEqual(got, "unattributed")
                 else:
                     self.assertIn(got, NOT_PASSING, (d, a))
 
@@ -349,6 +426,132 @@ class V2NeverHidesADifference(unittest.TestCase):
         for c in FAILING:
             r = dict(base, v2=dict(rep["v2"], classes={"equal": 299, c: 1}))
             self.assertEqual(H.v2_verdict(r, H.DEFAULTS)[0], "FAIL", c)
+
+
+class V2ClassSpace(unittest.TestCase):
+    """m3: a seeded sample of the whole class space (every pair's first pass varied, mixed
+    tagged and untagged outcomes, duplicate outcomes, skipped re-checks, empty roles), judged
+    by an oracle that reads the hand-written ROLES, while the code reads the roles that
+    `pair_roles` derives from COMPARE: a wrong role assignment shows as a miss."""
+
+    ANY = V2NeverHidesADifference.ANY
+    PAIRS = sorted(ROLES)
+    N = 60000
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        p = os.path.join(self.d.name, "c.toml")
+        with open(p, "w") as f:
+            f.write(COMPARE)
+        self.impl_roles = H.pair_roles(p)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    @staticmethod
+    def outcome(rng, pair, cls):
+        o = {"pair": pair, "class": cls, "allowlist": []}
+        if rng.random() < 0.05:
+            del o["pair"]                                   # untagged, mixed with tagged ones
+        return o
+
+    def case(self, rng):
+        k = rng.randint(1, 4)
+        pairs = rng.sample(self.PAIRS, k)
+        if rng.random() < 0.7:                              # one v2 (or unknown) pair differs
+            first = [(pairs[0], rng.choice(V2NeverHidesADifference.DIFFS))]
+            pairs = pairs[1:]
+        else:
+            first = []
+        first += [(p, rng.choice(self.ANY)) for p in pairs]
+        fo = [self.outcome(rng, p, c) for p, c in first]
+        ao = []
+        for p, _ in first:
+            for _ in range(rng.choice((0, 1, 1, 1, 1, 2))):  # missing, once, or a duplicate
+                ao.append(self.outcome(rng, p, rng.choice(self.ANY)))
+        if rng.random() < 0.1:
+            ao.append(self.outcome(rng, rng.choice(self.PAIRS), rng.choice(self.ANY)))
+        f = {"id": "0", "skip": None, "outcomes": fo}
+        a = {"id": "0", "skip": "x" if rng.random() < 0.05 else None, "outcomes": ao}
+        return f, a
+
+    @staticmethod
+    def oracle(first, again, roles, got):
+        """Checks the v2 final class `got` of `first` re-checked by `again`."""
+        def role(o):
+            return roles.get(o["pair"]) if roles and isinstance(o.get("pair"), str) else None
+
+        def cls(o):
+            return H.outcome_class(o)
+        fo, ao = first["outcomes"], again["outcomes"]
+        hard = ("ours-error", "config-error")
+        if any(cls(o) in hard for o in fo):
+            return got in hard
+        bad = [o for o in fo if cls(o) == "unexplained" and role(o) != "stock"]
+        if not bad:
+            if any(cls(o) in hard for o in ao) and not again.get("skip"):
+                return got in hard
+            if any(role(o) is None for o in fo):
+                return got in NOT_PASSING
+            # Nothing differed on ours: the first pass stands (timing only from its own skew).
+            return got not in ("unexplained", "unattributed") and (
+                got != "timing" or any(cls(o) == "timing" and role(o) in H.V2_ROLES for o in fo))
+        clears = ("equal", "allowlisted")
+        unknown = any(role(o) is None for o in fo + ao)
+        # The re-check v2 reads: every outcome when any is untagged or of no role, else the
+        # v2 pairs. It clears when nothing in it differs or fails (its worst class is equal or
+        # allowlisted) and every non-stock pair that differed is back, equal or allowlisted;
+        # without a tag on every outcome pairs cannot be told apart, so all of it must clear.
+        scope = ao if unknown else [o for o in ao if role(o) in H.V2_ROLES]
+        worst = next((c for c in H.ORDER if any(cls(o) == c for o in scope)), None)
+        tags = all(isinstance(o.get("pair"), str) for o in fo + ao)
+        if unknown:   # stock included
+            bad = [o for o in fo if cls(o) == "unexplained"]
+        cleared = (not again.get("skip") and scope and worst in clears
+                   and not any(cls(o) in hard for o in ao)
+                   and (all(any(x["pair"] == o["pair"] and cls(x) in clears for x in ao)
+                            and all(cls(x) in clears for x in ao if x["pair"] == o["pair"]) for o in bad)
+                        if tags else all(cls(o) in clears for o in scope)))
+        if not cleared:
+            return got in NOT_PASSING
+        if any(role(o) is None and cls(o) != "unexplained" for o in fo):
+            return got == "unattributed"
+        return got == "timing"
+
+    def test_sampled_class_space(self):
+        import random
+        rng = random.Random(117)
+        seen = collections.Counter()
+        for n in range(self.N):
+            first, again = self.case(rng)
+            r = rng.random()
+            oracle_roles, impl_roles = (ROLES, self.impl_roles) if r < 0.9 else ({}, {}) if r < 0.95 else (None, None)
+            got = H.v2_final_class(H.with_recheck(first, again, impl_roles), impl_roles)
+            seen[got] += 1
+            self.assertTrue(self.oracle(first, again, oracle_roles, got), (n, first, again, oracle_roles, got))
+        # The sample reaches every kind of answer.
+        for c in ("timing", "unexplained", "unattributed", "ours-error", "config-error", "equal",
+                  "peer-error", "not-compared"):
+            self.assertGreater(seen[c], 0, (c, seen))
+
+    def test_the_same_sample_through_run(self):
+        import random
+        rng = random.Random(1170)
+        cases = [self.case(rng) for _ in range(250)]
+
+        def ans(i, again):
+            f, a = cases[i]
+            return a if again else f
+        want = collections.Counter()
+        for f, a in cases:
+            v = H.with_recheck(f, a, self.impl_roles) if H.item_class(f) == "unexplained" else f
+            got = H.v2_final_class(v, self.impl_roles)
+            self.assertTrue(self.oracle(f, a, ROLES, got) or H.item_class(f) != "unexplained", (f, a, got))
+            want[got] += 1
+        with Hour(len(cases), ans) as rep:
+            self.assertEqual(rep["sampled"], len(cases))
+            self.assertEqual(rep["v2"]["classes"], dict(want))
+            self.assertNotEqual(rep["v2"]["status"], "PASS")
 
 
 class RecheckItemGuard(unittest.TestCase):
@@ -416,6 +619,15 @@ class StockUnconfirmed(unittest.TestCase):
             self.assertEqual(len(rep["reasons"]), 1)
             self.assertIn("not re-confirmed", rep["reasons"][0])
             self.assertIn("stock-unconfirmed=1", H.summary_text(rep))
+            # m2: it leaves a trace for triage: an example, marked, and its signature.
+            ex = rep["replay"]["examples"]
+            self.assertEqual(len(ex), 1)
+            route = ex[0]["route"]
+            self.assertEqual(ex[0]["class"], H.UNCONFIRMED)
+            self.assertTrue(ex[0]["signature"].startswith(route + " :: "), ex[0])
+            text = H.summary_text(rep)
+            self.assertIn("NEW stock-unconfirmed " + route, text)
+            self.assertIn("\n  INC  " + route + " ", text)
             self.assertEqual(rep["v2"]["status"], "PASS")
             # The wrapper never accepts it.
             self.assertEqual(W.decide(rep), (None, "INCONCLUSIVE kept: not only the coverage floor"))

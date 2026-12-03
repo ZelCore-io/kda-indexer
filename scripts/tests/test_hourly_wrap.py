@@ -87,6 +87,15 @@ class Decide(unittest.TestCase):
         del r["coverage"]
         self.assertEqual(W.decide(r), (None, "INCONCLUSIVE NOT-ACCEPTED (no coverage data in the report)"))
 
+    def test_stock_unconfirmed_is_never_accepted_whatever_the_reasons_say(self):
+        # The reasons carry only the floor text; the class count alone must refuse it.
+        for n in (1, 7):
+            r = rep(replay={"classes": {"equal": 95, "stock-unconfirmed": n}, "not_run": 0,
+                            "deadline_hit": False})
+            self.assertEqual(W.decide(r), (None, "INCONCLUSIVE kept: not only the coverage floor"), n)
+        r = rep(replay={"classes": {"equal": 95, "stock-unconfirmed": 0}, "not_run": 0, "deadline_hit": False})
+        self.assertEqual(W.decide(r), (0, W.ACCEPTED))
+
     def test_the_old_conditions_still_hold(self):
         kept = "INCONCLUSIVE kept: not only the coverage floor"
         cases = [

@@ -1112,6 +1112,8 @@ impl Ctx {
         // equal), and only where ours answered a 2xx with a JSON list and stock's 5xx or 400
         // carries no data; ours failing too, any other stock status (404, 422, 429 and every
         // other 4xx stay a compare), or a request without our cursor stays a normal compare.
+        // A 400 counts only when its body names the cursor ("Invalid next token", any case):
+        // a 400 for any other parameter (one ours may wrongly accept) stays a compare.
         // The routes are the ones that take `next` (`PagingParams`): account, events and
         // search (`/txs/recent` has no `next`).
         if tb.kind == crate::config::TargetKind::ChainwebData
@@ -1119,7 +1121,7 @@ impl Ctx {
                 req.route,
                 RouteKind::Account | RouteKind::Events | RouteKind::Search
             )
-            && (sb >= 500 || sb == 400)
+            && (sb >= 500 || (sb == 400 && says_invalid_next_token(&pb.pages[0].body)))
             && !json_has_data(&pb.pages[0].body)
             && (200..300).contains(&sa)
             && pa.items.is_array()
@@ -4225,6 +4227,14 @@ fn json_has_data(body: &[u8]) -> bool {
         Ok(Value::Object(o)) => !o.is_empty(),
         _ => false,
     }
+}
+
+/// True when a chainweb-data body carries its cursor-rejection message, "Invalid next token"
+/// (a substring, case ignored).
+fn says_invalid_next_token(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("invalid next token")
 }
 
 /// Whether the request's `next` is a cursor in our format (kdx-api `cursor.rs`: unpadded
