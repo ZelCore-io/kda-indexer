@@ -6,6 +6,14 @@
 //!
 //! Routes are named `graphql:<operation file stem>` (captured stems carry the document hash,
 //! because clients reuse operation names for different documents).
+//!
+//! Known gap of the malformed-input check ([`malformed_hash_root_keys`], allowlist
+//! `graphql-malformed-input-both-refuse`): it reads only the operation's top-level field
+//! roots. A root inside a fragment spread or an inline fragment (`{ ...F lastBlockHeight }`
+//! with `F` holding `block(hash: "k:x")`) is not looked into, so ours answering data there is
+//! not singled out: the record goes to `oracle-fault`, as it did before the class. It never
+//! accepts such an operation (a fragment root is not a [`HASH_ARGS`] field, so
+//! [`malformed_hash_roots`] is `None`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -1136,7 +1144,8 @@ pub(crate) fn malformed_hash_roots(op: &GqlOp, vars: &Map<String, Value>) -> Opt
 
 /// The response keys of the operation's roots that are a [`HASH_ARGS`] field with a provably
 /// malformed hash argument (as in [`malformed_hash_roots`]), whatever its other roots are.
-/// Empty when the document does not parse or no root is one.
+/// Empty when the document does not parse or no root is one. Top-level field roots only: a
+/// root inside a fragment is not looked into (module docs).
 pub(crate) fn malformed_hash_root_keys(op: &GqlOp, vars: &Map<String, Value>) -> Vec<String> {
     malformed_hash_root_each(op, vars)
         .unwrap_or_default()

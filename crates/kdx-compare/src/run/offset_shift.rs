@@ -33,7 +33,8 @@
 //! - every row that leaves the compare and both sides list (a row of ours' page that
 //!   chainweb-data lists on another page, or a row of chainweb-data's page that ours lists on
 //!   another page) equal on every field to the other side's copy, after the compare's own
-//!   normalisation (`normalize`, numbers as f64, then the route's differ).
+//!   normalisation, the path the chainweb-data compare takes (`normalize`, then the
+//!   route's differ, which compares numbers as exact decimals, never as f64).
 //!
 //! Why the slots prove the shift. With one offset query per page, chainweb-data's fetched pages
 //! hold the positions from 0 to its last fetched row in its own order. Every height above the
@@ -50,6 +51,20 @@
 //! Known gap (fails closed): ours' repeat check keys rows by (chain, request key, idx), and
 //! coinbase rows of different blocks share the request key `<coinbase>`, so a page set holding
 //! two coinbase rows at one idx on one chain is refused as a repeat.
+//!
+//! Assumptions the rule does not check:
+//! - chainweb-data's rows within one answer are in height order, non-increasing (its SQL
+//!   `ORDER BY height DESC`). The slot argument counts positions per height and relies on
+//!   it.
+//! - chainweb-data's page, its prefix pages and its next page come from one snapshot. The
+//!   page is the primary fetch, taken before the others are refetched. A row chainweb-data
+//!   inserts at or above the window in between leaves one position unseen just above the page
+//!   and adds one repeat at the page/next boundary. Traced variants: ours not listing the new
+//!   row makes it an unknown canonical row (refused); ours changing at the same moment repeats
+//!   a row of ours (refused); otherwise the repeat adds one slot at a page height and the slot
+//!   count refuses. Hiding a missing row of ours would also need ours to hold a node-verified
+//!   row that chainweb-data lacks at exactly that height. Possible hardening: refuse an answer
+//!   whose heights rise, and refetch chainweb-data's page together with the others.
 
 use std::collections::HashSet;
 
@@ -158,14 +173,14 @@ fn above_edge(h: u64, e: Option<u64>) -> bool {
     e.is_none_or(|e| h > e)
 }
 
-/// Two copies of one row equal on every field after the compare's own normalisation
-/// (`normalize`, numbers as f64, then the route's differ: times at the coarser fraction,
-/// float keys within its tolerance).
+/// Two copies of one row equal on every field after the compare's own normalisation, the
+/// same path the chainweb-data compare takes (`normalize`, then the route's differ: numbers
+/// as exact decimals, so `0` and `0.0` match but no digit is rounded away; times at the
+/// coarser fraction; float keys within its tolerance). Never through f64.
 fn same_row(a: &Value, b: &Value) -> bool {
     let (mut a, mut b) = (a.clone(), b.clone());
     for v in [&mut a, &mut b] {
         normalize(&RouteKind::Events, v);
-        numbers_as_f64(v);
     }
     diff_route(&RouteKind::Events, &a, &b).is_empty()
 }
@@ -509,8 +524,9 @@ impl Ctx {
 
     /// Ours' event rows the node confirms one by one: `/poll` puts the request key in the
     /// row's block at the row's height, the tx's event at the row's `idx` has the row's
-    /// (qualified) name, params and `moduleHash`, and the node's canonical header at (chain,
-    /// height) is that block, with a `creationTime` equal to the row's `blockTime`
+    /// (qualified) name, params and `moduleHash` (name and params through the differ: numbers
+    /// as exact decimals, never f64), and the node's canonical header at (chain, height) is
+    /// that block, with a `creationTime` equal to the row's `blockTime`
     /// ([`block_time_is`]). Coinbase rows (no request key to poll) are never confirmed.
     /// Header reads count against `checks`, the compare's one canonical-header budget.
     pub(crate) async fn node_events_at_idx(
@@ -556,11 +572,15 @@ impl Ctx {
                 {
                     continue;
                 }
-                let mut want = json!({"name": r.get("name"), "params": r.get("params")});
-                numbers_as_f64(&mut want);
-                let mut evs = oracle::v1txs_events(v);
-                numbers_as_f64(&mut evs);
-                if evs.get(idx as usize) != Some(&want) {
+                // Name and params compared with the differ (numbers as exact decimals, never
+                // f64). A value the node writes in a form ours does not (Pact's
+                // `{"decimal": ..}`) is not confirmed: fails closed.
+                let want = json!({"name": r.get("name"), "params": r.get("params")});
+                let evs = oracle::v1txs_events(v);
+                if !evs
+                    .get(idx as usize)
+                    .is_some_and(|ev| crate::diff::diff(&want, ev).is_empty())
+                {
                     continue;
                 }
                 // The module hash: the `/poll` event carries it (`oracle::v1txs_events`
@@ -997,6 +1017,36 @@ mod tests {
         let (mut p, canon, verified) = shape();
         p.stock_page[1]["idx"] = json!(0.0);
         assert!(judge(&p, &canon, &verified).is_ok());
+    }
+
+    /// Numbers compare as exact decimals, as in the chainweb-data compare: values equal as
+    /// f64 are still a difference.
+    #[test]
+    fn a_copy_differing_past_f64_precision_stays() {
+        // `json!` of a float literal would go through f64; parse the text exactly.
+        let num = |t: &str| -> Value { serde_json::from_str(t).unwrap() };
+        for (ours, stock) in [
+            ("1234567.123456789012", "1234567.123456789011"),
+            ("9007199254740993", "9007199254740992"),
+        ] {
+            assert_eq!(
+                num(ours).as_f64(),
+                num(stock).as_f64(),
+                "{ours}: equal as f64"
+            );
+            // g leaves the compare: on chainweb-data's page, on ours' first page.
+            let (mut p, canon, verified) = shape();
+            p.ours_prefix[3]["params"] = json!(["g", num(ours)]);
+            p.stock_page[1]["params"] = json!(["g", num(stock)]);
+            let err = judge(&p, &canon, &verified).unwrap_err();
+            assert!(err.contains("copy"), "{ours} vs {stock}: {err}");
+            assert!(!same_row(&p.ours_prefix[3], &p.stock_page[1]));
+            // Control: the same exact value in another text form passes.
+            let (mut p, canon, verified) = shape();
+            p.ours_prefix[3]["params"] = json!(["g", num(ours)]);
+            p.stock_page[1]["params"] = json!(["g", num(&format!("{ours}e0"))]);
+            assert!(judge(&p, &canon, &verified).is_ok(), "{ours}");
+        }
     }
 
     #[test]

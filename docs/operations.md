@@ -762,24 +762,38 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      - Every row ours lists that chainweb-data lacks (above the edge, or on the compared
        page) is on the node: `/poll` in that block and height, the event at that `idx` with
        that name, params and `moduleHash`, and the canonical header there, whose
-       `creationTime` equals the row's `blockTime` to the microsecond. Coinbase rows never
-       pass.
+       `creationTime` equals the row's `blockTime` to the microsecond. Name and params are
+       compared with the differ, numbers as exact decimals (never f64); a value the node
+       writes in another form (Pact's `{"decimal": ..}`) is not confirmed. Coinbase rows
+       never pass.
      - Every row that leaves the compare and both sides list (on another page of the other
-       side) equals the other side's copy on every field, after the compare's normalisation.
+       side) equals the other side's copy on every field, after the compare's normalisation
+       (the chainweb-data compare's path: numbers as exact decimals, never f64).
 
      Not covered: cursor pages (a `next` in our format is chainweb-data's 5xx,
      `oracle-fault`), and page sets holding two coinbase rows at one `idx` on one chain.
      Ours' repeat check keys rows by (chain, request key, idx), and coinbase rows of
      different blocks share the request key `<coinbase>`, so such a set is refused as a
      repeat (a known coverage gap that fails closed).
+
+     Assumed, not checked: chainweb-data's rows within one answer are in height order
+     (its SQL `ORDER BY height DESC`), and its page, prefix pages and next page come from
+     one snapshot. The page is the primary fetch, taken before the others are refetched. A
+     row chainweb-data inserts in between leaves one position unseen above the page and
+     adds one repeat at the page/next boundary. The traced variants are all refused (the
+     new row is an unknown canonical row, ours repeats a row, or the slot count refuses);
+     hiding a missing row of ours would also need ours to hold a node-verified row that
+     chainweb-data lacks at exactly that height.
    - **`graphql-malformed-input-both-refuse`** (`/~graphql-malformed-input`,
      `malformed_input_both_refuse` in `crates/kdx-compare/src/graphql.rs`). Every root of the
      operation is `block(hash:)` or `transaction(requestKey:)` with a string argument
      (literal or variable) that is not 43 characters of unpadded base64url; ours answered a
      2xx with null data and every error coded `BAD_USER_INPUT`; stock gave no data and at
      least one error. Anything else stays `/~oracle-fault-ours-unchecked`. Ours answering
-     non-null data at any root with such an argument is that unchecked diff too, never
-     `oracle-fault`, whatever the operation's other roots.
+     non-null data at any top-level field root with such an argument is that unchecked diff
+     too, never `oracle-fault`, whatever the operation's other roots. A root inside a
+     fragment (`{ ...F }` or an inline fragment) is not looked into: such a record goes to
+     `oracle-fault`, as it did before this class (a known gap).
 
    The replay runs after the request was served, up to an hour later. It checks the same
    request's answer now, not the bytes that were served: what moved with the tip in between is

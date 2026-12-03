@@ -56,6 +56,8 @@ pub(super) struct NodeMock {
     /// (a read the client's timeout cuts).
     pub branch_fail: bool,
     pub branch_stall_ms: u64,
+    /// `header/branch` answers 500 for a range holding this height (one failed header read).
+    pub branch_fail_at: Option<u64>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -117,10 +119,10 @@ async fn node_server(n: NodeMock) -> String {
                     if n.branch_stall_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(n.branch_stall_ms)).await;
                     }
-                    if n.branch_fail {
+                    let (lo, hi) = (q["minheight"], q["maxheight"]);
+                    if n.branch_fail || n.branch_fail_at.is_some_and(|h| (lo..=hi).contains(&h)) {
                         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
-                    let (lo, hi) = (q["minheight"], q["maxheight"]);
                     // A moving cut: the branch from the k-th cut tops at `tip + k - 1`.
                     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let from_cut = n.moving_cut.as_ref().and_then(|_| {

@@ -128,9 +128,19 @@ async fn run_on(
     path: &str,
     stock: HashMap<(usize, usize), Vec<Value>>,
 ) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+    run_node(ours, node(polled), path, stock).await
+}
+
+/// [`run_on`] against the node `n`.
+async fn run_node(
+    ours: Vec<Value>,
+    n: NodeMock,
+    path: &str,
+    stock: HashMap<(usize, usize), Vec<Value>>,
+) -> (String, Vec<String>, Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
-    let nu = node_server(node(polled)).await;
+    let nu = node_server(n).await;
     let au = ours_server(ours).await;
     let bu = stock_server(stock, log.clone()).await;
     let ctx = urls_pair_setup(&nu, &au, &bu, dir.path(), "chainweb_data", 0).await;
@@ -251,10 +261,103 @@ async fn shift_an_ours_only_row_with_a_wrong_module_hash_stays_a_diff() {
     }
 }
 
+/// The node with h's `/poll` event field `field` set to `value`.
+fn node_with_h(field: &str, value: Value) -> NodeMock {
+    let mut n = node(&["h"]);
+    n.polls.get_mut("h").unwrap().1["events"][0][field] = value;
+    n
+}
+
+/// A JSON number from its text, kept exactly (`arbitrary_precision`; `json!` of a float
+/// literal would go through f64).
+fn num(t: &str) -> Value {
+    serde_json::from_str(t).unwrap()
+}
+
+/// Pairs equal as f64 and different as exact decimals (ours first).
+const F64_PAIRS: [(&str, &str); 2] = [
+    ("1234567.123456789012", "1234567.123456789011"),
+    ("9007199254740993", "9007199254740992"),
+];
+
 #[tokio::test]
 async fn shift_an_ours_row_unlike_stocks_copy_stays_a_diff() {
-    // h is on chainweb-data's next page; ours' copy names another module hash.
+    // h is on chainweb-data's next page; ours' copy names another module hash, and so does
+    // the node, so the node check passes and only the copy check refuses.
     let rows = ours_with_h("moduleHash", json!("other"));
-    let (class, _, paths, _) = run(rows, &["h"], PATH).await;
+    let n = node_with_h("moduleHash", json!("other"));
+    let (class, ids, paths, _) = run_node(rows, n, PATH, stock_pages()).await;
     assert_eq!(class, "diff", "{paths:?}");
+    assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+    // Control: the same node with ours' h equal to chainweb-data's copy settles.
+    let n = node_with_h("moduleHash", json!("mh"));
+    let (class, _, paths, _) = run_node(ours_rows(), n, PATH, stock_pages()).await;
+    assert_eq!(class, "allowlisted", "{paths:?}");
+}
+
+#[tokio::test]
+async fn shift_an_ours_row_whose_copy_differs_past_f64_precision_stays_a_diff() {
+    // The node holds ours' exact params, so only the copy check (chainweb-data's h) differs.
+    for (ours, stock) in F64_PAIRS {
+        let params = json!(["h", num(ours)]);
+        let rows = ours_with_h("params", params.clone());
+        let n = node_with_h("params", params.clone());
+        let mut pages = stock_pages();
+        pages.get_mut(&(8, 4)).unwrap()[0]["params"] = json!(["h", num(stock)]);
+        let (class, ids, paths, _) = run_node(rows, n, PATH, pages).await;
+        assert_eq!(class, "diff", "{ours} vs {stock}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+        // Control: chainweb-data's copy with ours' exact value settles.
+        let mut pages = stock_pages();
+        pages.get_mut(&(8, 4)).unwrap()[0]["params"] = params.clone();
+        let rows = ours_with_h("params", params.clone());
+        let n = node_with_h("params", params);
+        let (class, _, paths, _) = run_node(rows, n, PATH, pages).await;
+        assert_eq!(class, "allowlisted", "{ours}: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_whose_node_params_differ_past_f64_precision_stays_a_diff() {
+    // h has no chainweb-data copy: the node's params alone settle it.
+    for (ours, node_v) in F64_PAIRS {
+        let rows = ours_with_h("params", json!(["h", num(ours)]));
+        let n = node_with_h("params", json!(["h", num(node_v)]));
+        let (class, ids, paths, _) = run_node(rows, n, PATH, stock_without_h()).await;
+        assert_eq!(class, "diff", "{ours} vs {node_v}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+        // Control: the node with ours' exact value settles.
+        let rows = ours_with_h("params", json!(["h", num(ours)]));
+        let n = node_with_h("params", json!(["h", num(ours)]));
+        let (class, _, paths, _) = run_node(rows, n, PATH, stock_without_h()).await;
+        assert_eq!(class, "allowlisted", "{ours}: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_whose_poll_read_fails_stays_a_diff() {
+    let mut n = node(&["h"]);
+    n.poll_fail = true;
+    let (class, ids, paths, _) = run_node(ours_rows(), n, PATH, stock_without_h()).await;
+    assert_eq!(class, "diff", "{paths:?}");
+    assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_whose_header_read_fails_or_is_missing_stays_a_diff() {
+    // h's height (+7): the header read answers 500, or the node holds no header there. The
+    // orphan check at +9 still reads its header.
+    let mut failing = node(&["h"]);
+    failing.branch_fail_at = Some(H + 7);
+    let mut missing = node(&["h"]);
+    missing.canon.remove(&(0, H + 7));
+    missing.headers.remove(&(0, H + 7));
+    for (what, n) in [("500", failing), ("missing", missing)] {
+        let (class, ids, paths, _) = run_node(ours_rows(), n, PATH, stock_without_h()).await;
+        assert_eq!(class, "diff", "{what}: {paths:?}");
+        assert!(
+            !ids.contains(&"cwd-offset-shift".to_string()),
+            "{what}: {ids:?}"
+        );
+    }
 }
