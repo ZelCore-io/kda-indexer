@@ -1416,6 +1416,54 @@ impl Ctx {
                 ev_gap = gap;
             }
         }
+        // chainweb-data's /txs/events offset pages: it orders by height only, so each offset
+        // query may order a height's rows differently (a walk repeats rows at page boundaries
+        // and skips as many), and it lists events of orphaned blocks; both move every later
+        // page (seen 2026-12-03: name=DISPATCH-ID&limit=250&offset=250, 8 repeats in 946 rows,
+        // and an orphan copy at 7259615 of an event the node has at 7259616). Rows that still
+        // differ are settled by refetching the pages around the offset on both sides
+        // (`offset_shift`, at most SHIFT_STOCK_PAGES extra chainweb-data GETs) with node reads;
+        // when every proof holds, the explained rows leave both sides as the visible hit
+        // /~cwd-offset-shift. Any failed proof leaves the compare as it was.
+        let mut shift_hit: Option<DiffEntry> = None;
+        if req.route == RouteKind::Events
+            && tb.kind == crate::config::TargetKind::ChainwebData
+            && sa == 200
+            && sb == 200
+            && pa.pages.len() == 1
+            && pb.pages.len() == 1
+            && !page_cut
+            && ev_gap.is_empty()
+            && offset_shift::offset_paging(&req.path_and_query).is_some()
+            && (!only_keys_in_first(&va, &vb).is_empty()
+                || !only_keys_in_first(&vb, &va).is_empty())
+        {
+            let page = |p: &Paged| {
+                p.pages[0]
+                    .json()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+            };
+            if let Ok((v, gets)) = self
+                .cwd_offset_shift(req, ta, tb, page(&pa), page(&pb))
+                .await
+            {
+                let keys = |rows: &[Value]| -> std::collections::HashSet<RowKey> {
+                    rows.iter().map(row_key).collect()
+                };
+                let (a_out, b_out) = (
+                    keys(&v.ours_only),
+                    keys(&[v.stock_only.as_slice(), v.orphans.as_slice()].concat()),
+                );
+                if let Value::Array(xa) = &mut va {
+                    xa.retain(|r| !a_out.contains(&row_key(r)));
+                }
+                if let Value::Array(xb) = &mut vb {
+                    xb.retain(|r| !b_out.contains(&row_key(r)));
+                }
+                shift_hit = Some(offset_shift::shift_entry(&v, gets));
+            }
+        }
         // Where the node agrees with A, an oracle that differs is at
         // fault. Seen live: chainweb-data answers short account pages without a Chainweb-Next
         // (7590fd61... chain 0: 7 rows of 50; 6d87fd6e... heights 1151496-1153496: no rows, A
@@ -1699,6 +1747,7 @@ impl Ctx {
             });
         }
         d.extend(composed);
+        d.extend(shift_hit);
         if !ev_gap.is_empty() {
             let first: Vec<Value> = ev_gap
                 .iter()
@@ -4011,6 +4060,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 }
 
 mod compose;
+mod offset_shift;
 
 #[cfg(test)]
 mod mock_tests;

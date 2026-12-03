@@ -53,6 +53,17 @@ ruling = "Owner note: accepted by the owner."
 owner_note = "Accepted by the owner; the visible hit /~graphql-page-cut appears only when one side stopped at a smaller page and still had a next page."
 
 [[entry]]
+id = "graphql-malformed-input-both-refuse"
+route = "other"
+json_path_glob = "/~graphql-malformed-input"
+condition = "any"
+request_contains = "graphql:"
+reason = "A root argument that cannot be a hash: block(hash:) or transaction(requestKey:) given a string that is not 43 characters of unpadded base64url (seen 2026-12-03: block(hash: \"k:22fbc926...\"), an account name). Ours refuses it with BAD_USER_INPUT (\"hash is not a hash\") and null data; the reference server answers INTERNAL_SERVER_ERROR \"[ERROR][GRAPHQL][DB][DATA_MISSING] Block not found.\" with null data. Accepted only when every root of the operation is such a field with such an argument (a literal or a variable's string value, checked locally), ours answered 2xx with data null at every root and every error coded BAD_USER_INPUT, and the reference server gave no data with at least one error. Ours answering data for a malformed key, any other error code from ours, an argument that is hash-shaped, or a root of any other kind stays the unexplained /~oracle-fault-ours-unchecked."
+status = "PROPOSED"
+ruling = "Added 2026-12-03 after the record was adjudicated by hand (an account name passed as a block hash)."
+owner_note = "PROPOSED: the next sampled run decides. Narrow by design: both sides refuse, ours with the input error; nothing about ours' data is accepted."
+
+[[entry]]
 id = "graphql-oracle-stall"
 route = "other"
 json_path_glob = "/~graphql-oracle-stall"
@@ -447,6 +458,16 @@ reason = "kda-txs answers a row's events differently from one fetch to the next 
 status = "ACCEPTED"
 ruling = "The full-store comparison; accepted after a sampled review."
 owner_note = "ACCEPTED after a sampled review (node read in the rule, all allowlisted: #108, #615)."
+
+[[entry]]
+id = "cwd-offset-shift"
+route = "events"
+json_path_glob = "/~cwd-offset-shift"
+condition = "any"
+reason = "chainweb-data orders /txs/events by height only, with no unique tiebreak, so each offset query may order one height's rows differently (a walk over its pages repeats rows at page boundaries and skips as many others), and it lists events of orphaned blocks; both move every later offset page. Seen 2026-12-03 on name=DISPATCH-ID&limit=250&offset=250 (8 repeats in 946 rows; PROCESS-ID 3 in 792) and an orphan copy at height 7259615 of an event the node and ours have at 7259616. An offset page (offset and limit given, no next cursor, one page, offset within 3 pages) whose rows still differ after the other rules is settled by refetching both sides' pages before the offset and the page after it (at most 4 extra chainweb-data GETs, rate-limited) and reading the node. Accepted only when: ours over all its fetched rows is sorted (height desc, request key desc, idx asc) with no repeated (chain, request key, idx); both pages lie above the edge (the higher of the two sides' lowest heights on a full next page); every chainweb-data row above the edge that ours does not list is in a block the node's canonical header at its (chain, height) does not name; at every height above the edge chainweb-data's canonical slots (repeats counted, orphans left out) are no more than ours' rows; and every row ours lists above the edge that chainweb-data lacks, and every row of ours' page that chainweb-data's page lacks, is on the node (/poll in that block and height, the tx's event at that idx with that name and params, the canonical header there that block; coinbase rows never pass). The explained rows leave both sides; any failed proof leaves the compare as it was."
+status = "PROPOSED"
+ruling = "Added 2026-12-03 after two offset pages adjudicated by hand against the node (DISPATCH-ID and PROCESS-ID, limit 250, offset 250)."
+owner_note = "PROPOSED: the next sampled run decides. The rule never accepts an ours row the node does not confirm, ours repeating or misordering a row, or a height where chainweb-data shows more canonical rows than ours."
 
 [[entry]]
 id = "cwd-events-missing-node"

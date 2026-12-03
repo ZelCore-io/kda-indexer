@@ -21,6 +21,7 @@ mod e3b;
 mod g;
 mod h;
 mod h2;
+mod shift;
 
 /// The node: every chain's cut at `tip`, the canonical hash per (chain, height) and the block
 /// `/poll` puts each request key in. Every path asked is logged.
@@ -9946,5 +9947,70 @@ fn coinbase_one_block_reads_one_chain_and_one_height() {
             "transactions"
         };
         assert!(coinbase_one_block(q, key, &v).is_err(), "{why}");
+    }
+}
+
+/// A malformed hash argument both sides refuse (`block(hash:)` given an account name): ours'
+/// `BAD_USER_INPUT` against the oracle's `INTERNAL_SERVER_ERROR` "Block not found", both with
+/// null data, is the allowlisted hit `/~graphql-malformed-input`. A hash-shaped argument, ours
+/// answering data for the malformed key, or ours failing with another code stays the unchecked
+/// diff (never `oracle-fault`).
+#[tokio::test]
+async fn malformed_hash_argument_both_refuse_is_allowlisted_only_when_ours_refuses() {
+    use crate::graphql::{MALFORMED_INPUT_PATH, ORACLE_FAULT_OURS_UNCHECKED_PATH};
+    let dir = tempfile::tempdir().unwrap();
+    let ours = Router::new().route(
+        "/graphql",
+        post(move |Json(req): Json<Value>| async move {
+            let err = |code: &str| {
+                json!({"data": {"block": null}, "errors": [{"message": "hash is not a hash",
+                    "path": ["block"], "extensions": {"code": code}}]})
+            };
+            Json(match req["variables"]["mode"].as_str().unwrap_or("") {
+                "data" => json!({"data": {"block": {"height": 1}}}),
+                "ise" => err("INTERNAL_SERVER_ERROR"),
+                _ => err("BAD_USER_INPUT"),
+            })
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(|| async {
+            Json(json!({"data": {"block": null}, "errors": [{"message":
+                "[ERROR][GRAPHQL][DB][DATA_MISSING] Block not found.", "path": ["block"],
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}))
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
+    let op = crate::graphql::parse_op(
+        "QB",
+        "query QB($hash: String!, $mode: String) { block(hash: $hash) { height } }",
+        false,
+    )
+    .unwrap();
+    let account = "k:22fbc926aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash_shaped = "QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(hash_shaped.len(), 43);
+    for (hash, mode, want, path) in [
+        (account, "refuse", "allowlisted", MALFORMED_INPUT_PATH),
+        (
+            hash_shaped,
+            "refuse",
+            "diff",
+            ORACLE_FAULT_OURS_UNCHECKED_PATH,
+        ),
+        (account, "data", "diff", ORACLE_FAULT_OURS_UNCHECKED_PATH),
+        (account, "ise", "diff", ORACLE_FAULT_OURS_UNCHECKED_PATH),
+    ] {
+        let vars = h7_vars(&[("hash", json!(hash)), ("mode", json!(mode))]);
+        let o = ctx
+            .gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
+            .await;
+        assert_eq!(o.class, want, "{hash} {mode}: {o:?}");
+        let rec = o.record.unwrap();
+        assert_eq!(rec.diff.len(), 1, "{mode}: {rec:?}");
+        assert_eq!(rec.diff[0].path, path, "{hash} {mode}");
     }
 }
