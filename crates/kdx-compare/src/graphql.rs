@@ -1422,7 +1422,34 @@ pub(crate) fn malformed_input_both_refuse(
             .is_some_and(|e| !e.is_empty())
 }
 
+/// Ours' own "not ready" error codes (`kdx-graphql` `error.rs`): the failing field is nulled in
+/// place and the rest of `data` kept. Only these make an error answer "ours' own error" in a
+/// node lane; every other code is a fault of ours (`a-error`).
+pub(crate) const OWN_ERROR_CODES: &[&str] = &["NOT_AVAILABLE", "TIMEOUT"];
+
+/// An answer's own errors ([`Answer::only_own_errors`]): why, and the errors (their `path`s name
+/// the nulled fields).
+pub(crate) struct OwnErrors {
+    pub note: String,
+    pub errors: Vec<Value>,
+}
+
 impl Answer {
+    /// HTTP 200 with a non-empty `errors` list, every error coded with one of
+    /// [`OWN_ERROR_CODES`].
+    pub(crate) fn only_own_errors(&self) -> bool {
+        let n = self
+            .body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let codes = self.error_codes();
+        self.status == 200
+            && n > 0
+            && codes.len() == n
+            && codes.iter().all(|c| OWN_ERROR_CODES.contains(&c.as_str()))
+    }
+
     pub(crate) fn error_codes(&self) -> Vec<String> {
         self.body
             .get("errors")
@@ -3662,38 +3689,36 @@ impl Ctx {
         op: &GqlOp,
         vars: &Map<String, Value>,
     ) -> Result<Value, Outcome> {
-        self.gql_a_data_as(ta, op, vars, None).await
+        self.gql_a_data_as(ta, op, vars, false)
+            .await
+            .map(|(data, _)| data)
     }
 
-    /// [`Ctx::gql_a_data`]; with `own_errors` set, an answer below 500 that carries `errors`
-    /// (ours' own error, such as `NOT_AVAILABLE`) is that class (the node lane's
-    /// `node-unprovable`), not `a-error`.
+    /// [`Ctx::gql_a_data`]; with `own_errors` set, an HTTP 200 answer whose `errors` all carry a
+    /// code of [`OWN_ERROR_CODES`] (ours' own "not ready", which nulls the failing fields in
+    /// place) is returned with its data and those errors, for the caller to prove what it can.
+    /// Any other error answer (another or a missing code, any status but 200, 5xx, transport)
+    /// stays `a-error`.
     pub(crate) async fn gql_a_data_as(
         &self,
         ta: &Target,
         op: &GqlOp,
         vars: &Map<String, Value>,
-        own_errors: Option<&str>,
-    ) -> Result<Value, Outcome> {
+        own_errors: bool,
+    ) -> Result<(Value, Option<OwnErrors>), Outcome> {
         match self.gql_fetch(ta, op, vars, 0, true).await {
-            Ok(a) if a.status < 500 && a.body.get("errors").is_none() => Ok(a.body["data"].clone()),
-            Ok(a) if a.status < 500 && own_errors.is_some() => Err(self.gql_record(
-                op,
-                vars,
-                ta,
-                "node",
-                Some(&a),
-                None,
-                "",
-                Vec::new(),
-                own_errors.unwrap_or_default(),
-                &[],
-                Some(format!(
-                    "ours' own error (HTTP {} errors {:?}): not node-checkable",
+            Ok(a) if a.status < 500 && a.body.get("errors").is_none() => {
+                Ok((a.body["data"].clone(), None))
+            }
+            Ok(a) if own_errors && a.only_own_errors() => {
+                let errors = a.body["errors"].as_array().cloned().unwrap_or_default();
+                let note = format!(
+                    "ours' own error (HTTP {} errors {:?})",
                     a.status,
                     a.error_codes()
-                )),
-            )),
+                );
+                Ok((a.body["data"].clone(), Some(OwnErrors { note, errors })))
+            }
             Ok(a) => Err(self.gql_record(
                 op,
                 vars,

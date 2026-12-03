@@ -8,8 +8,8 @@
 //! | `transactions(blockHash)` | the block's canonicity on the cut's branch first (a block off it: unprovable, its rows not refuted as orphans); then every row as above, and the list exact: the request keys of the block's payload, with a complete first page (never for `after`, `before` or `last`); `totalCount` when it is the number of rows listed |
 //! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and the list complete only for a complete first page (never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
 //! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours and at most [`LAST_HEIGHT_ABOVE`] below it; a difference is checked again after a short wait |
-//! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll`, the event at its index on name, parameters and `moduleHash`, the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index, each listed once; `totalCount` when it is the number of rows listed |
-//! | `networkInfo` | `networkId`, `nodeChains` and `numberOfChains` against the node's `/info`; `countersOfEachChain` `chainId` against the cut's chains and `blocksCount` against the cut's height less the chain's genesis height, within [`MAX_TIP_SKEW`] below and [`LAST_HEIGHT_ABOVE`] above (a difference checked again after a short wait); every other field unprovable, and ours' own errors (`errors` below HTTP 500) unprovable |
+//! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll`, the event at its index on name, parameters and `moduleHash`, the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index (by count per request key when rows carry no index; the coinbase by count per chain), each listed once; `totalCount` when it is the number of rows listed |
+//! | `networkInfo` | `networkId`, `nodeChains` and `numberOfChains` against the node's `/info`; `countersOfEachChain` `chainId` against the cut's chains and `blocksCount` against the cut's height less the chain's genesis height, within [`MAX_TIP_SKEW`] below and [`LAST_HEIGHT_ABOVE`] above (a difference checked again after a short wait); every other field unprovable; ours' own "not ready" errors (HTTP 200, every code `NOT_AVAILABLE` or `TIMEOUT`) leave the fields they null open and the rest proven (a provable difference wins), any other error answer is `a-error` |
 //! | `pactQuery` | each item's `status`, `result` and `error` against the node's own `/local` of the same code and data ([`query_cmd`]); code that reads the command's metadata is not checked, and ours' own server errors (`[ERROR][...]`, `"{}"`, [`pact_server_error`]) are unprovable, never compared as Pact errors |
 //!
 //! Classes: `match` only when every selected field is proven. [`NODE_DIFF`]: the node refutes
@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
-use crate::graphql::{GqlOp, VarDefault, PACT_ROOTS};
+use crate::graphql::{GqlOp, OwnErrors, VarDefault, PACT_ROOTS};
 use crate::graphql_replica::MAX_TIP_SKEW;
 use crate::graphql_window::{
     block_request_keys, decide, event_matches, payload_members, prepare_in, root_args, row_id,
@@ -418,9 +418,12 @@ impl Ctx {
                 w,
             )));
         }
-        // `networkInfo`: ours' own error (not ready, `/info` not read yet) is no answer to prove.
-        let own = (*sh == Shape::NetInfo).then_some(NODE_UNPROVABLE);
-        let data = match self.gql_a_data_as(ta, op, vars, own).await {
+        // `networkInfo`: ours' own "not ready" error nulls only the failing fields; the rest
+        // is still proven ([`Ctx::nc_net_info`]), and the nulled fields are left open.
+        let (data, own) = match self
+            .gql_a_data_as(ta, op, vars, *sh == Shape::NetInfo)
+            .await
+        {
             Ok(d) => d,
             Err(o) => return Check::Done(Box::new(o)),
         };
@@ -454,7 +457,7 @@ impl Ctx {
             Shape::LastHeight => Self::nc_last_height(&data, &cut),
             Shape::Pact => self.nc_pact(op, vars, &data, &mut st).await,
             Shape::Events => self.nc_events(ta, op, vars, &data, &cut, &mut st).await,
-            Shape::NetInfo => self.nc_net_info(&data, &cut, &mut st).await,
+            Shape::NetInfo => self.nc_net_info(&data, own.as_ref(), &cut, &mut st).await,
             Shape::Unprovable(_) => unreachable!("handled above"),
         };
         match r {
@@ -1257,6 +1260,10 @@ impl Ctx {
         }
         let mut node_tx: BTreeMap<(u8, String), Vec<i64>> = BTreeMap::new();
         let mut node_cb: BTreeMap<u8, usize> = BTreeMap::new();
+        // No block (a hash the node holds on none of the chains asked): an empty answer from
+        // ours is `match`, and rows from ours are all `more`. They are a Race only because
+        // `blocks` is empty, not because of any tip; the recheck finds them again and gives
+        // `node-diff`, so the class is right one recheck later.
         let mut near = blocks.is_empty();
         for (chain, h, hd) in &blocks {
             near |= near_tip(cut, Some(*chain), Some(*h));
@@ -1342,17 +1349,33 @@ impl Ctx {
         Ok(())
     }
 
-    /// `networkInfo`: the fields the node's `/info` and cut prove; the rest unprovable.
+    /// `networkInfo`: the fields the node's `/info` and cut prove; the rest unprovable. With
+    /// ours' own errors (`own`), a field ours nulled or an error's `path` names is open, and
+    /// every other field is still proven: a provable difference wins over the error.
     async fn nc_net_info(
         &self,
         data: &Value,
+        own: Option<&OwnErrors>,
         cut: &HashMap<u8, u64>,
         st: &mut Reads,
     ) -> Result<(), Fail> {
-        let ni = data
-            .get("networkInfo")
-            .and_then(Value::as_object)
-            .ok_or_else(|| Fail::unprovable("no `networkInfo` object in ours' data".into()))?;
+        let Some(ni) = data.get("networkInfo").and_then(Value::as_object) else {
+            let why = match own {
+                Some(o) => format!("{}: no `networkInfo` object in ours' data", o.note),
+                None => "no `networkInfo` object in ours' data".into(),
+            };
+            return Err(Fail::unprovable(why));
+        };
+        // The fields ours' own errors name (`path` ["networkInfo", <field>, ...]).
+        let named: BTreeSet<&str> = own
+            .into_iter()
+            .flat_map(|o| o.errors.iter())
+            .filter_map(|e| {
+                let p = e.get("path")?.as_array()?;
+                (p.first()?.as_str()? == "networkInfo").then_some(())?;
+                p.get(1)?.as_str()
+            })
+            .collect();
         self.h7_take(st).map_err(Fail::unprovable)?;
         let info = self.node.info().await.map_err(|e| {
             Fail::Class(
@@ -1367,6 +1390,10 @@ impl Ctx {
         let mut why: Vec<String> = Vec::new();
         for (k, a) in ni {
             let p = format!("/data/networkInfo/{k}");
+            if own.is_some() && (a.is_null() || named.contains(k.as_str())) {
+                open.push(format!("{k} (ours' own error)"));
+                continue;
+            }
             match k.as_str() {
                 "__typename" => {}
                 "networkId" => {
@@ -1510,10 +1537,15 @@ impl Ctx {
             return Err(Fail::Race(race, why.join("; ")));
         }
         if !open.is_empty() {
+            let pre = own.map(|o| format!("{}; ", o.note)).unwrap_or_default();
             return Err(Fail::unprovable(format!(
-                "fields the node does not prove: {}",
+                "{pre}fields the node does not prove: {}",
                 open.join(", ")
             )));
+        }
+        // Own errors that null no selected field and name none: still unprovable, never equal.
+        if let Some(o) = own {
+            return Err(Fail::unprovable(o.note.clone()));
         }
         Ok(())
     }

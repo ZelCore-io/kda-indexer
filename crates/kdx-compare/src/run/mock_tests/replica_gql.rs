@@ -71,7 +71,19 @@ pub(super) async fn side_gql(s: Side) -> String {
                 seen.1 += 1;
                 let h = tip_at(seen.0.saturating_sub(1));
                 match (s.body)(h) {
-                    Some(v) => Json(v).into_response(),
+                    // A body's `__status` (taken out of it) is the answer's HTTP status.
+                    Some(mut v) => {
+                        let status = v
+                            .as_object_mut()
+                            .and_then(|o| o.remove("__status"))
+                            .and_then(|c| c.as_u64())
+                            .and_then(|c| axum::http::StatusCode::from_u16(c as u16).ok());
+                        let mut r = Json(v).into_response();
+                        if let Some(c) = status {
+                            *r.status_mut() = c;
+                        }
+                        r
+                    }
                     None => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 }
             }

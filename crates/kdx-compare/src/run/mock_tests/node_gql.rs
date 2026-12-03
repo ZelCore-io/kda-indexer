@@ -1208,6 +1208,98 @@ async fn t6c_net_info_unprovable() {
     assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
 }
 
+/// An error answer of ours to `networkInfo`: `codes` (`None`: no code), HTTP `status`.
+fn ni_err(codes: &[Option<&str>], status: u16, data: Value) -> Value {
+    let errors: Vec<Value> = codes
+        .iter()
+        .map(|c| match c {
+            Some(c) => json!({"message": "failed", "extensions": {"code": c}}),
+            None => json!({"message": "failed"}),
+        })
+        .collect();
+    json!({"__status": status, "data": data, "errors": errors})
+}
+
+#[tokio::test]
+async fn t6c_net_info_own_error_codes() {
+    // Only HTTP 200 with every code NOT_AVAILABLE or TIMEOUT is ours' own "not ready".
+    for c in ["NOT_AVAILABLE", "TIMEOUT"] {
+        let o = case(
+            Some(ni_node()),
+            same(ni_err(&[Some(c)], 200, Value::Null)),
+            NI_DOC,
+            json!({}),
+        )
+        .await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{c}: {}", note(&o));
+    }
+    // Anything else is a fault of ours.
+    let faults: [(&[Option<&str>], u16); 6] = [
+        (&[Some("INTERNAL")], 200),
+        (&[Some("INTERNAL_SERVER_ERROR")], 200),
+        (&[Some("BAD_USER_INPUT")], 200),
+        (&[None], 200),
+        (&[Some("NOT_AVAILABLE"), Some("INTERNAL")], 200),
+        (&[Some("NOT_AVAILABLE")], 503),
+    ];
+    for (codes, status) in faults {
+        let o = case(
+            Some(ni_node()),
+            same(ni_err(codes, status, Value::Null)),
+            NI_DOC,
+            json!({}),
+        )
+        .await;
+        assert_eq!(o.class, "a-error", "{codes:?} HTTP {status}: {}", note(&o));
+    }
+    // A 4xx is ours' first-page fault: `diff`, as in every node lane, never unprovable.
+    let a = same(ni_err(&[Some("NOT_AVAILABLE")], 400, Value::Null));
+    let o = case(Some(ni_node()), a, NI_DOC, json!({})).await;
+    assert_eq!(o.class, "diff", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6c_net_info_own_error_partial() {
+    // NOT_AVAILABLE nulls `transactionCount` only: the other fields are still proven.
+    let partial = |network: &str| {
+        let mut v = ni_answer(200, 0);
+        v["data"]["networkInfo"]["networkId"] = json!(network);
+        v["data"]["networkInfo"]["transactionCount"] = Value::Null;
+        let mut e = ni_err(&[Some("NOT_AVAILABLE")], 200, v["data"].clone());
+        e["errors"][0]["path"] = json!(["networkInfo", "transactionCount"]);
+        e
+    };
+    let o = case(
+        Some(ni_node()),
+        same(partial("testnet04")),
+        NI_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("networkId"), "{}", note(&o));
+    // Every provable field right: the nulled field is open.
+    let o = case(
+        Some(ni_node()),
+        same(partial("mainnet01")),
+        NI_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("transactionCount"), "{}", note(&o));
+    // A field the error's path names is open even when ours did not null it.
+    let mut e = partial("mainnet01");
+    e["errors"][0]["path"] = json!(["networkInfo", "networkId"]);
+    e["data"]["networkInfo"]["networkId"] = json!("testnet04");
+    e["data"]["networkInfo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("transactionCount");
+    let o = case(Some(ni_node()), same(e), NI_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
 #[tokio::test]
 async fn t6c_net_info_node_down() {
     let o = case(None, same(ni_answer(200, 0)), NI_DOC, json!({})).await;

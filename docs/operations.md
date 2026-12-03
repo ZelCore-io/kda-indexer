@@ -778,10 +778,14 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    index in its transaction (`/poll`: name, parameters, module hash); the list is complete
    only for a first page without `after`, `before`, `last` or `first` (variable defaults
    included) of canonical blocks, against the events of `qualifiedEventName` in the block
-   payload's outputs, the coinbase's included. `networkInfo` proves `networkId`, `nodeChains`
+   payload's outputs, the coinbase's included, by request key and index (by count when rows
+   carry no index; the coinbase by count per chain). `networkInfo` proves `networkId`, `nodeChains`
    and `numberOfChains` against `/info`, and `countersOfEachChain` `chainId` and `blocksCount`
    against the cut (ours at most 20 blocks below and 3 above, checked again 10 s later);
-   every other field, and ours' own error answer, is `node-unprovable`.
+   every other field is `node-unprovable`. Ours' own "not ready" error answer (HTTP 200, every
+   error coded `NOT_AVAILABLE` or `TIMEOUT`) leaves the fields it nulls `node-unprovable` and
+   the other fields are still proven, so a provable difference is `node-diff`; any other error
+   answer (another or a missing code, any other status) is `a-error`.
    `lastBlockHeight` allows ours 3 blocks above the node's highest chain and
    checks a difference again 10 s later. `pactQuery` answers that are ours' own server errors
    (`[ERROR][...]` size limits, `"{}"` node failures) are `node-unprovable`. A variable not
