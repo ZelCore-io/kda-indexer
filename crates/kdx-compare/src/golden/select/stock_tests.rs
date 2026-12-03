@@ -531,7 +531,7 @@ fn connections_stay_out_of_every_other_parent() {
     assert!(planned(&tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { id tokenId crossChainTransfer { id amount block { hash } transaction { hash id result { ... on TransactionResult { goodResult gas logs eventCount } } } } } } } } }")).is_ok());
 }
 
-/// `Block.parent` has a resolver of its own. Under `crossChainTransfer.block` (up to 20 rows) it
+/// `Block.parent` has a resolver of its own. Under `crossChainTransfer.block` (up to 50 rows) it
 /// would multiply per row, so there the block is leaves only; everywhere else `Block` is as it was.
 #[test]
 fn cross_chain_transfer_block_has_no_parent() {

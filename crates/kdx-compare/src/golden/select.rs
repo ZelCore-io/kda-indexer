@@ -369,7 +369,7 @@ enum Ty {
 /// explorer's transaction page sends. Stock reads and sorts all of that transaction's rows
 /// before its `LIMIT first + 1`, so the list itself costs no more at 50 than at 20; what
 /// grows is `crossChainTransfer` (one indexed read chain per page row with an empty sender or
-/// receiver), at most 50 per connection instead of 20. Absent or null is stock's default page
+/// receiver), at most 50 per request instead of 20. Absent or null is stock's default page
 /// of 20.
 const MAX_CONNECTION_FIRST: u64 = 50;
 
