@@ -82,12 +82,15 @@ class Hour:
     """One hour of `n` distinct /txs/tx requests replayed through a fake kda-compare:
     `answer(i, again)` gives the pairs of item i (`again`: the re-check)."""
 
-    def __init__(self, n, answer, compare=COMPARE, dry=False, drop=(), probe=None, cfg=None, extra=()):
+    def __init__(self, n, answer, compare=COMPARE, dry=False, drop=(), probe=None, cfg=None, extra=(),
+                 golden=None):
         self.n, self.answer, self.compare, self.dry, self.drop = n, answer, compare, dry, set(drop)
         self.extra = list(extra)  # more request log lines
         # `probe(cmd)`: the stdout of a `probe-batch` run; default 20 clean blocks.
         self.probe, self.cfg = probe or good_probes, cfg or {}
         self.probe_cmds = []
+        # `golden(cmd)`: the stdout of a `golden replay` run; default 60 matching entries.
+        self.golden, self.golden_cmds = golden or good_golden, []
 
     def __enter__(self):
         self.d = tempfile.TemporaryDirectory()
@@ -106,6 +109,9 @@ class Hour:
         self.calls = []
 
         def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
+            if "golden" in cmd:
+                self.golden_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, self.golden(cmd), "")
             if "probe-batch" in cmd:
                 self.probe_cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, self.probe(cmd), "")
@@ -128,7 +134,7 @@ class Hour:
         for p in self.patches:
             p.start()
         cfg = dict(H.DEFAULTS, log=log, compare_bin="fake", compare_config=conf, out_dir=d,
-                   recheck_delay_s=0)
+                   recheck_delay_s=0, golden_dir=os.path.join(d, "golden"))
         cfg.update(self.cfg)
         self.rep = H.run(cfg, "2026-11-27T12", T0, T0 + 3_600_000, self.dry)
         return self.rep
@@ -158,6 +164,24 @@ def probe_line(c, h, *pairs, queries=5, skip=None, block=None, stats=None):
 def rechecks_of(cmd):
     """The --recheck plans of a probe-batch command."""
     return [json.loads(cmd[i + 1]) for i, x in enumerate(cmd) if x == "--recheck"]
+
+
+def golden_line(i, cl="match", pair="compat/golden", **record):
+    o = {"pair": pair, "class": cl, "allowlist": []}
+    if record:
+        o["record"] = record
+    return {"id": "golden:g%04d" % i, "family": "golden", "skip": None, "outcomes": [o]}
+
+
+def golden_out(*lines, n=None):
+    """A `golden replay` stdout: the lines, then the slice summary."""
+    return "".join(json.dumps(x) + "\n" for x in lines) + json.dumps(
+        {"id": "golden:slice", "family": "golden", "skip": "summary",
+         "slice": {"index": 0, "slices": 3, "size": n if n is not None else len(lines), "corpus": 300}}) + "\n"
+
+
+def good_golden(cmd, n=60):
+    return golden_out(*[golden_line(i) for i in range(n)])
 
 
 def good_probes(cmd, n=20):
@@ -268,7 +292,8 @@ class StockVsNodeNeverCountsTowardOurs(unittest.TestCase):
         for pair in ("cwd/node", "cwd/native", "oracle/nl", "kt/bal"):
             probe = (lambda cmd, pair=pair: "".join(json.dumps(probe_line(i % 20, 1000 + i, (pair, "match"))) + "\n"
                                                     for i in range(20)))
-            with Hour(300, lambda i, again, pair=pair: tagged(i, (pair, "match")), probe=probe) as rep:
+            with Hour(300, lambda i, again, pair=pair: tagged(i, (pair, "match")), probe=probe,
+                      golden=lambda cmd: golden_out()) as rep:
                 self.assertNotEqual(rep["v2"]["status"], "PASS", (pair, rep["v2"]))
                 fam = rep["v2"]["families"]
                 self.assertEqual((fam["node"]["compared"], fam["internal"]["compared"]), (0, 0), pair)
@@ -322,7 +347,8 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["v2"]["families"]["node"]["compared"], 250)
             pf = rep["v2"]["families"]["probe"]
             self.assertEqual((pf["implemented"], pf["attempted"], pf["compared"], pf["queries"]), (True, 20, 20, 200))
-            self.assertEqual(rep["v2"]["families"]["golden"], {"implemented": False})
+            gf = rep["v2"]["families"]["golden"]
+            self.assertEqual((gf["implemented"], gf["attempted"], gf["compared"]), (True, 60, 60))
             self.assertIn("v2=PASS unexplained=0", H.summary_text(rep))
 
     def test_each_referee_or_replica_difference_fails(self):
@@ -389,10 +415,14 @@ class V2Outcomes(unittest.TestCase):
                                                ("compat/node", "b-error" if i < 151 else "match"))) as rep:
             self.assertEqual(rep["v2"]["families"]["node"]["compared"], 99)
             self.assertEqual(codes(rep), {"floor-node"})
-        # A quiet hour: total floor, no acceptance path.
-        with Hour(150, all_good()) as rep:
+        # A quiet hour: total floor, no acceptance path (150 sampled + 20 probe blocks + 29
+        # golden entries = 199; the golden floor is missed too).
+        with Hour(150, all_good(), golden=lambda cmd: good_golden(cmd, 29)) as rep:
             self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
-            self.assertEqual(codes(rep), {"floor-total"})
+            self.assertEqual(codes(rep), {"floor-total", "floor-golden"})
+        # The same hour topped up by a full golden slice (150 + 20 + 60) passes.
+        with Hour(150, all_good()) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
 
     def test_unknown_roles_and_unattributed_outcomes_never_pass(self):
         with Hour(250, all_good(), compare=None) as rep:
@@ -500,6 +530,8 @@ class V2NeverHidesADifference(unittest.TestCase):
 
     def test_the_verdict_never_passes_with_any_failing_or_unattributed_class(self):
         fam, tot = H.v2_families([("equal", {"replica": {"equal"}, "node": {"equal"}})] * 300, 300)
+        fam["golden"] = H.golden_family({str(i): golden_line(i) for i in range(60)},
+                                        {"compat/golden": "golden"})[0]
         base = {"replay": {"classes": {}}, "follow": GOOD_FOLLOW, "served_lag_max": 0, "served": {},
                 "lines": 300, "sampled": 300}
         rep = dict(base, v2={"classes": {"equal": 300}, "families": fam, "total": tot, "roles": ROLES})
@@ -1154,3 +1186,97 @@ class ProbeFixRound1(unittest.TestCase):
             self.assertNotIn("lag", ex["probe:3:1003"], "no follow row for chain 3")
             self.assertEqual(rep["v2"]["status"], "FAIL")
             self.assertIn("(ours' chain 0 tip 10 is below height 1000)", H.summary_text(rep))
+
+
+class Golden(unittest.TestCase):
+    """T8: the golden replay family in v2."""
+
+    def run_golden(self, golden, **cfg):
+        return Hour(250, all_good(), golden=golden, cfg=cfg)
+
+    def test_a_clean_slice_passes_and_the_command_names_the_corpus_and_slot(self):
+        h = self.run_golden(None)
+        with h as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            gf = rep["v2"]["families"]["golden"]
+            self.assertEqual((gf["attempted"], gf["compared"], gf["floor"]), (60, 60, 50))
+            self.assertEqual(gf["slice"]["corpus"], 300)
+            self.assertIn("v2 golden: 60 of 60 entries compared (slice 0 of 3, corpus 300)", H.summary_text(rep))
+        cmd = h.golden_cmds[0]
+        self.assertEqual(cmd[cmd.index("--slot") + 1], str(H.golden_slot("2026-11-27T12")))
+        self.assertEqual(cmd[cmd.index("--slice") + 1], "100")
+        self.assertTrue(cmd[cmd.index("--corpus") + 1].endswith("golden"))
+        self.assertEqual(rep["status"], "PASS", "v1 does not read the golden family")
+
+    def test_rotation_slot_is_the_hour_since_the_epoch(self):
+        self.assertEqual(H.golden_slot("2026-11-27T12"), T0 // 3_600_000)
+        self.assertEqual(H.golden_slot("2026-11-27T13") - H.golden_slot("2026-11-27T12"), 1)
+
+    def test_a_golden_diff_is_unexplained_and_fails(self):
+        for cl in ("golden-diff", "shape-diff"):
+            lines = [golden_line(i) for i in range(59)] + [golden_line(59, cl, note="status 200 -> 200",
+                                                                       golden_sha256="a" * 64, new_sha256="b" * 64)]
+            with self.run_golden(lambda cmd, lines=lines: golden_out(*lines)) as rep:
+                self.assertEqual(rep["v2"]["status"], "FAIL", cl)
+                self.assertIn("unexplained", codes(rep), cl)
+                ex = rep["v2"]["golden_examples"][0]
+                self.assertEqual((ex["id"], ex["new_sha256"]), ("golden:g0059", "b" * 64))
+                self.assertIn("golden %s golden:g0059" % cl, H.summary_text(rep))
+
+    def test_ours_error_fails_and_shedding_is_not_compared(self):
+        lines = [golden_line(i, "a-error" if i == 0 else "match") for i in range(60)]
+        with self.run_golden(lambda cmd: golden_out(*lines)) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("ours-error", codes(rep))
+        lines = [golden_line(i, "golden-shed" if i < 11 else "match") for i in range(60)]
+        with self.run_golden(lambda cmd: golden_out(*lines)) as rep:
+            gf = rep["v2"]["families"]["golden"]
+            self.assertEqual((gf["compared"], gf["not_compared"]), (49, 11))
+            self.assertEqual(codes(rep), {"floor-golden"})
+
+    def test_a_reviewed_update_is_allowlisted(self):
+        lines = [golden_line(i, "allowlisted" if i == 0 else "match") for i in range(60)]
+        with self.run_golden(lambda cmd: golden_out(*lines)) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+
+    def test_corpus_or_manifest_error_is_a_config_fail(self):
+        line = {"id": "golden", "family": "golden", "skip": None, "outcomes": [
+            {"pair": "golden/config", "class": "golden-config", "allowlist": [],
+             "record": {"note": ["corpus.jsonl: sha256 differs from the manifest"]}}]}
+        with self.run_golden(lambda cmd: json.dumps(line) + "\n") as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("config-error", codes(rep))
+            self.assertTrue(any("sha256 differs" in r for r in rep["v2"]["reasons"]), rep["v2"]["reasons"])
+        # An update that would apply across builds is the same config error.
+        lines = [golden_line(i) for i in range(59)] + [golden_line(59, "golden-config", note="other build")]
+        with self.run_golden(lambda cmd: golden_out(*lines)) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("config-error", codes(rep))
+
+    def test_floor_of_50(self):
+        with self.run_golden(lambda cmd: good_golden(cmd, 49)) as rep:
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+            self.assertEqual(codes(rep), {"floor-golden"})
+        with self.run_golden(lambda cmd: good_golden(cmd, 50)) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+
+    def test_off_or_failing_is_inconclusive(self):
+        with Hour(250, all_good(), cfg={"golden_dir": None}) as rep:
+            self.assertEqual(codes(rep), {"floor-golden"})
+            self.assertIn("no golden_dir", rep["v2"]["families"]["golden"]["error"])
+        self.assertIsNone(H.DEFAULTS["golden_dir"], "no default corpus location")
+
+    def test_only_outcomes_whose_a_is_ours_count(self):
+        for pair in ("cwd/golden", "nosuch/golden", "compat/node"):
+            lines = [golden_line(i, pair=pair) for i in range(60)]
+            with self.run_golden(lambda cmd, lines=lines: golden_out(*lines)) as rep:
+                gf = rep["v2"]["families"]["golden"]
+                self.assertEqual((gf["attempted"], gf["compared"]), (0, 0), pair)
+                self.assertNotEqual(rep["v2"]["status"], "PASS", pair)
+                self.assertTrue({"floor-golden", "unattributed"} <= codes(rep), (pair, codes(rep)))
+
+    def test_dry_run_runs_no_golden(self):
+        h = Hour(250, all_good(), dry=True)
+        with h as rep:
+            self.assertEqual(rep["v2"]["families"]["golden"], {"implemented": True, "dry_run": True})
+        self.assertEqual(h.golden_cmds, [])

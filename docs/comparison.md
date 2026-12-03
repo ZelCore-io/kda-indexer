@@ -711,6 +711,88 @@ as proven.
   answers nearly always are. Each item's window outcome is counted in the hourly row stats;
   completeness itself is carried by the E1 probes.
 
+## Golden corpus
+
+Once the stock services are gone, a fixed set of answers that can no longer change on the
+chain keeps their evidence: the golden corpus (checker-after-oracles design, D). Any change in
+ours' answer to one of them is a regression, or a deliberate fix that a reviewed manifest entry
+names. The corpus holds captured client requests and answers: it lives on the hosts only,
+never in this repository. The repository keeps the golden-update manifest
+(`compare/golden/manifest.toml`), which holds ids and hashes only.
+
+**What qualifies.** `kda-compare golden classify` keeps a captured item only when all of
+these hold; every rejection is counted by reason in `classify.json`:
+
+- **Immutable.** The capture's filter still accepts the request (REST `/txs/tx` and `/txs/txs`
+  by one request key; GraphQL `transaction` by request key, `block` by hash, short
+  `blocksFromHeight` ranges with an end height), the bound was at least 1,000 heights below the
+  tip, and no height in either answer is above it. Anything tip-relative or account-state is
+  rejected, whatever its pins: balances, `lastBlockHeight`, `networkInfo`,
+  `completedBlockHeights`, `/txs/recent`, `/stats`, `/coins`, latest-N lists, an answer with a
+  balance or confirmations key, and items with a caveat (a cross-chain transfer that a later
+  block can complete, a cursor). An empty 2xx answer and a 404 are rejected: a later block
+  can fill them in.
+- **Stock-confirmed.** Ours and stock answered the same status and the same body (keys
+  sorted, numbers as written) when captured.
+- **Node-verified.** A 2xx answer goes through the compare config's node pairs
+  (`[<ours>, "node"]`, the same checks as the hourly replay) and must be `match` on at least
+  one and on every node pair. Ours' answer at classify time must still be the captured one, so
+  the node judged the answer that becomes golden. A 4xx edge answer (a malformed key, a short
+  search string) has no fact for the node to prove; it is kept on stock confirmation and the
+  live check.
+
+**Build or update the corpus** (an operator, on one host, then copy the directory unchanged to
+every host so that all hosts replay the same corpus):
+
+1. Capture while stock still runs (docs/operations.md, "Golden capture").
+2. Write a compare config whose pairs are only ours against the node, for example
+   `pairs = [["compat", "node"], ["gql", "node"]]`, with ours' compat and GraphQL targets.
+3. Run `kda-compare --config <that config> golden classify --capture <capture dir> --out <corpus dir>`.
+   It writes `corpus.jsonl` (one entry per line, sorted by id), `shapes.json` (the E6 shape
+   catalogue), `manifest.json` (the sha256 of both files and of every entry's answer) and
+   `classify.json`. Keep the directory private (it is created 0750, files 0640) and outside
+   the repository.
+4. Set `golden_dir` in the hourly check's config to the directory. It has no default: unset,
+   the golden family is off and the v2 verdict stays INCONCLUSIVE (`floor-golden`).
+
+Never edit `corpus.jsonl` or `manifest.json` by hand: a changed entry, a changed file or a
+manifest that does not list exactly the entries is a corpus error, and every hour's v2 verdict
+FAILs (`config-error`) until the directory is rebuilt or restored. Rebuild from a capture with
+step 3 into a new directory, then swap it in on every host.
+
+**Hourly replay.** The hourly check runs `kda-compare golden replay` on a slice of
+`golden_slice` entries (default 100). The slot is the hour since the epoch, so consecutive
+hours walk the whole corpus; a corpus of N entries is replayed once every `ceil(N / 100)`
+hours. Classes, pair `<ours>/golden`:
+
+| Class | Meaning | v2 |
+|---|---|---|
+| `match` | Same answer hash as the corpus | equal |
+| `golden-diff` | The answer changed | unexplained (FAIL) |
+| `shape-diff` | The answer changed and breaks the E6 shape catalogue (a status, key or type stock never answered, or a key stock always had is missing) | unexplained (FAIL) |
+| `allowlisted` | The change is a golden-update manifest entry of the running build | allowlisted |
+| `a-error` | Ours failed (transport, 5xx, a GraphQL error) | ours-error (FAIL) |
+| `golden-shed` | Ours' designed load shedding (429, the busy 503s, the GraphQL limit) | not compared |
+| `golden-config` | A corpus or manifest error, or an update that cannot apply to this build | config-error (FAIL) |
+
+The golden family counts only outcomes whose A is one of ours' targets. Its floor is 50
+compared entries per hour (below: INCONCLUSIVE, `floor-golden`), and compared entries top up
+the total floor in quiet hours.
+
+**A deliberate change to old answers** (PR #87, `creationTime`, is the example) needs an entry
+in `compare/golden/manifest.toml` in the same pull request: the entry id, the corpus hash, the
+new hash (both are in the hour's `golden-diff` record), the reason and the pull request number.
+The manifest is compiled into kda-compare, and an entry applies only when ours' `/metrics`
+reports the same git sha (`kdx_build_info`) as kda-compare's own build, from a clean tree. On a
+build mismatch the change is `golden-config`, never `allowlisted`. After the change is
+deployed everywhere, rebuild the corpus so the entry is no longer needed.
+
+**Shape catalogue (E6).** `shapes.json` holds, per captured shape, the statuses stock
+answered and, per JSON path, the value types stock used and the keys it always sent. It is
+learnt from every whole stock answer of the capture, kept or not. Today it is checked on the
+golden slice's changed answers only (to tell `shape-diff` from `golden-diff`); checking every
+sampled answer of the hour against it is still to come.
+
 ## What is not compared
 
 - **chainweb-data backfill time, CPU and disk IO:** not measured.

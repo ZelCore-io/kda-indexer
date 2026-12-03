@@ -1206,8 +1206,16 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
   v2 pairs at least 200; probes at least 15 blocks compared and 50 queries to ours on them
-  (`floor-probe`). The golden family is not built yet (`implemented: false`) and is not part
-  of the floor. There is no acceptance path.
+  (`floor-probe`); golden at least 50 entries of the hour's slice compared, counted only on
+  outcomes whose A is ours (`floor-golden`; compared entries top up the total). There is no
+  acceptance path.
+- Golden replay (D, `kda-compare golden replay`, after the probes within the same deadline):
+  `golden_slice` entries (default 100) of the corpus in `golden_dir` (no default: unset, the
+  family is off and v2 is INCONCLUSIVE), slot = the hour since the epoch, so the slices walk
+  the whole corpus. A changed answer (`golden-diff`, `shape-diff`) is unexplained and FAILs
+  v2; a corpus or golden-update manifest error (`golden-config`) is a config error and FAILs
+  v2; ours' designed load shedding (`golden-shed`) is not compared. v1 does not read the
+  golden family. Building and updating the corpus: docs/comparison.md, "Golden corpus".
 - Node-forward probes (E1, `kda-compare probe-batch`, run after the replay within the same
   deadline): `probe_blocks` canonical blocks (default 32) drawn with a seed derived from the
   hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
@@ -1299,8 +1307,9 @@ removed) shows up as NOT-ACCEPTED, never as a pass.
 
 While the stock services still run, `kda-compare golden capture` records their answers to
 requests whose answers can no longer change, so the set can be replayed against kda-indexer
-after the stock services are gone. It only captures; classifying the captures and replaying
-them is a later step.
+after the stock services are gone. It only captures; `kda-compare golden classify` turns a
+capture into the golden corpus, and the hourly check replays it (docs/comparison.md, "Golden
+corpus").
 
 ```sh
 kda-compare --config /etc/kda-indexer/compare-hourly.toml golden capture \

@@ -296,6 +296,52 @@ enum GoldenCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Classify a capture into the golden corpus: keep only stock-confirmed answers that
+    /// cannot change, 2xx ones verified by the config's node pairs (`[<ours>, "node"]`) and
+    /// still answered the same by ours. Writes corpus.jsonl, shapes.json (E6), manifest.json
+    /// and classify.json into `--out`. docs/comparison.md "Golden corpus".
+    Classify {
+        /// The capture's output directory (`golden capture --out`).
+        #[arg(long)]
+        capture: PathBuf,
+        /// The corpus directory to write (private data; keep it outside the repository).
+        #[arg(long)]
+        out: PathBuf,
+        /// ours' compat target (default: the first `kda_indexer_compat`).
+        #[arg(long)]
+        rest_ours: Option<String>,
+        /// ours' GraphQL target (default: the first `kda_indexer_graphql`).
+        #[arg(long)]
+        gql_ours: Option<String>,
+        /// Requests per second to ours.
+        #[arg(long, default_value_t = 5.0)]
+        rps_ours: f64,
+    },
+    /// Replay one hourly slice of the golden corpus against ours: one verdict line per entry
+    /// (family `golden`, pair `<ours>/golden`), then summary lines. A corpus or golden-update
+    /// manifest error prints one `golden-config` line and replays nothing.
+    Replay {
+        /// The corpus directory (`golden classify --out`).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Entries per slot.
+        #[arg(long, default_value_t = 100)]
+        slice: usize,
+        /// The slot (the hourly check passes the hour since the epoch).
+        #[arg(long)]
+        slot: u64,
+        /// ours' `/metrics` URL: its `kdx_build_info` must be this kda-compare's build for a
+        /// golden-update manifest entry to apply.
+        #[arg(long)]
+        ours_metrics: Option<String>,
+        #[arg(long)]
+        rest_ours: Option<String>,
+        #[arg(long)]
+        gql_ours: Option<String>,
+        /// Requests per second to ours.
+        #[arg(long, default_value_t = 5.0)]
+        rps_ours: f64,
+    },
 }
 
 #[tokio::main]
@@ -548,6 +594,51 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Golden {
             cmd: GoldenCmd::Prune { .. },
         } => Ok(()),
+        Cmd::Golden {
+            cmd:
+                GoldenCmd::Classify {
+                    capture,
+                    out,
+                    rest_ours,
+                    gql_ours,
+                    rps_ours,
+                },
+        } => {
+            let o = kdx_compare::golden::corpus::ClassifyOpts {
+                capture,
+                out,
+                rest: rest_ours,
+                gql: gql_ours,
+                rps: rps_ours,
+            };
+            let rep = kdx_compare::golden::corpus::classify(cfg, &o).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            Ok(())
+        }
+        Cmd::Golden {
+            cmd:
+                GoldenCmd::Replay {
+                    corpus,
+                    slice,
+                    slot,
+                    ours_metrics,
+                    rest_ours,
+                    gql_ours,
+                    rps_ours,
+                },
+        } => {
+            let o = kdx_compare::golden::corpus::ReplayOpts {
+                corpus,
+                slice,
+                slot,
+                ours_metrics,
+                rest: rest_ours,
+                gql: gql_ours,
+                rps: rps_ours,
+            };
+            let mut out = std::io::stdout();
+            kdx_compare::golden::corpus::replay(&cfg, &o, &mut out).await
+        }
         Cmd::Gen {
             count,
             print,
