@@ -663,16 +663,41 @@ impl Updates {
                 errs.push(format!("{who}: two entries for the same old answer"));
             }
         }
+        // A chain that comes back to an answer it replaced would never end: refused.
         if errs.is_empty() {
-            Ok(Updates(f.update))
-        } else {
-            Err(errs)
+            let all = Updates(f.update);
+            for u in &all.0 {
+                if all.chain(&u.id, &u.old_sha256).len() > all.0.len() {
+                    errs.push(format!(
+                        "golden-update {}: the updates of this id form a cycle",
+                        u.id
+                    ));
+                }
+            }
+            return if errs.is_empty() { Ok(all) } else { Err(errs) };
         }
+        Err(errs)
     }
 
     /// The update that replaces answer `old` of entry `id`, whatever its new answer.
     pub fn replacing(&self, id: &str, old: &str) -> Option<&Update> {
         self.0.iter().find(|u| u.id == id && u.old_sha256 == old)
+    }
+
+    /// The updates that apply one after another from answer `old` of entry `id` (A->B, then
+    /// B->C): empty when none replaces `old`. A cycle stops after one more step than there are
+    /// updates (refused by [`Updates::parse`]).
+    pub fn chain(&self, id: &str, old: &str) -> Vec<&Update> {
+        let mut out = Vec::new();
+        let mut cur = old;
+        while let Some(u) = self.replacing(id, cur) {
+            out.push(u);
+            if out.len() > self.0.len() {
+                break;
+            }
+            cur = &u.new_sha256;
+        }
+        out
     }
 
     fn find(&self, id: &str, old: &str, new: &str) -> Option<&Update> {
@@ -682,20 +707,76 @@ impl Updates {
     }
 }
 
+/// Whether this kda-compare's golden-update manifest is ours' ([`build_check`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Build {
+    /// Ours runs this kda-compare's clean build: the manifest applies.
+    Same,
+    /// Ours runs another known build (say a deploy not restarted yet): the manifest does not
+    /// apply, and an old answer it replaces is still right.
+    Other(String),
+    /// Whether ours carries the manifest is not known (ours' build unreadable, or kda-compare's
+    /// own build not clean): an entry the manifest touches is `golden-config`, never a `match`
+    /// or `allowlisted`.
+    Unknown(String),
+}
+
+impl Build {
+    pub fn usable(&self) -> bool {
+        *self == Build::Same
+    }
+
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Build::Same => None,
+            Build::Other(w) | Build::Unknown(w) => Some(w),
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        match self {
+            Build::Same => "same",
+            Build::Other(_) => "other",
+            Build::Unknown(_) => "unknown",
+        }
+    }
+}
+
 /// Whether the updates of this kda-compare may vouch for ours: both run the same clean build.
-pub fn build_check(compare: &str, ours: Option<&str>) -> Result<(), String> {
+pub fn build_check(compare: &str, ours: Option<&str>) -> Build {
     if compare == "unknown" || compare.is_empty() || compare.ends_with("-dirty") {
-        return Err(format!(
+        return Build::Unknown(format!(
             "kda-compare build {compare:?} is not a clean build"
         ));
     }
     match ours {
-        None => Err("ours' build is unknown (no --ours-metrics, or no kdx_build_info)".into()),
-        Some(o) if o != compare => Err(format!(
+        None => Build::Unknown(
+            "ours' build is unknown (no --ours-metrics, or no kdx_build_info)".into(),
+        ),
+        Some(o) if o != compare => Build::Other(format!(
             "the golden-update manifest is build {compare}'s, ours runs {o}"
         )),
-        Some(_) => Ok(()),
+        Some(_) => Build::Same,
     }
+}
+
+/// The corpus entries whose answer a chain of updates replaces (A->B, then B->C, the corpus
+/// still at A): a config error naming the id, because one hop at a time would explain B, an
+/// answer the next update replaced. `golden update` carries the chain into the corpus first.
+pub fn pending_chains(entries: &[Entry], updates: &Updates) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let c = updates.chain(&e.id, &e.sha256);
+            (c.len() > 1).then(|| {
+                format!(
+                    "golden-update {}: chained updates ({}) on the corpus' old answer: run `golden update` first",
+                    e.id,
+                    c.iter().map(|u| format!("pr{}", u.pr)).collect::<Vec<_>>().join(" -> ")
+                )
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -742,7 +823,7 @@ pub fn judge(
     e: &Entry,
     live: &Live,
     updates: &Updates,
-    build: &Result<(), String>,
+    build: &Build,
     shapes: &Catalogue,
 ) -> Judged {
     let j = |class, note: Option<String>| Judged {
@@ -775,33 +856,61 @@ pub fn judge(
     let now = a.sha256();
     if now == e.sha256 {
         // The running build's manifest replaces this answer: ours giving it back is a revert of
-        // a reviewed change, never a match.
-        if build.is_ok() {
-            if let Some(u) = updates.replacing(&e.id, &e.sha256) {
-                return Judged {
-                    new_sha256: Some(now),
-                    ..j(
-                        "golden-diff",
-                        Some(format!(
-                            "superseded answer returned (pr{}): this build's golden-update manifest replaces it with {}",
-                            u.pr, u.new_sha256
-                        )),
-                    )
-                };
+        // a reviewed change, never a match. With ours' build unknown it may be one: config.
+        if let Some(u) = updates.replacing(&e.id, &e.sha256) {
+            match build {
+                Build::Same => {
+                    return Judged {
+                        new_sha256: Some(now),
+                        ..j(
+                            "golden-diff",
+                            Some(format!(
+                                "superseded answer returned (pr{}): this build's golden-update manifest replaces it with {}",
+                                u.pr, u.new_sha256
+                            )),
+                        )
+                    }
+                }
+                Build::Unknown(why) => {
+                    return Judged {
+                        new_sha256: Some(now),
+                        ..j(
+                            "golden-config",
+                            Some(format!(
+                                "the golden-update manifest replaces this answer (pr{}), not judged: {why}",
+                                u.pr
+                            )),
+                        )
+                    }
+                }
+                Build::Other(_) => {}
             }
         }
         return j("match", None);
     }
     if let Some(u) = updates.find(&e.id, &e.sha256, &now) {
+        // A later update replaces this answer too: one hop never explains it.
+        if let Some(next) = updates.replacing(&e.id, &now) {
+            return Judged {
+                new_sha256: Some(now),
+                ..j(
+                    "golden-config",
+                    Some(format!(
+                        "golden-update chain: pr{} replaces this answer again (pr{}): run `golden update` first",
+                        next.pr, u.pr
+                    )),
+                )
+            };
+        }
         return match build {
-            Ok(()) => Judged {
+            Build::Same => Judged {
                 class: "allowlisted",
                 allowlist: vec![format!("golden-update:pr{}", u.pr)],
                 note: Some(u.reason.clone()),
                 new_sha256: Some(now),
                 shape: Vec::new(),
             },
-            Err(why) => Judged {
+            Build::Other(why) | Build::Unknown(why) => Judged {
                 new_sha256: Some(now),
                 ..j(
                     "golden-config",
@@ -1020,7 +1129,7 @@ pub async fn replay(
         "{}",
         json!({"id": "golden:build", "family": "golden", "skip": "summary",
                "build": {"compare": COMPARE_BUILD, "ours": ours_build, "updates": updates.0.len(),
-                         "updates_usable": build.is_ok(), "why": build.err(),
+                         "updates_usable": build.usable(), "state": build.state(), "why": build.why(),
                          "corpus_manifest_sha256": corpus.manifest_sha256}})
     )?;
     Ok(())
@@ -1032,9 +1141,14 @@ pub async fn replay_corpus(
     o: &ReplayOpts,
     corpus: &Corpus,
     updates: &Updates,
-    build: &Result<(), String>,
+    build: &Build,
     out: &mut (dyn Write + Send),
 ) -> anyhow::Result<()> {
+    let chained = pending_chains(&corpus.entries, updates);
+    if !chained.is_empty() {
+        writeln!(out, "{}", config_line(&chained))?;
+        return Ok(());
+    }
     let ours = Ours::new(cfg, o.rest.as_deref(), o.gql.as_deref(), o.rps)?;
     let (picked, k, slices) = slice(&corpus.entries, o.slot, o.slice);
     for e in &picked {
@@ -1351,17 +1465,35 @@ pub async fn update(cfg: CompareConfig, o: &UpdateOpts) -> anyhow::Result<Value>
         "{} exists: write the updated corpus to a new directory",
         o.out.display()
     );
+    let ours = update_ours(&cfg, o.rest.as_deref(), o.gql.as_deref(), o.rps)?;
     let ours_build = super::capture::ours_build(&o.ours_metrics).await;
-    build_check(COMPARE_BUILD, ours_build.as_deref()).map_err(anyhow::Error::msg)?;
+    let build = build_check(COMPARE_BUILD, ours_build.as_deref());
+    if let Some(why) = build.why() {
+        anyhow::bail!("{why}");
+    }
     let ours_build = ours_build.unwrap_or_default();
-    let ours = Ours::new(&cfg, o.rest.as_deref(), o.gql.as_deref(), o.rps)?;
-    let ctx = if cfg.pairs.iter().any(|(_, b)| b == "node") {
-        Some(crate::run::Ctx::new(cfg).await?)
-    } else {
-        tracing::warn!("no [<ours>, \"node\"] pair in the config: every updated entry is dropped");
-        None
-    };
-    update_entries(&corpus, &updates, &ours, ctx.as_ref(), &ours_build, o).await
+    let ctx = crate::run::Ctx::new(cfg).await?;
+    update_entries(&corpus, &updates, &ours, Some(&ctx), &ours_build, o).await
+}
+
+/// ours' targets for `golden update` ([`Ours::new`]), each the A side of a `[<ours>, "node"]`
+/// pair: the node verifies pair A's answer, so another target's answer would be accepted
+/// unverified.
+pub fn update_ours(
+    cfg: &CompareConfig,
+    rest: Option<&str>,
+    gql: Option<&str>,
+    rps: f64,
+) -> anyhow::Result<Ours> {
+    let o = Ours::new(cfg, rest, gql, rps)?;
+    for t in [&o.rest, &o.gql].into_iter().flatten() {
+        anyhow::ensure!(
+            cfg.pairs.iter().any(|(a, b)| *a == t.name && b == "node"),
+            "target {0} is not the A side of a [\"{0}\", \"node\"] pair in the config: name only ours' targets with a node pair (--rest-ours, --gql-ours)",
+            t.name
+        );
+    }
+    Ok(o)
 }
 
 /// The update of a loaded corpus (no file reads; ours and the node only), then the write.
@@ -1377,10 +1509,14 @@ pub async fn update_entries(
     let mut accepted = Vec::new();
     let mut dropped = Vec::new();
     for e in &corpus.entries {
-        let Some(u) = updates.replacing(&e.id, &e.sha256) else {
+        // A chain (A->B, then B->C) is carried to its last answer in one step; only that
+        // answer is read, verified and kept.
+        let chain = updates.chain(&e.id, &e.sha256);
+        let Some(u) = chain.last().copied() else {
             entries.push(e.clone());
             continue;
         };
+        let prs: Vec<u64> = chain.iter().map(|u| u.pr).collect();
         let (_, l1) = ours.ask(&e.request).await;
         let l1 = match l1 {
             Live::Answer(a, _) => Some(a),
@@ -1400,11 +1536,11 @@ pub async fn update_entries(
         match apply_update(e, u, l1.as_ref(), &node, again.as_ref(), ours_build) {
             Ok(n) => {
                 accepted.push(
-                    json!({"id": e.id, "old_sha256": e.sha256, "new_sha256": n.sha256, "pr": u.pr}),
+                    json!({"id": e.id, "old_sha256": e.sha256, "new_sha256": n.sha256, "pr": u.pr, "chain": prs}),
                 );
                 entries.push(n);
             }
-            Err(why) => dropped.push(json!({"id": e.id, "pr": u.pr, "reason": why})),
+            Err(why) => dropped.push(json!({"id": e.id, "pr": u.pr, "chain": prs, "reason": why})),
         }
     }
     let sha = write_corpus_atomic(&o.out, &entries, &corpus.shapes)?;

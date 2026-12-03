@@ -804,7 +804,10 @@ The manifest is compiled into kda-compare, and an entry applies only when ours' 
 reports the same git sha (`kdx_build_info`) as kda-compare's own build, from a clean tree. On a
 build mismatch the change is `golden-config`, never `allowlisted`. With the build matching,
 ours answering the entry's old hash is a `golden-diff` (the reviewed change was reverted),
-never a `match`.
+never a `match`. With ours' build unknown (`/metrics` unreadable, or kda-compare not built
+from a clean tree) that old hash is `golden-config`; only a known other build (a deploy not
+restarted yet) keeps it a `match`. Updates chained on one id (A to B, then B to C) while the
+corpus still holds A are a config error naming the id, until `golden update` has run.
 
 **Carry the change into the corpus** once the build is deployed (stock is no longer needed):
 
@@ -814,9 +817,12 @@ kda-compare --config <compare config> golden update --corpus <corpus dir> --out 
 ```
 
 It needs the source corpus to verify and to match the config's `golden_manifest_sha256`, and
-ours to run this kda-compare's clean build. For every entry the build's manifest replaces
-(same id, the corpus hash as `old_sha256`) it re-reads ours and keeps the entry with the new
-answer only when ours answers the manifest's `new_sha256` (before and after the node check),
+ours to run this kda-compare's clean build. Each ours target (named, or the one of its kind)
+must be the A side of a `[<ours>, "node"]` pair, or the command refuses to run. For every
+entry the build's manifest replaces (same id, the corpus hash as `old_sha256`; a chain of
+updates is followed to its last `new_sha256`, the only answer read and verified) it re-reads
+ours and keeps the entry with the new answer only when ours answers that `new_sha256`
+exactly (before and after the node check),
 the answer still passes the immutability rules (filter at the entry's bound, no caveat,
 nothing tip-relative, no height above the bound, a non-empty 2xx JSON answer without GraphQL
 errors) and the config's node pairs verify it as classify does. Otherwise the entry is dropped,

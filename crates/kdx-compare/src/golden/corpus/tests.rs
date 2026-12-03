@@ -253,11 +253,20 @@ fn update_manifest_is_validated() {
 
 #[test]
 fn build_check_needs_the_same_clean_build() {
-    assert!(build_check("abc123", Some("abc123")).is_ok());
-    assert!(build_check("abc123", Some("def456")).is_err());
-    assert!(build_check("abc123", None).is_err());
-    assert!(build_check("abc123-dirty", Some("abc123-dirty")).is_err());
-    assert!(build_check("unknown", Some("unknown")).is_err());
+    assert_eq!(build_check("abc123", Some("abc123")), Build::Same);
+    assert!(matches!(
+        build_check("abc123", Some("def456")),
+        Build::Other(_)
+    ));
+    assert!(matches!(build_check("abc123", None), Build::Unknown(_)));
+    assert!(matches!(
+        build_check("abc123-dirty", Some("abc123-dirty")),
+        Build::Unknown(_)
+    ));
+    assert!(matches!(
+        build_check("unknown", Some("unknown")),
+        Build::Unknown(_)
+    ));
 }
 
 #[test]
@@ -265,8 +274,8 @@ fn judge_classes() {
     let e = accept(&rec(1)).unwrap();
     let shapes = learn_shapes(&[rec(1), rec(2)]);
     let none = Updates::default();
-    let ok: Result<(), String> = Ok(());
-    let j = |l: &Live, u: &Updates, b: &Result<(), String>| judge(&e, l, u, b, &shapes);
+    let ok = Build::Same;
+    let j = |l: &Live, u: &Updates, b: &Build| judge(&e, l, u, b, &shapes);
     assert_eq!(j(&live(&e.answer), &none, &ok).class, "match");
     // A value changed, same shape: golden-diff, with the new hash for a manifest entry.
     let changed = Answer::new(
@@ -303,7 +312,7 @@ fn judge_classes() {
         ("allowlisted", vec!["golden-update:pr87".to_string()])
     );
     assert_eq!(
-        j(&live(&changed), &u, &Err("other build".into())).class,
+        j(&live(&changed), &u, &Build::Other("other build".into())).class,
         "golden-config"
     );
     // The update names another new answer: still a diff.
@@ -504,13 +513,13 @@ fn h1_a_superseded_answer_is_a_golden_diff_when_the_build_carries_the_update() {
     }]);
     // Ours runs the build whose manifest replaces the answer, and gives the old one back: a
     // revert of the reviewed change.
-    let j = judge(&e, &live(&e.answer), &u, &Ok(()), &shapes);
+    let j = judge(&e, &live(&e.answer), &u, &Build::Same, &shapes);
     assert_eq!(j.class, "golden-diff");
     let note = j.note.unwrap();
     assert!(note.contains("superseded answer returned (pr87)"), "{note}");
     assert_eq!(j.new_sha256.as_deref(), Some(e.sha256.as_str()));
     // Another build (the update not deployed): the old answer is still right.
-    let other: Result<(), String> = Err("other build".into());
+    let other = Build::Other("other build".into());
     assert_eq!(
         judge(&e, &live(&e.answer), &u, &other, &shapes).class,
         "match"
@@ -519,13 +528,13 @@ fn h1_a_superseded_answer_is_a_golden_diff_when_the_build_carries_the_update() {
     let mut u2 = u.clone();
     u2.0[0].id = "id9999".into();
     assert_eq!(
-        judge(&e, &live(&e.answer), &u2, &Ok(()), &shapes).class,
+        judge(&e, &live(&e.answer), &u2, &Build::Same, &shapes).class,
         "match"
     );
     let mut u3 = u.clone();
     u3.0[0].old_sha256 = sha('c');
     assert_eq!(
-        judge(&e, &live(&e.answer), &u3, &Ok(()), &shapes).class,
+        judge(&e, &live(&e.answer), &u3, &Build::Same, &shapes).class,
         "match"
     );
 }
@@ -896,4 +905,190 @@ fn m3_update_writes_atomically() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(left, ["new"], "{left:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 2 (PR #122 re-review): L-a, L-b, L-c
+// ---------------------------------------------------------------------------------------------
+
+fn upd(id: &str, old: &str, new: &str, pr: u64) -> Update {
+    Update {
+        id: id.into(),
+        old_sha256: old.into(),
+        new_sha256: new.into(),
+        reason: "synthetic".into(),
+        pr,
+    }
+}
+
+#[test]
+fn la_a_replaced_answer_with_ours_build_unknown_is_golden_config() {
+    let (e, u, new) = updated_pair();
+    let shapes = learn_shapes(&[rec(1)]);
+    let us = Updates(vec![u]);
+    let unknown = Build::Unknown("ours' build is unknown".into());
+    // The old answer the manifest replaces, ours' build unreadable: may be a revert, never a
+    // match.
+    let j = judge(&e, &live(&e.answer), &us, &unknown, &shapes);
+    assert_eq!(j.class, "golden-config");
+    let note = j.note.unwrap();
+    assert!(note.contains("pr87") && note.contains("unknown"), "{note}");
+    // The new answer with the build unknown stays a config error, never allowlisted.
+    assert_eq!(
+        judge(&e, &live(&new), &us, &unknown, &shapes).class,
+        "golden-config"
+    );
+    // Another known build (not restarted yet): the old answer is still right.
+    let other = Build::Other("ours runs def".into());
+    assert_eq!(
+        judge(&e, &live(&e.answer), &us, &other, &shapes).class,
+        "match"
+    );
+}
+
+#[tokio::test]
+async fn lb_chained_updates_are_a_config_fail_until_golden_update() {
+    let (e, _, new) = updated_pair();
+    let (a, b, c) = (e.sha256.clone(), new.sha256(), sha('c'));
+    let chain = Updates(vec![upd(&e.id, &a, &b, 1), upd(&e.id, &b, &c, 2)]);
+    // The manifest itself is valid; a cycle is not.
+    let toml_of = |us: &[Update]| {
+        let mut t = format!("format = \"{UPDATE_FORMAT}\"\n");
+        for u in us {
+            t += &format!(
+                "[[update]]\nid = \"{}\"\nold_sha256 = \"{}\"\nnew_sha256 = \"{}\"\nreason = \"r\"\npr = {}\n",
+                u.id, u.old_sha256, u.new_sha256, u.pr
+            );
+        }
+        t
+    };
+    assert_eq!(Updates::parse(&toml_of(&chain.0)).unwrap().0.len(), 2);
+    let cyc = [upd(&e.id, &a, &b, 1), upd(&e.id, &b, &a, 2)];
+    let errs = Updates::parse(&toml_of(&cyc)).unwrap_err();
+    assert!(errs.iter().any(|x| x.contains("cycle")), "{errs:?}");
+    // The corpus still at A: a config error naming the id.
+    let errs = pending_chains(std::slice::from_ref(&e), &chain);
+    assert_eq!(errs.len(), 1);
+    assert!(
+        errs[0].contains(&e.id) && errs[0].contains("pr1 -> pr2"),
+        "{errs:?}"
+    );
+    // At B (after `golden update` of pr1): one hop, no error.
+    let at_b = Entry {
+        sha256: b.clone(),
+        ..e.clone()
+    };
+    assert!(pending_chains(&[at_b], &chain).is_empty());
+    // Ours answering B (a revert of pr2) is never explained by pr1 alone.
+    let shapes = learn_shapes(&[rec(1)]);
+    assert_eq!(
+        judge(&e, &live(&new), &chain, &Build::Same, &shapes).class,
+        "golden-config"
+    );
+    // The replay: one config line, nothing asked.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let cfg = cfg_for(&compat_mock(calls.clone()).await);
+    let dir = tempfile::tempdir().unwrap();
+    write_corpus(dir.path(), &corpus_of(3), &learn_shapes(&[rec(0)])).unwrap();
+    let corpus = load_corpus(dir.path()).unwrap();
+    let o = ReplayOpts {
+        corpus: dir.path().to_path_buf(),
+        slice: 3,
+        slot: 0,
+        ours_metrics: None,
+        rest: None,
+        gql: None,
+        rps: 100.0,
+    };
+    let mut out = Vec::new();
+    replay_corpus(&cfg, &o, &corpus, &chain, &Build::Same, &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let l: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(l["outcomes"][0]["class"], "golden-config");
+    assert!(l.to_string().contains("golden-update id0001"), "{l}");
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn lb_golden_update_follows_a_chain_to_its_last_answer() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let cfg = cfg_for(&compat_mock(calls.clone()).await);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("corpus");
+    write_corpus(&src, &corpus_of(3), &learn_shapes(&[rec(0)])).unwrap();
+    let corpus = load_corpus(&src).unwrap();
+    let (e, _, new) = updated_pair();
+    let ours = Ours::new(&cfg, None, None, 100.0).unwrap();
+    let run = |us: Updates, out: &str| {
+        let o = UpdateOpts {
+            corpus: src.clone(),
+            out: dir.path().join(out),
+            ours_metrics: String::new(),
+            rest: None,
+            gql: None,
+            rps: 100.0,
+        };
+        let (corpus, ours) = (&corpus, &ours);
+        async move {
+            update_entries(corpus, &us, ours, None, "abc", &o)
+                .await
+                .unwrap()
+        }
+    };
+    // A -> B -> ours' answer: ours is checked against the last hash only, and goes on to the
+    // node check (no node here, so dropped there), not refused as "not the update" of pr1.
+    let to_last = Updates(vec![
+        upd(&e.id, &e.sha256, &sha('b'), 1),
+        upd(&e.id, &sha('b'), &new.sha256(), 2),
+    ]);
+    let rep = run(to_last, "out-1").await;
+    let d = &rep["dropped"][0];
+    assert_eq!(
+        (d["id"].clone(), d["pr"].clone(), d["chain"].clone()),
+        (json!("id0001"), json!(2), json!([1, 2])),
+        "{rep}"
+    );
+    assert!(
+        d["reason"].as_str().unwrap().starts_with("node-unverified"),
+        "{rep}"
+    );
+    // A -> ours' answer -> C: ours gives the middle answer, which pr2 replaced: dropped.
+    let past = Updates(vec![
+        upd(&e.id, &e.sha256, &new.sha256(), 1),
+        upd(&e.id, &new.sha256(), &sha('c'), 2),
+    ]);
+    let rep = run(past, "out-2").await;
+    let why = rep["dropped"][0]["reason"].as_str().unwrap();
+    assert!(
+        why.starts_with("not-the-update") && why.contains(&sha('c')),
+        "{rep}"
+    );
+}
+
+#[test]
+fn lc_golden_update_needs_ours_to_be_a_node_pairs_a() {
+    let mut cfg = cfg_for("http://127.0.0.1:9");
+    let err = update_ours(&cfg, Some("compat"), None, 1.0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("not the A side"), "{err}");
+    assert!(update_ours(&cfg, None, None, 1.0).is_err());
+    cfg.pairs = vec![("compat".into(), "node".into())];
+    assert_eq!(
+        update_ours(&cfg, Some("compat"), None, 1.0)
+            .unwrap()
+            .rest
+            .unwrap()
+            .name,
+        "compat"
+    );
+    // A peer of the same kind without a node pair is refused by name.
+    let mut two = two_compat_cfg("http://127.0.0.1:9", "http://127.0.0.1:8");
+    two.pairs = vec![("compat".into(), "node".into())];
+    assert!(update_ours(&two, Some("a-peer"), None, 1.0).is_err());
+    assert!(update_ours(&two, Some("compat"), None, 1.0).is_ok());
 }

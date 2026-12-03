@@ -1220,6 +1220,12 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   v2; a corpus or golden-update manifest error (`golden-config`) is a config error and FAILs
   v2; ours' designed load shedding (`golden-shed`) is not compared. v1 does not read the
   golden family. Building and updating the corpus: docs/comparison.md, "Golden corpus".
+- Golden-update builds: an entry of `compare/golden/manifest.toml` applies only when ours'
+  `kdx_build_info` sha equals kda-compare's own sha from a clean tree. kda-compare's sha gets
+  `-dirty` when its tree has uncommitted changes, kda-indexer's never does, so binaries built
+  from a dirty tree never match: every corpus entry an update touches is then `golden-config`
+  (FAIL) each hour it is replayed, never `match` or `allowlisted`, as when ours' `/metrics`
+  cannot be read. Build both from one clean tree (`make build`, one deb).
 - Node-forward probes (E1, `kda-compare probe-batch`, run after the replay within the same
   deadline): `probe_blocks` canonical blocks (default 32) drawn with a seed derived from the
   hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
