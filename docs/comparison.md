@@ -491,8 +491,11 @@ wrong. Each entry names the function and the read in `node_read`:
   at the row's chain and height says another block (`orphan-rows-txs`, `oracle-orphan`,
   `oracle-orphan-rows`, `graphql-r58-oracle-orphan-dupes`, `graphql-r97-oracle-chain-dupes`,
   `graphql-orphan-page-shift`, `cwd-recent-orphan-block`). Canonicity is read on the branch of
-  the node's cut (`header/branch` with the cut's hash as `upper`), never the plain `header`
-  range by height, which lists forks too. Two of these settle more than the orphan row:
+  a node cut read fresh for the rule's compare (`header/branch` with that cut's hash as
+  `upper`), never the plain `header` range by height, which lists forks too, and never the
+  cut the run read at startup or last refreshed: a reorg since then can leave that cut naming
+  the orphan, which would hide ours serving it or missing a row of the new canonical block.
+  Heights at least 20 below the run's cut are cached across compares. Two of these settle more than the orphan row:
   - `graphql-orphan-page-shift`: on a one-height `blocksFromHeight` page, stock's orphan
     pushes a canonical block of another chain to its next page. Accepted only when ours'
     blocks are exactly the node's canonical set for the requested chains at that height,

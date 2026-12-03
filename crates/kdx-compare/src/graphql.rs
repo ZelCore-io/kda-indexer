@@ -3206,7 +3206,7 @@ impl Ctx {
         blocks: Vec<crate::graphql_norm::BlockDupe>,
         b: &mut Answer,
     ) -> usize {
-        let mut cache = HashMap::new();
+        let mut cache = crate::run::CanonCache::default();
         let mut checks = 0usize;
         let mut drop = Vec::new();
         for d in blocks.into_iter().take(ROW_RULE_CHECKS) {

@@ -72,6 +72,13 @@ pub(super) struct NodeMock {
     pub cut_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// The cut's height on these chains instead of `tip` (a chain behind or ahead).
     pub cut_heights: HashMap<u8, u64>,
+    /// A reorg after the run's first cut read: from the `reorg_at_cut`-th cut on (0: the
+    /// second), `header/branch` answers this block at (chain, height); earlier cuts' branches
+    /// still answer `canon`'s, and nothing above `pre_reorg_top` when set. Set, the k-th cut
+    /// read answers hashes `cut-<c>-r<k>`.
+    pub reorg: HashMap<(u8, u64), String>,
+    pub reorg_at_cut: usize,
+    pub pre_reorg_top: Option<u64>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -106,7 +113,7 @@ async fn node_server(n: NodeMock) -> String {
         .route(
             "/chainweb/0.0/mainnet01/cut",
             get(|State(n): State<NodeMock>| async move {
-                n.cut_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nth = n.cut_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let k = n.moving_cut.as_ref().map(|m| {
                     let mut k = m.lock().unwrap();
                     *k += 1;
@@ -114,6 +121,7 @@ async fn node_server(n: NodeMock) -> String {
                 });
                 let (tip, sfx) = match k {
                     Some(k) => (n.tip + k - 1, format!("-{k}")),
+                    None if !n.reorg.is_empty() => (n.tip, format!("-r{nth}")),
                     None => (n.tip, String::new()),
                 };
                 let hashes: serde_json::Map<String, Value> = (0..20u8)
@@ -148,12 +156,23 @@ async fn node_server(n: NodeMock) -> String {
                         let k: u64 = u.rsplit('-').next()?.parse().ok()?;
                         Some(n.tip + k - 1)
                     });
+                    // A reorg: a branch from a cut read after the first one.
+                    let reorged = body
+                        .pointer("/upper/0")
+                        .and_then(Value::as_str)
+                        .and_then(|u| u.rsplit_once("-r"))
+                        .and_then(|(_, k)| k.parse::<usize>().ok())
+                        .is_some_and(|k| k >= n.reorg_at_cut.max(2));
                     // The canonical header at each height: `canon`'s block (its stored
                     // header when `headers` holds it), else the only header stored there.
                     let items: Vec<Value> = (lo..=hi)
                         .filter(|h| n.branch_top.is_none_or(|top| *h <= top))
                         .filter(|h| from_cut.is_none_or(|top| *h <= top))
+                        .filter(|h| reorged || n.pre_reorg_top.is_none_or(|top| *h <= top))
                         .filter_map(|h| {
+                            if let Some(x) = n.reorg.get(&(c, h)).filter(|_| reorged) {
+                                return Some(json!({"height": h, "hash": x, "chainId": c}));
+                            }
                             if let Some(x) = n.branch.get(&(c, h)) {
                                 return Some(x.clone());
                             }

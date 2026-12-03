@@ -303,7 +303,7 @@ impl Ctx {
     /// `FLOOR_CHECKS` live, `REFEREE_FLOOR_CHECKS` in the referee, both in `graphql_window`)
     /// is canonical there on the node: its `/poll` entry is in the row's block at the row's
     /// height. One read of the run's budget per chain chunk; a coinbase row is placed by its
-    /// block's coinbase output instead (two reads per height).
+    /// block's coinbase output instead (three reads per height: cut, header, payload).
     pub(super) async fn node_places_at_floor(
         &self,
         req: &Request,
@@ -375,8 +375,8 @@ impl Ctx {
     }
 
     /// The payload outputs of the block the node holds canonical at (`chain`, `height`) on the
-    /// cut's branch, which must be `block`: the header read, then the payload read (two reads
-    /// of the run's budget).
+    /// branch of the node's cut read now, which must be `block`: the cut, the header, then the
+    /// payload (three reads of the run's budget).
     async fn node_coinbase_payload(
         &self,
         req: &Request,
@@ -384,13 +384,12 @@ impl Ctx {
         h: u64,
         bh: &str,
     ) -> Result<Value, String> {
-        if !self.gql.take_node_read() {
-            return Err("the node read cap is reached".into());
-        }
-        self.count_request(req.route.as_str(), "node", 1);
-        let hd = canonical_header(&self.node, &self.tips, c, h)
-            .await
-            .map_err(|e| format!("header read failed: {e:#}"))?
+        // On the branch of a cut read now, not the run's cut (a reorg since can leave that
+        // one naming an orphan).
+        let mut st = crate::graphql_window::Reads::labelled("orphan-check");
+        let hd = self
+            .h7_canonical(c, h, &mut st)
+            .await?
             .ok_or_else(|| format!("no canonical header at chain {c} height {h}"))?;
         if hd.get("hash").and_then(Value::as_str) != Some(bh) {
             return Err(format!(
@@ -415,7 +414,7 @@ impl Ctx {
 
     /// A coinbase row only ours lists: the node's canonical block at its (chain, height), on
     /// the cut's branch, is the row's, and its coinbase output pays `account` exactly the
-    /// row's amount (two node reads, within the run's cap).
+    /// row's amount (three node reads, within the run's cap).
     async fn node_pays_coinbase(
         &self,
         req: &Request,
@@ -466,7 +465,7 @@ impl Ctx {
         if rows.len() > NODE_GAP_CHECKS {
             return Err(format!("{} rows, over {NODE_GAP_CHECKS}", rows.len()));
         }
-        let (mut cache, mut checks) = (HashMap::new(), 0usize);
+        let (mut cache, mut checks) = (CanonCache::default(), 0usize);
         for (c, keys) in by_chain {
             for chunk in keys.chunks(NODE_POLL_CHUNK) {
                 if !self.gql.take_node_read() {

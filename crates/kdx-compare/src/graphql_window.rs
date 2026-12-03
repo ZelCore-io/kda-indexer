@@ -3685,6 +3685,11 @@ pub(crate) struct Reads {
     /// The count-walk fix: page sizes each side's count walk ([ours, oracle]) had refused and
     /// halved, and the largest it had answered.
     pub(crate) walk_pages: [WalkPages; 2],
+    /// Times [`Reads::forget_cut`] dropped the cut: a proof that spans a change has used two
+    /// cuts.
+    cut_rereads: usize,
+    /// The request-metrics route the node reads count under (`None`: the window referee's).
+    label: Option<&'static str>,
 }
 
 /// One side's count-walk page sizes (the count-walk fix).
@@ -3702,6 +3707,25 @@ impl Reads {
     pub(crate) fn forget_cut(&mut self, chain: u8, h: u64) {
         self.cut = None;
         self.canonical.remove(&(chain, h));
+        self.cut_rereads += 1;
+    }
+
+    /// Times the cut was dropped and read again in this compare.
+    pub(crate) fn cut_rereads(&self) -> usize {
+        self.cut_rereads
+    }
+
+    /// Drops every canonical header read on an earlier cut (the cut itself stays).
+    pub(crate) fn clear_canonical(&mut self) {
+        self.canonical.clear();
+    }
+
+    /// Reads whose node reads count under `route` in the request metrics.
+    pub(crate) fn labelled(route: &'static str) -> Self {
+        Self {
+            label: Some(route),
+            ..Self::default()
+        }
     }
 }
 
@@ -5940,7 +5964,7 @@ impl Ctx {
             return Err("the run's node read cap is reached".into());
         }
         st.node += 1;
-        self.count_request(ROUTE, "node", 1);
+        self.count_request(st.label.unwrap_or(ROUTE), "node", 1);
         Ok(())
     }
 

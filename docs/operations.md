@@ -951,7 +951,10 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       take ours' order and its `hasNextPage` takes ours'. The blocks both sides list still
       compare on every field, nested lists included. Reads: one cut and one branch read per
       chain, within the compare's node read cap, the run's node budget and the two orphan
-      classes' own run cap (2,000 reads); at most 20 chains and 5 extra stock rows a compare.
+      classes' own run cap (2,000 proof steps a run, one per canonical lookup or `/poll`;
+      a lookup is up to four node reads); at most 20 chains and 5 extra stock rows a compare.
+      The node part of the proof is on one cut: when the cut is read again partway (a height
+      above it), the proof starts over once on the new cut, and a second re-read refuses.
     - **`cwd-recent-orphan-block`** (`/~cwd-recent-orphan-block`, PROPOSED;
       `recent_orphan_blocks` in `crates/kdx-compare/src/run/orphan_blocks.rs`).
       chainweb-data's `/txs/recent` can serve a tx in an orphaned block (seen 2026-12-03:
@@ -960,10 +963,13 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       request key, a `blockHash` difference is accepted only when both rows name the same
       chain and height, the node's `/poll` puts the request key in ours' block (at that
       height when it reports one), and ours' block is the canonical header at that chain and
-      height on the current cut's branch, so stock's block is not. When the rows' `blockTime`
-      differ too, ours' must be that header's `creationTime` to the microsecond. Then stock's
-      row takes ours' `blockHash` (and `blockTime`) and every other field still compares: a
-      row that differs anywhere else stays a diff. At most 10 rows a compare (one `/poll` and
+      height on the current cut's branch, so stock's block is not. Stock's copy is the
+      orphan's execution, so ours' block-dependent fields are proven on the node: `result` is
+      the `/poll` outcome (`success` = `TxSucceeded`, `failure` = `TxFailed`), `continuation`
+      the `/poll` one, and `blockTime` that header's `creationTime` to the microsecond, also
+      when it equals stock's. Then stock's row takes ours' `blockHash` (and `blockTime` when it
+      differs) and every other field still compares: a row that differs anywhere else stays a
+      diff. At most 10 rows a compare (one `/poll` and
       one branch read per row, one cut read per compare). It replaces the old `/txs/recent`
       arm of `orphan-rows-txs`, which swapped in ours' whole row (hiding its other fields)
       and read canonicity from the run's cut, so a recent row above that cut never settled.

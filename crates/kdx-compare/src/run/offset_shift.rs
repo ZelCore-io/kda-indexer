@@ -505,30 +505,26 @@ impl Ctx {
         Ok(rows)
     }
 
-    /// The node's canonical header at `(c, h)` (`header/branch` up to the cut, as
-    /// [`Ctx::canon_cached`] reads it, but the whole header: the row checks need its
+    /// The node's canonical header at `(c, h)` (`header/branch` up to the cache's own cut, read
+    /// fresh, as [`Ctx::canon_cached`] reads it, but the whole header: the row checks need its
     /// `creationTime`), from `cache` or one read while `checks` is below ORPHAN_CHECKS and the
-    /// referee's run cap allows it; `None` when the budget is spent.
+    /// caps allow it; `None` when a cap is spent or a read fails.
     async fn canon_header(
         &self,
-        cache: &mut HashMap<(u8, u64), Option<Value>>,
+        cache: &mut CanonCache,
         checks: &mut usize,
         c: u8,
         h: u64,
     ) -> Option<Option<Value>> {
-        if let Some(v) = cache.get(&(c, h)) {
+        if let Some(v) = cache.headers.get(&(c, h)) {
             return Some(v.clone());
         }
-        if *checks >= ORPHAN_CHECKS || !self.gql.take_node_read() {
+        if *checks >= ORPHAN_CHECKS {
             return None;
         }
         *checks += 1;
-        self.count_request("orphan-check", "node", 1);
-        let v = canonical_header(&self.node, &self.tips, c, h)
-            .await
-            .ok()
-            .flatten();
-        cache.insert((c, h), v.clone());
+        let v = self.h7_canonical(c, h, &mut cache.st).await.ok()?;
+        cache.headers.insert((c, h), v.clone());
         Some(v)
     }
 
@@ -544,6 +540,7 @@ impl Ctx {
         &self,
         req: &Request,
         rows: &[Value],
+        cache: &mut CanonCache,
         checks: &mut usize,
     ) -> HashSet<RowKey> {
         let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
@@ -554,7 +551,6 @@ impl Ctx {
                 _ => {}
             }
         }
-        let mut cache = HashMap::new();
         let mut out = HashSet::new();
         for (c, rs) in by_chain {
             let mut rks: Vec<String> = rs.iter().filter_map(|r| s(r, "requestKey")).collect();
@@ -605,7 +601,7 @@ impl Ctx {
                 if node_mh.is_none() || node_mh != r.get("moduleHash").and_then(Value::as_str) {
                     continue;
                 }
-                let Some(Some(hd)) = self.canon_header(&mut cache, checks, c, h).await else {
+                let Some(Some(hd)) = self.canon_header(cache, checks, c, h).await else {
                     continue;
                 };
                 if hd.get("hash").and_then(Value::as_str) == Some(bh.as_str())
@@ -664,22 +660,24 @@ impl Ctx {
         if ob.ours_only.len() > NODE_GAP_CHECKS {
             return Err(format!("{} rows to read on the node", ob.ours_only.len()));
         }
-        // One canonical-header budget for the orphan reads and the row checks.
+        // One canonical-header budget and one node cut for the orphan reads and the row
+        // checks.
         let mut checks = 0usize;
+        let mut cache = CanonCache::default();
         let mut canon: HashMap<(u8, u64), Option<String>> = HashMap::new();
         for r in &ob.stock_unknown {
             if let (Some(c), Some(h)) = (row_chain(r), row_height(r)) {
                 if canon.contains_key(&(c, h)) {
                     continue;
                 }
-                let Some(v) = self.canon_cached(&mut canon, &mut checks, c, h).await else {
+                let Some(v) = self.canon_cached(&mut cache, &mut checks, c, h).await else {
                     return Err("the canonical-header budget ran out".into());
                 };
                 canon.insert((c, h), v);
             }
         }
         let verified = self
-            .node_events_at_idx(req, &ob.ours_only, &mut checks)
+            .node_events_at_idx(req, &ob.ours_only, &mut cache, &mut checks)
             .await;
         let v = judge(&p, &canon, &verified)?;
         Ok((v, chunks.len() + 1))

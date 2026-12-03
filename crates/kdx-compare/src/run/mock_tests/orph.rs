@@ -351,7 +351,8 @@ fn recent_node(poll_block: &str, canon: &str) -> NodeMock {
             rk.clone(),
             (
                 1,
-                json!({"reqKey": rk, "metaData": {"blockHash": poll_block, "blockHeight": RH}}),
+                json!({"reqKey": rk, "metaData": {"blockHash": poll_block, "blockHeight": RH},
+                    "result": {"status": "success"}, "continuation": null}),
             ),
         );
     }
@@ -517,4 +518,263 @@ async fn orph_b_spent_run_cap_is_refused() {
     assert_eq!(class, "diff");
     assert!(ids.is_empty(), "{ids:?}");
     assert!(!calls.lock().unwrap().iter().any(|c| c.contains("poll")));
+}
+
+/// Review M1: ours keeps the orphan's `blockTime` after moving the tx to the canonical block;
+/// stock serves the orphan, so the two `blockTime`s are equal. Ours' is still checked against
+/// the canonical header's creationTime, and refused.
+#[tokio::test]
+async fn orph_b_ours_block_time_equal_to_stocks_but_not_the_headers_is_refused() {
+    let orphan_time = "2026-12-03T09:00:07.5Z";
+    let (class, ids, paths, _) = recent_compare(
+        recent_node("wK2Dw", "wK2Dw"),
+        recent("wK2Dw", orphan_time),
+        recent("WIPHE", orphan_time),
+    )
+    .await;
+    assert_eq!(class, "diff");
+    assert!(ids.is_empty(), "{ids:?}");
+    assert!(paths.iter().any(|p| p.ends_with("/blockHash")), "{paths:?}");
+}
+
+/// Review L1: ours keeps the orphan's outcome. Both rows say `TxSucceeded` (stock's is the
+/// orphan's execution), but the node's /poll, the canonical execution, says it failed.
+#[tokio::test]
+async fn orph_b_ours_result_not_the_polls_is_refused() {
+    let mut node = recent_node("wK2Dw", "wK2Dw");
+    for (_, (_, p)) in node.polls.iter_mut() {
+        p["result"] = json!({"status": "failure"});
+    }
+    let (class, ids, _, _) =
+        recent_compare(node, recent("wK2Dw", T_REST), recent("WIPHE", T_REST)).await;
+    assert_eq!(class, "diff");
+    assert!(ids.is_empty(), "{ids:?}");
+    // And a continuation the node's /poll does not hold.
+    let mut ours = recent("wK2Dw", T_REST);
+    let mut stock = recent("WIPHE", T_REST);
+    for v in [&mut ours, &mut stock] {
+        for r in v.as_array_mut().unwrap() {
+            r["continuation"] = json!({"pactId": "p", "step": 0});
+        }
+    }
+    let (class, ids, _, _) = recent_compare(recent_node("wK2Dw", "wK2Dw"), ours, stock).await;
+    assert_eq!(class, "diff");
+    assert!(ids.is_empty(), "{ids:?}");
+}
+
+/// Review L3: stock's page lacks two of ours' blocks (18 and 19) but lists only one row ours
+/// lacks (the orphan on chain 2): more than the orphan can have pushed out.
+#[tokio::test]
+async fn orph_a_more_shifted_rows_than_extras_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = gql_ctx(shift_node(), DOC, dir.path()).await;
+    let mut stock = stock_page();
+    stock["data"]["blocksFromHeight"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["node"]["hash"] != json!("C18"));
+    let (d, un) = shift_rules(&ctx, hv(), ours_page(), stock).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+/// Review L3: with a shifted row, stock's page says it has no next page.
+#[tokio::test]
+async fn orph_a_shift_with_stock_saying_no_next_page_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = gql_ctx(shift_node(), DOC, dir.path()).await;
+    let mut stock = stock_page();
+    stock["data"]["blocksFromHeight"]["pageInfo"]["hasNextPage"] = json!(false);
+    let (d, un) = shift_rules(&ctx, hv(), ours_page(), stock).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+/// Review L3: with a shifted row and `first` given, stock's page is not full (20 rows of 21).
+#[tokio::test]
+async fn orph_a_shift_with_stock_page_not_full_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = "query QOS($s: Int!, $e: Int, $f: Int) { blocksFromHeight(startHeight: $s, \
+               endHeight: $e, first: $f) { edges { cursor node { chainId height hash \
+               canonical creationTime } } pageInfo { hasNextPage endCursor } } }";
+    let (ctx, _) = gql_ctx(shift_node(), doc, dir.path()).await;
+    // The control: `first: 20`, stock's 20 rows, explained.
+    let vars = |f: u64| json!({"s": H, "e": H, "f": f});
+    let (d, un) = shift_rules(&ctx, vars(20), ours_page(), stock_page()).await;
+    assert!(has_hit(&d) && un.is_empty(), "{un:?} {d:?}");
+    let (d, un) = shift_rules(&ctx, vars(21), ours_page(), stock_page()).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+/// Review I1: the cut is read again partway through the proof (stock's extra row is above
+/// the compare's first cut), and on the new cut chain 0 has reorged off ours' block. Proofs
+/// read on the two cuts are never mixed: the proof restarts on the new cut and refuses.
+#[tokio::test]
+async fn orph_a_proof_spanning_two_cuts_restarts_and_refuses() {
+    let doc = "query QOS($s: Int!, $e: Int, $c: [String!]) { blocksFromHeight(startHeight: $s, \
+               endHeight: $e, chainIds: $c) { edges { cursor node { chainId height hash \
+               canonical creationTime } } pageInfo { hasNextPage endCursor } } }";
+    let vars = json!({"s": H, "e": H, "c": ["0", "1"]});
+    let ours = page(vec![blk(0, "C0", true), blk(1, "C1", true)], false);
+    let mut extra = blk(5, "ORPH5", false);
+    extra["node"]["height"] = json!(H + 1);
+    let stock = page(vec![blk(1, "C1", true), extra], true);
+    let run = |reorg: Vec<((u8, u64), &'static str)>| {
+        let (ours, stock, vars) = (ours.clone(), stock.clone(), vars.clone());
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut node = shift_node();
+            let mut c5 = header(5, "C5B");
+            c5["height"] = json!(H + 1);
+            node.branch.insert((5, H + 1), c5);
+            // The run's cut and the compare's first cut top at H; the third cut read
+            // (the re-read) is past it, with the reorg.
+            node.pre_reorg_top = Some(H);
+            node.reorg_at_cut = 3;
+            node.reorg = reorg.into_iter().map(|(k, v)| (k, v.to_string())).collect();
+            let (ctx, _) = gql_ctx(node, doc, dir.path()).await;
+            shift_rules(&ctx, vars, ours, stock).await
+        }
+    };
+    // The control: no reorg where the proof reads; the restarted proof holds.
+    let (d, un) = run(vec![((9, 1), "x")]).await;
+    assert!(has_hit(&d) && un.is_empty(), "{un:?} {d:?}");
+    let (d, un) = run(vec![((0, H), "Y0")]).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run's cut gone stale: a reorg since it was read (review pre-existing (a)). Every orphan
+// rule proves canonicity on a cut read fresh for the compare.
+
+const RO: u64 = 7_000_000;
+
+/// The node: at startup chain 0's block at RO is `X`; it has since reorged to `Y`.
+fn reorg_node() -> NodeMock {
+    let mut node = NodeMock {
+        tip: RO + 10,
+        ..NodeMock::default()
+    };
+    node.canon.insert((0, RO), "X".into());
+    node.reorg.insert((0, RO), "Y".into());
+    node
+}
+
+fn orow(rk: &str, block: &str) -> Value {
+    json!({"requestKey": rk, "blockHash": block, "chain": 0, "height": RO})
+}
+
+/// `oracle_orphans` arm 1, scenario 1: ours still serves the tx in the now-orphaned `X`,
+/// stock in the new canonical `Y`. The run's cut says `X`; the fresh cut says `Y`, so
+/// stock's row is no orphan and ours' row stays.
+#[tokio::test]
+async fn reorg_oracle_orphans_ours_in_the_orphan_is_refused() {
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(
+        reorg_node(),
+        SideMock::default(),
+        SideMock::default(),
+        out.path(),
+    )
+    .await;
+    let (mut va, mut vb) = (json!([orow("t1", "X")]), json!([orow("t1", "Y")]));
+    let moved = ctx.oracle_orphans(&mut va, &mut vb).await;
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(
+        (va, vb),
+        (json!([orow("t1", "X")]), json!([orow("t1", "Y")]))
+    );
+    // The control: ours in `Y`, stock in `X` (the orphan now): stock's copy leaves.
+    let (mut va, mut vb) = (json!([orow("t1", "Y")]), json!([orow("t1", "X")]));
+    assert_eq!(ctx.oracle_orphans(&mut va, &mut vb).await.len(), 1);
+}
+
+/// `oracle_orphans` arm 2, scenario 2: ours never indexed `Y`'s tx; stock lists it in `Y`.
+/// The run's cut says `X` is canonical there, so the row looked like an orphan; the fresh cut
+/// says `Y`: it stays, and ours' missing row is a diff.
+#[tokio::test]
+async fn reorg_oracle_orphans_ours_missing_a_canonical_row_is_refused() {
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(
+        reorg_node(),
+        SideMock::default(),
+        SideMock::default(),
+        out.path(),
+    )
+    .await;
+    let (mut va, mut vb) = (json!([]), json!([orow("y1", "Y")]));
+    let moved = ctx.oracle_orphans(&mut va, &mut vb).await;
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(vb, json!([orow("y1", "Y")]));
+}
+
+/// The `/txs/search` orphan arm, scenario 2: stock's row in `Y` that ours lacks stays a
+/// diff. Scenario 1 (ours in `X`, stock in `Y`) is refused too.
+#[tokio::test]
+async fn reorg_search_orphan_arm_is_refused() {
+    let req = "/txs/search?search=coin.transfer&minheight=6999000&maxheight=7000005&limit=10";
+    let t0 = || super::row("t0", 0, RO - 5, "B5");
+    for (ours, stock) in [
+        (json!([t0()]), json!([super::row("y1", 0, RO, "Y"), t0()])),
+        (
+            json!([super::row("y1", 0, RO, "X"), t0()]),
+            json!([super::row("y1", 0, RO, "Y"), t0()]),
+        ),
+    ] {
+        let out = tempfile::tempdir().unwrap();
+        let mut node = reorg_node();
+        node.canon.insert((0, RO - 5), "B5".into());
+        node.poll.insert("y1".into(), (0, "Y".into()));
+        let a = SideMock {
+            search: ours,
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            search: stock,
+            ..SideMock::default()
+        };
+        let (ctx, _) = setup(node, a, b, out.path()).await;
+        let (class, ids, _) = compare(&ctx, req).await;
+        assert_eq!(class, "diff", "{ids:?}");
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+}
+
+/// r58 `oracle_orphan_dupes` on `blocksFromHeight`, scenario 1: ours lists the now-orphaned
+/// `X`, stock lists `Y` and `X`. The run's cut says `X` is canonical, which would drop
+/// stock's `Y`; the fresh cut says `Y`: both stay.
+#[tokio::test]
+async fn reorg_oracle_orphan_blocks_ours_in_the_orphan_is_refused() {
+    use crate::graphql::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = super::known_class_ctx(
+        reorg_node(),
+        dir.path(),
+        "kda_indexer_graphql",
+        "http://127.0.0.1:9/graphql",
+        r#"[["a", "b"]]"#,
+        r#"[{ field = "blocksFromHeight", rule = "oracle_orphan_dupes" }]"#,
+    )
+    .await;
+    let ta = &ctx.targets["a"];
+    let none = serde_json::Map::new();
+    let ans = |rows: Vec<Value>| Answer {
+        body: json!({"data": {"blocksFromHeight": {"edges": rows}}}),
+        status: 200,
+        raw: String::new(),
+        ms: Vec::new(),
+    };
+    let hb = |hash: &str| json!({"node": {"chainId": "0", "height": RO, "hash": hash}});
+    let mut a = ans(vec![hb("X")]);
+    let mut b = ans(vec![hb("Y"), hb("X")]);
+    assert!(ctx
+        .gql_row_rules(ta, &none, &mut a, &mut b)
+        .await
+        .is_empty());
+    assert_eq!(
+        b.body["data"]["blocksFromHeight"]["edges"],
+        json!([hb("Y"), hb("X")])
+    );
 }

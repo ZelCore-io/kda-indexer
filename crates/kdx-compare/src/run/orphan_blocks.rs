@@ -7,10 +7,10 @@
 //! hash as `upper`, through [`Ctx::canonical_reread`]: one cut read per compare, re-read once
 //! when a height is above it). The plain `GET header?minheight=&maxheight=` range lists forks
 //! too, so it is never used to prove a block canonical. Every node read goes through the node
-//! client and its limiter, counts against the compare's node read cap and the run's node
-//! budget, and first takes one read from this module's own run cap
-//! ([`ORPHAN_CLASS_RUN_READS`]). A read error, a 5xx, a timeout or a spent cap refuses: the
-//! answers are left exactly as they were.
+//! client and its limiter and counts against the compare's node read cap and the run's node
+//! budget; each proof step (a canonical-header lookup or a `/poll`) first takes one step from
+//! this module's own run cap ([`ORPHAN_CLASS_RUN_READS`]). A read error, a 5xx, a timeout or a
+//! spent cap refuses: the answers are left exactly as they were.
 //!
 //! **The page shift (`blocksFromHeight`).** A request for one height `H` on a set of chains
 //! (`chainIds`, or every chain of the graph at `H` when it has none), on its first page.
@@ -35,6 +35,10 @@
 //!   stock copy is on the page to compare it with, and the harness does not fetch stock's next
 //!   page (a replayed document need not declare `$after`).
 //!
+//! The node part of the proof is on one cut: when the cut is read again partway (a height
+//! above it), the headers read on the earlier cut are dropped and the proof starts over once;
+//! a second re-read refuses.
+//!
 //! Then stock's extra rows leave its page, ours' shifted rows leave ours, stock's rows take
 //! ours' order and stock's `hasNextPage` takes ours'. The rows both sides list stay in the
 //! compare and every field of theirs, nested lists included, is compared as usual.
@@ -43,10 +47,13 @@
 //! block. For a row both sides list once by request key, a `blockHash` difference is accepted
 //! only when both rows name the same chain and height, the node's `/poll` puts the request key
 //! in ours' block (and at that height when it reports one), and ours' block is the canonical
-//! header at that (chain, height), so stock's block is not. When the rows' `blockTime` differ
-//! too, ours' must be the canonical header's `creationTime` to the microsecond. Then stock's
-//! row takes ours' `blockHash` (and `blockTime`), and every other field still compares: a row
-//! that differs anywhere else stays a diff.
+//! header at that (chain, height), so stock's block is not. Stock's copy is the orphan's
+//! execution, so the fields that depend on the block are proven on the node, not against it:
+//! ours' `result` is the `/poll` outcome (`success` = `TxSucceeded`, `failure` = `TxFailed`),
+//! ours' `continuation` is the `/poll` one (strict JSON equality), and ours' `blockTime` is
+//! the canonical header's `creationTime` to the microsecond, also when it equals stock's. Then
+//! stock's row takes ours' `blockHash` (and `blockTime` when it differs), and every other
+//! field still compares: a row that differs anywhere else stays a diff.
 
 use std::collections::BTreeMap;
 
@@ -60,7 +67,10 @@ use crate::graphql_window::{block_fields, root_args, root_selection, text, var_d
 pub(crate) const ORPHAN_PAGE_SHIFT_PATH: &str = "/~graphql-orphan-page-shift";
 /// Visible hit of `/txs/recent` rows whose stock block is an orphan.
 pub(crate) const RECENT_ORPHAN_BLOCK_PATH: &str = "/~cwd-recent-orphan-block";
-/// Node reads (cut, branch, poll) the two classes may start in one run.
+/// Proof steps the two classes may start in one run: one per canonical-header lookup (up to
+/// four node reads: the cut, the branch, a re-read cut and the branch again; none when the
+/// compare already holds the answer) and one per `/poll`. The node reads themselves are bounded
+/// by the compare's node read cap and the run's node budget.
 pub(crate) const ORPHAN_CLASS_RUN_READS: usize = 2_000;
 /// Chains one page-shift compare reads (the graph has 20).
 const SHIFT_MAX_CHAINS: usize = 20;
@@ -319,9 +329,34 @@ impl Ctx {
                 return Err("stock's page lacks blocks of ours yet is not full".into());
             }
         }
+        // One cut for the whole proof: when the cut is read again partway (a height above
+        // it), the headers read on the earlier cut are dropped and the proof starts over, once.
+        for _ in 0..2 {
+            let before = st.cut_rereads();
+            let r = self
+                .shift_node_proof(ea, &ours, &extras, &shifted, st)
+                .await;
+            if st.cut_rereads() == before {
+                return r.map(|()| (extras, shifted));
+            }
+            st.clear_canonical();
+        }
+        Err("the node's cut moved during the proof, twice".into())
+    }
+
+    /// The node part of [`Self::shift_proof`]: ours' blocks canonical, stock's extra rows
+    /// not, and every field of ours' shifted rows the canonical header's.
+    async fn shift_node_proof(
+        &self,
+        ea: &[Value],
+        ours: &[(u8, u64, String)],
+        extras: &[(u8, u64, String)],
+        shifted: &[(u8, u64, String)],
+        st: &mut Reads,
+    ) -> Result<(), String> {
         // Ours on the node: each block the canonical header at (chain, height).
         let mut canon: HashMap<(u8, u64), Value> = HashMap::new();
-        for (c, hh, hash) in &ours {
+        for (c, hh, hash) in ours {
             let hd = self.orph_canonical(*c, *hh, st).await?;
             if hd.get("hash").and_then(Value::as_str) != Some(hash.as_str()) {
                 return Err(format!(
@@ -331,7 +366,7 @@ impl Ctx {
             canon.insert((*c, *hh), hd);
         }
         // Every stock row ours lacks: not canonical at its own (chain, height).
-        for (c, hh, hash) in &extras {
+        for (c, hh, hash) in extras {
             let hd = match canon.get(&(*c, *hh)) {
                 Some(hd) => hd.clone(),
                 None => self.orph_canonical(*c, *hh, st).await?,
@@ -343,7 +378,7 @@ impl Ctx {
             }
         }
         // Every field a shifted row of ours selects, against the canonical header.
-        for k in &shifted {
+        for k in shifted {
             let e = ea
                 .iter()
                 .find(|e| block_key(e).as_ref() == Some(k))
@@ -366,7 +401,7 @@ impl Ctx {
                 });
             }
         }
-        Ok((extras, shifted))
+        Ok(())
     }
 
     /// The block-hash class on `/txs/recent` rows (module docs): returns its visible hit when
@@ -432,8 +467,8 @@ impl Ctx {
         })
     }
 
-    /// One `/txs/recent` row's proof: `Ok(true)` when the `blockTime`s differ and ours' is the
-    /// canonical header's.
+    /// One `/txs/recent` row's proof: `Ok(true)` when the `blockTime`s differ (ours' is the
+    /// canonical header's whenever ours has one).
     async fn recent_row_proof(
         &self,
         rk: &str,
@@ -467,20 +502,42 @@ impl Ctx {
                 ));
             }
         }
+        // The execution: stock's copy is the orphan's, so ours' outcome is proven on the
+        // node's /poll (the canonical block's execution), never against stock's.
+        if let Some(r) = ra.get("result") {
+            let want = match p.pointer("/result/status").and_then(Value::as_str) {
+                Some("success") => "TxSucceeded",
+                Some("failure") => "TxFailed",
+                _ => return Err(format!("the node's /poll gives no result status for {rk}")),
+            };
+            if r.as_str() != Some(want) {
+                return Err(format!(
+                    "ours' result {r} is not the node's /poll outcome {want}"
+                ));
+            }
+        }
+        if let Some(x) = ra.get("continuation") {
+            let node = p.get("continuation").unwrap_or(&Value::Null);
+            if !crate::diff::json_exact_eq(x, node) {
+                return Err("ours' continuation is not the node's /poll continuation".into());
+            }
+        }
         let hd = self.orph_canonical(c, h, st).await?;
         if hd.get("hash").and_then(Value::as_str) != Some(ours) {
             return Err(format!(
                 "ours' block {ours} is not canonical at chain {c} height {h}"
             ));
         }
+        // Ours' blockTime is always the canonical header's, also when stock's (the orphan's)
+        // equals it: equal to stock's proves nothing.
         let (ta, tb) = (ra.get("blockTime"), rb.get("blockTime"));
-        if ta == tb {
+        let Some(ta) = ta else {
             return Ok(false);
-        }
+        };
         let us = hd.get("creationTime").and_then(Value::as_u64);
-        if !offset_shift::block_time_is(ta.and_then(Value::as_str), us) {
+        if !offset_shift::block_time_is(ta.as_str(), us) {
             return Err("ours' blockTime is not the canonical header's creationTime".into());
         }
-        Ok(true)
+        Ok(Some(ta) != tb)
     }
 }
