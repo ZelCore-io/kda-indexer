@@ -47,8 +47,9 @@
 //! run's node read budget spent: not compared), else `match`. Every outcome carries a record
 //! whose note is `node-rows <stats JSON>`; `replay-batch` prints the stats as `rows`.
 //!
-//! **Read budget.** Each read goes through [`Ctx::h7_take`] (the compare's cap and the run's
-//! node budget, `node_read_budget_per_hour`, refilled each hour in `run`) and at most
+//! **Read budget.** Each read goes through [`Ctx::h7_take`] with [`Reads::rows`](crate::graphql_window::Reads::rows) set: the
+//! compare's cap and the check's own budget, `node_rows_reads_per_hour` ([`Ctx::rows_budget`],
+//! refilled each hour in `run`), never the GraphQL window referee's `node_budget`; and at most
 //! `node_rows_item_reads` per item. Rows are sampled so the item's proofs fit its cap.
 
 use std::collections::{BTreeMap, HashSet};
@@ -308,6 +309,18 @@ impl Ctx {
         self.h7_take(st)
     }
 
+    /// Takes one read from the REST node rows budget ([`Ctx::rows_budget`]); false once it is
+    /// spent. [`Ctx::h7_take`] calls it for [`Reads::rows`](crate::graphql_window::Reads::rows) reads.
+    pub(crate) fn take_rows_read(&self) -> bool {
+        self.rows_budget
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+    }
+
     /// Room for `k` more reads within the item's own cap.
     fn rows_room(&self, st: &crate::graphql_window::Reads, k: usize) -> bool {
         st.node + k <= self.cfg.node_rows_item_reads
@@ -428,6 +441,7 @@ impl Ctx {
             return self.rows_outcome(req, ta, pa, Vec::new(), stats);
         }
         let mut st = crate::graphql_window::Reads::labelled(req.route.as_str());
+        st.rows = true;
         let account = query_account(req);
         let ns = crate::via_cwd::parse(&req.path_and_query).namespace;
         let mut verdicts: Vec<(usize, RowVerdict)> = Vec::new();

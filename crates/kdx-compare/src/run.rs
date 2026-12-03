@@ -775,6 +775,9 @@ pub struct Ctx {
     /// REST replica differences the node referee may still check this run
     /// ([`replica_referee::REST_REFEREE_RUN_CHECKS`]).
     pub(crate) rest_referee_checks: std::sync::atomic::AtomicUsize,
+    /// Node reads the REST node rows check may still make this hour (`node_rows_reads_per_hour`,
+    /// refilled each hour in `run`): its own budget, apart from the GraphQL `node_budget`.
+    pub(crate) rows_budget: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
     /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
@@ -854,6 +857,7 @@ impl Ctx {
                 replica_referee::REST_REFEREE_RUN_CHECKS,
             ),
             replica_refused: Mutex::default(),
+            rows_budget: std::sync::atomic::AtomicUsize::new(cfg.node_rows_reads_per_hour),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.
@@ -3994,7 +3998,7 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
     // The live run (never the referee, which reads the logs) rotates the past
     // days' diff logs at start and at each day roll.
     ctx.rotate_logs();
-    tokio::spawn(refill_node_budget(ctx.clone(), NODE_BUDGET_PERIOD));
+    tokio::spawn(refill_rows_budget(ctx.clone(), ROWS_BUDGET_PERIOD));
     if let Some(bind) = ctx.cfg.metrics_bind.clone() {
         let m = ctx.metrics.clone();
         tokio::spawn(async move {
@@ -4128,20 +4132,20 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
     finish(ctx, tx, workers).await
 }
 
-/// The period of the run's node read budget (`node_read_budget_per_hour`).
-const NODE_BUDGET_PERIOD: Duration = Duration::from_secs(3_600);
+/// The period of the REST node rows check's budget (`node_rows_reads_per_hour`).
+const ROWS_BUDGET_PERIOD: Duration = Duration::from_secs(3_600);
 
-/// The live run's node read budget: `node_read_budget_per_hour` again at each `every` (a
-/// budget for the whole run would starve every node check once spent). Unspent reads do not
-/// carry over.
-pub(crate) async fn refill_node_budget(ctx: Arc<Ctx>, every: Duration) {
+/// The live run's REST node rows budget: `node_rows_reads_per_hour` again at each `every` (a
+/// budget for the whole run would starve the row checks once spent). Unspent reads do not
+/// carry over. The GraphQL `node_budget` is never touched here.
+pub(crate) async fn refill_rows_budget(ctx: Arc<Ctx>, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
         tick.tick().await;
-        ctx.gql.node_budget.store(
-            ctx.cfg.node_read_budget_per_hour,
+        ctx.rows_budget.store(
+            ctx.cfg.node_rows_reads_per_hour,
             std::sync::atomic::Ordering::Relaxed,
         );
     }

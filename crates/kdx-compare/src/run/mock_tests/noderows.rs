@@ -59,8 +59,7 @@ kind = "kda_indexer_compat"
     .unwrap();
     let ctx = Ctx::new(cfg).await.unwrap();
     if let Some(b) = budget {
-        ctx.gql
-            .node_budget
+        ctx.rows_budget
             .store(b, std::sync::atomic::Ordering::Relaxed);
     }
     let req = Request::new(path.into(), Origin::Replay, super::super::poll_oracle(path));
@@ -517,7 +516,7 @@ async fn item_cap_and_run_budget_come_from_the_config() {
         ACCOUNT,
         json!([account_row(&t)]),
         None,
-        "node_read_budget_per_hour = 0",
+        "node_rows_reads_per_hour = 0",
     )
     .await;
     assert_eq!(o.class, "node-unprovable", "{line}");
@@ -525,7 +524,7 @@ async fn item_cap_and_run_budget_come_from_the_config() {
     let cfg: CompareConfig =
         toml::from_str("network = \"mainnet01\"\n[node]\nurl = \"http://127.0.0.1:1\"\n").unwrap();
     assert_eq!(
-        (cfg.node_read_budget_per_hour, cfg.node_rows_item_reads),
+        (cfg.node_rows_reads_per_hour, cfg.node_rows_item_reads),
         (3_000, 60)
     );
 }
@@ -579,9 +578,10 @@ kind = "kda_indexer_compat"
     assert_eq!(n["rows"]["ours_status"], json!(400), "{line}");
 }
 
-/// The budget refill of the live run sets the budget back each period.
+/// The live run refills the REST rows budget each period, and only it: the GraphQL
+/// `node_budget` stays unbounded (N1).
 #[tokio::test]
-async fn the_live_run_refills_the_node_budget() {
+async fn the_live_run_refills_the_rows_budget() {
     let t = NodeTx::exec(0, H, CODE);
     let nu = node_server(node_with(&[&t])).await;
     let dir = tempfile::tempdir().unwrap();
@@ -589,18 +589,125 @@ async fn the_live_run_refills_the_node_budget() {
     let allow =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
     let cfg: CompareConfig = toml::from_str(&format!(
-        "network = \"mainnet01\"\nallowlist = {allow:?}\nout_dir = {out:?}\nnode_read_budget_per_hour = 7\n[node]\nurl = \"{nu}\"\n"
+        "network = \"mainnet01\"\nallowlist = {allow:?}\nout_dir = {out:?}\nnode_rows_reads_per_hour = 7\n[node]\nurl = \"{nu}\"\n"
     ))
     .unwrap();
     let ctx = std::sync::Arc::new(Ctx::new(cfg).await.unwrap());
     let ord = std::sync::atomic::Ordering::Relaxed;
-    assert_eq!(ctx.gql.node_budget.load(ord), 7);
-    ctx.gql.node_budget.store(0, ord);
-    let h = tokio::spawn(crate::run::refill_node_budget(
+    assert_eq!(ctx.rows_budget.load(ord), 7);
+    assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
+    ctx.rows_budget.store(0, ord);
+    let h = tokio::spawn(crate::run::refill_rows_budget(
         ctx.clone(),
         std::time::Duration::from_millis(50),
     ));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     h.abort();
-    assert_eq!(ctx.gql.node_budget.load(ord), 7);
+    assert_eq!(ctx.rows_budget.load(ord), 7);
+    assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
+}
+
+/// N1: a spent REST rows budget leaves the GraphQL window referee as it was before the row
+/// checks: its reads draw on the unbounded `node_budget` (the per-compare cap only), so a
+/// window difference it explains stays explained.
+#[tokio::test]
+async fn the_window_referee_is_unaffected_by_a_spent_rows_budget() {
+    use crate::graphql_window::{Reads, SINGLE_BLOCK_PATH};
+    let ord = std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let rks: Vec<String> = (0..233).map(|i| format!("t{i:03}")).collect();
+    let mut node = NodeMock::default();
+    d3_block(&mut node, "BLK612", 5_607_111, &rks);
+    let au = ours_fn_server(|req: &Value| {
+        if req["query"].as_str().unwrap_or("").contains("block(hash") {
+            json!({"data": {"block": {"chainId": "0"}}})
+        } else {
+            json!({"data": null})
+        }
+    })
+    .await;
+    let ctx = gql_ctx_at(node, dir.path(), &au).await;
+    assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX, "no run-wide cap");
+    // The row checks spent their budget: a row read is refused, a referee read is not.
+    ctx.rows_budget.store(0, ord);
+    let mut rows_st = Reads::default();
+    rows_st.rows = true;
+    let w = ctx.h7_take(&mut rows_st).unwrap_err();
+    assert!(crate::run::node_rows::is_budget(&w), "{w}");
+    let vars = h7_vars(&[("blockHash", json!("BLK612")), ("first", json!(200))]);
+    let ours: Vec<String> = rks[..200].to_vec();
+    let oracle: Vec<String> = rks[33..].iter().rev().cloned().collect();
+    let (d, note, ..) = d3_n_run(&ctx, &vars, &ours, &oracle).await;
+    assert!(
+        d.iter().any(|e| e.path == SINGLE_BLOCK_PATH),
+        "{d:?} {note:?}"
+    );
+    assert!(only_hits(&d) && note.is_none(), "{d:?} {note:?}");
+    assert_eq!(ctx.rows_budget.load(ord), 0, "the referee took no row read");
+}
+
+/// L-b: a 5xx from ours on a node rows route is ours' error (`a-error`, an ours-error FAIL in
+/// the hourly check), never a not-compared node rows class.
+#[tokio::test]
+async fn ours_5xx_on_the_node_pair_is_an_ours_error() {
+    let t = NodeTx::exec(0, H, CODE);
+    let dir = tempfile::tempdir().unwrap();
+    let nu = node_server(node_with(&[&t])).await;
+    let app =
+        Router::new().fallback(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down") });
+    let au = serve(app).await.trim_end_matches('/').to_string();
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let out = dir.path();
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "node"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 20000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+"#
+    ))
+    .unwrap();
+    let ctx = Ctx::new(cfg).await.unwrap();
+    let req = Request::new(
+        ACCOUNT.into(),
+        Origin::Replay,
+        super::super::poll_oracle(ACCOUNT),
+    );
+    let o = ctx.process_tagged(&req).await;
+    let line = super::super::batch_line("i", None, &o);
+    let outs = line["outcomes"].as_array().unwrap();
+    assert_eq!(outs.len(), 1, "{line}");
+    assert_eq!(outs[0]["class"], json!("a-error"), "{line}");
+    assert!(outs[0].get("rows").is_none(), "no row check ran: {line}");
+}
+
+/// L-c: an item with some rows checked and the rest refused by the budget is not compared
+/// (`node-unprovable`), never `match`.
+#[tokio::test]
+async fn rows_checked_and_rows_refused_by_the_budget_is_not_a_match() {
+    let (t0, t1) = (NodeTx::exec(0, H, CODE), NodeTx::exec(1, H, CODE));
+    // One /poll read per chain: chain 0's read is the last one the budget allows.
+    let (o, line) = check(
+        node_with(&[&t0, &t1]),
+        ACCOUNT,
+        json!([account_row(&t0), account_row(&t1)]),
+        Some(1),
+    )
+    .await;
+    let st = rows(&line);
+    assert_eq!(
+        (st["checked"].as_u64(), st["budget"].as_u64()),
+        (Some(1), Some(1)),
+        "{line}"
+    );
+    assert_eq!(o.class, "node-unprovable", "{line}");
 }

@@ -3728,6 +3728,9 @@ pub(crate) struct Reads {
     cut_rereads: usize,
     /// The request-metrics route the node reads count under (`None`: the window referee's).
     label: Option<&'static str>,
+    /// The REST node rows check's reads: they draw on its own budget
+    /// ([`Ctx::take_rows_read`]), never on the run's node budget.
+    pub(crate) rows: bool,
 }
 
 /// One side's count-walk page sizes (the count-walk fix).
@@ -6010,7 +6013,12 @@ impl Ctx {
                 "the cap of {cap} node reads per compare is reached"
             ));
         }
-        if !self.gql.take_node_read() {
+        let took = if st.rows {
+            self.take_rows_read()
+        } else {
+            self.gql.take_node_read()
+        };
+        if !took {
             return Err("the run's node read cap is reached".into());
         }
         st.node += 1;

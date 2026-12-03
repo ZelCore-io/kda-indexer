@@ -1151,8 +1151,9 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   Classes (shared with the GraphQL node pairs): `node-diff` is unexplained;
   `node-unreachable` (a node read failed) and `node-unprovable` (nothing provable, e.g. an
   empty list or only rows whose selection cannot be told; ours not 2xx, counted as
-  `ours_not_2xx`; or the read budget spent: `node_rows_item_reads`, 60 per item, or the run's
-  `node_read_budget_per_hour`, 3,000, counted as `budget`) are not compared, so they count as
+  `ours_not_2xx`; or the read budget spent: `node_rows_item_reads`, 60 per item, or the REST row
+  checks' own `node_rows_reads_per_hour`, 3,000, counted as `budget`; the GraphQL window
+  referee does not draw on it) are not compared, so they count as
   attempted but not compared toward the node floor; in v2 they count toward coverage only
   when A is ours. The rows checked against the rows listed are in `v2.families.node.rows`
   (per route and total) and in the summary line `v2 node rows: checked <n> of <listed> listed
