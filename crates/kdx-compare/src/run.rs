@@ -1077,14 +1077,20 @@ impl Ctx {
             );
         }
         // chainweb-data answers 500 to a `next` cursor in our format (seen live on
-        // /txs/account/{account}: the request a client sent with ours' Chainweb-Next): it
-        // cannot read our cursor, so there is no answer of its to compare. Class
-        // `oracle-fault` (errB; the hourly check's stock-unavailable, never equal), and only
-        // where ours answered a 2xx with a JSON list; ours failing too, any other stock
-        // status, or a request without our cursor stays a normal compare.
+        // /txs/account/{account} and /txs/events: the request a client sent with ours'
+        // Chainweb-Next): it cannot read our cursor, so there is no answer of its to compare.
+        // Class `oracle-fault` (errB; the hourly check's stock-unavailable, never equal), and
+        // only where ours answered a 2xx with a JSON list and stock's 5xx carries no data;
+        // ours failing too, any other stock status, or a request without our cursor stays a
+        // normal compare. The routes are the ones that take `next` (`PagingParams`): account,
+        // events and search (`/txs/recent` has no `next`).
         if tb.kind == crate::config::TargetKind::ChainwebData
-            && req.route == RouteKind::Account
+            && matches!(
+                req.route,
+                RouteKind::Account | RouteKind::Events | RouteKind::Search
+            )
             && sb >= 500
+            && !json_has_data(&pb.pages[0].body)
             && (200..300).contains(&sa)
             && pa.items.is_array()
             && pa.pages[0].json().is_some_and(|v| v.is_array())
@@ -4178,6 +4184,16 @@ pub async fn replay_batch(
     }
     ctx.flush_summary();
     Ok(())
+}
+
+/// Whether a body is JSON holding data: a non-empty array or object. A server fault's plain
+/// text (`Something went wrong`) or empty body is not.
+fn json_has_data(body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(a)) => !a.is_empty(),
+        Ok(Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    }
 }
 
 /// Whether the request's `next` is a cursor in our format (kdx-api `cursor.rs`: unpadded
