@@ -50,6 +50,16 @@ pub struct CompareConfig {
     /// Largest accepted (decompressed) target response body; a bigger one fails that request.
     #[serde(default = "d_max_body_bytes")]
     pub max_body_bytes: usize,
+    /// Node reads the run may make per hour, across every node check that draws on the
+    /// run's budget (the node rows check of REST lists, the GraphQL window referee). `run`
+    /// refills it at each hour; `replay-batch` (one hourly check) has it once. Once spent, a
+    /// check is not compared (`node-unprovable`), never equal. 0: no such reads.
+    #[serde(default = "d_node_read_budget_per_hour")]
+    pub node_read_budget_per_hour: usize,
+    /// Node reads one item's node rows check (`run/node_rows.rs`) makes at most; fewer rows are
+    /// sampled so their proofs fit.
+    #[serde(default = "d_node_rows_item_reads")]
+    pub node_rows_item_reads: usize,
     /// GraphQL harness settings (spec section 7).
     #[serde(default)]
     pub graphql: GraphqlConfig,
@@ -369,6 +379,16 @@ fn d_node_max_rps() -> u32 {
 fn d_allowlist() -> PathBuf {
     PathBuf::from("compare/allowlist.toml")
 }
+fn d_node_read_budget_per_hour() -> usize {
+    NODE_READ_BUDGET_PER_HOUR
+}
+fn d_node_rows_item_reads() -> usize {
+    NODE_ROWS_ITEM_READS
+}
+/// The default of `node_rows_item_reads`.
+pub const NODE_ROWS_ITEM_READS: usize = 60;
+/// The default of `node_read_budget_per_hour`.
+pub const NODE_READ_BUDGET_PER_HOUR: usize = 3_000;
 fn d_max_body_bytes() -> usize {
     8 << 20
 }

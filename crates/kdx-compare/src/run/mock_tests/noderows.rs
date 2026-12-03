@@ -23,6 +23,17 @@ async fn ours(body: Value) -> String {
 /// One compare of `path` on the pair `["a", "node"]`, ours answering `body`: the outcome
 /// and its `replay-batch` line.
 async fn check(node: NodeMock, path: &str, body: Value, budget: Option<usize>) -> (Outcome, Value) {
+    check_with(node, path, body, budget, "").await
+}
+
+/// [`check`] with `extra` top-level config keys.
+async fn check_with(
+    node: NodeMock,
+    path: &str,
+    body: Value,
+    budget: Option<usize>,
+    extra: &str,
+) -> (Outcome, Value) {
     let dir = tempfile::tempdir().unwrap();
     let (nu, au) = (node_server(node).await, ours(body).await);
     let allow =
@@ -36,6 +47,7 @@ follow_depth = 0
 pairs = [["a", "node"]]
 allowlist = {allow:?}
 out_dir = {out:?}
+{extra}
 [node]
 url = "{nu}"
 timeout_ms = 20000
@@ -83,6 +95,8 @@ fn rows(line: &Value) -> Value {
 }
 
 const ACCOUNT: &str = "/txs/account/k:5fd26d23?token=coin";
+/// An item cap the whole `/txs/recent` window fits in.
+const BIG: &str = "node_rows_item_reads = 500";
 
 #[tokio::test]
 async fn account_rows_are_proven_on_the_node() {
@@ -109,7 +123,7 @@ async fn account_rows_are_proven_on_the_node() {
         let mut r = account_row(&t);
         r[k] = v.clone();
         let (o, line) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
-        assert_eq!(o.class, "node-row-diff", "{k}={v}");
+        assert_eq!(o.class, "node-diff", "{k}={v}");
         assert_eq!(rows(&line)["mismatched"], json!(1));
         assert!(line["outcomes"][0]["record"]["diff"][0]["path"]
             .as_str()
@@ -120,7 +134,7 @@ async fn account_rows_are_proven_on_the_node() {
     r["fromAccount"] = json!("k:other");
     r["toAccount"] = json!("k:z");
     let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
-    assert_eq!(o.class, "node-row-diff");
+    assert_eq!(o.class, "node-diff");
     // A row the node proves whole, but of another account than the one asked.
     let (o, _) = check(
         node_with(&[&t]),
@@ -129,10 +143,10 @@ async fn account_rows_are_proven_on_the_node() {
         None,
     )
     .await;
-    assert_eq!(o.class, "node-row-diff");
+    assert_eq!(o.class, "node-diff");
     // A tx the node does not know at all.
     let (o, _) = check(node_with(&[]), ACCOUNT, json!([account_row(&t)]), None).await;
-    assert_eq!(o.class, "node-row-diff");
+    assert_eq!(o.class, "node-diff");
 }
 
 #[tokio::test]
@@ -142,20 +156,11 @@ async fn unprovable_rows_are_never_equal() {
     let mut cb = account_row(&t);
     cb["requestKey"] = json!("<coinbase>");
     let (o, line) = check(node_with(&[&t]), ACCOUNT, json!([cb]), None).await;
-    assert_eq!(o.class, "node-unchecked");
+    assert_eq!(o.class, "node-unprovable");
     assert_eq!(rows(&line)["unchecked"], json!(1));
-    // A field the proof does not cover: unchecked, not a match...
-    let mut r = account_row(&t);
-    r["extra"] = json!(1);
-    let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r.clone()]), None).await;
-    assert_eq!(o.class, "node-unchecked");
-    // ...but still in the wrong block is a mismatch.
-    r["blockHash"] = json!("other");
-    let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
-    assert_eq!(o.class, "node-row-diff");
     // Empty answer: nothing compared.
     let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([]), None).await;
-    assert_eq!(o.class, "node-unchecked");
+    assert_eq!(o.class, "node-unprovable");
 }
 
 #[tokio::test]
@@ -164,10 +169,18 @@ async fn node_unreachable_or_budget_spent_is_not_compared() {
     let mut node = node_with(&[&t]);
     node.poll_fail = true;
     let (o, line) = check(node, ACCOUNT, json!([account_row(&t)]), None).await;
-    assert_eq!(o.class, "node-unavailable");
+    assert_eq!(o.class, "node-unreachable");
     assert_eq!(rows(&line)["unavailable"], json!(1));
-    let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([account_row(&t)]), Some(0)).await;
-    assert_eq!(o.class, "node-unavailable");
+    // The run's budget spent: not compared either, and counted apart from failed reads.
+    let (o, line) = check(node_with(&[&t]), ACCOUNT, json!([account_row(&t)]), Some(0)).await;
+    assert_eq!(o.class, "node-unprovable");
+    assert_eq!(
+        (
+            rows(&line)["budget"].as_u64(),
+            rows(&line)["unavailable"].as_u64()
+        ),
+        (Some(1), Some(0))
+    );
     // A mismatch found before the budget ran out still wins.
     let t2 = NodeTx::exec(1, H, CODE);
     let mut bad = account_row(&t);
@@ -179,7 +192,7 @@ async fn node_unreachable_or_budget_spent_is_not_compared() {
         Some(1),
     )
     .await;
-    assert_eq!(o.class, "node-row-diff");
+    assert_eq!(o.class, "node-diff");
 }
 
 #[tokio::test]
@@ -198,7 +211,7 @@ async fn event_rows_match_name_params_and_module_hash() {
         let mut r = event_row(&t);
         r[k] = v.clone();
         let (o, _) = check(node_with(&[&t]), path, json!([r]), None).await;
-        assert_eq!(o.class, "node-row-diff", "{k}={v}");
+        assert_eq!(o.class, "node-diff", "{k}={v}");
     }
 }
 
@@ -216,16 +229,16 @@ async fn v1txs_rows_are_checked_whole_on_the_node_pair() {
         let mut r = t.v1_row();
         r[k] = v.clone();
         let (o, _) = check(node_with(&[&t]), path, json!([r]), None).await;
-        assert_eq!(o.class, "node-row-diff", "{k}={v}");
+        assert_eq!(o.class, "node-diff", "{k}={v}");
     }
     // A continuation's history is not provable: unchecked, unless its block is wrong.
     let c = NodeTx::cont(0, H);
     let (o, _) = check(node_with(&[&c]), path, json!([c.v1_row()]), None).await;
-    assert_eq!(o.class, "node-unchecked");
+    assert_eq!(o.class, "node-unprovable");
     let mut r = c.v1_row();
     r["height"] = json!(H - 1);
     let (o, _) = check(node_with(&[&c]), path, json!([r]), None).await;
-    assert_eq!(o.class, "node-row-diff");
+    assert_eq!(o.class, "node-diff");
 }
 
 #[tokio::test]
@@ -246,7 +259,7 @@ async fn search_rows_hold_the_term_and_the_node_facts() {
         "/txs/search?search=coin.transfer&minheight=7006547",
     ] {
         let (o, _) = check(node_with(&[&t]), path, json!([t.search_row()]), None).await;
-        assert_eq!(o.class, "node-row-diff", "{path}");
+        assert_eq!(o.class, "node-diff", "{path}");
     }
     let mut r = t.search_row();
     r["result"] = json!("TxFailed");
@@ -257,17 +270,23 @@ async fn search_rows_hold_the_term_and_the_node_facts() {
         None,
     )
     .await;
-    assert_eq!(o.class, "node-row-diff");
-    // A selection this check cannot read: the row is still checked, the selection is not.
-    let (o, line) = check(
-        node_with(&[&t]),
+    assert_eq!(o.class, "node-diff");
+    // A selection this check cannot read (an unknown parameter, `chain`, which stock's
+    // search does not read): the row is proven, its selection is not, so nothing is checked.
+    for path in [
         "/txs/search?pactid=x",
-        json!([t.search_row()]),
-        None,
-    )
-    .await;
-    assert_eq!(o.class, "match");
-    assert_eq!(rows(&line)["selection_unchecked"], json!(1));
+        "/txs/search?search=coin.transfer&chain=7",
+    ] {
+        let (o, line) = check(node_with(&[&t]), path, json!([t.search_row()]), None).await;
+        assert_eq!(o.class, "node-unprovable", "{path}");
+        let st = rows(&line);
+        assert_eq!(
+            (st["checked"].as_u64(), st["unchecked"].as_u64()),
+            (Some(0), Some(1)),
+            "{path}"
+        );
+        assert_eq!(st["selection_unchecked"], json!(1), "{path}");
+    }
 }
 
 fn recent_row(t: &NodeTx) -> Value {
@@ -291,7 +310,12 @@ fn recent_node(cut: Option<u64>) -> (NodeMock, Vec<NodeTx>) {
 async fn recent_window_is_complete_on_the_node() {
     let (node, txs) = recent_node(None);
     let all: Vec<Value> = txs.iter().rev().map(recent_row).collect();
-    let (o, line) = check(node, "/txs/recent", json!(all), None).await;
+    // At the default item cap the window does not fit after the rows: skipped, visibly.
+    let (o, line) = check(node, "/txs/recent", json!(all.clone()), None).await;
+    assert_eq!(o.class, "match", "{line}");
+    assert_eq!(rows(&line)["window"], json!("cap"));
+    let (node, _) = recent_node(None);
+    let (o, line) = check_with(node, "/txs/recent", json!(all), None, BIG).await;
     assert_eq!(o.class, "match", "{line}");
     assert_eq!(rows(&line)["window"], json!("checked"));
     assert_eq!(rows(&line)["window_blocks"], json!(20));
@@ -304,8 +328,8 @@ async fn recent_window_is_complete_on_the_node() {
         .filter(|t| !(t.chain == 5 && t.height == H + 1))
         .map(recent_row)
         .collect();
-    let (o, line) = check(node, "/txs/recent", json!(some), None).await;
-    assert_eq!(o.class, "node-row-diff");
+    let (o, line) = check_with(node, "/txs/recent", json!(some), None, BIG).await;
+    assert_eq!(o.class, "node-diff");
     assert_eq!(rows(&line)["window_missing"], json!(1));
     assert_eq!(rows(&line)["mismatched"], json!(0));
 
@@ -317,7 +341,7 @@ async fn recent_window_is_complete_on_the_node() {
         .filter(|t| !(t.chain == 5 && t.height == H + 1))
         .map(recent_row)
         .collect();
-    let (o, line) = check(node, "/txs/recent", json!(some), None).await;
+    let (o, line) = check_with(node, "/txs/recent", json!(some), None, BIG).await;
     assert_eq!(o.class, "match");
     assert_eq!(rows(&line)["window"], json!("tip"));
 }
@@ -344,4 +368,239 @@ async fn long_answers_check_a_sample() {
         (Some(60), Some(25))
     );
     assert_eq!(st["checked"], json!(25));
+}
+
+/// H1: a row the node proves true but the query provably does not select is a mismatch,
+/// never a match. Each case was a `match` (checked 1, selection unchecked 1) before.
+#[tokio::test]
+async fn rows_the_query_does_not_select_are_mismatches() {
+    let t = NodeTx::exec(0, H, CODE);
+    let below = format!("/txs/account/k:5fd26d23?token=coin&minheight={}", H + 1);
+    for path in [
+        "/txs/account/k:5fd26d23?token=coin&chain=7",
+        below.as_str(),
+        "/txs/account/k:5fd26d23?token=free.other",
+        "/txs/account/k:5fd26d23?token=coin&maxheight=7006545",
+    ] {
+        let (o, line) = check(node_with(&[&t]), path, json!([account_row(&t)]), None).await;
+        assert_eq!(o.class, "node-diff", "{path}: {line}");
+        assert_eq!(rows(&line)["mismatched"], json!(1), "{path}");
+    }
+    // The token defaults to coin.
+    let mut r = account_row(&t);
+    r["token"] = json!("free.other");
+    let (o, _) = check(
+        node_with(&[&t]),
+        "/txs/account/k:5fd26d23",
+        json!([r]),
+        None,
+    )
+    .await;
+    assert_eq!(o.class, "node-diff");
+    for path in [
+        "/txs/events?name=WITHDRAW",
+        "/txs/events?chain=7&name=TRANSFER",
+        "/txs/events?modulename=free.other",
+        "/txs/events?requestkey=other",
+        "/txs/events?blockhash=other&name=TRANSFER",
+        "/txs/events?name=TRANSFER&minheight=7006547",
+    ] {
+        let (o, line) = check(node_with(&[&t]), path, json!([event_row(&t)]), None).await;
+        assert_eq!(o.class, "node-diff", "{path}: {line}");
+        assert_eq!(rows(&line)["mismatched"], json!(1), "{path}");
+    }
+    // Selected: a match.
+    for path in [
+        "/txs/account/k:5fd26d23?token=coin&chain=0",
+        "/txs/events?chain=0&name=TRANSFER&modulename=coin",
+    ] {
+        let body = if path.starts_with("/txs/events") {
+            json!([event_row(&t)])
+        } else {
+            json!([account_row(&t)])
+        };
+        let (o, line) = check(node_with(&[&t]), path, body, None).await;
+        assert_eq!(o.class, "match", "{path}: {line}");
+    }
+}
+
+/// H1: a filter this check cannot read leaves the row unproven (not compared), never a
+/// match and never a mismatch.
+#[tokio::test]
+async fn rows_whose_selection_cannot_be_told_are_not_compared() {
+    let t = NodeTx::exec(0, H, CODE);
+    for (path, ev) in [
+        ("/txs/events?param=nothere", true),
+        ("/txs/events?name=TRANS%25FER", true),
+        ("/txs/events?name=coin+TRANSFER", true),
+        ("/txs/events?unknown=1", true),
+        ("/txs/events?chain=0&chain=7", true),
+        ("/txs/account/k:5fd26d23?token=coin&unknown=1", false),
+    ] {
+        let body = if ev {
+            json!([event_row(&t)])
+        } else {
+            json!([account_row(&t)])
+        };
+        let (o, line) = check(node_with(&[&t]), path, body, None).await;
+        assert_eq!(o.class, "node-unprovable", "{path}: {line}");
+        let st = rows(&line);
+        assert_eq!(
+            (st["checked"].as_u64(), st["selection_unchecked"].as_u64()),
+            (Some(0), Some(1)),
+            "{path}"
+        );
+    }
+}
+
+/// M2: an account or event row that breaks ours' contract is a mismatch, as search and
+/// recent rows already are.
+#[tokio::test]
+async fn rows_breaking_ours_contract_are_mismatches() {
+    let t = NodeTx::exec(0, H, CODE);
+    let path = "/txs/events?name=TRANSFER";
+    for (k, v) in [
+        ("blockHash", Value::Null),
+        ("idx", Value::Null),
+        ("extra", json!(1)),
+    ] {
+        let mut r = account_row(&t);
+        r[k] = v.clone();
+        let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
+        assert_eq!(o.class, "node-diff", "account {k}={v}");
+        let mut r = event_row(&t);
+        r[k] = v.clone();
+        let (o, _) = check(node_with(&[&t]), path, json!([r]), None).await;
+        assert_eq!(o.class, "node-diff", "event {k}={v}");
+    }
+    for k in ["idx", "blockHash", "height", "chain"] {
+        let mut r = account_row(&t);
+        r.as_object_mut().unwrap().remove(k);
+        let (o, _) = check(node_with(&[&t]), ACCOUNT, json!([r]), None).await;
+        assert_eq!(o.class, "node-diff", "account without {k}");
+    }
+    // An event row without moduleHash (the referee's shared rule needs it on both sides).
+    let mut r = event_row(&t);
+    r.as_object_mut().unwrap().remove("moduleHash");
+    let (o, _) = check(node_with(&[&t]), path, json!([r]), None).await;
+    assert_eq!(o.class, "node-diff");
+}
+
+/// M1: the item cap is configurable, rows are sampled to fit it, and the run's budget comes
+/// from the config (3,000 by default).
+#[tokio::test]
+async fn item_cap_and_run_budget_come_from_the_config() {
+    let t = NodeTx::exec(0, H, CODE);
+    let many: Vec<Value> = (0..30).map(|_| t.search_row()).collect();
+    let (o, line) = check(
+        node_with(&[&t]),
+        "/txs/search?search=coin.transfer",
+        json!(many),
+        None,
+    )
+    .await;
+    assert_eq!(o.class, "match", "{line}");
+    // 60 reads, 3 a row at most, one of slack: 19 rows.
+    assert_eq!(rows(&line)["sampled"], json!(19));
+    let (o, line) = check_with(
+        node_with(&[&t]),
+        "/txs/search?search=coin.transfer",
+        json!([t.search_row()]),
+        None,
+        "node_rows_item_reads = 2",
+    )
+    .await;
+    assert_eq!(o.class, "node-unprovable", "{line}");
+    assert_eq!(rows(&line)["sampled"], json!(0));
+    let (o, line) = check_with(
+        node_with(&[&t]),
+        ACCOUNT,
+        json!([account_row(&t)]),
+        None,
+        "node_read_budget_per_hour = 0",
+    )
+    .await;
+    assert_eq!(o.class, "node-unprovable", "{line}");
+    assert_eq!(rows(&line)["budget"], json!(1));
+    let cfg: CompareConfig =
+        toml::from_str("network = \"mainnet01\"\n[node]\nurl = \"http://127.0.0.1:1\"\n").unwrap();
+    assert_eq!(
+        (cfg.node_read_budget_per_hour, cfg.node_rows_item_reads),
+        (3_000, 60)
+    );
+}
+
+/// L2: ours not answering 2xx is not compared, and its status is in the stats.
+#[tokio::test]
+async fn ours_not_2xx_is_counted() {
+    let t = NodeTx::exec(0, H, CODE);
+    let dir = tempfile::tempdir().unwrap();
+    let nu = node_server(node_with(&[&t])).await;
+    let app = Router::new().fallback(|| async { (axum::http::StatusCode::BAD_REQUEST, "no") });
+    let au = serve(app).await.trim_end_matches('/').to_string();
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let out = dir.path();
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "node"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 20000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+"#
+    ))
+    .unwrap();
+    let ctx = Ctx::new(cfg).await.unwrap();
+    let req = Request::new(
+        ACCOUNT.into(),
+        Origin::Replay,
+        super::super::poll_oracle(ACCOUNT),
+    );
+    let o = ctx.process_tagged(&req).await;
+    let line = super::super::batch_line("i", None, &o);
+    let node: Vec<&Value> = line["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x.get("rows").is_some())
+        .collect();
+    let n = node
+        .first()
+        .unwrap_or_else(|| panic!("no node rows outcome: {line}"));
+    assert_eq!(n["class"], json!("node-unprovable"), "{line}");
+    assert_eq!(n["rows"]["ours_status"], json!(400), "{line}");
+}
+
+/// The budget refill of the live run sets the budget back each period.
+#[tokio::test]
+async fn the_live_run_refills_the_node_budget() {
+    let t = NodeTx::exec(0, H, CODE);
+    let nu = node_server(node_with(&[&t])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let cfg: CompareConfig = toml::from_str(&format!(
+        "network = \"mainnet01\"\nallowlist = {allow:?}\nout_dir = {out:?}\nnode_read_budget_per_hour = 7\n[node]\nurl = \"{nu}\"\n"
+    ))
+    .unwrap();
+    let ctx = std::sync::Arc::new(Ctx::new(cfg).await.unwrap());
+    let ord = std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(ctx.gql.node_budget.load(ord), 7);
+    ctx.gql.node_budget.store(0, ord);
+    let h = tokio::spawn(crate::run::refill_node_budget(
+        ctx.clone(),
+        std::time::Duration::from_millis(50),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    h.abort();
+    assert_eq!(ctx.gql.node_budget.load(ord), 7);
 }

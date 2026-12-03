@@ -738,9 +738,9 @@ class NodeRowChecks(unittest.TestCase):
     """T6b: the node pair's row-check classes and their row stats."""
 
     def test_classes(self):
-        for cls, v1, v2 in [("node-unavailable", "not-compared", "not-compared"),
-                            ("node-unchecked", "not-compared", "not-compared"),
-                            ("node-row-diff", "unexplained", "unexplained"),
+        for cls, v1, v2 in [("node-unreachable", "not-compared", "not-compared"),
+                            ("node-unprovable", "not-compared", "not-compared"),
+                            ("node-diff", "unexplained", "unexplained"),
                             ("match", "equal", "equal")]:
             o = node_rows_outcome(cls, listed=3)
             self.assertEqual(H.outcome_class(o), v1, cls)
@@ -763,16 +763,43 @@ class NodeRowChecks(unittest.TestCase):
             self.assertEqual(rows["total"]["unchecked"], 250)
             self.assertIn("v2 node rows: checked 6000 of 10000 listed", H.summary_text(rep))
 
+    def test_window_outcomes_budget_and_ours_status_are_counted(self):
+        windows = ["checked", "tip", "tip", "cap", "budget", "none", "wide", "unavailable", "odd", None]
+
+        def ans(i, again):
+            line = tagged(i, ("compat/peer", "match"))
+            w = windows[i % len(windows)]
+            rows = dict(listed=5, sampled=5, checked=4, budget=1)
+            if w:
+                rows["window"] = w
+            if i % 10 == 9:
+                rows["ours_status"] = 404
+            line["outcomes"].append(node_rows_outcome("match", **rows))
+            return line
+        with Hour(250, ans) as rep:
+            tot = rep["v2"]["families"]["node"]["rows"]["total"]
+            self.assertEqual(tot["budget"], 250)
+            self.assertEqual((tot["window_checked"], tot["window_tip"], tot["window_cap"],
+                              tot["window_budget"], tot["window_none"], tot["window_wide"],
+                              tot["window_unavailable"], tot["window_other"]),
+                             (25, 50, 25, 25, 25, 25, 25, 25))
+            self.assertEqual(tot["ours_not_2xx"], 25)
+            text = H.summary_text(rep)
+            self.assertIn("v2 recent window: ran 25 (blocks 0, missing 0), skipped near the tip 50, "
+                          "skipped otherwise 150 (none 25 wide 25 cap 25 budget 25 unavailable 25)", text)
+            self.assertIn("budget 250", text)
+            self.assertIn("ours not 2xx 25", text)
+
     def test_unavailable_hour_is_not_a_pass_on_node(self):
         def ans(i, again):
-            return tagged(i, ("compat/peer", "match"), ("compat/node", "node-unavailable"))
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "node-unreachable"))
         with Hour(250, ans) as rep:
             self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
             self.assertIn("floor-node", codes(rep))
 
     def test_row_diff_fails_both(self):
         def ans(i, again):
-            c = "node-row-diff" if i == 0 else "match"
+            c = "node-diff" if i == 0 else "match"
             return tagged(i, ("compat/peer", "match"), ("compat/node", c))
         with Hour(250, ans) as rep:
             self.assertEqual(rep["status"], "FAIL")

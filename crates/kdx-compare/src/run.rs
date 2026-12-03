@@ -466,42 +466,102 @@ fn query_account(req: &Request) -> String {
         .unwrap_or_default()
 }
 
-/// Whether an account row belongs to the queried account's page: it names `account` as its
+/// Whether a query selects a row (the node rows check, `run/node_rows.rs`): `Selected`,
+/// `Excluded` (the row provably fails one of the query's filters: a wrong answer), or
+/// `NotProvable` (a filter whose reading is not exact here: neither).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Selected,
+    NotProvable(String),
+    Excluded(String),
+}
+
+impl Selection {
+    /// Folds one filter's reading into the verdict so far: `Excluded` wins, then
+    /// `NotProvable`.
+    pub(crate) fn and(self, other: Selection) -> Selection {
+        match (self, other) {
+            (e @ Selection::Excluded(_), _) | (_, e @ Selection::Excluded(_)) => e,
+            (n @ Selection::NotProvable(_), _) | (_, n @ Selection::NotProvable(_)) => n,
+            _ => Selection::Selected,
+        }
+    }
+}
+
+/// [`Selection`] of an account row on the queried account's page: it names `account` as its
 /// sender or receiver, its token is the request's `token` (default `coin`), and it meets
 /// every other filter of the request: `chain` exactly, `minheight`/`maxheight` as inclusive
-/// bounds; `limit`, `offset` and `next` select no row. Any other parameter, or one given
-/// twice, refuses. The node proof of a row ([`orphan_rows::account_row_on_poll`]) shows the
-/// row is a true transfer, not that it belongs on this page (a tx with a gas or second
-/// transfer of the account names it in another event).
-pub(super) fn account_row_is_queried(req: &Request, row: &Value, account: &str) -> bool {
+/// bounds; `limit`, `offset` and `next` select no row. A row failing any of these is
+/// `Excluded`. Any other parameter, one given twice, a value that does not parse, or a `+`
+/// in the query (form decoding reads it as a space, which stock's server need not) for the
+/// token, is `NotProvable`.
+pub(crate) fn account_selection(req: &Request, row: &Value, account: &str) -> Selection {
+    use Selection::{Excluded, NotProvable, Selected};
     let s = |k: &str| row.get(k).and_then(Value::as_str);
-    if account.is_empty() || (s("fromAccount") != Some(account) && s("toAccount") != Some(account))
-    {
-        return false;
+    if account.is_empty() {
+        return NotProvable("no queried account".into());
+    }
+    let rk = s("requestKey").unwrap_or("");
+    if s("fromAccount") != Some(account) && s("toAccount") != Some(account) {
+        return Excluded(format!("ours' row {rk} does not name {account}"));
     }
     let Ok(u) = url::Url::parse(&format!("http://h{}", req.path_and_query)) else {
-        return false;
+        return NotProvable("the query does not parse".into());
     };
+    let plus = u.query().is_some_and(|q| q.contains('+'));
     let h = row_height(row);
     let mut seen = std::collections::HashSet::new();
     let mut token = None;
-    let fits = u.query_pairs().all(|(k, v)| {
+    let mut out = Selected;
+    for (k, v) in u.query_pairs() {
         if !seen.insert(k.to_string()) {
-            return false;
+            return NotProvable(format!("{k} given twice"));
         }
-        match k.as_ref() {
+        let one = match k.as_ref() {
             "token" => {
                 token = Some(v.to_string());
-                true
+                Selected
             }
-            "chain" => row_chain(row).is_some_and(|c| c.to_string() == v),
-            "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
-            "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
-            "limit" | "offset" | "next" => true,
-            _ => false,
+            "chain" => match (v.parse::<u8>(), row_chain(row)) {
+                (Ok(q), Some(c)) if q == c && c.to_string() == v => Selected,
+                (Ok(q), Some(c)) if q == c => NotProvable(format!("chain={v}")),
+                (Ok(q), Some(c)) => Excluded(format!("ours' row {rk} is on chain {c}, not {q}")),
+                _ => NotProvable(format!("chain={v}")),
+            },
+            "minheight" | "maxheight" => height_bound(&k, &v, h, rk),
+            "limit" | "offset" | "next" => Selected,
+            _ => NotProvable(format!("parameter {k}")),
+        };
+        out = out.and(one);
+    }
+    let want = token.unwrap_or_else(|| "coin".into());
+    let tok = if s("token") == Some(want.as_str()) {
+        Selected
+    } else if plus {
+        NotProvable("a + in the query".into())
+    } else {
+        Excluded(format!("ours' row {rk} is not of token {want}"))
+    };
+    out.and(tok)
+}
+
+/// One `minheight`/`maxheight` filter (inclusive) on a row at height `h`.
+pub(crate) fn height_bound(k: &str, v: &str, h: Option<u64>, rk: &str) -> Selection {
+    match (v.parse::<u64>(), h) {
+        (Ok(m), Some(h)) if (k == "minheight" && h < m) || (k == "maxheight" && h > m) => {
+            Selection::Excluded(format!("ours' row {rk} at {h} is outside {k}={m}"))
         }
-    });
-    fits && s("token") == Some(token.as_deref().unwrap_or("coin"))
+        (Ok(_), Some(_)) => Selection::Selected,
+        _ => Selection::NotProvable(format!("{k}={v}")),
+    }
+}
+
+/// Whether an account row belongs to the queried account's page ([`account_selection`]
+/// selects it). The node proof of a row ([`orphan_rows::account_row_on_poll`]) shows the
+/// row is a true transfer, not that it belongs on this page (a tx with a gas or second
+/// transfer of the account names it in another event).
+pub(super) fn account_row_is_queried(req: &Request, row: &Value, account: &str) -> bool {
+    account_selection(req, row, account) == Selection::Selected
 }
 
 /// Seconds per block height on every chain (Kadena's block time).
@@ -3934,6 +3994,7 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
     // The live run (never the referee, which reads the logs) rotates the past
     // days' diff logs at start and at each day roll.
     ctx.rotate_logs();
+    tokio::spawn(refill_node_budget(ctx.clone(), NODE_BUDGET_PERIOD));
     if let Some(bind) = ctx.cfg.metrics_bind.clone() {
         let m = ctx.metrics.clone();
         tokio::spawn(async move {
@@ -4065,6 +4126,25 @@ pub async fn run(cfg: CompareConfig, max_secs: Option<u64>) -> anyhow::Result<()
         }
     }
     finish(ctx, tx, workers).await
+}
+
+/// The period of the run's node read budget (`node_read_budget_per_hour`).
+const NODE_BUDGET_PERIOD: Duration = Duration::from_secs(3_600);
+
+/// The live run's node read budget: `node_read_budget_per_hour` again at each `every` (a
+/// budget for the whole run would starve every node check once spent). Unspent reads do not
+/// carry over.
+pub(crate) async fn refill_node_budget(ctx: Arc<Ctx>, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        ctx.gql.node_budget.store(
+            ctx.cfg.node_read_budget_per_hour,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// `coins_every_secs`: one `/coins` request into the REST pipeline per period, so

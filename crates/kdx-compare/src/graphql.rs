@@ -752,7 +752,7 @@ pub struct GqlState {
     /// check): one limiter at `node_max_rps`, one call in flight.
     local: std::sync::OnceLock<kdx_node::LocalClient>,
     /// Node reads the node-refereed rules may still make in this process (the
-    /// referee's run cap; unbounded in a live run, where each compare has its own cap).
+    /// referee's run cap; in a live run `node_read_budget_per_hour`, refilled each hour).
     pub node_budget: AtomicUsize,
     /// Rows a side the count walk reads at most: live
     /// [`crate::graphql_window::COUNT_WALK_ROWS`]; the referee raises it to
@@ -808,7 +808,7 @@ impl GqlState {
             oracle_timeouts: AtomicU32::new(0),
             oracle_pause_until: Mutex::new(None),
             local: std::sync::OnceLock::new(),
-            node_budget: AtomicUsize::new(usize::MAX),
+            node_budget: AtomicUsize::new(cfg.node_read_budget_per_hour),
             walk_rows: AtomicUsize::new(crate::graphql_window::COUNT_WALK_ROWS),
             above_tip_rows: AtomicUsize::new(crate::graphql_window::ABOVE_TIP_ROWS),
             floor_checks: AtomicUsize::new(crate::graphql_window::FLOOR_CHECKS),

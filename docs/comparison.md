@@ -677,6 +677,27 @@ can name a host, never clear a difference.
   compares equal** (or allowlisted). A re-check where that pair fails, lags or is not compared
   leaves the difference unexplained.
 
+## Node checks of REST lists
+
+On the node pair (`["compat", "node"]`), the rows of ours' `/txs/account`, `/txs/events`,
+`/v1/txs`, `/txs/search` and `/txs/recent` answers are checked on the node itself
+(docs/operations.md, "Node row checks"). Classes, shared with the GraphQL node pairs:
+`node-diff` (ours provably differs from the node: unexplained), `node-unreachable` (the
+node is down or errors: not compared) and `node-unprovable` (cannot be proven, or the read
+budget is spent: not compared). A row the query provably does not select, or one that breaks
+ours' contract, is `node-diff`; a row whose selection cannot be told here is never counted
+as proven.
+
+- **Read budget.** `node_read_budget_per_hour` (compare config, default 3,000) bounds the
+  node reads of the run's node checks (the REST row checks and the GraphQL window referee):
+  `kda-compare run` refills it each hour, and one `replay-batch` (one hourly check) has it
+  once. `node_rows_item_reads` (default 60) bounds one item's row check; fewer rows are
+  sampled where each needs its block. Hitting either is `node-unprovable`, never equal.
+- **`/txs/recent` completeness is opportunistic** in the replay: the window above ours'
+  lowest listed height is skipped within 5 heights of the node's tip, which is where live
+  answers nearly always are. Each item's window outcome is counted in the hourly row stats;
+  completeness itself is carried by the E1 probes.
+
 ## What is not compared
 
 - **chainweb-data backfill time, CPU and disk IO:** not measured.

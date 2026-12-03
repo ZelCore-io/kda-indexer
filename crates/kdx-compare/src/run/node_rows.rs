@@ -18,30 +18,42 @@
 //!   sender, creationTime, continuation, blockTime); for `search=` with one plain term the
 //!   proven code must hold it, and `minheight`/`maxheight` must bound the row.
 //!
-//! **Never weaker.** A row or field the node cannot prove is *unchecked*, never equal: a
-//! coinbase row, a continuation (its history is not proven), a command that does not hash to
-//! its request key, a field the proof does not cover. The block check above still runs on
-//! such a row first, so a row in the wrong block is a mismatch whatever else it holds. A
-//! proof that fails is a mismatch, never unchecked. A query parameter whose selection is not
-//! provable leaves the row checked but counts it in `selection_unchecked`.
+//! **Selection.** A proven row must also be one the query selects ([`Selection`]): a row
+//! that provably fails a filter (another chain, token, account, height range, event name,
+//! module, request key or block) is a mismatch. A row whose selection is not provable here
+//! (a LIKE pattern, a `param` or `search` term, an unknown parameter, a `+`) is not proven:
+//! it counts as `unchecked` (and in `selection_unchecked`), never as `checked`.
+//!
+//! **Never weaker.** A row the node cannot prove is *unchecked*, never equal: a coinbase
+//! row, a continuation (its history is not proven), a command that does not hash to its
+//! request key. The block check above still runs on such a row first, so a row in the wrong
+//! block is a mismatch whatever else it holds. A proof that fails is a mismatch, never
+//! unchecked. A row that breaks ours' own contract (no request key, chain, height,
+//! `blockHash` or `idx` on a non-coinbase row, a field ours' route does not list, no
+//! `moduleHash` on an event) is a mismatch too.
 //!
 //! **`/txs/recent` completeness.** Ours lists the newest user txs, height descending. For the
 //! heights strictly above its lowest listed height and up to its highest (at most
 //! [`RECENT_WINDOW_HEIGHTS`] of them), every user tx in the node's canonical block of every
 //! chain must be listed. Heights within [`REPLICA_TIP_MARGIN`] of the node's cut are not
-//! checked (`window: "tip"`): a chain ours has not reached yet is timing, not a gap.
+//! checked (`window: "tip"`): a chain ours has not reached yet is timing, not a gap. The
+//! window is opportunistic (on a live answer it is nearly always at the tip); its outcome is
+//! in the stats (`window`), which the hourly check counts. Completeness of `/txs/recent` is
+//! carried by the E1 probes, not by the replay.
 //!
-//! **Classes.** `node-row-diff` (any mismatch: unexplained, never allowlisted), else
-//! `node-unavailable` (a read failed or the read budget ran out: not compared), else
-//! `node-unchecked` (nothing provable: not compared), else `match`. Every outcome carries a
-//! record whose note is `node-rows <stats JSON>`; `replay-batch` prints the stats as `rows`.
+//! **Classes** (shared with the GraphQL node pairs): `node-diff` (any mismatch:
+//! unexplained, never allowlisted), else `node-unreachable` (a node read failed: not
+//! compared), else `node-unprovable` (nothing provable, ours not 2xx, or the item's cap or the
+//! run's node read budget spent: not compared), else `match`. Every outcome carries a record
+//! whose note is `node-rows <stats JSON>`; `replay-batch` prints the stats as `rows`.
 //!
 //! **Read budget.** Each read goes through [`Ctx::h7_take`] (the compare's cap and the run's
-//! node budget) and at most [`NODE_ROWS_ITEM_READS`] per item.
+//! node budget, `node_read_budget_per_hour`, refilled each hour in `run`) and at most
+//! `node_rows_item_reads` per item. Rows are sampled so the item's proofs fit its cap.
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::offset_shift::{block_time_is, event_row_fits_query};
+use super::offset_shift::{block_time_is, event_matches_node, event_selection, EventNodeDiff};
 use super::orphan_rows::{
     exec_cmd, summary_row_proof, v1tx_row_proof, EVENT_PROVEN, INTRINSIC, TRANSFER_PROVEN,
 };
@@ -49,8 +61,10 @@ use super::*;
 
 /// Rows of one answer checked at most; more are sampled evenly.
 pub(crate) const NODE_ROWS_PER_ITEM: usize = 25;
-/// Node reads one item takes at most.
-pub(crate) const NODE_ROWS_ITEM_READS: usize = 150;
+/// The classes of the node pairs (shared with the GraphQL node pairs).
+pub(crate) const NODE_DIFF: &str = "node-diff";
+pub(crate) const NODE_UNREACHABLE: &str = "node-unreachable";
+pub(crate) const NODE_UNPROVABLE: &str = "node-unprovable";
 /// The record note's prefix; the stats JSON follows.
 pub(crate) const NODE_ROWS_NOTE: &str = "node-rows ";
 /// `/txs/recent`: heights of the completeness window at most.
@@ -87,12 +101,20 @@ pub(crate) struct RowStats {
     pub mismatched: usize,
     /// Rows (or their fields) the node cannot prove.
     pub unchecked: usize,
-    /// Rows not read: a failed read or the budget spent.
+    /// Rows not read: a node read failed.
     pub unavailable: usize,
-    /// Checked rows whose selection by the query is not provable.
+    /// Rows not read: the item's read cap or the run's node read budget is spent.
+    #[serde(default)]
+    pub budget: usize,
+    /// Rows proven true but whose selection by the query is not provable (also counted in
+    /// `unchecked`).
     pub selection_unchecked: usize,
-    /// `/txs/recent`: `checked`, `tip`, `wide`, `unavailable`, `none` (no height above the
-    /// lowest); absent elsewhere.
+    /// Ours' status when it is not 2xx (nothing is checked then).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ours_status: Option<u16>,
+    /// `/txs/recent`: `checked` (ran), `tip` (skipped near the node's tip), `wide`, `none`
+    /// (no height above the lowest), `cap` (the item's read cap leaves no room), `budget`
+    /// (the run's budget ran out), `unavailable` (a node read failed); absent elsewhere.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub window: Option<String>,
     pub window_blocks: usize,
@@ -102,20 +124,54 @@ pub(crate) struct RowStats {
 /// One sampled row's verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RowVerdict {
-    Match { selection: bool },
+    /// The node proves the row; `NotProvable` selection leaves it unchecked.
+    Match(Selection),
     Mismatch(String),
     Unchecked(String),
+    /// A node read failed.
     Unavailable(String),
+    /// The item's cap or the run's budget is spent.
+    Budget(String),
+}
+
+impl RowVerdict {
+    /// A failed read: [`RowVerdict::Budget`] when a read cap or budget refused it
+    /// ([`Ctx::h7_take`] and [`Ctx::rows_take`] say `read cap is reached` or `node reads per`),
+    /// else [`RowVerdict::Unavailable`].
+    pub(crate) fn read_failed(w: String) -> RowVerdict {
+        if is_budget(&w) {
+            RowVerdict::Budget(w)
+        } else {
+            RowVerdict::Unavailable(w)
+        }
+    }
+
+    /// A proven row and its selection.
+    fn proven(sel: Selection) -> RowVerdict {
+        match sel {
+            Selection::Excluded(w) => RowVerdict::Mismatch(w),
+            sel => RowVerdict::Match(sel),
+        }
+    }
+}
+
+/// Whether a read error is a cap or budget refusal rather than a failed read.
+pub(crate) fn is_budget(w: &str) -> bool {
+    w.contains("read cap is reached") || w.contains("node reads per")
 }
 
 /// The class of an item from its stats.
 pub(crate) fn rows_class(st: &RowStats) -> &'static str {
     if st.mismatched > 0 || st.window_missing > 0 {
-        "node-row-diff"
+        NODE_DIFF
     } else if st.unavailable > 0 || st.window.as_deref() == Some("unavailable") {
-        "node-unavailable"
-    } else if st.checked == 0 && st.window_blocks == 0 {
-        "node-unchecked"
+        NODE_UNREACHABLE
+    } else if st.budget > 0
+        || st.window.as_deref() == Some("budget")
+        || st.ours_status.is_some()
+        || (st.checked == 0 && st.window_blocks == 0)
+    {
+        NODE_UNPROVABLE
     } else {
         "match"
     }
@@ -143,6 +199,15 @@ pub(crate) fn row_in_block(r: &Value, p: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
+/// A field of ours' row its route does not list: ours breaks its contract.
+fn extra_field(r: &Value, proven: &[&str]) -> Option<String> {
+    r.as_object().and_then(|m| {
+        m.keys()
+            .find(|k| !INTRINSIC.contains(&k.as_str()) && !proven.contains(&k.as_str()))
+            .cloned()
+    })
+}
+
 /// An account row after the block check.
 pub(crate) fn account_row(req: &Request, r: &Value, p: &Value, account: &str) -> RowVerdict {
     let rk = s(r, "requestKey").unwrap_or("");
@@ -152,19 +217,14 @@ pub(crate) fn account_row(req: &Request, r: &Value, p: &Value, account: &str) ->
     if s(r, "fromAccount") != Some(account) && s(r, "toAccount") != Some(account) {
         return RowVerdict::Mismatch(format!("ours' row {rk} does not name {account}"));
     }
-    if let Some(k) = r.as_object().and_then(|m| {
-        m.keys()
-            .find(|k| !INTRINSIC.contains(&k.as_str()) && !TRANSFER_PROVEN.contains(&k.as_str()))
-    }) {
-        return RowVerdict::Unchecked(format!("field {k} is not node-provable"));
+    if let Some(k) = extra_field(r, TRANSFER_PROVEN) {
+        return RowVerdict::Mismatch(format!("ours' row {rk} has field {k}, not in its route"));
     }
     if r.get("idx").is_none_or(Value::is_null) {
-        return RowVerdict::Unchecked(format!("ours' row {rk} has no idx"));
+        return RowVerdict::Mismatch(format!("ours' row {rk} has no idx"));
     }
     match orphan_rows::account_row_on_poll(r, p) {
-        Ok(()) => RowVerdict::Match {
-            selection: account_row_is_queried(req, r, account),
-        },
+        Ok(()) => RowVerdict::proven(account_selection(req, r, account)),
         Err(w) => RowVerdict::Mismatch(w),
     }
 }
@@ -172,55 +232,35 @@ pub(crate) fn account_row(req: &Request, r: &Value, p: &Value, account: &str) ->
 /// An event row after the block check.
 pub(crate) fn event_row(path_and_query: &str, r: &Value, p: &Value) -> RowVerdict {
     let rk = s(r, "requestKey").unwrap_or("");
-    if let Some(k) = r.as_object().and_then(|m| {
-        m.keys()
-            .find(|k| !INTRINSIC.contains(&k.as_str()) && !EVENT_PROVEN.contains(&k.as_str()))
-    }) {
-        return RowVerdict::Unchecked(format!("field {k} is not node-provable"));
+    if let Some(k) = extra_field(r, EVENT_PROVEN) {
+        return RowVerdict::Mismatch(format!("ours' row {rk} has field {k}, not in its route"));
     }
     let Some(idx) = r.get("idx").and_then(Value::as_u64) else {
-        return RowVerdict::Unchecked(format!("ours' row {rk} has no idx"));
+        return RowVerdict::Mismatch(format!("ours' row {rk} has no idx"));
     };
-    if r.get("blockTime").is_some()
-        && !block_time_is(
-            s(r, "blockTime"),
-            p.pointer("/metaData/blockTime").and_then(Value::as_u64),
-        )
-    {
+    if !block_time_is(
+        s(r, "blockTime"),
+        p.pointer("/metaData/blockTime").and_then(Value::as_u64),
+    ) {
         return RowVerdict::Mismatch(format!("ours' blockTime of {rk} is not the node's"));
     }
-    let want = json!({"name": r.get("name"), "params": r.get("params")});
-    let evs = oracle::v1txs_events(p);
-    match evs.get(idx as usize) {
-        None => return RowVerdict::Mismatch(format!("the node's tx {rk} has no event {idx}")),
-        Some(ev) if !crate::diff::json_exact_eq(&want, ev) => {
-            return RowVerdict::Mismatch(format!(
-                "ours' event {rk}/{idx} is not the node's (name, params)"
-            ))
+    match event_matches_node(r, p, idx) {
+        Ok(()) => RowVerdict::proven(event_selection(path_and_query, r)),
+        Err(EventNodeDiff::NodeNoModuleHash) => {
+            RowVerdict::Unchecked(format!("the node's event {rk}/{idx} has no moduleHash"))
         }
-        Some(_) => {}
-    }
-    if let Some(mh) = r.get("moduleHash") {
-        let node = p
-            .get("events")
-            .and_then(|e| e.get(idx as usize))
-            .and_then(|e| e.get("moduleHash"));
-        match node {
-            None => {
-                return RowVerdict::Unchecked(format!(
-                    "the node's event {rk}/{idx} has no moduleHash"
-                ))
-            }
-            Some(n) if n != mh => {
-                return RowVerdict::Mismatch(format!(
-                    "ours' moduleHash of {rk}/{idx} is not the node's"
-                ))
-            }
-            Some(_) => {}
+        Err(EventNodeDiff::NoEvent) => {
+            RowVerdict::Mismatch(format!("the node's tx {rk} has no event {idx}"))
         }
-    }
-    RowVerdict::Match {
-        selection: event_row_fits_query(path_and_query, r),
+        Err(EventNodeDiff::NameParams) => RowVerdict::Mismatch(format!(
+            "ours' event {rk}/{idx} is not the node's (name, params)"
+        )),
+        Err(EventNodeDiff::OursNoModuleHash) => {
+            RowVerdict::Mismatch(format!("ours' event {rk}/{idx} has no moduleHash"))
+        }
+        Err(EventNodeDiff::ModuleHash) => {
+            RowVerdict::Mismatch(format!("ours' moduleHash of {rk}/{idx} is not the node's"))
+        }
     }
 }
 
@@ -260,18 +300,17 @@ pub(crate) fn search_selects(path_and_query: &str, r: &Value) -> Result<bool, St
 
 impl Ctx {
     /// One node read of an item's budget: its own cap, then [`Ctx::h7_take`].
-    fn rows_take(&self, st: &mut crate::graphql_window::Reads) -> Result<(), String> {
-        if st.node >= NODE_ROWS_ITEM_READS {
-            return Err(format!(
-                "the cap of {NODE_ROWS_ITEM_READS} node reads per item is reached"
-            ));
+    pub(crate) fn rows_take(&self, st: &mut crate::graphql_window::Reads) -> Result<(), String> {
+        let cap = self.cfg.node_rows_item_reads;
+        if st.node >= cap {
+            return Err(format!("the cap of {cap} node reads per item is reached"));
         }
         self.h7_take(st)
     }
 
     /// Room for `k` more reads within the item's own cap.
-    fn rows_room(st: &crate::graphql_window::Reads, k: usize) -> bool {
-        st.node + k <= NODE_ROWS_ITEM_READS
+    fn rows_room(&self, st: &crate::graphql_window::Reads, k: usize) -> bool {
+        st.node + k <= self.cfg.node_rows_item_reads
     }
 
     /// The canonical header at the row's place and the row's signed tx from its payload.
@@ -283,8 +322,10 @@ impl Ctx {
         rk: &str,
         st: &mut crate::graphql_window::Reads,
     ) -> Result<(Value, kdx_decode::DecodedTx), RowVerdict> {
-        if !Self::rows_room(st, 2) {
-            return Err(RowVerdict::Unavailable("the item's read cap".into()));
+        if !self.rows_room(st, 2) {
+            return Err(RowVerdict::Budget(
+                "the item's node read cap is reached".into(),
+            ));
         }
         let hd = match self.h7_canonical(c, h, st).await {
             Ok(Some(hd)) => hd,
@@ -293,7 +334,7 @@ impl Ctx {
                     "no canonical header at chain {c} height {h}"
                 )))
             }
-            Err(w) => return Err(RowVerdict::Unavailable(w)),
+            Err(w) => return Err(RowVerdict::read_failed(w)),
         };
         if s(&hd, "hash") != Some(bh) {
             return Err(RowVerdict::Mismatch(format!(
@@ -303,7 +344,7 @@ impl Ctx {
         let tx = self
             .node_payload_tx(c, &hd, rk, st)
             .await
-            .map_err(RowVerdict::Unavailable)?;
+            .map_err(RowVerdict::read_failed)?;
         Ok((hd, tx))
     }
 
@@ -349,7 +390,7 @@ impl Ctx {
                 }
                 if req.route == RouteKind::V1Txs {
                     return match v1tx_row_proof(r, p, &hd, &tx, account, ns) {
-                        Ok(()) => RowVerdict::Match { selection: true },
+                        Ok(()) => RowVerdict::Match(Selection::Selected),
                         Err(w) => RowVerdict::Mismatch(w),
                     };
                 }
@@ -357,10 +398,13 @@ impl Ctx {
                     return RowVerdict::Mismatch(w);
                 }
                 if req.route == RouteKind::Recent {
-                    return RowVerdict::Match { selection: true };
+                    return RowVerdict::Match(Selection::Selected);
                 }
                 match search_selects(&req.path_and_query, r) {
-                    Ok(sel) => RowVerdict::Match { selection: sel },
+                    Ok(true) => RowVerdict::Match(Selection::Selected),
+                    Ok(false) => RowVerdict::Match(Selection::NotProvable(
+                        "the search query's selection".into(),
+                    )),
                     Err(w) => RowVerdict::Mismatch(w),
                 }
             }
@@ -376,7 +420,11 @@ impl Ctx {
             ..RowStats::default()
         };
         let status = pa.pages[0].status;
-        if !(200..300).contains(&status) || !pa.items.is_array() {
+        if !(200..300).contains(&status) {
+            stats.ours_status = Some(status);
+            return self.rows_outcome(req, ta, pa, Vec::new(), stats);
+        }
+        if !pa.items.is_array() {
             return self.rows_outcome(req, ta, pa, Vec::new(), stats);
         }
         let mut st = crate::graphql_window::Reads::labelled(req.route.as_str());
@@ -384,7 +432,16 @@ impl Ctx {
         let ns = crate::via_cwd::parse(&req.path_and_query).namespace;
         let mut verdicts: Vec<(usize, RowVerdict)> = Vec::new();
         let mut by_chain: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
-        let idx = sample_rows(rows.len(), NODE_ROWS_PER_ITEM);
+        // Reads per row at most: a `/poll` each, and the header and payload of its block
+        // where the route's proof needs the signed command.
+        let per_row = if matches!(req.route, RouteKind::Account | RouteKind::Events) {
+            1
+        } else {
+            3
+        };
+        // One read of slack: the first header read of an item can take one more.
+        let k = NODE_ROWS_PER_ITEM.min(self.cfg.node_rows_item_reads.saturating_sub(1) / per_row);
+        let idx = sample_rows(rows.len(), k);
         stats.sampled = idx.len();
         for i in idx {
             let r = &rows[i];
@@ -394,14 +451,17 @@ impl Ctx {
                 row_height(r),
                 s(r, "blockHash"),
             ) {
-                (Some(rk), Some(c), Some(_), Some(_)) if rk != "<coinbase>" => {
+                (Some("<coinbase>"), ..) => {
+                    verdicts.push((i, RowVerdict::Unchecked("a coinbase row".into())));
+                }
+                (Some(_), Some(c), Some(_), Some(_)) => {
                     by_chain.entry(c).or_default().push(i);
                 }
                 _ => verdicts.push((
                     i,
-                    RowVerdict::Unchecked(
-                        "a coinbase row, or no request key, chain, height or block".into(),
-                    ),
+                    RowVerdict::Mismatch(format!(
+                        "ours' row {i} has no request key, chain, height or blockHash"
+                    )),
                 )),
             }
         }
@@ -445,7 +505,7 @@ impl Ctx {
                 let r = &rows[i];
                 let rk = s(r, "requestKey").unwrap_or("");
                 let v = if let Some(w) = failed.get(rk) {
-                    RowVerdict::Unavailable(w.clone())
+                    RowVerdict::read_failed(w.clone())
                 } else if let Err(w) = row_in_block(r, polls.get(rk)) {
                     RowVerdict::Mismatch(w)
                 } else {
@@ -461,12 +521,14 @@ impl Ctx {
         verdicts.sort_by_key(|(i, _)| *i);
         for (i, v) in verdicts {
             match v {
-                RowVerdict::Match { selection } => {
-                    stats.checked += 1;
-                    stats.selection_unchecked += usize::from(!selection);
+                RowVerdict::Match(Selection::Selected) => stats.checked += 1,
+                RowVerdict::Match(_) => {
+                    stats.unchecked += 1;
+                    stats.selection_unchecked += 1;
                 }
                 RowVerdict::Unchecked(_) => stats.unchecked += 1,
                 RowVerdict::Unavailable(_) => stats.unavailable += 1,
+                RowVerdict::Budget(_) => stats.budget += 1,
                 RowVerdict::Mismatch(why) => {
                     stats.mismatched += 1;
                     diff.push(DiffEntry {
@@ -514,9 +576,12 @@ impl Ctx {
             Ok(()) => self.node.cut().await.map_err(|e| format!("{e}")),
             Err(w) => Err(w),
         };
-        let Ok(cut) = cut else {
-            stats.window = Some("unavailable".into());
-            return;
+        let cut = match cut {
+            Ok(c) => c,
+            Err(w) => {
+                stats.window = Some(window_failed(&w).into());
+                return;
+            }
         };
         let mut places = Vec::new();
         for h in lo + 1..=hi {
@@ -529,8 +594,8 @@ impl Ctx {
                 places.push((c, h));
             }
         }
-        if !Self::rows_room(st, 2 * places.len()) {
-            stats.window = Some("unavailable".into());
+        if !self.rows_room(st, 2 * places.len()) {
+            stats.window = Some("cap".into());
             return;
         }
         let ours: HashSet<&str> = rows.iter().filter_map(|r| s(r, "requestKey")).collect();
@@ -538,8 +603,12 @@ impl Ctx {
         for (c, h) in places {
             let hd = match self.h7_canonical(c, h, st).await {
                 Ok(Some(hd)) => hd,
-                _ => {
+                Ok(None) => {
                     stats.window = Some("unavailable".into());
+                    return;
+                }
+                Err(w) => {
+                    stats.window = Some(window_failed(&w).into());
                     return;
                 }
             };
@@ -551,8 +620,8 @@ impl Ctx {
                 crate::gen::random::decode_checked(&hd, &p).map_err(|e| format!("{e:#}"))
             }) {
                 Ok(b) => b,
-                Err(_) => {
-                    stats.window = Some("unavailable".into());
+                Err(w) => {
+                    stats.window = Some(window_failed(&w).into());
                     return;
                 }
             };
@@ -607,6 +676,15 @@ impl Ctx {
             class: class.into(),
             record: Some(rec),
         }
+    }
+}
+
+/// The window outcome of a failed read: `budget` for a cap or budget refusal.
+fn window_failed(w: &str) -> &'static str {
+    if is_budget(w) {
+        "budget"
+    } else {
+        "unavailable"
     }
 }
 

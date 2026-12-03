@@ -1128,19 +1128,37 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   `peer-lagging` items at 10% or more of the items with a replica pair (at least 1).
 - Node row checks: on the node pair (`["compat", "node"]`), `/txs/account`, `/txs/events`,
   `/v1/txs`, `/txs/search` and `/txs/recent` are checked row by row on the node (kda-compare
-  `run/node_rows.rs`): up to 25 rows per item (evenly spaced above that), their request keys
-  polled in batches per chain, each row in the node's canonical chain in its block at its
-  height, then the route's proof (the TRANSFER or event at the row's `idx`, the whole
-  `/v1/txs` row on the signed command, the search or recent summary fields, the search term
-  in the proven code). `/txs/recent` is also checked complete for the heights above its
-  lowest listed one (at most 3, not within 5 heights of the node's cut). A row or field the
-  node cannot prove (a coinbase row, a continuation's history, a re-encoded legacy command, a
-  field no proof covers) is unchecked, never equal. Classes: `node-row-diff` is unexplained;
-  `node-unavailable` (a node read failed or the read budget, 150 reads per item and the run's
-  node budget, ran out) and `node-unchecked` (nothing provable, e.g. an empty list) are not
-  compared, so they count as attempted but not compared toward the node floor. The rows
-  checked against the rows listed are in `v2.families.node.rows` (per route and total) and in
-  the summary line `v2 node rows: checked <n> of <listed> listed ...`.
+  `run/node_rows.rs`): up to 25 rows per item (evenly spaced above that, and fewer where each
+  row's proof needs the block, so the item fits its read cap), their request keys polled in
+  batches per chain, each row in the node's canonical chain in its block at its height, then
+  the route's proof (the TRANSFER or event at the row's `idx`, the whole `/v1/txs` row on the
+  signed command, the search or recent summary fields, the search term in the proven code).
+  A proven row must also be one the query selects: a row on another chain, of another token
+  or account, outside `minheight`/`maxheight`, or whose event name, module, request key or
+  block fails the filter is a mismatch; a row whose selection cannot be told here (a LIKE
+  pattern, a `param` or `search` term, an unknown parameter, a `+`) is unchecked. A row that
+  breaks ours' contract (no request key, chain, height, `blockHash` or `idx`, a field the
+  route does not list, an event without `moduleHash`) is a mismatch. A row or field the node
+  cannot prove (a coinbase row, a continuation's history, a re-encoded legacy command) is
+  unchecked, never equal.
+  `/txs/recent` is also checked complete for the heights above its lowest listed one (at
+  most 3, not within 5 heights of the node's cut). On live traffic this window is nearly
+  always at the tip, so it rarely runs: completeness of `/txs/recent` is carried by the E1
+  probes. Its outcome per item is counted in `v2.families.node.rows` (`window_checked`,
+  `window_tip`, and `window_none`, `window_wide`, `window_cap`, `window_budget`,
+  `window_unavailable` for the other skips) and printed as `v2 recent window: ran <n> ...,
+  skipped near the tip <t>, skipped otherwise <o> (...)`.
+  Classes (shared with the GraphQL node pairs): `node-diff` is unexplained;
+  `node-unreachable` (a node read failed) and `node-unprovable` (nothing provable, e.g. an
+  empty list or only rows whose selection cannot be told; ours not 2xx, counted as
+  `ours_not_2xx`; or the read budget spent: `node_rows_item_reads`, 60 per item, or the run's
+  `node_read_budget_per_hour`, 3,000, counted as `budget`) are not compared, so they count as
+  attempted but not compared toward the node floor; in v2 they count toward coverage only
+  when A is ours. The rows checked against the rows listed are in `v2.families.node.rows`
+  (per route and total) and in the summary line `v2 node rows: checked <n> of <listed> listed
+  ...`. v1 reads these outcomes as well: `node-diff` fails v1 too, and a node `match` adds to
+  v1's compared count for these routes during the shadow window (the loud direction,
+  intended).
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
   v2 pairs at least 200. Probe and golden families are not built yet (`implemented: false`)

@@ -118,8 +118,15 @@ SIGNATURES_KEPT = 5000
 EXAMPLES_KEPT = 20
 UNCONFIRMED_EXAMPLES_KEPT = 20
 # The node row stats kda-compare prints per node-pair outcome (`rows`), summed per route.
-ROW_STATS = ("listed", "sampled", "checked", "mismatched", "unchecked", "unavailable",
+ROW_STATS = ("listed", "sampled", "checked", "mismatched", "unchecked", "unavailable", "budget",
              "selection_unchecked", "window_blocks", "window_missing")
+# The `/txs/recent` completeness window's outcome per item (`rows.window`), counted as
+# `window_<outcome>`: `checked` ran; `tip` skipped near the node's tip; the others skipped for
+# another reason (`none`/`wide`: no window of 1 to 3 heights in ours' answer, `cap`: the item's
+# read cap left no room, `budget`: the run's node read budget ran out, `unavailable`: a node
+# read failed). `ours_not_2xx` counts items where ours did not answer 2xx (not compared).
+WINDOW_OUTCOMES = ("checked", "tip", "none", "wide", "cap", "budget", "unavailable")
+ROW_COUNTS = ROW_STATS + tuple("window_" + w for w in WINDOW_OUTCOMES) + ("window_other", "ours_not_2xx")
 
 # Harness outcome classes (kda-compare) -> hourly classes. Anything else is a difference.
 EQUAL = {"match"}
@@ -148,12 +155,13 @@ STOCK = {"b-error", "oracle-fault"}
 # server fault; once stock is gone nothing else catches a fault of ours on every host, so it
 # fails the hour rather than lowering coverage); replica-diff, replica-tip-unsettled and
 # peer-not-our-build.
-# The node pair's row checks of ours' REST lists (kda-compare `node_rows`): `node-unavailable`
-# (a node read failed or the read budget ran out) and `node-unchecked` (no row the node can
-# prove, e.g. an empty list or coinbase rows only) are not compared; `node-row-diff` (a row the
+# The node pairs' classes (shared by the REST row checks, kda-compare `node_rows`, and the
+# GraphQL node pairs): `node-unreachable` (a node read failed) and `node-unprovable` (nothing
+# the node can prove, e.g. an empty list or coinbase rows only, a selection that cannot be
+# told, ours not 2xx, or the node read budget spent) are not compared; `node-diff` (a row the
 # node contradicts, or a `/txs/recent` window missing a tx) is unexplained like any other class.
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
-                "node-unavailable", "node-unchecked"}
+                "node-unreachable", "node-unprovable"}
 CONFIG = {"replica-identity-unread", "replica-same-instance"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
@@ -415,6 +423,18 @@ def sample(entries, budget, per_route, seed):
                 break
             take(rkey, it)
     return chosen, routes, skipped
+
+
+def add_row_stats(acc, rows):
+    """Adds one node-pair outcome's `rows` to the per-route counts `acc` (ROW_COUNTS)."""
+    for k in ROW_STATS:
+        x = rows.get(k)
+        acc[k] += x if isinstance(x, int) and not isinstance(x, bool) else 0
+    w = rows.get("window")
+    if isinstance(w, str):
+        acc["window_" + w if w in WINDOW_OUTCOMES else "window_other"] += 1
+    if rows.get("ours_status") is not None:
+        acc["ours_not_2xx"] += 1
 
 
 def outcome_class(o):
@@ -1027,10 +1047,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             if v is not None and not v.get("skip"):
                 for o in v.get("outcomes") or []:
                     if role_of(o, roles) == "node" and isinstance(o.get("rows"), dict):
-                        acc = node_rows.setdefault(it["route"], dict.fromkeys(ROW_STATS, 0))
-                        for k in ROW_STATS:
-                            x = o["rows"].get(k)
-                            acc[k] += x if isinstance(x, int) and not isinstance(x, bool) else 0
+                        acc = node_rows.setdefault(it["route"], dict.fromkeys(ROW_COUNTS, 0))
+                        add_row_stats(acc, o["rows"])
             if c in ("unexplained", UNCONFIRMED):
                 sig = signature(it["route"], v)
                 sigs, examples, cap = ((seen, rep["replay"]["examples"], EXAMPLES_KEPT) if c == "unexplained"
@@ -1086,7 +1104,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
     rep["v2"]["families"], rep["v2"]["total"] = v2_families(v2_items, rep["sampled"])
     rep["v2"]["families"]["node"]["rows"] = {
         "per_route": node_rows,
-        "total": {k: sum(r[k] for r in node_rows.values()) for k in ROW_STATS}}
+        "total": {k: sum(r[k] for r in node_rows.values()) for k in ROW_COUNTS}}
     rep["v2"]["status"], rep["v2"]["reasons"] = v2_verdict(rep, cfg)
     if not dry:
         state = {"signatures": list(seen)[-SIGNATURES_KEPT:],
@@ -1139,12 +1157,20 @@ def summary_text(rep):
             out.append("  v2 reason: " + r)
         rows = ((v2.get("families") or {}).get("node") or {}).get("rows") or {}
         tot = rows.get("total") or {}
-        if tot.get("listed") or tot.get("window_blocks"):
+        if tot.get("listed") or tot.get("window_blocks") or tot.get("ours_not_2xx"):
             out.append("v2 node rows: checked %d of %d listed (sampled %d, mismatched %d, unchecked %d, "
-                       "unavailable %d, selection unchecked %d); recent window blocks %d, missing %d" % tuple(
+                       "unavailable %d, budget %d, selection unchecked %d, ours not 2xx %d)" % tuple(
                            tot.get(k, 0) for k in ("checked", "listed", "sampled", "mismatched", "unchecked",
-                                                   "unavailable", "selection_unchecked", "window_blocks",
-                                                   "window_missing")))
+                                                   "unavailable", "budget", "selection_unchecked",
+                                                   "ours_not_2xx")))
+            other = sum(tot.get("window_" + w, 0) for w in WINDOW_OUTCOMES if w not in ("checked", "tip"))
+            other += tot.get("window_other", 0)
+            out.append("v2 recent window: ran %d (blocks %d, missing %d), skipped near the tip %d, skipped "
+                       "otherwise %d (%s)" % (
+                           tot.get("window_checked", 0), tot.get("window_blocks", 0), tot.get("window_missing", 0),
+                           tot.get("window_tip", 0), other,
+                           " ".join("%s %d" % (w, tot.get("window_" + w, 0))
+                                    for w in WINDOW_OUTCOMES if w not in ("checked", "tip"))))
         out.append(v2_line(rep))
     if rep.get("v1_v2"):
         out.append(v1_v2_text(rep["v1_v2"]))
