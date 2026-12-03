@@ -96,12 +96,20 @@ SIGNATURES_KEPT = 5000
 EQUAL = {"match"}
 ALLOWED = {"allowlisted"}
 GAP = {"known-gap"}
-TIMING = {"skew", "reorg", "oracle-tip"}
+# kda-compare's GraphQL replica pair: `replica-settled` (a difference a re-check at a stable
+# common tip found equal) and `replica-tip-skew` (equal only after the clamp dropped rows while
+# the hosts' tips stood far apart) are timing, never equal.
+TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew"}
 # kda-compare's `oracle-fault`: stock answered a server fault (GraphQL 5xx or
 # INTERNAL_SERVER_ERROR; chainweb-data 5xx on a `next` cursor in our format, which it cannot
 # read) while ours answered well (a 2xx with data; kda-compare reports ours failing too as a
 # difference instead). Not compared, so never equal; any other pair of the item still counts.
 STOCK = {"b-error", "oracle-fault"}
+# The GraphQL replica pair's other classes are unexplained (FAIL): `replica-both-fault` (ours
+# and the peer both answered a server fault; once stock is gone nothing else catches a fault of
+# ours on every host, so it fails the hour rather than lowering coverage), and, until mapped,
+# replica-diff, replica-tip-unsettled, peer-not-our-build, peer-error, replica-same-instance
+# and replica-identity-unread.
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error"}
 OURS = {"a-error"}
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash

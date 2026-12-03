@@ -103,7 +103,7 @@ const NODE_POLL_CHUNK: usize = 25;
 /// many heights. A tip is the highest row height on `/txs/recent`; a chain can sit below
 /// it by up to the braid's diameter (3 on the 20-chain graph) plus whatever the tail of
 /// that side lags on that one chain, so the top heights are not final on both sides yet.
-const REPLICA_TIP_MARGIN: u64 = 5;
+pub(crate) const REPLICA_TIP_MARGIN: u64 = 5;
 /// How long a chainweb-data tip reading is reused.
 const ORACLE_TIP_TTL: Duration = Duration::from_secs(60);
 /// Upper bound of the supply minted per height on all chains together (coinbase rewards; live
@@ -313,7 +313,7 @@ fn min_height(v: &Value) -> Option<u64> {
 
 /// Height up to which a replica pair compares list rows: the lower of the two tips minus
 /// `REPLICA_TIP_MARGIN`.
-fn replica_clamp(tip_a: u64, tip_b: u64) -> u64 {
+pub(crate) fn replica_clamp(tip_a: u64, tip_b: u64) -> u64 {
     tip_a.min(tip_b).saturating_sub(REPLICA_TIP_MARGIN)
 }
 
@@ -714,6 +714,9 @@ pub struct Ctx {
     orph_reads: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
+    /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
+    /// the same instance as ours ([`crate::graphql_replica`]).
+    pub(crate) replica_refused: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 /// What one compare produced.
@@ -784,6 +787,7 @@ impl Ctx {
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
+            replica_refused: Mutex::default(),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.

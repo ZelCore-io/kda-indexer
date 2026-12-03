@@ -173,6 +173,18 @@ class Classes(unittest.TestCase):
         self.assertEqual(H.item_class(verdict_line(1, "a-error", "diff")), "ours-error")
         self.assertEqual(H.item_class(verdict_line(1, skip="tip-only")), "not-compared")
         self.assertEqual(H.item_class(verdict_line(1, "known-gap", "match")), "known-gap")
+        # The GraphQL replica pair: a fault on both hosts fails the hour (unexplained, never
+        # not-compared, timing or equal), even beside an equal pair; a settled re-check or a
+        # wide tip gap is timing; any other replica class fails closed.
+        self.assertEqual(H.item_class(verdict_line(1, "replica-both-fault")), "unexplained")
+        self.assertEqual(H.item_class(verdict_line(1, "match", "replica-both-fault")), "unexplained")
+        for group in (H.NOT_COMPARED, H.TIMING, H.EQUAL, H.ALLOWED, H.STOCK, H.GAP):
+            self.assertNotIn("replica-both-fault", group)
+        self.assertEqual(H.item_class(verdict_line(1, "replica-settled")), "timing")
+        self.assertEqual(H.item_class(verdict_line(1, "replica-tip-skew")), "timing")
+        for c in ("replica-diff", "replica-tip-unsettled", "peer-not-our-build",
+                  "replica-same-instance", "replica-identity-unread", "peer-error"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "unexplained", c)
 
     def test_legacy_cmd_without_differences_is_legacy_equal(self):
         # 2026-11-28T09: two old /txs/txs?requestkey= replays came back legacy-cmd on the node

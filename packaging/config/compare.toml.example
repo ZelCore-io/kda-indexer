@@ -84,6 +84,27 @@ kind = "chainweb_data"
 # covers GraphQL in replay (packaging/config/hourly-check.toml.example has that hourly config):
 # pairs = [["compat", "cwd"], ["compat", "kdatxs"], ["compat", "node"]]   # hourly replay only
 #
+# GraphQL peer (replay only): another of our hosts running the same build, as B of a GraphQL
+# pair. `replay-batch` sends each GraphQL item to ours and the peer and compares the answers
+# exactly: no allowlist, no field rules; only root list rows above min(tip A, tip B) - 5 are
+# dropped, and a difference while either tip moved is re-checked once both hosts show the same
+# tip. What is left is `replica-diff` (or `replica-tip-unsettled` when the tips never
+# settled, `peer-not-our-build` when the hosts report different builds), all unexplained; a
+# difference a re-check settled is `replica-settled` and an equal answer at tips more than 20
+# blocks apart `replica-tip-skew` (both timing); a server fault on both hosts is
+# `replica-both-fault` (unexplained, never equal); a peer that does not answer is `peer-error`. The peer
+# must be another host: check-config refuses A's own host by URL (any loopback name, any
+# port), and every run compares the `x-kdx-instance` id each host's API stamps on its answers.
+# A peer that answers with ours' id (its own private IP or DNS name in the url) refuses the
+# pair for the run (`replica-same-instance`, one error line); a host without the header (an
+# older build) refuses each item (`replica-identity-unread`), so both hosts need a build that
+# serves it. The peer takes no max_height. Use the peer's private address, where its GraphQL
+# listener binds.
+# pairs = [..., ["gql", "peer"]]
+# [targets.peer]
+# url = "http://<peer private address>:31363/graphql"
+# kind = "kda_indexer_graphql"
+#
 # [graphql]
 # ops_dir = "/var/lib/kda-indexer/compare-mainnet01/ops"   # captured client operations, never committed
 # own_ops_dir = "/usr/share/kda-indexer/compare/graphql"   # our own operations (written from the schema)

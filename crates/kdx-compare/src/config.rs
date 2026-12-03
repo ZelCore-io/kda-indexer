@@ -381,6 +381,40 @@ fn d_out_dir() -> PathBuf {
 /// limiter.
 pub const HEADER_RPS: u32 = 1;
 
+/// Whether two target URLs name the same host (the port is not looked at): the same
+/// domain (case and a trailing dot ignored) or address, with every loopback and unspecified
+/// address and `localhost` counted as one host.
+pub fn same_host(x: &Url, y: &Url) -> bool {
+    use std::net::IpAddr;
+    use url::Host;
+    let ip = |a: IpAddr| -> String {
+        let a = match a {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(a, IpAddr::V4),
+            v4 => v4,
+        };
+        if a.is_loopback() || a.is_unspecified() {
+            "loopback".into()
+        } else {
+            a.to_string()
+        }
+    };
+    let norm = |u: &Url| -> Option<String> {
+        Some(match u.host()? {
+            Host::Domain(d) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                if d == "localhost" || d.ends_with(".localhost") {
+                    "loopback".into()
+                } else {
+                    d
+                }
+            }
+            Host::Ipv4(a) => ip(IpAddr::V4(a)),
+            Host::Ipv6(a) => ip(IpAddr::V6(a)),
+        })
+    };
+    matches!((norm(x), norm(y)), (Some(a), Some(b)) if a == b)
+}
+
 impl CompareConfig {
     pub fn load(path: &Path) -> anyhow::Result<CompareConfig> {
         let text =
@@ -401,6 +435,47 @@ impl CompareConfig {
             }
             if b != "node" && !self.targets.contains_key(b) {
                 bail!("pair side B {b:?} is neither \"node\" nor a configured target");
+            }
+        }
+        for (a, b) in &self.pairs {
+            let ta = &self.targets[a];
+            let tb = self.targets.get(b);
+            // A GraphQL pair's B: the oracle, the node, the native API, or a peer.
+            if ta.kind == TargetKind::KdaIndexerGraphql
+                && !tb.is_none_or(|t| {
+                    matches!(
+                        t.kind,
+                        TargetKind::GraphqlOracle
+                            | TargetKind::KdaIndexerGraphql
+                            | TargetKind::KdaIndexerNative
+                    )
+                })
+            {
+                bail!(
+                    "pair ({a}, {b}): a kda_indexer_graphql A takes graphql_oracle, a \
+                     kda_indexer_graphql peer, kda_indexer_native or \"node\" as B"
+                );
+            }
+            let Some(tb) = tb.filter(|t| t.kind == TargetKind::KdaIndexerGraphql) else {
+                continue;
+            };
+            // A peer is our own build on another host: compared exactly, no allowlist.
+            if ta.kind != TargetKind::KdaIndexerGraphql {
+                bail!("pair ({a}, {b}): a kda_indexer_graphql peer as B needs a kda_indexer_graphql A");
+            }
+            if tb.max_height.is_some() {
+                bail!(
+                    "target {b}: a kda_indexer_graphql peer is our own build; max_height is only \
+                     for graphql_oracle"
+                );
+            }
+            if same_host(&ta.url, &tb.url) {
+                bail!(
+                    "pair ({a}, {b}): the peer {} is on A's own host {}; a peer must be another \
+                     host",
+                    tb.url,
+                    ta.url
+                );
             }
         }
         for (n, t) in &self.targets {
@@ -808,5 +883,69 @@ field_rules = [
             let c: CompareConfig = toml::from_str(&bad).unwrap();
             assert!(c.validate().is_err(), "{bad}");
         }
+    }
+
+    /// A GraphQL peer (`kda_indexer_graphql` as B) is our build on another host: refused on
+    /// A's own host (any loopback spelling, any port), with a stock-only key, or behind a
+    /// non-GraphQL A; and a GraphQL A takes no B that is not a GraphQL server, the node or the
+    /// native API.
+    #[test]
+    fn graphql_peer_targets_must_be_another_host_of_our_build() {
+        let peer = |url: &str, extra: &str| {
+            BASE.replace(
+                "[[\"gql\", \"oracle\"]",
+                "[[\"gql\", \"peer\"], [\"gql\", \"oracle\"]",
+            ) + &format!("[targets.peer]\nurl = \"{url}\"\nkind = \"kda_indexer_graphql\"\n{extra}")
+        };
+        let ok: CompareConfig =
+            toml::from_str(&peer("http://192.0.2.2:31363/graphql", "")).unwrap();
+        ok.validate().unwrap();
+        for (bad, why) in [
+            (peer("http://127.0.0.1:31364/graphql", ""), "own host"),
+            (peer("http://localhost:31363/graphql", ""), "own host"),
+            (peer("http://127.0.0.2:31363/graphql", ""), "own host"),
+            (peer("http://[::1]:31363/graphql", ""), "own host"),
+            (peer("http://0.0.0.0:31363/graphql", ""), "own host"),
+            (
+                peer("http://192.0.2.2:31363/graphql", "max_height = 5\n"),
+                "max_height",
+            ),
+        ] {
+            let c: CompareConfig = toml::from_str(&bad).unwrap();
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        // The peer as B of a REST A.
+        let rest_a = peer("http://192.0.2.2:31363/graphql", "").replace(
+            "[\"gql\", \"node\"]",
+            "[\"gql\", \"node\"], [\"compat\", \"peer\"]",
+        )
+            + "[targets.compat]\nurl = \"http://127.0.0.1:31362\"\nkind = \"kda_indexer_compat\"\n";
+        let c: CompareConfig = toml::from_str(&rest_a).unwrap();
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("needs a kda_indexer_graphql A"));
+        // A GraphQL A against a REST target.
+        let gql_rest = BASE.replace("[\"gql\", \"node\"]", "[\"gql\", \"cwd\"]")
+            + "[targets.cwd]\nurl = \"http://192.0.2.3:31352\"\nkind = \"chainweb_data\"\n";
+        let c: CompareConfig = toml::from_str(&gql_rest).unwrap();
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("takes graphql_oracle"));
+        // Hosts: case and a trailing dot do not make another host; the port is not looked at.
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(same_host(
+            &u("http://Peer.example./g"),
+            &u("http://peer.example:9/g")
+        ));
+        assert!(same_host(
+            &u("http://[::ffff:127.0.0.1]:1/"),
+            &u("http://localhost:2/")
+        ));
+        assert!(!same_host(&u("http://192.0.2.1/"), &u("http://192.0.2.2/")));
     }
 }
