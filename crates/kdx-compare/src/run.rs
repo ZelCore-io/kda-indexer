@@ -2951,8 +2951,8 @@ impl Ctx {
     }
 
     /// The tx `rk` of the block whose header `hd` is (the canonical one, read by the caller),
-    /// decoded from its `payloadWithOutputs` and checked against the header's payload hash
-    /// ([`Self::payload_tx`]'s decode), the read through the compare's node read cap, the
+    /// decoded from its `payloadWithOutputs`, its outputs recomputed up to the header's payload
+    /// hash ([`crate::gen::random::payload_tx_committed`]), the read through the compare's node read cap, the
     /// run's node budget and the client's limiter (`st`, [`Ctx::h7_payload`]).
     pub(crate) async fn node_payload_tx(
         &self,
@@ -2966,11 +2966,7 @@ impl Ctx {
             .and_then(Value::as_str)
             .ok_or("the header has no payloadHash")?;
         let payload = self.h7_payload(chain, ph, st).await?;
-        let b = crate::gen::random::decode_checked(hd, &payload).map_err(|e| format!("{e:#}"))?;
-        b.txs
-            .into_iter()
-            .find(|t| t.hash.to_b64url() == rk)
-            .ok_or_else(|| format!("the block's payload has no tx {rk}"))
+        crate::gen::random::payload_tx_committed(hd, &payload, rk)
     }
 
     /// Ours' `/v1/txs` rows `rows`, each proven on the node field by field
@@ -4488,7 +4484,7 @@ mod node_rows;
 mod offset_shift;
 pub(crate) use offset_shift::block_time_is;
 mod orphan_blocks;
-mod orphan_rows;
+pub(crate) mod orphan_rows;
 pub(crate) mod replica_referee;
 
 #[cfg(test)]

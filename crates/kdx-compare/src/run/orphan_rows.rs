@@ -596,6 +596,18 @@ const V1TX_FIELDS: &[&str] = &[
     "txid",
 ];
 
+/// Tx `rk`'s block payload output, as the node committed it: `Err` (not compared, never a
+/// match) when the output does not read (`Null`, an unrepresentable output) or is not `rk`'s.
+pub(crate) fn payload_output<'a>(tx: &'a DecodedTx, rk: &str) -> Result<&'a Value, String> {
+    if !tx.output.is_object() {
+        return Err(format!("the node's payload output of {rk} does not read"));
+    }
+    if tx.out_req_key.as_deref() != Some(rk) {
+        return Err(format!("the node's payload output is not {rk}'s"));
+    }
+    Ok(&tx.output)
+}
+
 /// A `/v1/txs` row only ours lists (`kdatxs-gap`, `kdatxs-missing-node`), every field
 /// proven on the node with strict JSON equality ([`crate::diff::json_exact_eq`]): against
 /// its `/poll` entry `p` (`requestKey`, `blockHash` and `height` in `metaData`, `gas`,
@@ -603,11 +615,12 @@ const V1TX_FIELDS: &[&str] = &[
 /// canonical header `hd` at its (chain, height) on the cut's branch (`blockHash`, `height`,
 /// `chain`, `blockTime` to the microsecond), and the signed command `tx` of that block's
 /// payload ([`exec_cmd`]: `code`, `data`, `nonce`, `sender`, `gasLimit`, `gasPrice`, `ttl`,
-/// `creationTime`, `signers`, `sigs`) with its output (`success` and `result` from
-/// `result`, and `metadata`). `/poll` does not prove `result`: for older txs it is a lossy
-/// re-rendering of the payload output. A continuation, or a row with a non-null `pactId`, `step`,
-/// `rollback`, `proof`, `initialCode` or `previousSteps`, refuses (the defpact's history is
-/// not proven). The row must also be on the page: one of the node's events is a
+/// `creationTime`, `signers`, `sigs`) with its output ([`payload_output`]: `success` and
+/// `result` from `result`, and `metadata`), whose bytes the caller's read recomputes up to
+/// the header's `payloadHash`. `/poll` does not prove `result`: for older txs it is a lossy
+/// re-rendering of the payload output. A continuation, or a row with a non-null `pactId`,
+/// `step`, `rollback`, `proof`, `initialCode` or `previousSteps`, refuses (the defpact's
+/// history is not proven). The row must also be on the page: one of the node's events is a
 /// `{namespace}.TRANSFER` or `coin.TRANSFER` naming `account` as sender or receiver (the
 /// `/v1/txs` selection, [`crate::via_cwd`]). A field missing or not in [`V1TX_FIELDS`]
 /// refuses.
@@ -658,17 +671,12 @@ pub(crate) fn v1tx_row_proof(
     ) {
         return not("blockTime", "the canonical header's creationTime");
     }
-    // The outcome: the block payload's output, which the block hash commits to. Not /poll:
-    // for older txs the node's /poll re-renders the result lossily (seen live: a guard
-    // argument without its `refInfo`; a failure with `callStack: []` and `info:
+    // The outcome: the block payload's output (its bytes recomputed up to the canonical
+    // header's payloadHash by the caller's read, [`crate::gen::random::payload_tx_committed`]).
+    // Not /poll: for older txs the node's /poll re-renders the result lossily (seen live: a
+    // guard argument without its `refInfo`; a failure with `callStack: []` and `info:
     // "<toplevel>:0"` where the payload output has the real call stack and position).
-    let out = &tx.output;
-    if out.is_null() {
-        return Err(format!("the node's payload output of {rk} does not read"));
-    }
-    if tx.out_req_key.as_deref() != Some(rk) {
-        return Err(format!("the node's payload output is not {rk}'s"));
-    }
+    let out = payload_output(tx, rk)?;
     let ok = match out.pointer("/result/status").and_then(Value::as_str) {
         Some("success") => true,
         Some("failure") => false,
@@ -1036,5 +1044,54 @@ mod tests {
         r["success"] = json!(false);
         let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
         assert!(e.contains("success"), "{e}");
+    }
+
+    /// PR #123 L1: a payload output that does not read (`Null`: unrepresentable, or missing)
+    /// is unchecked (`node-unprovable`), never a node-diff and never a match; a real
+    /// difference stays a mismatch. RED (Mismatch) with the route's output check removed.
+    #[test]
+    fn v1tx_unreadable_payload_output_is_unchecked() {
+        use super::super::node_rows::{v1tx_verdict, RowVerdict};
+        let res = json!({"status": "success", "data": "Write succeeded"});
+        let (r, p, hd, mut tx) = v1tx_fixture(res.clone(), res);
+        let rk = tx.hash.to_b64url();
+        let v = |r: &Value, tx: &DecodedTx| v1tx_verdict(r, &p, &hd, tx, &rk, "k:a", "coin");
+        assert!(matches!(v(&r, &tx), RowVerdict::Match(_)), "control");
+        let mut wrong = r.clone();
+        wrong["result"] = json!("Write failed");
+        assert!(
+            matches!(v(&wrong, &tx), RowVerdict::Mismatch(_)),
+            "a real diff"
+        );
+        tx.output = Value::Null;
+        tx.flags.output_unrepresentable = true;
+        assert!(
+            matches!(v(&r, &tx), RowVerdict::Unchecked(_)),
+            "null output"
+        );
+        assert!(
+            matches!(v(&wrong, &tx), RowVerdict::Unchecked(_)),
+            "null output"
+        );
+    }
+
+    /// PR #123 L2: the payload output must carry the row's request key: an output that is
+    /// another tx's is not the row's outcome (refused by the proof, unchecked on the route).
+    /// RED (Ok and Match) with the `out_req_key` check removed from [`payload_output`].
+    #[test]
+    fn v1tx_payload_output_of_another_key_is_refused() {
+        use super::super::node_rows::{v1tx_verdict, RowVerdict};
+        let res = json!({"status": "success", "data": "Write succeeded"});
+        let (r, p, hd, mut tx) = v1tx_fixture(res.clone(), res);
+        let rk = tx.hash.to_b64url();
+        tx.out_req_key = Some("another-key".into());
+        let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
+        assert!(e.contains("is not") && e.contains("payload output"), "{e}");
+        assert!(matches!(
+            v1tx_verdict(&r, &p, &hd, &tx, &rk, "k:a", "coin"),
+            RowVerdict::Unchecked(_)
+        ));
+        tx.out_req_key = None;
+        assert!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").is_err());
     }
 }
