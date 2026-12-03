@@ -812,6 +812,7 @@ impl GqlState {
         self.header.get_or_init(|| {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_millis(timeout_ms))
+                .pool_idle_timeout(crate::target::POOL_IDLE)
                 .build()
                 .unwrap_or_default();
             (client, crate::target::Limiter::new(f64::from(rps.max(1))))
