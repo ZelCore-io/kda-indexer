@@ -214,10 +214,6 @@ fn gql_other_roots_and_selections_are_left_out_with_a_reason() {
         )
     };
     assert_eq!(
-        t("result { ... on TransactionResult { events { totalCount } } }").unwrap_err(),
-        "gql-transaction: selects TxResult.events (not on the stock allowlist)"
-    );
-    assert_eq!(
         t("result { ... on TransactionResult { block { transactions { totalCount } } } }")
             .unwrap_err(),
         "gql-transaction: selects Block.transactions (not on the stock allowlist)"
@@ -341,7 +337,7 @@ fn gql_selection_breadth_is_limited_after_expansion() {
         gql(&doc, json!({})).unwrap_err(),
         "gql-block: selection has more than 256 items"
     );
-    // More than 64 selected fields in total, with every name distinct under its parent.
+    // More than 96 selected fields in total, with every name distinct under its parent.
     let parents: String = (0..40)
         .map(|i| format!("p{i}: parent {{ hash height }} "))
         .collect();
@@ -354,7 +350,7 @@ fn gql_selection_breadth_is_limited_after_expansion() {
     }
     assert_eq!(
         gql(&block(&deep), json!({})).unwrap_err(),
-        "gql-block: selects more than 64 fields"
+        "gql-block: selects more than 96 fields"
     );
 }
 
@@ -384,7 +380,7 @@ fn gql_merged_duplicate_selections_are_allowed() {
     assert!(gql(&tx("a: hash b: hash"), json!({}))
         .unwrap_err()
         .contains("twice (aliases)"));
-    // Merged duplicates count once towards the 64-field cap (200 copies of one field are one
+    // Merged duplicates count once towards the field cap (200 copies of one field are one
     // field), but every item visited counts towards the 256-item cap.
     let dup = |n: usize| format!("{{ block(hash: \"{BH}\") {{ {} }} }}", "hash ".repeat(n));
     assert!(gql(&dup(200), json!({})).is_ok());

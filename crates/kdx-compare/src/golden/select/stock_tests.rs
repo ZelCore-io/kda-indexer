@@ -166,11 +166,11 @@ fn b4_events_windows_are_excluded_at_any_depth() {
 fn nested_lists_under_a_pinned_root_are_excluded() {
     all_excluded(&[
         g(
-            &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ events {{ edges {{ node {{ requestKey }} }} }} }} }} }} }}"),
+            &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ transfers(first: 1000) {{ totalCount }} }} }} }} }}"),
             json!({}),
         ),
         g(
-            &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ transfers(first: 1000) {{ totalCount }} }} }} }} }}"),
+            &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ events(last: 5) {{ totalCount }} }} }} }} }}"),
             json!({}),
         ),
         g(
@@ -336,4 +336,212 @@ fn signers_and_canonical_are_allowed_and_cannot_fan_out() {
     // Signer is not a root, and `canonical` stays off types that are not a Block.
     assert!(why(tx("signers { pubkey }")).contains("Transaction.signers"));
     assert!(why(tx("canonical")).contains("Transaction.canonical"));
+}
+
+/// The explorer's transaction-page query, as the explorer sends it.
+const EXPLORER: &str = "query Transaction($requestKey: String!, $first: Int, $transfersFirst2: Int) { transaction(requestKey: $requestKey) { hash cmd { meta { chainId creationTime gasLimit gasPrice sender ttl } networkId nonce payload { ... on ContinuationPayload { data pactId proof rollback step } ... on ExecutionPayload { code data } } signers { address clist { args name } id orderIndex pubkey scheme } } id orphanedTransactions { id hash } sigs { sig } result { ... on TransactionMempoolInfo { status } ... on TransactionResult { badResult block { chainId canonical height } continuation eventCount events(first: $first) { totalCount edges { node { moduleName name orderIndex parameterText qualifiedName requestKey } } } gas goodResult transactionId logs transfers(first: $transfersFirst2) { totalCount edges { node { amount crossChainTransfer { creationTime receiverAccount requestKey senderAccount block { canonical chainId } transaction { result { ... on TransactionResult { badResult goodResult } } } } moduleName receiverAccount requestKey senderAccount } } } } } } }";
+
+fn explorer(vars: Value) -> Result<Pinned, String> {
+    let mut v = json!({"requestKey": RK});
+    v.as_object_mut()
+        .unwrap()
+        .extend(vars.as_object().unwrap().clone());
+    classify(&g(EXPLORER, v), bound())
+}
+
+/// Stock reads a transaction's events and transfers by `events_transactionid_idx` and
+/// `transfers_transactionid_idx` (bounded by `first`), `crossChainTransfer` by
+/// `transactiondetails_pactid_idx`, and the counterpart's block and transaction by `Blocks`
+/// hash and `Transfers_pkey`. The explorer page is allowed with `first` from 1 to 20 (or null).
+#[test]
+fn explorer_transaction_query_is_allowed_with_a_bounded_first() {
+    let p = explorer(json!({"first": 10, "transfersFirst2": 10})).unwrap();
+    assert_eq!(p.family, "gql-transaction");
+    assert_eq!(p.pins, ["requestKey"]);
+    // 1 and 20 are the ends; null and absent are stock's default page of 20.
+    assert!(explorer(json!({"first": 1, "transfersFirst2": 20})).is_ok());
+    assert!(explorer(json!({})).is_ok());
+    assert!(explorer(json!({"first": null, "transfersFirst2": null})).is_ok());
+    // Each connection is checked on its own.
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(21),
+        json!(1000),
+        json!(1.5),
+        json!("10"),
+    ] {
+        assert!(
+            explorer(json!({"first": bad, "transfersFirst2": 10})).is_err(),
+            "events first {bad}"
+        );
+        assert!(
+            explorer(json!({"first": 10, "transfersFirst2": bad})).is_err(),
+            "transfers first {bad}"
+        );
+    }
+    let e = explorer(json!({"first": 21})).unwrap_err();
+    assert_eq!(
+        e,
+        "gql-transaction: selects TxResult.events with first not 1 to 20"
+    );
+    assert!(explorer(json!({"first": 1000})).is_err());
+}
+
+#[test]
+fn connection_arguments_are_first_only_and_resolved() {
+    let tx = |sel: &str, vars: Value| {
+        classify(
+            &g(
+                &format!("query Q($f: Int, $k: String = \"{RK}\") {{ transaction(requestKey: $k) {{ result {{ ... on TransactionResult {{ {sel} }} }} }} }}"),
+                vars,
+            ),
+            bound(),
+        )
+    };
+    // Inline and variable values, and the operation's default.
+    assert!(tx("events(first: 5) { totalCount }", json!({})).is_ok());
+    assert!(tx("events(first: $f) { totalCount }", json!({"f": 20})).is_ok());
+    assert!(tx("events(first: 21) { totalCount }", json!({})).is_err());
+    assert!(tx("events(first: $f) { totalCount }", json!({"f": 21})).is_err());
+    assert!(tx("events(first: null) { totalCount }", json!({})).is_ok());
+    let defaulted = |d: &str| {
+        classify(
+            &g(
+                &format!("query Q($f: Int = {d}) {{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ transfers(first: $f) {{ totalCount }} }} }} }} }}"),
+                json!({}),
+            ),
+            bound(),
+        )
+    };
+    assert!(defaulted("20").is_ok());
+    assert!(defaulted("500").is_err());
+    // A request value overrides the default, and the check follows it.
+    assert!(tx("events(first: $f) { totalCount }", json!({"f": 500})).is_err());
+    // last, after, before and anything else are refused, with or without first.
+    for arg in [
+        "last: 5",
+        "after: \"x\"",
+        "before: \"x\"",
+        "first: 5, last: 5",
+        "first: 5, after: \"x\"",
+        "x: 1",
+    ] {
+        for field in ["events", "transfers"] {
+            let e = tx(&format!("{field}({arg}) {{ totalCount }}"), json!({})).unwrap_err();
+            assert!(
+                e.contains("not on the stock allowlist"),
+                "{field}({arg}): {e}"
+            );
+        }
+    }
+    // Arguments stay refused on every other field, including the connections' own fields.
+    assert!(tx("events(first: 5) { totalCount(x: 1) }", json!({})).is_err());
+    assert!(tx("events(first: 5) { edges(first: 1) { cursor } }", json!({})).is_err());
+    assert!(tx("gas(first: 1)", json!({})).is_err());
+    // The same connection twice is one selection when `first` agrees, refused when it does not.
+    assert!(tx(
+        "events(first: 5) { totalCount } events(first: 5) { edges { cursor } }",
+        json!({})
+    )
+    .is_ok());
+    let e = tx(
+        "events(first: 5) { totalCount } events(first: 6) { totalCount }",
+        json!({}),
+    )
+    .unwrap_err();
+    assert!(e.contains("different first"), "{e}");
+    assert!(tx(
+        "events { totalCount } events(first: 6) { totalCount }",
+        json!({})
+    )
+    .is_err());
+    assert!(tx(
+        "events(first: 5) { totalCount } events(first: $f) { totalCount }",
+        json!({"f": 5})
+    )
+    .is_ok());
+    // An alias is a second page: refused, however many.
+    assert!(tx(
+        "events(first: 5) { totalCount } e2: events(first: 5) { totalCount }",
+        json!({})
+    )
+    .unwrap_err()
+    .contains("twice (aliases)"));
+    let fan: String = (0..30)
+        .map(|i| format!("e{i}: events(first: 20) {{ totalCount }} "))
+        .collect();
+    assert!(tx(&fan, json!({})).unwrap_err().contains("twice (aliases)"));
+    let fan: String = (0..30)
+        .map(|i| format!("t{i}: transfers(first: 20) {{ totalCount }} "))
+        .collect();
+    assert!(tx(&fan, json!({})).unwrap_err().contains("twice (aliases)"));
+    // Aliases further down (a node's `crossChainTransfer`, its block) are refused too.
+    assert!(tx("transfers(first: 5) { edges { node { crossChainTransfer { requestKey } c2: crossChainTransfer { requestKey } } } }", json!({})).is_err());
+    assert!(tx("transfers(first: 5) { edges { node { crossChainTransfer { block { chainId } b2: block { chainId } } } } }", json!({})).is_err());
+    assert!(tx(
+        "transfers(first: 5) { edges { n1: node { amount } n2: node { amount } } }",
+        json!({})
+    )
+    .is_err());
+}
+
+/// Parent-aware: the connections hang only under the pinned transaction's own result. Nothing
+/// of a block, a `blocksFromHeight` page, the root `events` and `transfers`, a block's
+/// `transactions` and `events`, an orphan, or the counterpart transaction's result can reach them.
+#[test]
+fn connections_stay_out_of_every_other_parent() {
+    let planned = |q: &str| classify(&g(q, json!({})), bound());
+    let bf = |sel: &str| {
+        format!("{{ blocksFromHeight(startHeight: 4000, endHeight: 4001, chainIds: [\"0\"]) {{ edges {{ node {{ {sel} }} }} }} }}")
+    };
+    let blk = |sel: &str| format!("{{ block(hash: \"{RK}\") {{ {sel} }} }}");
+    let tx = |sel: &str| format!("{{ transaction(requestKey: \"{RK}\") {{ {sel} }} }}");
+    for q in [
+        blk("events(first: 5) { totalCount }"),
+        blk("parent { events(first: 5) { totalCount } }"),
+        blk("transactions(first: 5) { totalCount }"),
+        blk("transfers(first: 5) { totalCount }"),
+        bf("events(first: 5) { totalCount }"),
+        bf("transfers(first: 5) { totalCount }"),
+        bf("transactions(first: 5) { totalCount }"),
+        bf("parent { transfers(first: 5) { totalCount } }"),
+        bf("result { ... on TransactionResult { events(first: 5) { totalCount } } }"),
+        tx("result { ... on TransactionResult { block { events(first: 5) { totalCount } } } }"),
+        tx("result { ... on TransactionResult { block { transactions(first: 5) { totalCount } } } }"),
+        tx("orphanedTransactions { result { ... on TransactionResult { events(first: 5) { totalCount } } } }"),
+        tx("orphanedTransactions { cmd { nonce } }"),
+        tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { crossChainTransfer { transaction { result { ... on TransactionResult { events(first: 5) { totalCount } } } } } } } } } }"),
+        tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { crossChainTransfer { transaction { result { ... on TransactionResult { transfers(first: 5) { totalCount } } } } } } } } } }"),
+        tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { crossChainTransfer { crossChainTransfer { requestKey } } } } } } }"),
+        tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { crossChainTransfer { transaction { cmd { nonce } } } } } } } }"),
+        tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { block { hash } transaction { hash } } } } } }"),
+        tx("result { ... on TransactionResult { events(first: 5) { edges { node { block { hash } } } } } }"),
+        tx("result { ... on TransactionResult { events(first: 5) { edges { node { transaction { hash } } } } } }"),
+        "{ events(first: 5) { totalCount } }".to_string(),
+        "{ transfers(first: 5) { totalCount } }".to_string(),
+    ] {
+        assert!(planned(&q).is_err(), "planned: {q}");
+    }
+    // The shapes above that are the allowed ones, for contrast.
+    assert!(planned(&tx("orphanedTransactions { id hash __typename } sigs { sig } result { ... on TransactionResult { eventCount logs continuation events(first: 5) { totalCount pageInfo { hasNextPage } edges { cursor node { id parameters chainId height } } } } }")).is_ok());
+    assert!(planned(&tx("result { ... on TransactionResult { transfers(first: 5) { edges { node { id tokenId crossChainTransfer { id amount block { hash } transaction { hash id result { ... on TransactionResult { goodResult gas logs eventCount } } } } } } } } }")).is_ok());
+}
+
+/// 77 distinct fields in one explorer page: over the old cap of 64, under 96. A page bigger
+/// than the explorer's is still refused.
+#[test]
+fn field_cap_fits_the_explorer_page_and_still_binds() {
+    assert!(explorer(json!({})).is_ok());
+    // The explorer's fields plus a block's `parent` chain, each level 15 distinct fields.
+    let mut parents = String::from("hash id height");
+    for _ in 0..7 {
+        parents = format!("hash id height chainId creationTime difficulty epoch flags nonce payloadHash weight target coinbase canonical parent {{ {parents} }}");
+    }
+    let wide = format!(
+        "{{ transaction(requestKey: \"{RK}\") {{ hash id sigs {{ sig }} result {{ ... on TransactionResult {{ gas block {{ {parents} }} }} }} }} }}"
+    );
+    assert!(classify(&g(&wide, json!({})), bound())
+        .unwrap_err()
+        .contains("selects more than 96 fields"));
 }
