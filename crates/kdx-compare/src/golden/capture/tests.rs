@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use axum::extract::{OriginalUri, State};
@@ -42,6 +43,42 @@ async fn rest_mock(tag: &'static str, calls: Calls) -> String {
     serve(app).await
 }
 
+/// A chainweb-data side that answers 503 on everything but `/txs/recent` while `fail` is set.
+async fn flaky_rest_mock(tag: &'static str, calls: Calls, fail: Arc<AtomicBool>) -> String {
+    let app = Router::new()
+        .fallback(get(
+            |State((tag, calls, fail)): State<(&'static str, Calls, Arc<AtomicBool>)>,
+             OriginalUri(u): OriginalUri| async move {
+                let pq = u
+                    .path_and_query()
+                    .map(|x| x.to_string())
+                    .unwrap_or_default();
+                calls.lock().unwrap().push(pq.clone());
+                if pq.starts_with("/txs/recent") {
+                    return (
+                        axum::http::StatusCode::OK,
+                        Json(json!([{ "height": TIP, "side": tag }])),
+                    );
+                }
+                if fail.load(Ordering::Relaxed) {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"err": "busy"})),
+                    );
+                }
+                if pq.starts_with("/txs/tx") {
+                    return (
+                        axum::http::StatusCode::OK,
+                        Json(json!([{ "blockHeight": 100, "side": tag }])),
+                    );
+                }
+                (axum::http::StatusCode::OK, Json(json!([])))
+            },
+        ))
+        .with_state((tag, calls, fail));
+    serve(app).await
+}
+
 async fn gql_mock(tag: &'static str, calls: Calls) -> String {
     let app = Router::new()
         .route(
@@ -68,12 +105,20 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(None).await
+}
+
+/// `fail`: chainweb-data answers 503 (but for `/txs/recent`) while the flag is set.
+async fn env_with(fail: Option<Arc<AtomicBool>>) -> Env {
     let mut calls = BTreeMap::new();
     for k in ["compat", "cwd", "gql", "oracle"] {
         calls.insert(k, Calls::default());
     }
     let compat = rest_mock("ours", calls["compat"].clone()).await;
-    let cwd = rest_mock("stock", calls["cwd"].clone()).await;
+    let cwd = match fail {
+        Some(f) => flaky_rest_mock("stock", calls["cwd"].clone(), f).await,
+        None => rest_mock("stock", calls["cwd"].clone()).await,
+    };
     let gql = gql_mock("ours", calls["gql"].clone()).await;
     let oracle = gql_mock("stock", calls["oracle"].clone()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -131,13 +176,15 @@ fn write_log(dir: &Path) -> PathBuf {
         None,
         false,
     );
+    // The same request again, later (t = 7): the merged record keeps the newest time.
     s += &log_line(
         "compat",
         "GET",
         &format!("/txs/tx?requestkey={OLD}"),
         None,
         false,
-    );
+    )
+    .replace("\"t\":1", "\"t\":7");
     s += &log_line(
         "compat",
         "GET",
@@ -174,6 +221,19 @@ fn write_log(dir: &Path) -> PathBuf {
     p
 }
 
+/// `run`, with the oracle's 1 r/s cap swapped for a fast limiter (the cap is tested on its own).
+async fn go(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
+    let mut p = pairs(cfg, &o)?;
+    if let Some(g) = p.gql.as_mut() {
+        g.stock = g.stock.clone().with_test_limiter(500.0);
+    }
+    run_with_pairs(cfg, o, p).await
+}
+
+fn manifest(o: &Opts) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(o.out.join("manifest.json")).unwrap()).unwrap()
+}
+
 fn opts(e: &Env, log: PathBuf) -> Opts {
     Opts {
         out: e.dir.path().join("golden"),
@@ -207,7 +267,7 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
     let e = env().await;
     let log = write_log(e.dir.path());
     let o = opts(&e, log);
-    run(&e.cfg, o.clone()).await.unwrap();
+    go(&e.cfg, o.clone()).await.unwrap();
 
     let m: Value =
         serde_json::from_str(&std::fs::read_to_string(o.out.join("manifest.json")).unwrap())
@@ -218,7 +278,11 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
     assert_eq!(m["tips_at_plan"]["cwd"], TIP);
     assert_eq!(m["tips_at_plan"]["oracle"], TIP);
     assert!(m["tips_at_plan"]["node"].is_null());
-    assert_eq!(m["plan"]["filter"]["duplicates"], 1);
+    // Merged while reading the log: the filter sees one candidate per unique request.
+    assert_eq!(m["plan"]["filter"]["duplicates"], 0);
+    assert_eq!(m["plan"]["sources"][0]["lines"], 7);
+    assert_eq!(m["plan"]["sources"][0]["candidates"], 6);
+    assert_eq!(m["targets"]["graphql"]["rps_stock"], 1.0);
     assert_eq!(m["plan"]["filter"]["rewritten"], 1);
     assert_eq!(m["plan"]["source_skips"]["log: local"], 1);
     assert_eq!(m["plan"]["selected"], 4);
@@ -228,6 +292,9 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
     assert_eq!(tx.len(), 1);
     let r = &tx[0];
     assert_eq!(r["count"], 2);
+    assert_eq!(r["last_seen_ms"], 7);
+    assert_eq!(r["maturity"], "height-checked");
+    assert_eq!(r["stock_over_bound"], false);
     assert_eq!(r["pins"], json!(["requestkey"]));
     assert_eq!(r["bound_height"], TIP - 1000);
     assert_eq!(r["tips"]["compat"], TIP);
@@ -253,6 +320,10 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
         acct[0]["original"]["path"],
         "/txs/account/fluxteam?limit=20"
     );
+    // ours' answer holds no height: the gate could not decide, and cwd's list has no minheight.
+    assert_eq!(acct[0]["maturity"], "unverified");
+    assert_eq!(acct[0]["heights_visible"], false);
+    assert_eq!(acct[0]["caveats"], json!(["cwd-no-minheight"]));
     assert_eq!(
         hits(
             &e.calls["cwd"],
@@ -287,7 +358,7 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
 
     // A second run resumes: nothing is sent again but the tip reads.
     let before = e.calls["cwd"].lock().unwrap().len();
-    run(&e.cfg, o.clone()).await.unwrap();
+    go(&e.cfg, o.clone()).await.unwrap();
     let after: Vec<String> = e.calls["cwd"].lock().unwrap()[before..].to_vec();
     assert!(
         after.iter().all(|c| c.starts_with("/txs/recent")),
@@ -309,7 +380,7 @@ async fn plan_only_sends_nothing_but_tip_reads() {
     o.plan_only = true;
     o.edges = true;
     o.bound_height = Some(3000);
-    run(&e.cfg, o.clone()).await.unwrap();
+    go(&e.cfg, o.clone()).await.unwrap();
     let plan = read_jsonl(&o.out.join("plan.jsonl"));
     assert!(plan.iter().any(|i| i["source"] == "edge"));
     assert!(plan
@@ -338,17 +409,20 @@ async fn a_cut_line_is_sealed_before_appending() {
     let e = env().await;
     let log = write_log(e.dir.path());
     let o = opts(&e, log);
-    run(&e.cfg, o.clone()).await.unwrap();
+    go(&e.cfg, o.clone()).await.unwrap();
     // Cut the last line of a family file, as a kill mid-write would.
     let p = o.out.join("families/rest-tx.jsonl");
     let text = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, &text[..text.len() / 2]).unwrap();
-    run(&e.cfg, o.clone()).await.unwrap();
+    go(&e.cfg, o.clone()).await.unwrap();
     let text = std::fs::read_to_string(&p).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "the cut line and a fresh full one");
-    assert!(serde_json::from_str::<Value>(lines[0]).is_err());
-    assert!(serde_json::from_str::<Value>(lines[1]).is_ok());
+    assert_eq!(
+        lines.len(),
+        1,
+        "the cut line is dropped, a fresh full one follows"
+    );
+    assert!(serde_json::from_str::<Value>(lines[0]).is_ok());
 }
 
 #[test]
@@ -371,4 +445,227 @@ fn family_file_names_are_safe() {
 fn bodies_that_are_not_text_are_kept_as_base64() {
     assert_eq!(body_json(b"ok"), json!("ok"));
     assert_eq!(body_json(&[0xff, 0x00]), json!({"base64": "/wA="}));
+}
+
+// ---- S1: the oracle's rate ----
+
+#[tokio::test]
+async fn the_oracle_is_never_asked_faster_than_one_request_a_second() {
+    assert_eq!(Opts::default().rps_oracle, 1.0);
+    assert_eq!(Opts::default().rps_cwd, 1.0);
+    let e = env().await;
+    let log = write_log(e.dir.path());
+    let mut o = opts(&e, log);
+    // Asked for 5 r/s (and 500): the limiter still spaces requests by a second.
+    for asked in [5.0, 500.0] {
+        o.rps_oracle = asked;
+        let p = pairs(&e.cfg, &o).unwrap();
+        let g = p.gql.unwrap();
+        assert!(
+            g.stock.limiter_interval() >= std::time::Duration::from_secs(1),
+            "asked {asked}: {:?}",
+            g.stock.limiter_interval()
+        );
+    }
+    // A lower rate is kept, and so is a lower one set on the target in the config.
+    o.rps_oracle = 0.5;
+    let g = pairs(&e.cfg, &o).unwrap().gql.unwrap();
+    assert_eq!(
+        g.stock.limiter_interval(),
+        std::time::Duration::from_secs(2)
+    );
+    let mut cfg = e.cfg.clone();
+    cfg.targets.get_mut("oracle").unwrap().rate_rps = Some(0.25);
+    o.rps_oracle = 1.0;
+    let g = pairs(&cfg, &o).unwrap().gql.unwrap();
+    assert_eq!(
+        g.stock.limiter_interval(),
+        std::time::Duration::from_secs(4)
+    );
+    assert_eq!(oracle_rps(&e.cfg, "oracle", 5.0), 1.0);
+}
+
+// ---- S2: failures are retried, not stored as final ----
+
+fn key_of(r: &Value) -> String {
+    r["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_failed_answer_goes_to_retry_and_a_rerun_asks_again() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let e = env_with(Some(fail.clone())).await;
+    let log = write_log(e.dir.path());
+    let o = opts(&e, log);
+    go(&e.cfg, o.clone()).await.unwrap();
+
+    // The two chainweb-data items (tx, account) answered 503: not records, not done.
+    let retry = read_jsonl(&o.out.join("retry.jsonl"));
+    assert_eq!(retry.len(), 2);
+    assert!(retry.iter().all(|r| r["stock"]["status"] == 503));
+    assert!(!o.out.join("families/rest-tx.jsonl").exists());
+    assert!(!o.out.join("families/rest-account.jsonl").exists());
+    // GraphQL was not affected.
+    assert_eq!(
+        read_jsonl(&o.out.join("families/gql-transaction.jsonl")).len(),
+        1
+    );
+    let m = manifest(&o);
+    assert_eq!(m["status"], "partial");
+    assert_eq!(m["retry_pending"], 2);
+    assert_eq!(m["runs"][0]["failed_to_retry"], 2);
+    assert_eq!(m["runs"][0]["stock_errors"], 2);
+
+    // chainweb-data recovers: the rerun asks for exactly those two again.
+    fail.store(false, Ordering::Relaxed);
+    let before = e.calls["cwd"].lock().unwrap().len();
+    go(&e.cfg, o.clone()).await.unwrap();
+    let asked: Vec<String> = e.calls["cwd"].lock().unwrap()[before..]
+        .iter()
+        .filter(|c| !c.starts_with("/txs/recent"))
+        .cloned()
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(read_jsonl(&o.out.join("families/rest-tx.jsonl")).len(), 1);
+    assert_eq!(
+        read_jsonl(&o.out.join("families/rest-account.jsonl")).len(),
+        1
+    );
+    let m = manifest(&o);
+    assert_eq!(m["status"], "complete");
+    assert_eq!(m["retry_pending"], 0);
+    // Nothing more to ask on a third run.
+    let before = e.calls["cwd"].lock().unwrap().len();
+    go(&e.cfg, o.clone()).await.unwrap();
+    assert!(e.calls["cwd"].lock().unwrap()[before..]
+        .iter()
+        .all(|c| c.starts_with("/txs/recent")));
+    let ids: Vec<String> = read_jsonl(&o.out.join("families/rest-tx.jsonl"))
+        .iter()
+        .map(key_of)
+        .collect();
+    assert_eq!(ids.len(), 1);
+}
+
+#[tokio::test]
+async fn an_item_that_keeps_failing_is_kept_after_the_last_attempt() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let e = env_with(Some(fail)).await;
+    let log = write_log(e.dir.path());
+    let o = opts(&e, log);
+    for run in 1..MAX_ATTEMPTS {
+        go(&e.cfg, o.clone()).await.unwrap();
+        assert_eq!(manifest(&o)["status"], "partial", "run {run}");
+    }
+    go(&e.cfg, o.clone()).await.unwrap();
+    let m = manifest(&o);
+    assert_eq!(m["status"], "complete", "nothing is left to retry");
+    assert_eq!(m["retry_pending"], 0);
+    assert_eq!(m["runs"][2]["persistent_failures"], 2);
+    let tx = read_jsonl(&o.out.join("families/rest-tx.jsonl"));
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0]["persistent_failure"], true);
+    assert_eq!(tx[0]["attempt"], MAX_ATTEMPTS);
+    assert_eq!(tx[0]["stock"]["status"], 503);
+}
+
+#[tokio::test]
+async fn the_run_stops_as_partial_after_consecutive_failures_on_a_target() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let e = env_with(Some(fail)).await;
+    let log = write_log(e.dir.path());
+    let mut o = opts(&e, log);
+    o.concurrency = 1;
+    o.max_consecutive_failures = 1;
+    go(&e.cfg, o.clone()).await.unwrap();
+    let m = manifest(&o);
+    assert_eq!(m["status"], "partial");
+    assert!(m["runs"][0]["stopped_on"]
+        .as_str()
+        .unwrap()
+        .starts_with("cwd"));
+    // The second chainweb-data item was never sent.
+    assert_eq!(hits(&e.calls["cwd"], "/txs/tx?requestkey"), 0);
+    assert_eq!(read_jsonl(&o.out.join("retry.jsonl")).len(), 1);
+}
+
+fn cwd_target(e: &Env) -> Target {
+    pairs(&e.cfg, &Opts::default()).unwrap().rest.unwrap().stock
+}
+
+#[tokio::test]
+async fn a_target_is_paused_after_trouble() {
+    let e = env().await;
+    let cwd = cwd_target(&e);
+    let oracle = pairs(&e.cfg, &Opts::default()).unwrap().gql.unwrap().stock;
+    let h = Health::new(10);
+    let now = Instant::now();
+    let timeout = json!({"error": "timed out", "timeout": true});
+    let five = json!({"status": 503});
+    assert!(!failed(&json!({"status": 200})));
+    assert!(failed(&five) && failed(&json!({"status": 429})) && failed(&timeout));
+    assert!(!failed(&json!({"status": 404})));
+
+    // chainweb-data: no request for at least 60 s after a timeout.
+    assert!(h.pause_left(&cwd.name, now).is_none());
+    h.note(&cwd, &timeout, now);
+    assert!(h.pause_left(&cwd.name, now).unwrap() >= std::time::Duration::from_secs(60));
+    assert!(h
+        .pause_left(&cwd.name, now + std::time::Duration::from_secs(61))
+        .is_none());
+    // A 5xx alone does not pause it; the oracle is not paused by a timeout alone either.
+    h.note(&cwd, &json!({"status": 200}), now);
+    h.note(&oracle, &timeout, now);
+    assert!(h.pause_left(&oracle.name, now).is_none());
+    // Three failures in a row pause any target, as the run mode pauses the oracle.
+    h.note(&oracle, &five, now);
+    h.note(&oracle, &five, now);
+    assert!(h.pause_left(&oracle.name, now).unwrap() >= crate::run::BACKOFF_FIRST);
+    // A good answer ends the streak.
+    assert!(h.tripped().is_none());
+    h.note(&oracle, &json!({"status": 200}), now);
+    assert!(Health::new(1).tripped().is_none());
+    let t = Health::new(2);
+    t.note(&oracle, &five, now);
+    assert!(t.tripped().is_none());
+    t.note(&oracle, &five, now);
+    assert_eq!(t.tripped().unwrap().0, oracle.name);
+}
+
+// ---- S4: files are read in blocks ----
+
+#[test]
+fn seal_drops_a_cut_line_and_file_summary_streams() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("f.jsonl");
+    // Whole lines, then a cut one longer than a read block.
+    let big = "x".repeat(300_000);
+    std::fs::write(
+        &p,
+        format!("{{\"id\":\"a\"}}\n{{\"id\":\"b\"}}\n{{\"id\":\"{big}"),
+    )
+    .unwrap();
+    seal(&p).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "{\"id\":\"a\"}\n{\"id\":\"b\"}\n"
+    );
+    // A file that ends in a newline is left alone; a single cut line empties it.
+    seal(&p).unwrap();
+    assert_eq!(std::fs::read(&p).unwrap().len(), 22);
+    std::fs::write(&p, "{\"id\":").unwrap();
+    seal(&p).unwrap();
+    assert_eq!(std::fs::read(&p).unwrap().len(), 0);
+    seal(&d.path().join("missing")).unwrap();
+
+    // A summary of more than one block equals the one-shot hash.
+    let mut text = String::new();
+    for i in 0..40_000 {
+        text += &format!("{{\"n\":{i}}}\n");
+    }
+    std::fs::write(&p, &text).unwrap();
+    let s = file_summary(&p).unwrap();
+    assert_eq!(s["lines"], 40_000);
+    assert_eq!(s["bytes"], text.len());
+    assert_eq!(s["sha256"], hex::encode(Sha256::digest(text.as_bytes())));
 }

@@ -330,6 +330,7 @@ fn filter_merges_duplicates_and_counts_reasons() {
         req: Req::rest(p),
         source: "log",
         count: n,
+        last_seen_ms: Some(n * 10),
     };
     let mut st = FilterStats::default();
     let items = filter(
@@ -346,6 +347,8 @@ fn filter_merges_duplicates_and_counts_reasons() {
     );
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].count, 5);
+    // The newest time of the merged requests.
+    assert_eq!(items[0].last_seen_ms, Some(30));
     assert!(items[0].original.is_some());
     assert_eq!(st.candidates, 5);
     assert_eq!(st.pinned, 3);
@@ -365,6 +368,7 @@ fn item(family: &str, shape: &str, n: usize) -> Item {
         shape: shape.into(),
         source: "log".into(),
         count: 1,
+        last_seen_ms: None,
         request: Req::rest("/x"),
         original: None,
         pins: vec![],
@@ -458,7 +462,8 @@ fn logs_with_rotations_and_corpus_files_are_read() {
     std::fs::write(d.path().join("requests.jsonl.2"), "garbage\n").unwrap();
     assert_eq!(log_files(&log).len(), 3);
     let mut skips = Skips::new();
-    let c = read_logs(&[log], &mut skips).unwrap();
+    let (c, lines) = read_logs(&[log], &mut skips).unwrap();
+    assert_eq!(lines, 3);
     let paths: Vec<_> = c.iter().map(|c| c.req.clone()).collect();
     assert_eq!(paths, [Req::rest("/c"), Req::rest("/a"), Req::rest("/b")]);
     assert_eq!(skips["log: bad-line"], 1);
@@ -499,4 +504,67 @@ fn seeds_file_gives_pinned_requests() {
         classify(&x.req, b).unwrap_or_else(|e| panic!("{:?}: {e}", x.req));
     }
     assert!(c.iter().any(|x| x.req.is_gql()));
+}
+
+#[test]
+fn rewritten_account_lists_without_minheight_carry_the_cwd_caveat() {
+    // chainweb-data's account list without `minheight` is a moving window (docs/api.md).
+    let p = rest("/txs/account/a?limit=5").unwrap();
+    assert!(p.rewritten);
+    assert_eq!(p.caveats, ["cwd-no-minheight"]);
+    let p = rest("/txs/account/a?minheight=10&limit=5").unwrap();
+    assert!(p.rewritten);
+    assert!(p.caveats.is_empty(), "{:?}", p.caveats);
+    // Events and search lists are not account lists.
+    assert!(rest("/txs/events?modulename=coin&name=TRANSFER")
+        .unwrap()
+        .caveats
+        .is_empty());
+    // A pinned one (maxheight given) is not rewritten and is not moving.
+    assert!(rest("/txs/account/a?maxheight=100")
+        .unwrap()
+        .caveats
+        .is_empty());
+}
+
+#[test]
+fn an_empty_maxheight_is_replaced_not_repeated() {
+    let p = rest("/txs/account/a?maxheight=&limit=5").unwrap();
+    assert_eq!(
+        path_of(&p),
+        format!("/txs/account/a?limit=5&maxheight={}", B.height)
+    );
+    let p = rest("/txs/account/a?maxheight").unwrap();
+    assert_eq!(
+        path_of(&p),
+        format!("/txs/account/a?maxheight={}", B.height)
+    );
+}
+
+#[test]
+fn many_duplicate_log_lines_stay_as_many_candidates_as_unique_requests() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("requests.jsonl");
+    let line = |t: u64, u: &str| {
+        format!(r#"{{"t":{t},"listener":"compat","method":"GET","uri":"{u}"}}"#) + "\n"
+    };
+    let mut text = String::new();
+    for i in 0..30_000u64 {
+        // Three requests, two spellings of one (parameters in another order).
+        text += &line(i, "/txs/account/a?limit=5&offset=1");
+        text += &line(i + 1, "/txs/account/a?offset=1&limit=5");
+        text += &line(i + 2, &format!("/txs/tx?requestkey={RK}"));
+        text += &line(1_000_000 - i, "/txs/events?requestkey=x");
+    }
+    std::fs::write(&log, text).unwrap();
+    let mut skips = Skips::new();
+    let (c, lines) = read_logs(&[log], &mut skips).unwrap();
+    assert_eq!(lines, 120_000);
+    // Unique after normalisation: held while reading, not after.
+    assert_eq!(c.len(), 3);
+    assert_eq!(c.iter().map(|x| x.count).sum::<u64>(), 120_000);
+    assert_eq!(c[0].count, 60_000);
+    // The newest `t` of each merged request.
+    assert_eq!(c[0].last_seen_ms, Some(30_000));
+    assert_eq!(c[2].last_seen_ms, Some(1_000_000));
 }

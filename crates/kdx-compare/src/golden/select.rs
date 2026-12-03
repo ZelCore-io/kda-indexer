@@ -30,7 +30,7 @@
 //! A request pinned by key or hash can still name a tx or block newer than the bound; the
 //! capture checks the heights in ours' answer before it asks stock (`capture.rs`).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -151,6 +151,8 @@ pub struct Candidate {
     pub source: &'static str,
     /// How often the source saw it (1 for seeds and edges).
     pub count: u64,
+    /// The newest request-log time (unix ms, the log's `t`) it was seen at; only logs have one.
+    pub last_seen_ms: Option<u64>,
 }
 
 /// A request that passed the filter, ready to capture.
@@ -161,6 +163,9 @@ pub struct Item {
     pub shape: String,
     pub source: String,
     pub count: u64,
+    /// The newest time (unix ms) the request log saw it, when a log did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
     pub request: Req,
     /// The request as the source had it, when the filter added a height bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,9 +272,25 @@ fn classify_rest(path: &str, b: Bound) -> Result<Pinned, String> {
                             return done(Req::rest(path), false, &["next"]);
                         }
                     }
-                    let sep = if path.contains('?') { '&' } else { '?' };
-                    let new = format!("{path}{sep}maxheight={}", b.height);
-                    done(Req::rest(&new), true, &["maxheight+"])
+                    // An empty `maxheight=` is replaced, not repeated.
+                    let (base, query) = path.split_once('?').unwrap_or((path, ""));
+                    let kept: Vec<&str> = query
+                        .split('&')
+                        .filter(|s| !s.is_empty() && *s != "maxheight" && *s != "maxheight=")
+                        .collect();
+                    let sep = if kept.is_empty() { '?' } else { '&' };
+                    let new = if kept.is_empty() {
+                        format!("{base}{sep}maxheight={}", b.height)
+                    } else {
+                        format!("{base}?{}{sep}maxheight={}", kept.join("&"), b.height)
+                    };
+                    let mut p = done(Req::rest(&new), true, &["maxheight+"])?;
+                    // chainweb-data's account list without `minheight` is a moving recent window
+                    // (docs/api.md): its answer is a stable reference only where ours equals it.
+                    if route == RouteKind::Account && !has("minheight") {
+                        p.caveats.push("cwd-no-minheight".into());
+                    }
+                    Ok(p)
                 }
             }
         }
@@ -692,7 +713,17 @@ pub fn log_files(path: &Path) -> Vec<PathBuf> {
 /// reads), or the reason it is skipped. Lines marked `local` (the harness's own replays) are
 /// skipped, as the hourly check does.
 pub fn log_line_request(line: &str) -> Result<Req, &'static str> {
+    log_line(line).map(|x| x.0)
+}
+
+/// [`log_line_request`] and the line's time (`t`, unix ms) when it has one.
+pub fn log_line(line: &str) -> Result<(Req, Option<u64>), &'static str> {
     let e: Value = serde_json::from_str(line).map_err(|_| "bad-line")?;
+    let t = e.get("t").and_then(Value::as_u64);
+    request_of(&e).map(|r| (r, t))
+}
+
+fn request_of(e: &Value) -> Result<Req, &'static str> {
     if e.get("local").and_then(Value::as_bool) == Some(true) {
         return Err("local");
     }
@@ -751,31 +782,59 @@ pub fn log_line_request(line: &str) -> Result<Req, &'static str> {
     }
 }
 
-/// Reads request logs (each with its rotations) into candidates, merged by normalised request.
-pub fn read_logs(paths: &[PathBuf], skips: &mut Skips) -> anyhow::Result<Vec<Candidate>> {
-    let mut out = Vec::new();
+/// Reads request logs (each with its rotations) into candidates, merged by normalised request
+/// while reading: memory is bounded by the number of unique requests, not by the size of the
+/// logs. Counts add up and `last_seen_ms` is the newest `t` of the merged lines. Returns the
+/// candidates in first-seen order and the number of request lines read.
+pub fn read_logs(paths: &[PathBuf], skips: &mut Skips) -> anyhow::Result<(Vec<Candidate>, u64)> {
+    let mut out: Vec<Candidate> = Vec::new();
+    // 16 bytes of the sha256 of the normalised request: a collision needs ~2^64 requests.
+    let mut index: HashMap<[u8; 16], usize> = HashMap::new();
+    let mut lines = 0u64;
     for p in paths {
         let files = log_files(p);
         anyhow::ensure!(!files.is_empty(), "{}: no such log", p.display());
         for f in files {
             let r = std::fs::File::open(&f).with_context(|| format!("opening {}", f.display()))?;
-            for line in BufReader::new(r).lines() {
-                let line = line?;
+            let mut rd = BufReader::new(r);
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                if rd.read_line(&mut buf)? == 0 {
+                    break;
+                }
+                let line = buf.trim_end_matches(['\n', '\r']);
                 if line.trim().is_empty() {
                     continue;
                 }
-                match log_line_request(&line) {
-                    Ok(req) => out.push(Candidate {
-                        req,
-                        source: "log",
-                        count: 1,
-                    }),
+                match log_line(line) {
+                    Ok((req, t)) => {
+                        lines += 1;
+                        let h = Sha256::digest(req.norm_key().as_bytes());
+                        let mut k = [0u8; 16];
+                        k.copy_from_slice(&h[..16]);
+                        match index.get(&k) {
+                            Some(&i) => {
+                                out[i].count = out[i].count.saturating_add(1);
+                                out[i].last_seen_ms = out[i].last_seen_ms.max(t);
+                            }
+                            None => {
+                                index.insert(k, out.len());
+                                out.push(Candidate {
+                                    req,
+                                    source: "log",
+                                    count: 1,
+                                    last_seen_ms: t,
+                                });
+                            }
+                        }
+                    }
                     Err(why) => *skips.entry(format!("log: {why}")).or_default() += 1,
                 }
             }
         }
     }
-    Ok(out)
+    Ok((out, lines))
 }
 
 /// Reads a traffic corpus: the replay TSV of `replay-import` (`count\tGET\tpath`) or JSON lines
@@ -795,6 +854,7 @@ pub fn read_corpus(path: &Path, skips: &mut Skips) -> anyhow::Result<Vec<Candida
                     req,
                     source: "corpus",
                     count: 1,
+                    last_seen_ms: None,
                 }),
                 Err(_) => *skips.entry("corpus: bad-json".into()).or_default() += 1,
             }
@@ -807,6 +867,7 @@ pub fn read_corpus(path: &Path, skips: &mut Skips) -> anyhow::Result<Vec<Candida
                     req: Req::rest(p),
                     source: "corpus",
                     count: count.max(1),
+                    last_seen_ms: None,
                 }),
                 Err(_) => *skips.entry("corpus: bad-count".into()).or_default() += 1,
             },
@@ -831,6 +892,7 @@ pub fn read_seeds(path: &Path) -> anyhow::Result<Vec<Candidate>> {
         req,
         source: "seeds",
         count: 1,
+        last_seen_ms: None,
     };
     for s in &g.seeds {
         let v = match &s.value {
@@ -955,6 +1017,7 @@ pub fn edges(h: u64) -> Vec<Candidate> {
             req: Req::rest(&p.replace("{H}", &hs)),
             source: "edge",
             count: 1,
+            last_seen_ms: None,
         })
         .collect();
     for (q, v) in EDGE_GQL {
@@ -963,6 +1026,7 @@ pub fn edges(h: u64) -> Vec<Candidate> {
             req: Req::gql(&q.replace("{H}", &hs), vars),
             source: "edge",
             count: 1,
+            last_seen_ms: None,
         });
     }
     out
@@ -1002,6 +1066,7 @@ pub fn filter(cands: Vec<Candidate>, b: Bound, stats: &mut FilterStats) -> Vec<I
                 if let Some(&i) = by_id.get(&id) {
                     stats.duplicates += 1;
                     out[i].count = out[i].count.saturating_add(c.count);
+                    out[i].last_seen_ms = out[i].last_seen_ms.max(c.last_seen_ms);
                     continue;
                 }
                 by_id.insert(id.clone(), out.len());
@@ -1011,6 +1076,7 @@ pub fn filter(cands: Vec<Candidate>, b: Bound, stats: &mut FilterStats) -> Vec<I
                     shape: p.shape,
                     source: c.source.to_string(),
                     count: c.count,
+                    last_seen_ms: c.last_seen_ms,
                     original: p.rewritten.then(|| c.req.clone()),
                     request: p.req,
                     pins: p.pins,

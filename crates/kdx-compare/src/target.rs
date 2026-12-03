@@ -187,7 +187,12 @@ impl Target {
         Target::with_opts(name, url, kind, limiter, max_body_bytes, &opts)
     }
 
-    /// [`Target::new`] with every client option ([`ClientOpts`]).
+    /// The spacing between this target's requests.
+    #[cfg(test)]
+    pub(crate) fn limiter_interval(&self) -> Duration {
+        self.limiter.interval
+    }
+
     /// A test's target with its limiter swapped, for a mock oracle that the 1 r/s production cap
     /// would make a test wait minutes on (the cap itself is covered where it is set).
     #[cfg(test)]
@@ -196,6 +201,7 @@ impl Target {
         self
     }
 
+    /// [`Target::new`] with every client option ([`ClientOpts`]).
     pub fn with_opts(
         name: &str,
         url: Url,

@@ -14,14 +14,22 @@
 //!    bound, and skips ids already written. At the end (or on SIGINT/SIGTERM) `manifest.json`
 //!    gets the counts, the capture window, the tips at the end and the sha256 of every file.
 //!
+//! A record whose ours or stock side failed (a transport error or timeout, status 429 or 5xx)
+//! is not a capture: it goes to `retry.jsonl`, stays "not done", and a rerun asks again. After
+//! [`MAX_ATTEMPTS`] failed attempts the last answers are kept as a record marked
+//! `persistent_failure`. A target that timed out or answered 5xx is paused (chainweb-data at
+//! least [`CWD_TIMEOUT_PAUSE`] after a timeout, since its database keeps running the abandoned
+//! query), and the run stops as `partial` after `max_consecutive_failures` failures in a row on
+//! one target. `complete` means nothing is left to retry.
+//!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
 //! (stock-confirmed, node-verified) from the stored bodies.
 
-use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use futures::StreamExt;
@@ -30,9 +38,20 @@ use sha2::{Digest, Sha256};
 
 use super::select::{self, Bound, FilterStats, Item, Req, Skips};
 use crate::config::{CompareConfig, TargetKind};
+use crate::run::{BACKOFF_AFTER, BACKOFF_FIRST, BACKOFF_MAX};
 use crate::target::{ClientOpts, HttpCapture, Limiter, Target};
 
 pub const FORMAT: &str = "kdx-golden-capture/1";
+
+/// Failed attempts at one item before its last answers are kept as a record
+/// (`persistent_failure`) instead of going to `retry.jsonl` again.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// No request starts at chainweb-data for this long after one of its requests timed out: its
+/// Postgres query keeps running after the harness gives up.
+pub const CWD_TIMEOUT_PAUSE: Duration = Duration::from_secs(60);
+/// The most the oracle may be asked per second, whatever `--rps-oracle` says (the cap of every
+/// other compare path, `Target::all`).
+pub const ORACLE_MAX_RPS: f64 = 1.0;
 
 /// What `kda-compare golden capture` was asked to do.
 #[derive(Debug, Clone)]
@@ -50,6 +69,8 @@ pub struct Opts {
     pub rps_oracle: f64,
     pub rps_cwd: f64,
     pub concurrency: usize,
+    /// Failures in a row on one target that stop the run as `partial`.
+    pub max_consecutive_failures: u32,
     pub plan_only: bool,
     pub ours_metrics: Option<String>,
     pub rest_ours: Option<String>,
@@ -71,9 +92,10 @@ impl Default for Opts {
             max_items: 30_000,
             per_shape: 300,
             rps_ours: 5.0,
-            rps_oracle: 5.0,
-            rps_cwd: 2.0,
+            rps_oracle: 1.0,
+            rps_cwd: 1.0,
             concurrency: 4,
+            max_consecutive_failures: 10,
             plan_only: false,
             ours_metrics: None,
             rest_ours: None,
@@ -156,6 +178,28 @@ fn build(cfg: &CompareConfig, name: &str, want: TargetKind, rps: f64) -> anyhow:
     )
 }
 
+fn oracle_cap(cfg: &CompareConfig, name: &str) -> f64 {
+    cfg.targets
+        .get(name)
+        .and_then(|t| t.rate_rps)
+        .unwrap_or(ORACLE_MAX_RPS)
+        .min(ORACLE_MAX_RPS)
+}
+
+/// The rate the oracle is asked at: `--rps-oracle`, the config's `rate_rps` for it when set,
+/// and never above [`ORACLE_MAX_RPS`].
+pub fn oracle_rps(cfg: &CompareConfig, name: &str, asked: f64) -> f64 {
+    let cap = oracle_cap(cfg, name);
+    if asked > cap {
+        tracing::warn!(
+            asked,
+            used = cap,
+            "{name}: --rps-oracle above the oracle's cap, using the cap"
+        );
+    }
+    asked.min(cap)
+}
+
 /// The pairs named (or found by kind) in the config, at the capture's rates.
 pub fn pairs(cfg: &CompareConfig, o: &Opts) -> anyhow::Result<Pairs> {
     let mut p = Pairs::default();
@@ -172,7 +216,12 @@ pub fn pairs(cfg: &CompareConfig, o: &Opts) -> anyhow::Result<Pairs> {
     if let (Some(a), Some(b)) = (go, gs) {
         p.gql = Some(Pair {
             ours: build(cfg, &a, TargetKind::KdaIndexerGraphql, o.rps_ours)?,
-            stock: build(cfg, &b, TargetKind::GraphqlOracle, o.rps_oracle)?,
+            stock: build(
+                cfg,
+                &b,
+                TargetKind::GraphqlOracle,
+                oracle_rps(cfg, &b, o.rps_oracle),
+            )?,
         });
     }
     anyhow::ensure!(
@@ -309,11 +358,120 @@ pub fn answer(target: &Target, t0: u64, r: anyhow::Result<HttpCapture>) -> Value
                 "max_height": heights,
             })
         }
-        Err(e) => json!({ "target": target.name, "t": t0, "error": format!("{e:#}") }),
+        Err(e) => {
+            let timeout = e.chain().any(|c| {
+                c.downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+            });
+            json!({ "target": target.name, "t": t0, "error": format!("{e:#}"), "timeout": timeout })
+        }
     }
 }
 
-async fn send(t: &Target, r: &Req) -> Value {
+/// An answer that says nothing about the target's data: a transport error or timeout, status
+/// 429 or 5xx. Not a capture; the item is asked again.
+pub fn failed(a: &Value) -> bool {
+    a.get("error").is_some()
+        || a.get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|s| s == 429 || s >= 500)
+}
+
+fn timed_out(a: &Value) -> bool {
+    a.get("timeout").and_then(Value::as_bool) == Some(true)
+}
+
+/// Per-target failure tracking shared by every item in progress: a pause after trouble
+/// (chainweb-data: [`CWD_TIMEOUT_PAUSE`] after a timeout; any target: the run mode's pause after
+/// [`BACKOFF_AFTER`] failures in a row, doubling up to [`BACKOFF_MAX`]) and the count of
+/// failures in a row that stops the run.
+pub struct Health {
+    max_consecutive: u32,
+    inner: std::sync::Mutex<HashMap<String, TargetHealth>>,
+}
+
+struct TargetHealth {
+    /// Failures in a row (reset by a good answer): the stop condition.
+    consecutive: u32,
+    /// Failures since the last pause: the pause trigger.
+    since_pause: u32,
+    pause_until: Option<Instant>,
+    next_pause: Duration,
+}
+
+impl TargetHealth {
+    fn new() -> TargetHealth {
+        TargetHealth {
+            consecutive: 0,
+            since_pause: 0,
+            pause_until: None,
+            next_pause: BACKOFF_FIRST,
+        }
+    }
+}
+
+impl Health {
+    pub fn new(max_consecutive: u32) -> Health {
+        Health {
+            max_consecutive,
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// How long a request to `name` must still wait.
+    pub fn pause_left(&self, name: &str, now: Instant) -> Option<Duration> {
+        let g = self.inner.lock().expect("health");
+        let until = g.get(name)?.pause_until?;
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    /// Records one answer from `t`.
+    pub fn note(&self, t: &Target, a: &Value, now: Instant) {
+        let mut g = self.inner.lock().expect("health");
+        let h = g.entry(t.name.clone()).or_insert_with(TargetHealth::new);
+        if !failed(a) {
+            h.consecutive = 0;
+            h.since_pause = 0;
+            h.next_pause = BACKOFF_FIRST;
+            return;
+        }
+        h.consecutive += 1;
+        h.since_pause += 1;
+        let mut pause = Duration::ZERO;
+        if t.kind == TargetKind::ChainwebData && timed_out(a) {
+            pause = CWD_TIMEOUT_PAUSE;
+        }
+        if h.since_pause >= BACKOFF_AFTER {
+            pause = pause.max(h.next_pause);
+            h.next_pause = (h.next_pause * 2).min(BACKOFF_MAX);
+            h.since_pause = 0;
+        }
+        if !pause.is_zero() {
+            tracing::warn!(
+                name = %t.name,
+                secs = pause.as_secs(),
+                "{} keeps failing or timed out: pausing it",
+                t.name
+            );
+            let until = now + pause;
+            h.pause_until = Some(h.pause_until.map_or(until, |u| u.max(until)));
+        }
+    }
+
+    /// A target with `max_consecutive` failures in a row, and that count.
+    pub fn tripped(&self) -> Option<(String, u32)> {
+        let g = self.inner.lock().expect("health");
+        g.iter()
+            .filter(|(_, h)| h.consecutive >= self.max_consecutive)
+            .map(|(n, h)| (n.clone(), h.consecutive))
+            .next()
+    }
+}
+
+async fn send(t: &Target, r: &Req, health: &Health) -> Value {
+    if let Some(d) = health.pause_left(&t.name, Instant::now()) {
+        tokio::time::sleep(d).await;
+    }
     let t0 = now_ms();
     let res = match r {
         Req::Rest { path } => t.get(path).await,
@@ -329,7 +487,9 @@ async fn send(t: &Target, r: &Req) -> Value {
             t.post_json(&body).await
         }
     };
-    answer(t, t0, res)
+    let a = answer(t, t0, res);
+    health.note(t, &a, Instant::now());
+    a
 }
 
 /// What became of one item.
@@ -338,32 +498,65 @@ pub enum Outcome {
     Captured(Value),
     /// Ours answered with a height above the bound: `immature.jsonl`, stock not asked.
     Immature(Value),
+    /// A side failed (error, 429, 5xx): `retry.jsonl`; the item is asked again on a rerun.
+    Failed(Value),
 }
 
-/// Captures one item: ours first, the maturity check, then stock.
+/// Captures one item: ours first, the maturity check, then stock. `prior_failures` is how many
+/// attempts at the item already failed; at the last one the answers are kept whatever they are.
 pub async fn capture_one(
     it: &Item,
     pair: &Pair,
     bound: Bound,
     tips: &BTreeMap<String, Option<u64>>,
     ours_build: Option<&str>,
+    health: &Health,
+    prior_failures: u32,
 ) -> Outcome {
-    let ours = send(&pair.ours, &it.request).await;
+    let ours = send(&pair.ours, &it.request, health).await;
     let mut rec = serde_json::to_value(it).unwrap_or(Value::Null);
     rec["bound_height"] = json!(bound.height);
     rec["confirmations"] = json!(bound.confirmations);
     rec["ours_build"] = json!(ours_build);
     rec["tips"] = json!(tips);
-    if let Some(h) = ours.get("max_height").and_then(Value::as_u64) {
+    let attempt = prior_failures + 1;
+    let last_try = attempt >= MAX_ATTEMPTS;
+    let ours_height = ours.get("max_height").and_then(Value::as_u64);
+    if let Some(h) = ours_height {
         if h > bound.height {
             rec["ours"] = ours;
             rec["immature"] = json!(true);
             return Outcome::Immature(rec);
         }
     }
-    let stock = send(&pair.stock, &it.request).await;
+    if failed(&ours) && !last_try {
+        // Stock is not asked about an answer that will be asked for again.
+        rec["ours"] = ours;
+        rec["attempt"] = json!(attempt);
+        return Outcome::Failed(rec);
+    }
+    let stock = send(&pair.stock, &it.request, health).await;
+    // The maturity gate reads heights in ours' answer; an answer without one (a key or hash
+    // selection with no height field, a "not found" that a later block can fill in) was not
+    // checked, and T8 should treat it with `last_seen_ms` in mind.
+    rec["maturity"] = json!(if ours_height.is_some() {
+        "height-checked"
+    } else {
+        "unverified"
+    });
+    let stock_height = stock.get("max_height").and_then(Value::as_u64);
+    rec["heights_visible"] = json!(ours_height.is_some() || stock_height.is_some());
+    rec["stock_over_bound"] = json!(stock_height.is_some_and(|h| h > bound.height));
+    let bad = failed(&ours) || failed(&stock);
     rec["ours"] = ours;
     rec["stock"] = stock;
+    if bad {
+        rec["attempt"] = json!(attempt);
+        if !last_try {
+            return Outcome::Failed(rec);
+        }
+        rec["persistent_failure"] = json!(true);
+    }
     Outcome::Captured(rec)
 }
 
@@ -413,25 +606,100 @@ fn ids_in(path: &Path, ids: &mut HashSet<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Makes a file end in a newline, so an append after a cut line starts a fresh one.
+/// Drops a cut last line: truncates the file after its last newline (a record is a whole line;
+/// the item of a cut one is not "done" and is captured again). Reads from the end in blocks,
+/// never the whole file.
 fn seal(path: &Path) -> anyhow::Result<()> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    else {
         return Ok(());
     };
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        open_private(path, true)?.write_all(b"\n")?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(());
     }
+    let mut last = [0u8; 1];
+    f.seek(SeekFrom::Start(len - 1))?;
+    f.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let mut end = len;
+    let mut buf = vec![0u8; 64 * 1024];
+    let keep = loop {
+        if end == 0 {
+            break 0;
+        }
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf[..n])?;
+        if let Some(i) = buf[..n].iter().rposition(|b| *b == b'\n') {
+            break start + i as u64 + 1;
+        }
+        end = start;
+    };
+    tracing::warn!(
+        dropped = len - keep,
+        "{}: dropping a cut last line",
+        path.display()
+    );
+    f.set_len(keep)?;
     Ok(())
 }
 
+/// Lines, bytes and sha256 of a file, read in blocks.
 fn file_summary(path: &Path) -> anyhow::Result<Value> {
-    let bytes = std::fs::read(path)?;
-    let lines = bytes.iter().filter(|b| **b == b'\n').count();
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let (mut lines, mut bytes) = (0u64, 0u64);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+        bytes += n as u64;
+    }
     Ok(json!({
         "lines": lines,
-        "bytes": bytes.len(),
-        "sha256": hex::encode(Sha256::digest(&bytes)),
+        "bytes": bytes,
+        "sha256": hex::encode(h.finalize()),
     }))
+}
+
+/// Failed attempts per id in `retry.jsonl`.
+fn attempts_in(path: &Path) -> anyhow::Result<HashMap<String, u32>> {
+    let mut out = HashMap::new();
+    let Ok(f) = std::fs::File::open(path) else {
+        return Ok(out);
+    };
+    for line in BufReader::new(f).lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(&line?) {
+            if let Some(id) = v.get("id").and_then(Value::as_str) {
+                *out.entry(id.to_string()).or_default() += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Creates a directory tree mode 0750 (the files are 0640).
+fn create_private_dir(path: &Path) -> anyhow::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o750);
+    }
+    b.create(path)
+        .with_context(|| format!("creating {}", path.display()))
 }
 
 /// The family file name: the family with anything but `[A-Za-z0-9_-]` as `_`.
@@ -463,9 +731,12 @@ pub fn plan(
     let mut cands = Vec::new();
     let mut sources = Vec::new();
     let n0 = cands.len();
-    cands.extend(select::read_logs(&o.logs, &mut skips)?);
+    let (from_logs, log_lines) = select::read_logs(&o.logs, &mut skips)?;
+    cands.extend(from_logs);
     if !o.logs.is_empty() {
-        sources.push(json!({"kind": "log", "paths": o.logs, "candidates": cands.len() - n0}));
+        // Merged while reading: `candidates` is the number of unique requests in the logs.
+        sources.push(json!({"kind": "log", "paths": o.logs, "lines": log_lines,
+                            "candidates": cands.len() - n0}));
     }
     for c in &o.corpus {
         let n0 = cands.len();
@@ -525,10 +796,20 @@ pub fn plan(
 
 /// `kda-compare golden capture`.
 pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
+    let p = pairs(cfg, &o)?;
+    run_with_pairs(cfg, o, p).await
+}
+
+async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::Result<()> {
     anyhow::ensure!(o.concurrency >= 1, "concurrency must be at least 1");
-    std::fs::create_dir_all(o.out.join("families"))
-        .with_context(|| format!("creating {}", o.out.display()))?;
-    let pairs = pairs(cfg, &o)?;
+    anyhow::ensure!(
+        o.max_consecutive_failures >= 1,
+        "max-consecutive-failures must be at least 1"
+    );
+    create_private_dir(&o.out.join("families"))?;
+    if o.ours_metrics.is_none() {
+        tracing::warn!("no --ours-metrics: the records carry no ours_build, and T8 needs it");
+    }
     let plan_path = o.out.join("plan.jsonl");
     let manifest_path = o.out.join("manifest.json");
     let ours_build = match &o.ours_metrics {
@@ -562,6 +843,21 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
         );
     } else {
         let t = tips(cfg, &pairs).await;
+        if o.bound_height.is_none() {
+            // A paired target whose tip cannot be read could lag the bound, and its answers
+            // would be cut off below it.
+            let unread: Vec<&str> = pairs
+                .all()
+                .iter()
+                .filter(|x| t.get(&x.name).copied().flatten().is_none())
+                .map(|x| x.name.as_str())
+                .collect();
+            anyhow::ensure!(
+                unread.is_empty(),
+                "tip of {} could not be read: fix it or pass --bound-height",
+                unread.join(", ")
+            );
+        }
         let mut caps: Vec<u64> = t.values().flatten().copied().collect();
         // A stalled stock GraphQL indexer's configured cap counts as its tip.
         if let Some(g) = &pairs.gql {
@@ -615,8 +911,13 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
             targets.insert(
                 k.into(),
                 json!({"ours": p.ours.name, "stock": p.stock.name,
-                       "rps_ours": o.rps_ours,
-                       "rps_stock": if k == "rest" { o.rps_cwd } else { o.rps_oracle }}),
+                "rps_ours": o.rps_ours,
+                "rps_stock": if k == "rest" {
+                    o.rps_cwd
+                } else {
+                    // The rate the oracle limiter really runs at (after the cap).
+                    o.rps_oracle.min(oracle_cap(cfg, &p.stock.name))
+                }}),
             );
         }
     }
@@ -649,6 +950,9 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
     }
     seal(&immature_path)?;
     ids_in(&immature_path, &mut done)?;
+    let retry_path = o.out.join("retry.jsonl");
+    seal(&retry_path)?;
+    let prior = Arc::new(attempts_in(&retry_path)?);
     let todo: Vec<Item> = items
         .into_iter()
         .filter(|it| !done.contains(&it.id))
@@ -668,32 +972,60 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
     write_private(&manifest_path, &serde_json::to_string_pretty(&manifest)?)?;
 
     let tip_board = Arc::new(tokio::sync::RwLock::new(tips(cfg, &pairs).await));
+    // Ours' build is read again with every tip refresh: a deploy during the run must not leave
+    // later records under the old build.
+    let build_board = Arc::new(tokio::sync::RwLock::new(ours_build.clone()));
     let refresher = {
         let tb = tip_board.clone();
+        let bb = build_board.clone();
         let cfg = cfg.clone();
         let pairs = pairs.clone();
+        let metrics = o.ours_metrics.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                 let t = tips(&cfg, &pairs).await;
+                for p in [&pairs.rest, &pairs.gql].into_iter().flatten() {
+                    if let Some(Some(h)) = t.get(&p.stock.name) {
+                        if *h < bound.height {
+                            tracing::warn!(
+                                tip = *h,
+                                bound = bound.height,
+                                "{} is below the capture bound: its answers are cut off",
+                                p.stock.name
+                            );
+                        }
+                    }
+                }
                 *tb.write().await = t;
+                if let Some(u) = &metrics {
+                    if let Some(b) = crate::golden::capture::ours_build(u).await {
+                        *bb.write().await = Some(b);
+                    }
+                }
             }
         })
     };
+    let health = Arc::new(Health::new(o.max_consecutive_failures));
 
     let mut writers: BTreeMap<String, std::fs::File> = BTreeMap::new();
     let mut immature = open_private(&immature_path, true)?;
+    let mut retry = open_private(&retry_path, true)?;
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut n_imm, mut ours_err, mut stock_err) = (0u64, 0u64, 0u64);
-    let ob = ours_build.clone();
+    let (mut n_imm, mut n_failed, mut n_persistent) = (0u64, 0u64, 0u64);
+    let (mut ours_err, mut stock_err) = (0u64, 0u64);
     let stream = futures::stream::iter(todo.into_iter().map(|it| {
         let pairs = pairs.clone();
         let tb = tip_board.clone();
-        let ob = ob.clone();
+        let bb = build_board.clone();
+        let health = health.clone();
+        let prior = prior.clone();
         async move {
             let pair = pairs.for_req(&it.request).expect("planned with a pair");
             let t = tb.read().await.clone();
-            capture_one(&it, pair, bound, &t, ob.as_deref()).await
+            let ob = bb.read().await.clone();
+            let before = prior.get(&it.id).copied().unwrap_or(0);
+            capture_one(&it, pair, bound, &t, ob.as_deref(), &health, before).await
         }
     }))
     .buffer_unordered(o.concurrency);
@@ -701,22 +1033,30 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
     let stop = stop_signal();
     tokio::pin!(stop);
     let mut interrupted = false;
+    let mut stopped_on: Option<String> = None;
     loop {
         let next = tokio::select! {
             n = stream.next() => n,
             _ = &mut stop => { interrupted = true; None }
         };
         let Some(out) = next else { break };
+        // One write per line, so a kill leaves at most one cut line (sealed on the next run).
         match out {
             Outcome::Captured(rec) => {
-                if rec["ours"].get("error").is_some() {
+                if failed(&rec["ours"]) {
                     ours_err += 1;
                 }
-                if rec["stock"].get("error").is_some() {
+                if failed(&rec["stock"]) {
                     stock_err += 1;
+                }
+                if rec.get("persistent_failure").is_some() {
+                    n_persistent += 1;
                 }
                 let fam = rec["family"].as_str().unwrap_or("unknown").to_string();
                 *counts.entry(fam.clone()).or_default() += 1;
+                if let Some(id) = rec["id"].as_str() {
+                    done.insert(id.to_string());
+                }
                 let w = match writers.get_mut(&fam) {
                     Some(w) => w,
                     None => {
@@ -724,21 +1064,43 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
                         writers.entry(fam).or_insert(f)
                     }
                 };
-                writeln!(w, "{rec}")?;
+                w.write_all(format!("{rec}\n").as_bytes())?;
             }
             Outcome::Immature(rec) => {
                 n_imm += 1;
-                writeln!(immature, "{rec}")?;
+                if let Some(id) = rec["id"].as_str() {
+                    done.insert(id.to_string());
+                }
+                immature.write_all(format!("{rec}\n").as_bytes())?;
+            }
+            Outcome::Failed(rec) => {
+                n_failed += 1;
+                if failed(&rec["ours"]) {
+                    ours_err += 1;
+                }
+                if rec.get("stock").is_some_and(failed) {
+                    stock_err += 1;
+                }
+                retry.write_all(format!("{rec}\n").as_bytes())?;
             }
         }
         let n: u64 = counts.values().sum::<u64>() + n_imm;
         if n.is_multiple_of(500) {
             tracing::info!(captured = n, "progress");
         }
+        if let Some((name, n)) = health.tripped() {
+            tracing::error!(
+                failures = n,
+                "{name} failed {n} times in a row: stopping (partial); rerun to resume"
+            );
+            stopped_on = Some(format!("{name}: {n} consecutive failures"));
+            break;
+        }
     }
     refresher.abort();
     drop(writers);
     drop(immature);
+    drop(retry);
 
     // Manifest: this run's counts, every file's lines and hash.
     let mut files = Map::new();
@@ -754,7 +1116,7 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
         per_family.insert(name.clone(), s["lines"].clone());
         files.insert(format!("families/{name}"), s);
     }
-    for name in ["plan.jsonl", "immature.jsonl"] {
+    for name in ["plan.jsonl", "immature.jsonl", "retry.jsonl"] {
         let p = o.out.join(name);
         if p.exists() {
             files.insert(name.into(), file_summary(&p)?);
@@ -769,11 +1131,20 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
             .get("immature.jsonl")
             .and_then(|s| s["lines"].as_u64())
             .unwrap_or(0);
-    manifest["status"] = json!(if !interrupted && done_total >= planned {
-        "complete"
-    } else {
-        "partial"
-    });
+    // Items that failed and were not asked again with a good (or final) answer.
+    let retry_pending = attempts_in(&retry_path)?
+        .keys()
+        .filter(|id| !done.contains(*id))
+        .count();
+    manifest["status"] =
+        json!(
+            if !interrupted && stopped_on.is_none() && retry_pending == 0 && done_total >= planned {
+                "complete"
+            } else {
+                "partial"
+            }
+        );
+    manifest["retry_pending"] = json!(retry_pending);
     manifest["capture_ended_ms"] = json!(now_ms());
     manifest["tips_at_end"] = json!(*tip_board.read().await);
     manifest["records_per_family"] = Value::Object(per_family);
@@ -787,6 +1158,9 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
         "immature": n_imm,
         "ours_errors": ours_err,
         "stock_errors": stock_err,
+        "failed_to_retry": n_failed,
+        "persistent_failures": n_persistent,
+        "stopped_on": stopped_on,
         "interrupted": interrupted,
     }));
     manifest["runs"] = Value::Array(runs);

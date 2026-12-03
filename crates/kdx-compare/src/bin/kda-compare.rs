@@ -165,7 +165,8 @@ enum GoldenCmd {
     /// at least `--confirmations` below the tip, plus edge and error shapes) against ours and
     /// stock (chainweb-data for REST, the stock GraphQL indexer for GraphQL) and store the raw
     /// answers in `--out` (plan.jsonl, families/<family>.jsonl, immature.jsonl,
-    /// manifest.json). Running it again on the same `--out` resumes. docs/comparison.md
+    /// manifest.json, retry.jsonl). Running it again on the same `--out` resumes and asks again
+    /// for items whose answer was an error, a timeout, 429 or 5xx. docs/operations.md
     /// "Golden capture".
     Capture {
         /// Output directory (private data; keep it outside the repository).
@@ -200,15 +201,20 @@ enum GoldenCmd {
         /// Requests per second to ours (each of compat and GraphQL).
         #[arg(long, default_value_t = 5.0)]
         rps_ours: f64,
-        /// Requests per second to the stock GraphQL indexer.
-        #[arg(long, default_value_t = 5.0)]
+        /// Requests per second to the stock GraphQL indexer (never above 1, the cap of every
+        /// compare path; a higher value is lowered to it).
+        #[arg(long, default_value_t = 1.0)]
         rps_oracle: f64,
         /// Requests per second to chainweb-data.
-        #[arg(long, default_value_t = 2.0)]
+        #[arg(long, default_value_t = 1.0)]
         rps_cwd: f64,
         /// Items in progress at the same time (each target keeps one request in flight).
         #[arg(long, default_value_t = 4)]
         concurrency: usize,
+        /// Stop (status `partial`) after this many failures in a row on one target (a
+        /// transport error, a timeout, status 429 or 5xx). A rerun resumes.
+        #[arg(long, default_value_t = 10)]
+        max_consecutive_failures: u32,
         /// Write the plan and the manifest, send nothing but the tip reads.
         #[arg(long)]
         plan_only: bool,
@@ -382,6 +388,7 @@ async fn main() -> anyhow::Result<()> {
                     rps_oracle,
                     rps_cwd,
                     concurrency,
+                    max_consecutive_failures,
                     plan_only,
                     ours_metrics,
                     rest_ours,
@@ -404,6 +411,7 @@ async fn main() -> anyhow::Result<()> {
                 rps_oracle,
                 rps_cwd,
                 concurrency,
+                max_consecutive_failures,
                 plan_only,
                 ours_metrics,
                 rest_ours,
