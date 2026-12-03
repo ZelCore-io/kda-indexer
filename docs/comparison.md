@@ -403,7 +403,11 @@ its doc.
   allowlisted hit `/~graphql-malformed-input` (`graphql-malformed-input-both-refuse`), and
   ours answering non-null data at any such root, whatever the other roots, is the unchecked
   diff, never `oracle-fault`
-  ([operations.md](operations.md#hourly-validation)).
+  ([operations.md](operations.md#hourly-validation)). A third on a lone `block(hash:)` root
+  whose argument is a well-formed hash: ours answering `block: null` with no error, against
+  stock's error with no data, is the allowlisted hit `/~graphql-unknown-block-hash`
+  (`graphql-unknown-block-hash`) only when the node's header-by-hash route answers 404 on
+  every chain; else it stays the unchecked diff. `transaction(requestKey:)` has no such rule.
 - An account or `/v1/txs` answer at its row limit ends at a different height
   (`ours-limit-edge`).
 - A genesis request key stored on several chains answers 404 on `/txs/tx`, as chainweb-data
@@ -508,7 +512,9 @@ wrong. Each entry names the function and the read in `node_read`:
   ([graphql.md](graphql.md#accounts));
 - wrong counts: stock's `totalCount` disagrees with the rows the node holds
   (`graphql-oracle-count-short`, `graphql-r97-oracle-list-over-count`,
-  `graphql-r75-oracle-counts-heights`, `graphql-r58-by-key-extra-row`), and a complete page
+  `graphql-r75-oracle-counts-heights`, `graphql-r58-by-key-extra-row`), stock's
+  `transfers(accountName)` count holding each self-transfer twice, settled on both walked
+  lists within the count walk's budget (`graphql-stock-self-transfer-count`), and a complete page
   whose count stock gives below its own rows, ours' count equal to its rows and the rows the
   same by identity (`graphql-r60-count-self-consistent`; seen on `isCoinbase: true` pages of
   one block, stock's count 1);

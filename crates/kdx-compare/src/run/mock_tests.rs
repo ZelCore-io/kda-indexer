@@ -58,6 +58,8 @@ pub(super) struct NodeMock {
     pub branch_stall_ms: u64,
     /// `header/branch` answers 500 for a range holding this height (one failed header read).
     pub branch_fail_at: Option<u64>,
+    /// The header-by-hash route answers 500 on this chain (a failed read).
+    pub header_by_hash_fail: Option<u8>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -174,6 +176,9 @@ async fn node_server(n: NodeMock) -> String {
             get(
                 |State(n): State<NodeMock>, Path((c, hash)): Path<(u8, String)>| async move {
                     n.calls.lock().unwrap().push(format!("header-by-hash {hash}"));
+                    if n.header_by_hash_fail == Some(c) {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     let found = n
                         .headers
                         .iter()
@@ -10048,4 +10053,137 @@ async fn malformed_hash_argument_both_refuse_is_allowlisted_only_when_ours_refus
             assert_eq!(rec.diff[0].path, want);
         }
     }
+}
+
+/// A well-formed block hash both sides found nothing for: ours `block: null` with no error,
+/// the oracle `INTERNAL_SERVER_ERROR` "Block not found" with null data. The allowlisted hit
+/// `/~graphql-unknown-block-hash` only when the node's header-by-hash route answers 404 on
+/// all 20 chains (20 reads). The node holding the hash on one chain, a failed node read, the
+/// compare's node read cap, ours answering null with an error, or a second argument stays the
+/// unchecked diff.
+#[tokio::test]
+async fn unknown_block_hash_is_allowlisted_only_when_no_chain_holds_it() {
+    use crate::graphql::{ORACLE_FAULT_OURS_UNCHECKED_PATH, UNKNOWN_BLOCK_HASH_PATH};
+    let ours = Router::new().route(
+        "/graphql",
+        post(move |Json(req): Json<Value>| async move {
+            Json(match req["variables"]["mode"].as_str().unwrap_or("") {
+                "error" => json!({"data": {"block": null}, "errors": [{"message": "x",
+                    "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}),
+                _ => json!({"data": {"block": null}}),
+            })
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(|| async {
+            Json(json!({"data": {"block": null}, "errors": [{"message":
+                "[ERROR][GRAPHQL][DB][DATA_MISSING] Block not found.", "path": ["block"],
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}))
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let op = crate::graphql::parse_op(
+        "QB",
+        "query QB($hash: String!, $mode: String) { block(hash: $hash) { height } }",
+        false,
+    )
+    .unwrap();
+    // A synthetic 43-character base64url hash.
+    let hash = "Zq3_unknownBlockHashForTheCompareTests-0000";
+    assert_eq!(hash.len(), 43);
+    let vars = |mode: &str| h7_vars(&[("hash", json!(hash)), ("mode", json!(mode))]);
+    let header_reads = |node: &NodeMock| {
+        node.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("header-by-hash "))
+            .count()
+    };
+    let run = |node: NodeMock, op: crate::graphql::GqlOp, mode: &'static str, cap: usize| {
+        let (au, bu) = (au.clone(), bu.clone());
+        let vars = vars(mode);
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = gql_ctx_ab(node, dir.path(), &au, &bu).await;
+            ctx.gql
+                .compare_reads
+                .store(cap, std::sync::atomic::Ordering::Relaxed);
+            ctx.gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
+                .await
+        }
+    };
+    let cap = crate::graphql_window::NODE_READS;
+
+    // Explained: no chain holds the hash, every one of the 20 chains read once.
+    let node = NodeMock::default();
+    let o = run(node.clone(), op.clone(), "null", cap).await;
+    assert_eq!(o.class, "allowlisted", "{o:?}");
+    assert_eq!(
+        o.allowlist_ids,
+        vec!["graphql-unknown-block-hash".to_string()]
+    );
+    let rec = o.record.unwrap();
+    assert_eq!(rec.diff.len(), 1, "{rec:?}");
+    assert_eq!(rec.diff[0].path, UNKNOWN_BLOCK_HASH_PATH);
+    assert_eq!(header_reads(&node), 20);
+
+    let unchecked = |o: crate::run::Outcome, why: &str| {
+        assert_eq!(o.class, "diff", "{why}: {o:?}");
+        let rec = o.record.unwrap();
+        assert_eq!(rec.diff.len(), 1, "{why}: {rec:?}");
+        assert_eq!(rec.diff[0].path, ORACLE_FAULT_OURS_UNCHECKED_PATH, "{why}");
+        rec.note.unwrap_or_default()
+    };
+
+    // Ours wrong: the node holds the block on chain 1 (ours' null is a missing block).
+    let mut node = NodeMock::default();
+    node.headers.insert(
+        (1, 4_000_000),
+        vec![json!({"hash": hash, "height": 4_000_000, "chainId": 1})],
+    );
+    let note = unchecked(run(node.clone(), op.clone(), "null", cap).await, "held");
+    assert!(note.contains("holds the block on chain 1"), "{note}");
+    assert_eq!(header_reads(&node), 2);
+
+    // A failed node read (HTTP 500 on chain 0) refuses.
+    let node = NodeMock {
+        header_by_hash_fail: Some(0),
+        ..NodeMock::default()
+    };
+    let note = unchecked(
+        run(node.clone(), op.clone(), "null", cap).await,
+        "read error",
+    );
+    assert!(
+        note.contains("chain 0: header read failed: HTTP 500"),
+        "{note}"
+    );
+
+    // The compare's node read cap stops the reads before every chain is read.
+    let node = NodeMock::default();
+    let note = unchecked(run(node.clone(), op.clone(), "null", 3).await, "cap");
+    assert!(note.contains("node reads per compare is reached"), "{note}");
+    assert_eq!(header_reads(&node), 3);
+
+    // Ours answering null with an error is not this class; the node is not asked.
+    let node = NodeMock::default();
+    unchecked(
+        run(node.clone(), op.clone(), "error", cap).await,
+        "ours error",
+    );
+    assert_eq!(header_reads(&node), 0);
+
+    // A second argument on the root is not this class either.
+    let two = crate::graphql::parse_op(
+        "QB2",
+        "query QB2($hash: String!, $mode: String) { block(hash: $hash, x: $mode) { height } }",
+        false,
+    )
+    .unwrap();
+    let node = NodeMock::default();
+    unchecked(run(node.clone(), two, "null", cap).await, "two arguments");
+    assert_eq!(header_reads(&node), 0);
 }

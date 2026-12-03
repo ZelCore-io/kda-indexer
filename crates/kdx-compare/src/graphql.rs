@@ -1181,20 +1181,126 @@ fn malformed_hash_root_each(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec
             };
             let name = f.node.name.node.as_str();
             let (_, arg) = HASH_ARGS.iter().find(|(field, _)| *field == name)?;
-            // The argument as written: `$v` names a variable, `"..."` is a string literal
-            // (read as JSON; a block string or an escape JSON does not share is not read).
-            let text = f.node.get_argument(arg)?.node.to_string();
-            let value = match text.strip_prefix('$') {
-                Some(v) => vars.get(v)?.as_str()?.to_string(),
-                None if text.starts_with('"') && !text.starts_with("\"\"\"") => {
-                    serde_json::from_str::<String>(&text).ok()?
-                }
-                None => return None,
-            };
+            let value = string_arg(&f.node, arg, vars)?;
             (!hash_shaped(&value)).then(|| f.node.response_key().node.to_string())
         })
         .collect();
     Some(each)
+}
+
+/// A field's argument `arg` as a plain string: `$v` names a variable (its string value in
+/// `vars`), `"..."` is a string literal (read as JSON; a block string or an escape JSON does
+/// not share is not read). `None` for anything else, or the argument absent.
+fn string_arg(
+    f: &async_graphql_parser::types::Field,
+    arg: &str,
+    vars: &Map<String, Value>,
+) -> Option<String> {
+    let text = f.get_argument(arg)?.node.to_string();
+    match text.strip_prefix('$') {
+        Some(v) => Some(vars.get(v)?.as_str()?.to_string()),
+        None if text.starts_with('"') && !text.starts_with("\"\"\"") => {
+            serde_json::from_str::<String>(&text).ok()
+        }
+        None => None,
+    }
+}
+
+/// The operation's only root field, when its root selection is exactly one field (no
+/// fragment). `None` when the document does not parse, the operation is not found, or the
+/// root holds anything else.
+fn only_root_field(op: &GqlOp) -> Option<async_graphql_parser::types::Field> {
+    use async_graphql_parser::types::{DocumentOperations, Selection};
+    let doc = async_graphql_parser::parse_query(&op.query).ok()?;
+    let o = match (&doc.operations, op.operation_name.as_deref()) {
+        (DocumentOperations::Single(o), _) => o,
+        (DocumentOperations::Multiple(ops), Some(n)) => {
+            ops.iter().find(|(k, _)| k.as_str() == n).map(|(_, o)| o)?
+        }
+        (DocumentOperations::Multiple(ops), None) if ops.len() == 1 => ops.values().next()?,
+        (DocumentOperations::Multiple(_), None) => return None,
+    };
+    match &o.node.selection_set.node.items[..] {
+        [s] => match &s.node {
+            Selection::Field(f) => Some(f.node.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Visible hit of a well-formed block hash that no chain of the node holds, where ours
+/// answers `block: null` and the oracle a server error with no data (allowlist
+/// `graphql-unknown-block-hash`).
+pub const UNKNOWN_BLOCK_HASH_PATH: &str = "/~graphql-unknown-block-hash";
+
+/// The hash of a `block(hash:)` lookup both sides found nothing for, before the node is
+/// asked: the operation's only root is `block` with a [`hash_shaped`] string `hash` argument
+/// (literal or variable) and no other argument; ours answered a 2xx whose `data` holds that
+/// root's response key, null, and nothing else, with no `errors` (absent, null or empty);
+/// the oracle gave no data with at least one error. `None` otherwise. The node must then
+/// show no chain holds the hash ([`Ctx::node_lacks_block`]).
+pub(crate) fn unknown_block_candidate(
+    a: &Answer,
+    b: &Answer,
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+) -> Option<String> {
+    let f = only_root_field(op)?;
+    if f.name.node.as_str() != "block" || f.arguments.len() != 1 {
+        return None;
+    }
+    let hash = string_arg(&f, "hash", vars).filter(|h| hash_shaped(h))?;
+    let key = f.response_key().node.to_string();
+    let ours_null = a
+        .body
+        .get("data")
+        .and_then(Value::as_object)
+        .is_some_and(|d| d.len() == 1 && d.get(&key).is_some_and(Value::is_null));
+    let ours_no_error = a
+        .body
+        .get("errors")
+        .is_none_or(|e| e.is_null() || e.as_array().is_some_and(Vec::is_empty));
+    let oracle_error = b
+        .body
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|e| !e.is_empty());
+    ((200..300).contains(&a.status)
+        && ours_null
+        && ours_no_error
+        && oracle_gave_no_data(b)
+        && oracle_error)
+        .then_some(hash)
+}
+
+/// The arguments a `transfers` root may pass for the stock self-transfer count class
+/// (`graphql-stock-self-transfer-count`): the account, the filters both sides apply to both
+/// halves of stock's count alike, and the walk's paging.
+const SELF_TRANSFER_ARGS: &[&str] = &["accountName", "chainId", "fungibleName", "first", "after"];
+
+/// The account of a `transfers(accountName: ...)` operation the stock self-transfer count
+/// class may settle: the operation's only root is `transfers`, its `accountName` is a plain
+/// string (literal or variable), and it passes no argument outside [`SELF_TRANSFER_ARGS`]
+/// (no `blockHash`, `requestKey`, `isNFT`, `last` or `before`). `Err`: why not.
+pub(crate) fn self_transfer_account(
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+) -> Result<String, String> {
+    let f = only_root_field(op).ok_or("the operation's root is not one field")?;
+    if f.name.node.as_str() != "transfers" {
+        return Err("the operation's root is not transfers".into());
+    }
+    if let Some((n, _)) = f
+        .arguments
+        .iter()
+        .find(|(n, _)| !SELF_TRANSFER_ARGS.contains(&n.node.as_str()))
+    {
+        return Err(format!("the root passes the argument {}", n.node));
+    }
+    string_arg(&f, "accountName", vars)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "the root passes no accountName string".into())
 }
 
 /// Both sides refused a malformed hash argument ([`malformed_hash_roots`]): ours answered a 2xx
@@ -2098,6 +2204,42 @@ impl Ctx {
                     Some(b.status),
                     &b.raw,
                     "malformed hash argument; ours BAD_USER_INPUT, oracle server error".into(),
+                );
+            }
+            // A well-formed block hash both sides found nothing for (ours `block: null` with no
+            // error, the oracle a server error): the visible hit /~graphql-unknown-block-hash
+            // (allowlist `graphql-unknown-block-hash`) only when the node's header-by-hash
+            // route answers 404 on every chain. A chain that holds it, or any failed read,
+            // is the unchecked diff: ours' null is then not shown right.
+            if let Some(hash) = unknown_block_candidate(&a, &b, op, vars) {
+                let mut st = crate::graphql_window::Reads::default();
+                let (path, note) = match self.node_lacks_block(&hash, &mut st).await {
+                    Ok(chains) => (
+                        UNKNOWN_BLOCK_HASH_PATH,
+                        format!(
+                            "block hash no chain holds: ours block null, oracle server error, \
+                             the node's header-by-hash 404 on all {} chains",
+                            chains.len()
+                        ),
+                    ),
+                    Err(w) => (
+                        ORACLE_FAULT_OURS_UNCHECKED_PATH,
+                        format!(
+                            "oracle server error; ours answered block null; not settled on \
+                             the node: {w}"
+                        ),
+                    ),
+                };
+                return self.gql_one_entry(
+                    path,
+                    op,
+                    vars,
+                    ta,
+                    &tb.name,
+                    &a,
+                    Some(b.status),
+                    &b.raw,
+                    note,
                 );
             }
             // Ours answering anything else to a malformed hash argument is never the oracle's
@@ -5893,5 +6035,109 @@ mod pact_tests {
         let cmd: Value = serde_json::from_str(inputs[1].as_str().unwrap()).unwrap();
         let cmd: Value = serde_json::from_str(cmd["cmd"].as_str().unwrap()).unwrap();
         assert_eq!(cmd["meta"]["chainId"], "3");
+    }
+
+    /// The stock self-transfer count class reads only a lone `transfers` root with a string
+    /// `accountName` and no argument outside accountName, chainId, fungibleName, first, after.
+    #[test]
+    fn self_transfer_account_needs_a_lone_transfers_root_by_account() {
+        let op = |q: &str| super::parse_op("Q", q, false).unwrap();
+        let mut vars = serde_json::Map::new();
+        vars.insert("a".into(), serde_json::json!("k:s"));
+        vars.insert("n".into(), serde_json::json!(5));
+        let ok = op(
+            "query($a: String) { transfers(accountName: $a, chainId: \"0\", \
+                     fungibleName: \"coin\", first: 5, after: \"x\") { totalCount } }",
+        );
+        assert_eq!(super::self_transfer_account(&ok, &vars), Ok("k:s".into()));
+        let lit = op("{ transfers(accountName: \"k:t\") { totalCount } }");
+        assert_eq!(super::self_transfer_account(&lit, &vars), Ok("k:t".into()));
+        for q in [
+            "query($a: String) { transfers(accountName: $a, blockHash: \"b\") { totalCount } }",
+            "query($a: String) { transfers(accountName: $a, requestKey: \"r\") { totalCount } }",
+            "query($a: String) { transfers(accountName: $a, isNFT: true) { totalCount } }",
+            "query($a: String) { transfers(accountName: $a, last: 5) { totalCount } }",
+            "query($n: Int) { transfers(accountName: $n) { totalCount } }",
+            "{ transfers(chainId: \"0\") { totalCount } }",
+            "query($a: String) { transactions(accountName: $a) { totalCount } }",
+            "query($a: String) { transfers(accountName: $a) { totalCount } lastBlockHeight }",
+            "query($a: String) { ...F } fragment F on Query { transfers(accountName: $a) { totalCount } }",
+        ] {
+            assert!(super::self_transfer_account(&op(q), &vars).is_err(), "{q}");
+        }
+    }
+
+    /// The unknown-block candidate: a lone `block(hash:)` with a hash-shaped string, ours
+    /// `{block: null}` alone and no error, the oracle no data and an error.
+    #[test]
+    fn unknown_block_candidate_needs_ours_plain_null_and_an_oracle_error() {
+        use serde_json::json;
+        let op = super::parse_op(
+            "Q",
+            "query($h: String!) { block(hash: $h) { height } }",
+            false,
+        )
+        .unwrap();
+        let hash = "Zq3_unknownBlockHashForTheCompareTests-0000";
+        let mut vars = serde_json::Map::new();
+        vars.insert("h".into(), json!(hash));
+        let ans = |body: serde_json::Value, status: u16| super::Answer {
+            body,
+            status,
+            raw: String::new(),
+            ms: vec![0],
+        };
+        let stock = ans(
+            json!({"data": null, "errors": [{"message": "Block not found",
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]}),
+            200,
+        );
+        let ours = ans(json!({"data": {"block": null}}), 200);
+        assert_eq!(
+            super::unknown_block_candidate(&ours, &stock, &op, &vars),
+            Some(hash.to_string())
+        );
+        for (why, a, b) in [
+            (
+                "ours data",
+                ans(json!({"data": {"block": {"height": 1}}}), 200),
+                &stock,
+            ),
+            (
+                "ours extra key",
+                ans(json!({"data": {"block": null, "x": null}}), 200),
+                &stock,
+            ),
+            (
+                "ours error",
+                ans(
+                    json!({"data": {"block": null}, "errors": [{"message": "e"}]}),
+                    200,
+                ),
+                &stock,
+            ),
+            (
+                "ours 5xx",
+                ans(json!({"data": {"block": null}}), 500),
+                &stock,
+            ),
+            (
+                "oracle no error",
+                ans(json!({"data": {"block": null}}), 200),
+                &ans(json!({"data": null}), 200),
+            ),
+        ] {
+            assert_eq!(
+                super::unknown_block_candidate(&a, b, &op, &vars),
+                None,
+                "{why}"
+            );
+        }
+        let mut bad = vars.clone();
+        bad.insert("h".into(), json!("k:22fbc926"));
+        assert_eq!(
+            super::unknown_block_candidate(&ours, &stock, &op, &bad),
+            None
+        );
     }
 }

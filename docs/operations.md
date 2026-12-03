@@ -797,6 +797,35 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      too, never `oracle-fault`, whatever the operation's other roots. A root inside a
      fragment (`{ ...F }` or an inline fragment) is not looked into: such a record goes to
      `oracle-fault`, as it did before this class (a known gap).
+   - **`graphql-unknown-block-hash`** (`/~graphql-unknown-block-hash`,
+     `unknown_block_candidate` in `crates/kdx-compare/src/graphql.rs`, `node_lacks_block` in
+     `crates/kdx-compare/src/graphql_window.rs`). The operation's only root is
+     `block(hash:)`, its one argument a string of 43 characters of unpadded base64url; ours
+     answered a 2xx with `data` holding that root, null, and nothing else, and no errors;
+     stock gave no data and at least one error. The node's header-by-hash route
+     (`GET /chain/{c}/header/{hash}`) must then answer 404 on every chain of its current graph:
+     20 reads at the header rate (1 a second, so about 20 s a record), under the compare's
+     node read cap and the run's budget, never cached. A header on any chain (canonical or
+     not), any other status, a failed read or a cap reached stays
+     `/~oracle-fault-ours-unchecked`, its note saying which chain. `transaction(requestKey:)`
+     is not covered: the node's `/poll` answers only from its transaction index for canonical
+     blocks, so an empty poll does not prove a request key unknown the way a header 404 does;
+     those records stay manual.
+   - **`graphql-stock-self-transfer-count`** (`/~graphql-stock-self-transfer-count`,
+     `stock_self_transfer_count` in `crates/kdx-compare/src/graphql_window.rs`). Stock's
+     `transfers(accountName)` `totalCount` is its rows sent by the account plus its rows
+     received, so a self-transfer counts twice; ours counts it once. Run by the count walk only
+     (the record's one raw difference is the root `totalCount`, stock's above ours'), on an
+     operation whose only root is `transfers` with a string `accountName` and no argument but
+     `chainId`, `fungibleName`, `first` and `after`. Both lists walked within the count walk's
+     budget, with no further read. Ours' rows: none above stock's height, each with a
+     decidable identity and none repeated, each naming the account as sender or receiver,
+     as many as ours' count. Stock's walked rows are ours' rows (the same set, repeating only
+     a self-transfer). At least one of ours' rows is a self-transfer, and stock's count less
+     ours' is exactly their number. Anything else, a negative gap, or a list past the budget
+     (`/~graphql-count-walk-capped`) stays unexplained. An account above the budget is not
+     settled by this class (the 2026-12-03 account lists 2.4 million rows): ours' schema
+     offers no self-transfer count, so ours' side cannot be shown right without walking it.
 
    Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
    `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision

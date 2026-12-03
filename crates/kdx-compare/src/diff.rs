@@ -380,7 +380,10 @@ pub fn json_exact_eq(a: &Value, b: &Value) -> bool {
 }
 
 /// A JSON number's exact decimal value as `(negative, significant digits, exponent)`, so
-/// `9.99`, `9.990` and `999e-2` compare equal. `None` for anything that is not a number.
+/// `9.99`, `9.990` and `999e-2` compare equal. `None` for anything that is not a number, and
+/// for a nonzero number whose canonical exponent leaves the `i64` range (checked arithmetic:
+/// a wrapped exponent would make `10e9223372036854775807` equal `1e-9223372036854775808`), so
+/// such a value never compares equal to a different one. Zero is zero at any exponent.
 pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
     let (neg, t) = match t.strip_prefix('-') {
         Some(r) => (true, r),
@@ -395,13 +398,14 @@ pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
         return None;
     }
     let all = format!("{int}{frac}");
-    let mut exp = exp - frac.len() as i64;
     let digits = all.trim_start_matches('0');
     let trimmed = digits.trim_end_matches('0');
-    exp += (digits.len() - trimmed.len()) as i64;
     if trimmed.is_empty() {
         return Some((false, String::new(), 0));
     }
+    let exp = exp
+        .checked_sub(i64::try_from(frac.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
     Some((neg, trimmed.to_string(), exp))
 }
 
@@ -755,5 +759,31 @@ mod exact_eq_tests {
             &j(r#"{"gasPrice": 0.00000001}"#)
         ));
         assert!(!json_exact_eq(&Value::Null, &json!(false)));
+    }
+
+    /// The canonical exponent is checked arithmetic: past the `i64` bounds the value is not
+    /// canonical (`None`), so it never compares equal to a different value. Unchecked, the
+    /// wrapped pair below compared equal in release builds and panicked in debug ones.
+    #[test]
+    fn decimal_canon_exponent_overflow_is_not_canonical() {
+        let (max, min) = (i64::MAX, i64::MIN);
+        // Trailing zeros push the exponent above i64::MAX; a fraction pushes it below MIN.
+        assert_eq!(decimal_canon(&format!("10e{max}")), None);
+        assert_eq!(decimal_canon(&format!("-10e{max}")), None);
+        assert_eq!(decimal_canon(&format!("1.5e{min}")), None);
+        // The wrapped pair: different values, never equal.
+        let (a, b) = (format!("10e{max}"), format!("1e{min}"));
+        assert_eq!(decimal_canon(&b), Some((false, "1".into(), min)));
+        assert!(!json_exact_eq(&j(&a), &j(&b)), "{a} vs {b}");
+        assert!(!same_exact_decimal(&json!(a), &json!(b)));
+        let (va, vb) = (j(&format!("[{a}]")), j(&format!("[{b}]")));
+        assert!(!diff(&va, &vb).is_empty(), "{a} vs {b}");
+        // At the bounds, in range, it still canonicalises; zero is zero at any exponent.
+        let at = |d: &str, e: i64| Some((false, d.to_string(), e));
+        assert_eq!(decimal_canon(&format!("1e{max}")), at("1", max));
+        assert_eq!(decimal_canon(&format!("10e{}", max - 1)), at("1", max));
+        assert_eq!(decimal_canon(&format!("1.5e{}", min + 1)), at("15", min));
+        assert_eq!(decimal_canon(&format!("0.0e{min}")), decimal_canon("0"));
+        assert_eq!(decimal_canon(&format!("00e{max}")), decimal_canon("0"));
     }
 }
