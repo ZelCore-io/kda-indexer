@@ -44,6 +44,7 @@ AGENTS.md
 /test-runs/
 /runs/
 /bench-results/
+/golden-capture/
 /snapshots/
 /fixtures-local/
 *.mdbx

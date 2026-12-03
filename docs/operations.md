@@ -760,6 +760,102 @@ was not seen in an earlier hour, and the reasons for a fail), and the full repor
 the drain level and the newest 5,000 differences seen to the next run. The report holds
 request paths and GraphQL variables: both files are written mode 0640; keep them on the host.
 
+## Golden capture
+
+While the stock services still run, `kda-compare golden capture` records their answers to
+requests whose answers can no longer change, so the set can be replayed against kda-indexer
+after the stock services are gone. It only captures; classifying the captures and replaying
+them is a later step.
+
+```sh
+kda-compare --config /etc/kda-indexer/compare-hourly.toml golden capture \
+  --out /var/lib/kda-indexer/golden/2026-12-03 \
+  --log /opt/coins/data/kadena/kda-indexer/mainnet01/requests/requests.jsonl \
+  --corpus /path/to/replay.tsv --seeds /usr/share/kda-indexer/compare/seeds/mainnet01.toml \
+  --ours-metrics http://127.0.0.1:31369/metrics --plan-only
+```
+
+Run it with `--plan-only` first, read `plan.jsonl` and `manifest.json`, then run the same
+command again without `--plan-only` to capture. It uses the compare config's targets: the first
+`kda_indexer_compat` against the first `chainweb_data` for REST, the first
+`kda_indexer_graphql` against the first `graphql_oracle` for GraphQL (`--rest-ours`,
+`--rest-stock`, `--gql-ours`, `--gql-stock` pick others). The config's `[node]` is only read
+for its tip.
+
+**Sources.** `--log` (repeatable) is the request log of `[api.request_log]`; its rotations
+`<log>.1`, `<log>.2`, ... are read too, and lines marked `local` (the hourly check's own
+replays) are skipped. `--corpus` (repeatable) is a `replay-import` TSV (`count`, `GET`, path)
+or `replay-batch` JSON lines. `--seeds` adds the edge seeds (request keys, heights, accounts).
+A built-in set of edge and error shapes is added unless `--no-edges`: malformed and unknown
+request keys and block hashes, an account with no history, empty height windows, `limit` 0 and
+past the cap, an `offset` past 10,000, a short search string, missing or conflicting
+parameters, a bad `next` token.
+
+**Bound.** The capture bound is the lowest tip read (ours, chainweb-data and the GraphQL
+indexer, each by its own API, and the node's lowest chain) less `--confirmations` (default
+1,000), or `--bound-height`. The bound is fixed when the plan is written.
+
+**Which requests qualify.** A request qualifies when every row its answer can hold is final:
+
+| Pinned by | REST | GraphQL |
+|---|---|---|
+| Request key | `/txs/tx`, `/txs/txs`, `/txs/events?requestkey=` | `transaction`; `transactions`, `transfers`, `events` with `requestKey` |
+| Block hash | `/txs/events?blockhash=` | `block`; `transactions`, `transfers`, `events` with `blockHash` |
+| Upper height bound at or below the capture bound | `maxheight` on `/txs/account`, `/txs/events`, `/txs/search?search=`; a chainweb-data `next` token whose position is at or below the bound | `maxHeight` on `transactions` and `events`; `endHeight` on `blocksFromHeight` |
+| Error that cannot change | `/txs/tx` without a key; `/txs/search` with neither or both of `search` and `pactid`; an unparsable `maxheight` | |
+
+A list of those routes without an upper bound is sent with one added (`maxheight=<bound>`,
+GraphQL `maxHeight`/`endHeight` as an argument or in an unset variable): the account's or the
+event's history up to a fixed height. The record keeps the request as the source had it in
+`original`. Left out (counted by reason in the manifest, with up to three examples each):
+`/txs/recent`, `/stats`, `/coins`, balances, `/v1/txs`, `/txs/search?pactid=` (a pact can
+still continue); GraphQL `lastBlockHeight`, `networkInfo`, `blocksFromDepth`,
+`completedBlockHeights`, account and balance roots, `transactionsByPublicKey`,
+`transfers` by account (stock takes no height bound there), `pactQuery`,
+`gasLimitEstimate`, `node`/`nodes` and the DEX roots; a bound above the capture bound;
+`minimumDepth` above `--confirmations`; mutations and subscriptions; a selection of
+`balance`, `totalBalance`, `chainAccounts`, `nonFungibleTokenBalances` or anything of
+`minerAccount` but its name. Two shapes are kept with a caveat in the record:
+`crossChainTransfer` (a late continuation can still fill it in) and an `after`/`before`
+cursor (each side's cursors are its own).
+
+A request key or block hash can name a tx or block newer than the bound. Ours is asked first;
+when ours' answer holds a `height` or `blockHeight` above the bound, the item goes to
+`immature.jsonl` and stock is not asked. A request key ours does not know yet (no height in the
+answer) is captured; such an answer can still change when the tx is mined.
+
+**Dedup and pick.** Requests are merged by normalised request (query parameters sorted;
+GraphQL whitespace collapsed, variables with keys sorted), after any added bound; counts add
+up. The pick is stratified: families (REST route, GraphQL root fields) take turns, and inside
+a family its shapes (parameter names; GraphQL document and variable names) take turns, one item
+per turn, so every shape gets an item before any shape gets a second. `--per-shape` (default
+300) and `--max-items` (default 30,000) cap it.
+
+**Rates.** Every target has its own rate and one request in flight: `--rps-ours` (default 5,
+compat and GraphQL each), `--rps-cwd` (2), `--rps-oracle` (5); `--concurrency` (4) items are in
+progress at once. 30,000 items take a few hours at the defaults, most of it chainweb-data's
+rate and latency.
+
+**Output** in `--out`, all files mode 0640 (they hold request paths, variables and answers;
+keep the directory outside the repository and copy it to the other hosts as it is):
+
+- `plan.jsonl`: the picked items in pick order (`id`, `family`, `shape`, `source`, `count`,
+  `request`, `original`, `pins`, `caveats`).
+- `families/<family>.jsonl`: one record per captured item: the plan fields, `bound_height`,
+  `confirmations`, `ours_build`, `tips` (every target's tip at that time, refreshed every five
+  minutes), and `ours` and `stock`, each with `target`, `t` (unix ms), `ms`, `status`, the kept
+  `headers`, the raw `body` (text, or `{"base64": ...}`), `body_sha256` and `max_height`, or
+  `error` when the request failed.
+- `immature.jsonl`: items whose answer on ours was newer than the bound (ours only).
+- `manifest.json`: format, status (`planned`, `running`, `partial`, `complete`), network, the
+  harness sha, ours' build sha (`--ours-metrics`, from `kdx_build_info`), the bound, the tips
+  at plan time and at the end, the sources, the filter's counts, the pick per family, the
+  capture window, every run's counts and errors, and every file's lines, bytes and sha256.
+
+Running the same command again on the same `--out` resumes: it keeps the plan and its bound
+and skips the ids already written (a line cut by a kill is left and sealed). To plan again,
+use a new `--out`. SIGINT or SIGTERM stops it and writes the manifest as `partial`.
+
 ## `/stats` freshness
 
 The compat `/stats` (and GraphQL `networkInfo`) never counts on the request. A background task

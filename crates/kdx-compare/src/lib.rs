@@ -6,6 +6,7 @@ pub mod assets;
 pub mod config;
 pub mod diff;
 pub mod gen;
+pub mod golden;
 pub mod graphql;
 pub mod graphql_norm;
 pub mod graphql_scope;
