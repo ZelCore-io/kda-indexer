@@ -549,3 +549,14 @@ async fn gap_ours_listing_a_row_twice_stays_a_diff() {
     rows.insert(2, wrong);
     assert_gap_refused(rows, node(&["h"]), "h twice").await;
 }
+
+/// The node reorged since the run's cut was read: h's block B7 was canonical on that cut and
+/// is an orphan now. The ours-only row is checked on a cut read fresh, so it stays a diff.
+#[tokio::test]
+async fn shift_an_ours_only_row_in_a_block_reorged_since_the_runs_cut_stays_a_diff() {
+    let mut n = node(&["h"]);
+    n.reorg.insert((0, H + 7), "B7-new".into());
+    let (class, ids, paths, _) = run_node(ours_rows(), n, PATH, stock_without_h()).await;
+    assert_eq!(class, "diff", "{paths:?}");
+    assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+}

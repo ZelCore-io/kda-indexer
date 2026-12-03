@@ -1946,11 +1946,34 @@ async fn l_rest_the_coinbase_arm_wants_the_canonical_block() {
     }
 }
 
-/// The coinbase arm is two counted node reads per height (the header, then the
-/// payload outputs), against one for a polled row, and it stops at the run's cap: with the
-/// budget it needs the row is explained, one read less and it is not.
+/// The coinbase arm after a reorg since the run's cut was read: the row's block was canonical
+/// on that cut and is an orphan now. Canonicity is read on a cut read fresh, so the row is not
+/// placed.
 #[tokio::test]
-async fn l_rest_the_coinbase_arm_takes_two_reads_and_stops_at_the_cap() {
+async fn l_rest_the_coinbase_arm_reads_a_fresh_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, mut node) = cb_floor(|_| {});
+    node.reorg.insert((9, 7_000_100), "c7000100-new".into());
+    let nu = node_server(node).await;
+    let (au, bu) = (reads_server(vec![a]).await, reads_server(vec![b]).await);
+    let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+        .await
+        .unwrap();
+    let row = acct_row("<coinbase>", 7_000_100, "0.904046");
+    let req = Request::new(ACCT_REQ.into(), Origin::Seed, None);
+    let got = ctx.node_places_at_floor(&req, &[row]).await;
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("is not the row's")),
+        "{got:?}"
+    );
+}
+
+/// The coinbase arm is three counted node reads per height (the node's cut, read fresh, the
+/// header on its branch, then the payload outputs), against one for a polled row, and it stops
+/// at the run's cap: with the budget it needs the row is explained, one read less and it is
+/// not.
+#[tokio::test]
+async fn l_rest_the_coinbase_arm_takes_three_reads_and_stops_at_the_cap() {
     let run = |max: usize, poll: bool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (a, b, node) = if poll { floor_n(1) } else { cb_floor(|_| {}) };
@@ -1972,8 +1995,8 @@ async fn l_rest_the_coinbase_arm_takes_two_reads_and_stops_at_the_cap() {
         (1, 1),
         "{polled:?} {cb:?}"
     );
-    // A polled floor row is one read; the coinbase is two.
-    assert_eq!(cb.node_reads, polled.node_reads + 1, "{polled:?} {cb:?}");
+    // A polled floor row is one read; the coinbase is three.
+    assert_eq!(cb.node_reads, polled.node_reads + 2, "{polled:?} {cb:?}");
     let at = run(cb.node_reads, false).await;
     assert_eq!(at.explained, 1, "{at:?}");
     assert_eq!(at.node_reads, cb.node_reads, "{at:?}");

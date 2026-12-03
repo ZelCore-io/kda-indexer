@@ -2478,6 +2478,9 @@ impl Ctx {
         st: &mut crate::graphql_window::Reads,
     ) -> (Vec<DiffEntry>, Option<String>) {
         let root_scoped = crate::graphql_scope::root_scoped(&op.roots, vars);
+        // Stock's orphan rows shifting a one-height `blocksFromHeight` page, proven on the
+        // node first (allowlist `graphql-orphan-page-shift`): the row rules then see no copies.
+        let orphan_shift = self.gql_orphan_page_shift(op, vars, a, b, st).await;
         let mut row_hits = self.gql_row_rules(ta, vars, a, b).await;
         // The oracle's copies of a chain row ours lists once.
         let (chain_dupes, cap_note) = self.gql_oracle_chain_dupes(ta, a, b).await;
@@ -2523,6 +2526,7 @@ impl Ctx {
             .await;
         d.extend(h6);
         d.extend(n_hit);
+        d.extend(orphan_shift);
         d.extend(row_hits.into_iter().map(|p| DiffEntry {
             path: p.into(),
             kind: DiffKind::Changed,
@@ -3202,7 +3206,7 @@ impl Ctx {
         blocks: Vec<crate::graphql_norm::BlockDupe>,
         b: &mut Answer,
     ) -> usize {
-        let mut cache = HashMap::new();
+        let mut cache = crate::run::CanonCache::default();
         let mut checks = 0usize;
         let mut drop = Vec::new();
         for d in blocks.into_iter().take(ROW_RULE_CHECKS) {

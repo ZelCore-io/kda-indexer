@@ -216,7 +216,7 @@ pub const SETTLE_CLASSES: [&str; 4] = [
 ];
 pub(crate) const ROUTE: &str = "graphql-window-referee";
 
-fn text(v: &Value) -> Option<String> {
+pub(crate) fn text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -1947,7 +1947,7 @@ pub fn block_verdict(r: &RowId, n: &Value, canonical: Option<&Value>, oracle: bo
 }
 
 /// Why a block row's field is not settled against the header.
-enum Field {
+pub(crate) enum Field {
     Differs(String),
     Unchecked(String),
 }
@@ -1998,7 +1998,7 @@ fn node_pow_hash(hd: &Value) -> Option<String> {
 }
 
 /// Every field block row `n` selects against the node's header `hd` (object encoding).
-fn block_fields(n: &Value, hd: &Value, oracle: bool) -> Result<(), Field> {
+pub(crate) fn block_fields(n: &Value, hd: &Value, oracle: bool) -> Result<(), Field> {
     let Some(o) = n.as_object() else {
         return Ok(());
     };
@@ -2351,7 +2351,7 @@ fn parse_args(q: &str, mut i: usize) -> Option<Vec<(String, String)>> {
 }
 
 /// Whether the document's variable `var` has a default other than `null`.
-fn var_default(query: &str, var: &str) -> bool {
+pub(crate) fn var_default(query: &str, var: &str) -> bool {
     let head = query.split('{').next().unwrap_or_default();
     let pat = format!("${var}");
     let mut rest = head;
@@ -3685,6 +3685,11 @@ pub(crate) struct Reads {
     /// The count-walk fix: page sizes each side's count walk ([ours, oracle]) had refused and
     /// halved, and the largest it had answered.
     pub(crate) walk_pages: [WalkPages; 2],
+    /// Times [`Reads::forget_cut`] dropped the cut: a proof that spans a change has used two
+    /// cuts.
+    cut_rereads: usize,
+    /// The request-metrics route the node reads count under (`None`: the window referee's).
+    label: Option<&'static str>,
 }
 
 /// One side's count-walk page sizes (the count-walk fix).
@@ -3702,6 +3707,25 @@ impl Reads {
     pub(crate) fn forget_cut(&mut self, chain: u8, h: u64) {
         self.cut = None;
         self.canonical.remove(&(chain, h));
+        self.cut_rereads += 1;
+    }
+
+    /// Times the cut was dropped and read again in this compare.
+    pub(crate) fn cut_rereads(&self) -> usize {
+        self.cut_rereads
+    }
+
+    /// Drops every canonical header read on an earlier cut (the cut itself stays).
+    pub(crate) fn clear_canonical(&mut self) {
+        self.canonical.clear();
+    }
+
+    /// Reads whose node reads count under `route` in the request metrics.
+    pub(crate) fn labelled(route: &'static str) -> Self {
+        Self {
+            label: Some(route),
+            ..Self::default()
+        }
     }
 }
 
@@ -5940,11 +5964,16 @@ impl Ctx {
             return Err("the run's node read cap is reached".into());
         }
         st.node += 1;
-        self.count_request(ROUTE, "node", 1);
+        self.count_request(st.label.unwrap_or(ROUTE), "node", 1);
         Ok(())
     }
 
-    async fn h7_poll(&self, chain: u8, rk: &str, st: &mut Reads) -> Result<Option<Value>, String> {
+    pub(crate) async fn h7_poll(
+        &self,
+        chain: u8,
+        rk: &str,
+        st: &mut Reads,
+    ) -> Result<Option<Value>, String> {
         // A coinbase key (not a hash) is never polled.
         if is_coinbase_key(rk) {
             return Err(format!(

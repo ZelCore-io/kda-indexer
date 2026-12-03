@@ -116,6 +116,26 @@ const KDA_TXS_RETRY: Duration = Duration::from_secs(30);
 const CANON_CACHE_DEPTH: u64 = 20;
 /// Entries of that cache at most; it is emptied when full.
 const CANON_CACHE_MAX: usize = 100_000;
+
+/// One rule's canonical lookups ([`Ctx::canon_cached`]): the answers per (chain, height) (the
+/// hash, and the whole header where a rule needs it) and the reads, with the node's cut read
+/// once for them.
+pub(crate) struct CanonCache {
+    map: HashMap<(u8, u64), Option<String>>,
+    pub(crate) headers: HashMap<(u8, u64), Option<Value>>,
+    pub(crate) st: crate::graphql_window::Reads,
+}
+
+impl Default for CanonCache {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            headers: HashMap::new(),
+            st: crate::graphql_window::Reads::labelled("orphan-check"),
+        }
+    }
+}
+
 /// JSON path of the visible allowlist hit for `/txs/search` rows chainweb-data lists in a
 /// block that is not on the node's canonical branch.
 const ORACLE_ORPHAN_PATH: &str = "/~oracle-orphan";
@@ -616,6 +636,9 @@ pub struct Ctx {
     /// across compares once at least CANON_CACHE_DEPTH heights below the chain's cut (the
     /// answer for every (chain, height, hash) question at that place).
     canon: Mutex<HashMap<(u8, u64), String>>,
+    /// Node reads the stock orphan-block classes may still start this run
+    /// ([`orphan_blocks::ORPHAN_CLASS_RUN_READS`]).
+    orph_reads: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
 }
@@ -687,6 +710,7 @@ impl Ctx {
             backoff: Mutex::new((None, BACKOFF_FIRST)),
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
+            orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.
@@ -1295,15 +1319,17 @@ impl Ctx {
         }
         // chainweb-data's /txs/recent can list a tx in an orphaned block (seen live:
         // qTm3DYap... chain 14 height 7395953, chainweb-data block G33Rgc_P beside the canonical
-        // rt2smpaG it also holds; the node and compat rt2smpaG). A row both sides list by
-        // request key in another block goes under /orphans, A's row in its place, when the
-        // node's canonical block there is A's.
+        // rt2smpaG; 2026-12-03, three txs on chain 1 at 7458308 in WIPHEThW, canonical
+        // -wK2DwF6). A row both sides list once by request key takes ours' blockHash (and
+        // blockTime) only when the node's /poll and its cut's branch prove ours' block
+        // (allowlist `cwd-recent-orphan-block`); its other fields still compare.
+        let mut recent_orphan_hit: Option<DiffEntry> = None;
         if req.route == RouteKind::Recent
             && tb.kind == crate::config::TargetKind::ChainwebData
             && sa == 200
             && sb == 200
         {
-            orphans.extend(self.recent_orphans(&va, &mut vb).await);
+            recent_orphan_hit = self.recent_orphan_blocks(&va, &mut vb).await;
         }
         // chainweb-data's transfers table misses some rows whose TRANSFER event it does hold
         // (seen live on chain 0 around heights 1.59M-1.69M). Rows only A lists, when B lists
@@ -1748,6 +1774,7 @@ impl Ctx {
         }
         d.extend(composed);
         d.extend(shift_hit);
+        d.extend(recent_orphan_hit);
         if !ev_gap.is_empty() {
             let first: Vec<Value> = ev_gap
                 .iter()
@@ -2872,7 +2899,7 @@ impl Ctx {
         }
         // Canonical hash per (chain, height), shared by both rules; at most ORPHAN_CHECKS
         // lookups per compare.
-        let mut canon_at: HashMap<(u8, u64), Option<String>> = HashMap::new();
+        let mut canon_at = CanonCache::default();
         let mut checks = 0usize;
         let mut moved = Vec::new();
         let mut i = 0;
@@ -2955,36 +2982,39 @@ impl Ctx {
         moved
     }
 
-    /// The node's canonical block hash at `(c, h)` (`header/branch` up to the cut, never the
-    /// plain header range, which also returns orphans), from `cache`, from the cache shared by
-    /// all compares, or one lookup while fewer than ORPHAN_CHECKS were made; `None` when the
-    /// budget (or the referee's run cap) is spent. The node client applies
-    /// its share of `node_max_rps`.
+    /// The node's canonical block hash at `(c, h)`: from `cache`, from the cache shared by all
+    /// compares (heights at least CANON_CACHE_DEPTH below the chain's cut, past any reorg),
+    /// or one lookup while fewer than ORPHAN_CHECKS were made. A lookup reads the canonical
+    /// header on the branch of the node's cut read fresh for this cache (`header/branch` with
+    /// that cut's hash as `upper`, [`Ctx::h7_canonical`]; never the plain header range, which
+    /// also returns orphans, and never the run's cut, which a reorg since it was read can
+    /// leave naming an orphan). The cut is read once per cache and never re-read, so every
+    /// answer of one cache is on one cut; a height above it is `Some(None)`. `None` when a
+    /// read fails or a cap is spent: the lookups, the compare's node read cap or the run's node
+    /// budget. Reads go through the node client and its share of `node_max_rps`.
     pub(crate) async fn canon_cached(
         &self,
-        cache: &mut HashMap<(u8, u64), Option<String>>,
+        cache: &mut CanonCache,
         checks: &mut usize,
         c: u8,
         h: u64,
     ) -> Option<Option<String>> {
-        if let Some(v) = cache.get(&(c, h)) {
+        if let Some(v) = cache.map.get(&(c, h)) {
             return Some(v.clone());
         }
         let known = self.canon.lock().expect("canon").get(&(c, h)).cloned();
         if let Some(v) = known {
-            cache.insert((c, h), Some(v.clone()));
+            cache.map.insert((c, h), Some(v.clone()));
             return Some(Some(v));
         }
-        // The referee's run cap counts this read too (unbounded in a live run).
-        if *checks >= ORPHAN_CHECKS || !self.gql.take_node_read() {
+        if *checks >= ORPHAN_CHECKS {
             return None;
         }
         *checks += 1;
-        self.count_request("orphan-check", "node", 1);
-        let v = canonical_header(&self.node, &self.tips, c, h)
+        let v = self
+            .h7_canonical(c, h, &mut cache.st)
             .await
-            .ok()
-            .flatten()
+            .ok()?
             .and_then(|hd| hd.get("hash").and_then(Value::as_str).map(str::to_string));
         if let Some(hash) = &v {
             if self
@@ -2999,7 +3029,7 @@ impl Ctx {
                 g.insert((c, h), hash.clone());
             }
         }
-        cache.insert((c, h), v.clone());
+        cache.map.insert((c, h), v.clone());
         Some(v)
     }
 
@@ -3049,7 +3079,7 @@ impl Ctx {
                 && r.get("code").is_some_and(Value::is_null)
                 && r.get("initialCode").is_some_and(|c| !c.is_null())
         };
-        let mut cache: HashMap<(u8, u64), Option<String>> = HashMap::new();
+        let mut cache = CanonCache::default();
         let mut checks = 0usize;
         let a_keys: std::collections::HashSet<_> = xa.iter().map(key).collect();
         let mut i = 0;
@@ -3130,7 +3160,7 @@ impl Ctx {
         &self,
         req: &Request,
         rows: &[&Value],
-        cache: &mut HashMap<(u8, u64), Option<String>>,
+        cache: &mut CanonCache,
         checks: &mut usize,
     ) -> Vec<bool> {
         let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
@@ -3208,7 +3238,7 @@ impl Ctx {
             )
         };
         let only_b = only_keys_in_first(&window(vb), va);
-        let mut cache = HashMap::new();
+        let mut cache = CanonCache::default();
         let mut checks = 0usize;
         let mut kept = Vec::new();
         for r in only_b {
@@ -3242,7 +3272,7 @@ impl Ctx {
     /// canonical block at its (chain, height) is the row's block. Rows the node cannot
     /// confirm either way stay orphans.
     async fn split_by_node(&self, rows: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
-        let mut cache = HashMap::new();
+        let mut cache = CanonCache::default();
         let mut checks = 0usize;
         let (mut orph, mut canon) = (Vec::new(), Vec::new());
         for r in rows {
@@ -3398,46 +3428,10 @@ impl Ctx {
             return false;
         }
         let mut checks = 0usize;
-        let ok = self.node_events_at_idx(req, rows, &mut checks).await;
+        let ok = self
+            .node_events_at_idx(req, rows, &mut CanonCache::default(), &mut checks)
+            .await;
         keys.iter().all(|k| ok.contains(k))
-    }
-
-    /// `/txs/recent` rows of B whose request key A lists in another block, when the node's
-    /// canonical block at A's (chain, height) is A's: each is replaced by A's row and returned.
-    async fn recent_orphans(&self, va: &Value, vb: &mut Value) -> Vec<Value> {
-        let (Value::Array(xa), Value::Array(xb)) = (va, &mut *vb) else {
-            return Vec::new();
-        };
-        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
-        let mut cache = HashMap::new();
-        let mut checks = 0usize;
-        let mut moved = Vec::new();
-        for rb in xb.iter_mut() {
-            let Some(ra) = xa.iter().find(|ra| {
-                s(ra, "requestKey").is_some() && s(ra, "requestKey") == s(rb, "requestKey")
-            }) else {
-                continue;
-            };
-            let (Some(abh), Some(bbh), Some(c), Some(h)) = (
-                s(ra, "blockHash"),
-                s(rb, "blockHash"),
-                row_chain(ra),
-                row_height(ra),
-            ) else {
-                continue;
-            };
-            if abh == bbh {
-                continue;
-            }
-            let canon = self
-                .canon_cached(&mut cache, &mut checks, c, h)
-                .await
-                .flatten();
-            if canon.as_deref() == Some(abh.as_str()) {
-                moved.push(std::mem::replace(rb, ra.clone()));
-            }
-        }
-        moved
     }
 
     /// A row of a genesis block: height 0, or the first height of a chain added later.
@@ -4019,6 +4013,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 
 mod compose;
 mod offset_shift;
+mod orphan_blocks;
 
 #[cfg(test)]
 mod mock_tests;
@@ -4196,8 +4191,9 @@ mod tests {
 
     /// `/orphans` is credited to the entry whose rule produced it, so
     /// each orphan entry is hit: account, events and /v1/txs to the ACCEPTED
-    /// `oracle-orphan-rows`, /txs/tx (404), /txs/recent and /txs/txs to
-    /// `orphan-rows-txs`; a request neither covers stays a diff.
+    /// `oracle-orphan-rows`, /txs/tx (404) and /txs/txs to `orphan-rows-txs`; a request
+    /// neither covers stays a diff (/txs/recent orphans are `cwd-recent-orphan-block`'s, which
+    /// never moves rows under /orphans).
     #[test]
     fn orphan_entries_are_scoped_so_each_is_hit() {
         let al = crate::allowlist::Allowlist::load(
@@ -4224,7 +4220,7 @@ mod tests {
         assert_eq!(id(RouteKind::Events, events), node_checked);
         assert_eq!(id(RouteKind::V1Txs, "/v1/txs/k:ab/coin/250"), node_checked);
         assert_eq!(id(RouteKind::Tx, "/txs/tx?requestkey=YbvRG1"), txs);
-        assert_eq!(id(RouteKind::Recent, "/txs/recent?limit=50"), txs);
+        assert_eq!(id(RouteKind::Recent, "/txs/recent?limit=50"), None);
         assert_eq!(id(RouteKind::Search, "/txs/search?search=coin"), None);
         // /txs/txs is the request this entry is named for.
         assert_eq!(id(RouteKind::Txs, "/txs/txs?requestkey=YbvRG1"), txs);
