@@ -758,9 +758,33 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened. Listed in the examples (marked `stock-unconfirmed`) with its signature | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
-   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
+   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle; a GraphQL node check whose node read failed, `node-unreachable`, or that the node cannot prove, `node-unprovable`) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
+
+   GraphQL node checks (the `["<ours>", "node"]` pair in replay,
+   `crates/kdx-compare/src/graphql_node.rs`): `transaction(requestKey)`,
+   `transactions(blockHash)`, `blocksFromHeight`, `lastBlockHeight` and `pactQuery` are checked
+   against the node with the window referee's row proofs, the block payload's request keys,
+   the node's cut and the node's own `/local`. A list is claimed complete only for a complete
+   first page: a page from `after`, `before` or `last` has its rows proven and is
+   `node-unprovable`. `blocksFromHeight` completeness is checked only for a range below the
+   node's cut of at most 2,000 (chain, height) pairs on distinct chains that are in the chain
+   graph for the whole range (wider, or an empty `chainIds`: `node-unprovable`), and each pair
+   ours lacks is a difference only once the node's canonical header there is read within the
+   read cap. `transactions(blockHash)` on a block off the node's canonical branch is
+   `node-unprovable`. `lastBlockHeight` allows ours 3 blocks above the node's highest chain and
+   checks a difference again 10 s later. `pactQuery` answers that are ours' own server errors
+   (`[ERROR][...]` size limits, `"{}"` node failures) are `node-unprovable`. A variable not
+   sent takes its definition's default (`$x: T = value`), as ours runs it; a default that
+   cannot be read is `node-unprovable`. A gap proof stops after 10 proven gaps.
+
+   Classes, shared with the REST node checks: `node-diff` (provably differs) is `unexplained`;
+   `node-unreachable` (the node is down or erroring) and `node-unprovable` (cannot be proven,
+   or the read cap is spent) are not compared, never equal. In v2 they count toward node
+   coverage only on a pair whose A side is ours. A near-tip difference that a second check
+   clears is `skew` (`timing`). `match` only when every selected field is proven; cursors are
+   left out, as in the window referee. Other GraphQL documents get no node outcome.
 
    A re-check that answers `ours-error` makes the request `ours-error`; a re-check where only
    stock differed and stock failed is `stock-unconfirmed`; any other re-check (not compared,

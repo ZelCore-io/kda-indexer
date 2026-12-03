@@ -1,0 +1,871 @@
+//! Node checks of replayed GraphQL requests (`graphql_node.rs`): ours (mocked) on the
+//! `["a", "node"]` pair against a mocked node. Per operation: a match, a mismatch, a field
+//! or part the node cannot prove, the node down, and a tip race.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::replica_gql::{side_gql, Side};
+use super::*;
+use crate::graphql_node::{NODE_DIFF, NODE_SKEW, NODE_UNPROVABLE, NODE_UNREACHABLE};
+use crate::run::Outcome;
+use serde_json::Map;
+
+/// A node that answers `/info` and its cut while the harness starts, then goes down: every
+/// later request is a 503 (the flag set after [`Ctx::new`]).
+async fn node_down(down: Arc<std::sync::atomic::AtomicBool>) -> String {
+    let app = Router::new()
+        .route(
+            "/info",
+            get(|| async {
+                let g =
+                    |r: std::ops::Range<u8>| -> Vec<Value> { r.map(|c| json!([c, []])).collect() };
+                Json(
+                    json!({"nodeVersion": "mainnet01", "nodePackageVersion": "2.30",
+                    "nodeGraphHistory": [[852054, g(0..20)], [0, g(0..10)]]}),
+                )
+            }),
+        )
+        .fallback(move |uri: Uri| async move {
+            if down.load(Ordering::Relaxed) || !uri.path().ends_with("/cut") {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let hashes: serde_json::Map<String, Value> = (0..20u8)
+                .map(|c| {
+                    (
+                        c.to_string(),
+                        json!({"height": 200, "hash": format!("cut-{c}")}),
+                    )
+                })
+                .collect();
+            Json(json!({"hashes": hashes, "height": 4000, "weight": "w"})).into_response()
+        });
+    serve(app).await
+}
+
+async fn ctx_on(nu: String, a: Side, dir: &std::path::Path) -> Ctx {
+    let au = side_gql(a).await;
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+pairs = [["a", "node"]]
+follow_depth = 0
+allowlist = {allow:?}
+out_dir = {dir:?}
+[node]
+url = "{nu}"
+timeout_ms = 3000
+[graphql]
+own_ops_dir = "no-such-dir"
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_graphql"
+rate_rps = 1000.0
+"#
+    ))
+    .unwrap();
+    Ctx::new(cfg).await.unwrap()
+}
+
+/// One replay of `doc` with `vars` through the node pair: its one outcome.
+async fn case(node: Option<NodeMock>, a: Side, doc: &str, vars: Value) -> Outcome {
+    case_timed(node, a, doc, vars).await.0
+}
+
+/// [`case`], with the time the replay itself took (the servers' and `Ctx`'s setup left out).
+async fn case_timed(
+    node: Option<NodeMock>,
+    a: Side,
+    doc: &str,
+    vars: Value,
+) -> (Outcome, std::time::Duration) {
+    let dir = tempfile::tempdir().unwrap();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let nu = match node {
+        Some(n) => node_server(n).await,
+        None => node_down(down.clone()).await,
+    };
+    let ctx = ctx_on(nu, a, dir.path()).await;
+    down.store(true, Ordering::Relaxed);
+    let vars = vars.as_object().cloned().unwrap_or_default();
+    let t = std::time::Instant::now();
+    let (skip, mut out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
+    let took = t.elapsed();
+    assert_eq!(skip, None);
+    assert_eq!(out.len(), 1);
+    (out.remove(0), took)
+}
+
+fn note(o: &Outcome) -> String {
+    o.record
+        .as_ref()
+        .and_then(|r| r.note.clone())
+        .unwrap_or_default()
+}
+
+/// Ours: `first` on the first request, `then` on every later one.
+fn ours(first: Value, then: Value) -> Side {
+    let n = Arc::new(AtomicUsize::new(0));
+    Side::new(&[0], move |_| {
+        Some(if n.fetch_add(1, Ordering::Relaxed) == 0 {
+            first.clone()
+        } else {
+            then.clone()
+        })
+    })
+}
+
+fn same(v: Value) -> Side {
+    ours(v.clone(), v)
+}
+
+const CT: &str = "2024-01-01T10:01:00Z";
+
+/// The node at `tip` with `keys` (request key, height) canonical in `B<height>` on chain 0,
+/// each backed by its command in its block's payload.
+fn tx_node(tip: u64, keys: &[(&str, u64)]) -> NodeMock {
+    let mut node = NodeMock {
+        tip,
+        ..NodeMock::default()
+    };
+    for (rk, h) in keys {
+        let (k, v) = h7_poll(rk, &format!("B{h}"), *h, json!([]));
+        node.polls.insert(k, v);
+    }
+    h7_back_cmds(&mut node, CT, &[]);
+    node
+}
+
+// ---------------------------------------------------------------------------------------------
+// transaction(requestKey)
+
+const TX_DOC: &str = "query Q($requestKey: String!) { transaction(requestKey: $requestKey) \
+    { id hash cmd { meta { chainId creationTime } } \
+    result { ... on TransactionResult { height block { hash chainId } } } } }";
+
+fn tx_answer(rk: &str, h: u64, block: &str) -> Value {
+    json!({"data": {"transaction": h7_tx(rk, h, block, CT)["node"]}})
+}
+
+fn rk(k: &str) -> Value {
+    json!({ "requestKey": k })
+}
+
+#[tokio::test]
+async fn t6a_tx_match() {
+    let node = tx_node(200, &[("r100", 100)]);
+    let o = case(
+        Some(node),
+        same(tx_answer("r100", 100, "B100")),
+        TX_DOC,
+        rk("r100"),
+    )
+    .await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    // Ours null and the node holds no such tx either.
+    let node = tx_node(200, &[("r100", 100)]);
+    let null = json!({"data": {"transaction": null}});
+    let o = case(Some(node), same(null), TX_DOC, rk("zzz")).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_tx_mismatch() {
+    // Ours places r100 in B100; the node in Q100.
+    let mut node = tx_node(200, &[]);
+    let (k, v) = h7_poll("r100", "Q100", 100, json!([]));
+    node.polls.insert(k, v);
+    let o = case(
+        Some(node),
+        same(tx_answer("r100", 100, "B100")),
+        TX_DOC,
+        rk("r100"),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // Ours null while the node holds the tx deep below the tip.
+    let node = tx_node(200, &[("r100", 100)]);
+    let null = json!({"data": {"transaction": null}});
+    let o = case(Some(node), same(null), TX_DOC, rk("r100")).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("the node holds r100"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_tx_unprovable_field() {
+    let node = tx_node(200, &[("r100", 100)]);
+    let mut a = tx_answer("r100", 100, "B100");
+    a["data"]["transaction"]["result"]["logs"] = json!("L");
+    let o = case(Some(node), same(a), TX_DOC, rk("r100")).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("logs"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_tx_node_down() {
+    let o = case(
+        None,
+        same(tx_answer("r100", 100, "B100")),
+        TX_DOC,
+        rk("r100"),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_tx_tip_race() {
+    // The node mined r100 two blocks under its tip; ours had not, then has.
+    let node = tx_node(102, &[("r100", 100)]);
+    let a = ours(
+        json!({"data": {"transaction": null}}),
+        tx_answer("r100", 100, "B100"),
+    );
+    let o = case(Some(node), a, TX_DOC, rk("r100")).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+    // Still null on the second check: a difference.
+    let node = tx_node(102, &[("r100", 100)]);
+    let null = json!({"data": {"transaction": null}});
+    let o = case(Some(node), same(null), TX_DOC, rk("r100")).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// transactions(blockHash)
+
+const BT_DOC: &str = "query Q($blockHash: String!) { transactions(blockHash: $blockHash) \
+    { totalCount pageInfo { hasNextPage endCursor } edges { cursor node { id hash \
+    cmd { meta { chainId creationTime } } \
+    result { ... on TransactionResult { height block { hash chainId } } } } } } }";
+
+fn bt_answer(rows: &[&str], more: bool, total: usize) -> Value {
+    let edges: Vec<Value> = rows.iter().map(|k| h7_tx(k, 100, "B100", CT)).collect();
+    json!({"data": {"transactions": {"totalCount": total,
+        "pageInfo": {"hasNextPage": more, "endCursor": "c"}, "edges": edges}}})
+}
+
+fn bh() -> Value {
+    json!({"blockHash": "B100"})
+}
+
+#[tokio::test]
+async fn t6a_block_txs_match() {
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100", "s100"], false, 2)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_mismatch() {
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100"], false, 1)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("s100"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_unprovable() {
+    // A cut page: the list's completeness is not node-checkable.
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100"], true, 2)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A count that is not the rows listed: its convention is not node-checkable.
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100", "s100"], false, 3)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_node_down() {
+    let o = case(None, same(bt_answer(&["r100"], false, 1)), BT_DOC, bh()).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_tip_race() {
+    let node = tx_node(102, &[("r100", 100), ("s100", 100)]);
+    let a = ours(
+        bt_answer(&["r100"], false, 1),
+        bt_answer(&["r100", "s100"], false, 2),
+    );
+    let o = case(Some(node), a, BT_DOC, bh()).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// blocksFromHeight
+
+const BL_DOC: &str = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!]) \
+    { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds) \
+    { pageInfo { hasNextPage } edges { node { hash height chainId } } } }";
+
+fn bl_node(tip: u64) -> NodeMock {
+    let mut node = NodeMock {
+        tip,
+        ..NodeMock::default()
+    };
+    for h in 100..=101 {
+        node.canon.insert((0, h), format!("H{h}"));
+    }
+    node
+}
+
+fn bl_answer(rows: &[(&str, u64)]) -> Value {
+    let edges: Vec<Value> = rows
+        .iter()
+        .map(|(b, h)| json!({"node": {"hash": b, "height": h, "chainId": "0"}}))
+        .collect();
+    json!({"data": {"blocksFromHeight": {"pageInfo": {"hasNextPage": false}, "edges": edges}}})
+}
+
+fn range(end: Option<u64>) -> Value {
+    json!({"startHeight": 100, "endHeight": end, "chainIds": ["0"]})
+}
+
+#[tokio::test]
+async fn t6a_blocks_match() {
+    let a = same(bl_answer(&[("H100", 100), ("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_mismatch() {
+    // An orphan in place of the canonical block.
+    let a = same(bl_answer(&[("H100", 100), ("X101", 101)]));
+    let o = case(Some(bl_node(200)), a, BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A canonical block of the range missing.
+    let a = same(bl_answer(&[("H100", 100)]));
+    let o = case(Some(bl_node(200)), a, BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("lacks 1"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_unprovable() {
+    // No endHeight: the range reaches ours' tip.
+    let a = same(bl_answer(&[("H100", 100), ("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, BL_DOC, range(None)).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A cut page: the range's completeness is not node-checkable.
+    let mut v = bl_answer(&[("H100", 100)]);
+    v["data"]["blocksFromHeight"]["pageInfo"]["hasNextPage"] = json!(true);
+    let o = case(Some(bl_node(200)), same(v), BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A field the header does not hold.
+    let mut v = bl_answer(&[("H100", 100)]);
+    v["data"]["blocksFromHeight"]["edges"][0]["node"]["minerAccount"] = json!({"x": 1});
+    let o = case(Some(bl_node(200)), same(v), BL_DOC, range(Some(100))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_node_down() {
+    let a = same(bl_answer(&[("H100", 100)]));
+    let o = case(None, a, BL_DOC, range(Some(100))).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_tip_race() {
+    // A reorg at the node's tip: ours first lists the block the node dropped, then its block.
+    let mut node = bl_node(102);
+    node.canon.insert((0, 101), "H101".into());
+    let a = ours(
+        bl_answer(&[("H100", 100), ("X101", 101)]),
+        bl_answer(&[("H100", 100), ("H101", 101)]),
+    );
+    // The range reaches the tip, so the second check proves its rows but not its
+    // completeness: never equal, and the first difference is not hidden either.
+    let o = case(Some(node), a, BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // Ours keeps listing the dropped block: a difference.
+    let a = same(bl_answer(&[("H100", 100), ("X101", 101)]));
+    let o = case(Some(bl_node(102)), a, BL_DOC, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// lastBlockHeight
+
+const LBH_DOC: &str = "query { lastBlockHeight }";
+
+fn lbh(h: Value) -> Value {
+    json!({"data": {"lastBlockHeight": h}})
+}
+
+fn tip_node(tip: u64) -> NodeMock {
+    NodeMock {
+        tip,
+        ..NodeMock::default()
+    }
+}
+
+#[tokio::test]
+async fn t6a_last_height_match() {
+    let o = case(
+        Some(tip_node(200)),
+        same(lbh(json!(195))),
+        LBH_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_last_height_mismatch() {
+    let o = case(
+        Some(tip_node(200)),
+        same(lbh(json!(150))),
+        LBH_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // More than 3 above the node's highest chain, on both checks: a difference.
+    let o = case(
+        Some(tip_node(200)),
+        same(lbh(json!(204))),
+        LBH_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_last_height_ours_a_little_ahead() {
+    // M2: ours ingesting from another node may stand up to 3 blocks above the checker's node.
+    for h in [201, 203] {
+        let o = case(Some(tip_node(200)), same(lbh(json!(h))), LBH_DOC, json!({})).await;
+        assert_eq!(o.class, "match", "{h}: {}", note(&o));
+    }
+    // 4 above at first, within the margin when checked again after the wait: timing.
+    let a = ours(lbh(json!(204)), lbh(json!(202)));
+    let (o, took) = case_timed(Some(tip_node(200)), a, LBH_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+    // L5: the second check waits (10 s in a run, injected shorter under test).
+    assert!(
+        took >= crate::graphql_node::LAST_HEIGHT_RECHECK,
+        "the recheck took {took:?}, less than the wait"
+    );
+}
+
+#[tokio::test]
+async fn t6a_last_height_unprovable() {
+    let o = case(
+        Some(tip_node(200)),
+        same(lbh(json!("x"))),
+        LBH_DOC,
+        json!({}),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_last_height_node_down() {
+    let o = case(None, same(lbh(json!(195))), LBH_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_last_height_tip_race() {
+    let a = ours(lbh(json!(150)), lbh(json!(199)));
+    let o = case(Some(tip_node(200)), a, LBH_DOC, json!({})).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// pactQuery
+
+const PQ_DOC: &str = "query Q($q: [PactQuery!]!) { pactQuery(pactQuery: $q) \
+    { chainId code status result error } }";
+
+fn pq_node() -> NodeMock {
+    let mut node = tip_node(200);
+    node.local_by_module.insert((0, "coin".into()), json!(12));
+    node
+}
+
+fn pq_vars(code: &str) -> Value {
+    json!({"q": [{"code": code, "chainId": "0"}]})
+}
+
+fn pq(code: &str, status: &str, result: Option<&str>, error: Option<&str>) -> Value {
+    json!({"data": {"pactQuery": [{"chainId": "0", "code": code, "status": status,
+        "result": result, "error": error}]}})
+}
+
+const PREC: &str = "(coin.precision)";
+
+#[tokio::test]
+async fn t6a_pact_match() {
+    let a = same(pq(PREC, "success", Some("12"), None));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    // A Pact failure, the node's message.
+    let code = "(free.x.y)";
+    let a = same(pq(code, "error", None, Some("with-read: row not found")));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(code)).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_mismatch() {
+    let a = same(pq(PREC, "success", Some("13"), None));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    let a = same(pq(PREC, "error", None, Some("boom")));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_unprovable() {
+    let code = "(at 'block-time (chain-data))";
+    let a = same(pq(code, "success", Some("\"t\""), None));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(code)).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_node_down() {
+    let a = same(pq(PREC, "success", Some("12"), None));
+    let o = case(None, a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_UNREACHABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_tip_race() {
+    let a = ours(
+        pq(PREC, "success", Some("13"), None),
+        pq(PREC, "success", Some("12"), None),
+    );
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shapes the node does not check
+
+#[tokio::test]
+async fn t6a_other_shapes_get_no_node_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_on(
+        node_server(tip_node(200)).await,
+        same(json!({"data": {}})),
+        dir.path(),
+    )
+    .await;
+    let doc = "query Q($accountName: String!) { transfers(accountName: $accountName) \
+        { edges { node { amount } } } }";
+    let mut vars = serde_json::Map::new();
+    vars.insert("accountName".into(), json!("k:a"));
+    let (skip, out) = crate::graphql::replay_one(&ctx, doc, None, vars).await;
+    assert_eq!(skip, Some("no-pair"));
+    assert!(out.is_empty());
+    let (skip, out) =
+        crate::graphql::replay_one(&ctx, "{ networkInfo { networkHost } }", None, Map::new()).await;
+    assert_eq!(skip, Some("tip-only"));
+    assert!(out.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review round 1
+
+/// `blocksFromHeight` variables over `start..=end` with `chainIds` as given (any count).
+fn bl_vars(chains: &[&str], start: u64, end: u64) -> Value {
+    json!({"startHeight": start, "endHeight": end, "chainIds": chains})
+}
+
+fn bl_empty() -> Value {
+    json!({"data": {"blocksFromHeight": {"pageInfo": {"hasNextPage": false}, "edges": []}}})
+}
+
+#[tokio::test]
+async fn t6a_blocks_huge_range_repeated_chains_is_bounded() {
+    // H1: a wide range on a chain repeated 100 times, ours (correctly) empty: unprovable
+    // before any header read, never a list of millions of missing pairs.
+    let node = bl_node(900_000);
+    let calls = node.calls.clone();
+    let vars = bl_vars(&["0"; 100], 0, 852_053);
+    let t = std::time::Instant::now();
+    let o = case(Some(node), same(bl_empty()), BL_DOC, vars).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(
+        note(&o).contains("852054 (chain, height) pairs"),
+        "{}",
+        note(&o)
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.contains("header")), "{calls:?}");
+}
+
+#[tokio::test]
+async fn t6a_blocks_repeated_chains_and_unproven_gaps() {
+    // H1 (the review's probe): `["0","0","0"]` over 0..99 where the node holds no header, ours
+    // empty. The chain counts once, and a gap the node's header does not prove is no
+    // difference.
+    let vars = bl_vars(&["0", "0", "0"], 0, 99);
+    let o = case(Some(bl_node(200)), same(bl_empty()), BL_DOC, vars).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("lacks 100 "), "{}", note(&o));
+    // Repeated chains around a gap the node proves: one missing block, counted once.
+    let a = same(bl_answer(&[("H100", 100)]));
+    let o = case(
+        Some(bl_node(200)),
+        a,
+        BL_DOC,
+        bl_vars(&["0", "0"], 100, 101),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("lacks 1 "), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_chain_below_the_graph_change() {
+    // H1: chain 10 joins at 852054. Below it ours rightly lists nothing; the node may even
+    // answer headers there (a fixture that would prove the gap), still not compared.
+    let mut node = bl_node(200);
+    node.canon.insert((10, 100), "T100".into());
+    node.canon.insert((10, 101), "T101".into());
+    let o = case(
+        Some(node),
+        same(bl_empty()),
+        BL_DOC,
+        bl_vars(&["10"], 100, 101),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("chain graph"), "{}", note(&o));
+    // An empty chain list: unprovable, never "outside the range".
+    let o = case(
+        Some(bl_node(200)),
+        same(bl_answer(&[("H100", 100)])),
+        BL_DOC,
+        bl_vars(&[], 100, 100),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+const BL_PAGED: &str = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!], \
+    $after: String, $last: Int) { blocksFromHeight(startHeight: $startHeight, endHeight: \
+    $endHeight, chainIds: $chainIds, after: $after, last: $last) \
+    { pageInfo { hasNextPage } edges { node { hash height chainId } } } }";
+
+#[tokio::test]
+async fn t6a_blocks_last_page_is_not_a_diff() {
+    // H2: a correct last page (`after` or `last`) with no next page lists part of the range.
+    for extra in [json!({"after": "c1"}), json!({"last": 1})] {
+        let mut v = range(Some(101));
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let a = same(bl_answer(&[("H101", 101)]));
+        let o = case(Some(bl_node(200)), a, BL_PAGED, v.clone()).await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{extra}: {}", note(&o));
+        // Its rows are still proven: a wrong one is a difference.
+        let a = same(bl_answer(&[("X101", 101)]));
+        let o = case(Some(bl_node(200)), a, BL_PAGED, v).await;
+        assert_eq!(o.class, NODE_DIFF, "{extra}: {}", note(&o));
+    }
+    // A null cursor is a first page: completeness still checked.
+    let mut v = range(Some(101));
+    v["after"] = Value::Null;
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, BL_PAGED, v).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+const BT_PAGED: &str = "query Q($blockHash: String!, $after: String) { transactions(blockHash: \
+    $blockHash, after: $after) { totalCount pageInfo { hasNextPage endCursor } edges { cursor \
+    node { id hash cmd { meta { chainId creationTime } } \
+    result { ... on TransactionResult { height block { hash chainId } } } } } } }";
+
+#[tokio::test]
+async fn t6a_block_txs_last_page_is_not_a_diff() {
+    // H2: the last page of a block after a cursor lists only its rows.
+    let node = tx_node(200, &[("r100", 100), ("s100", 100)]);
+    let v = json!({"blockHash": "B100", "after": "c1"});
+    let o = case(
+        Some(node),
+        same(bt_answer(&["s100"], false, 1)),
+        BT_PAGED,
+        v,
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_block_txs_orphan_block_is_unprovable() {
+    // L1: ours serves the rows of a block the node holds off its canonical branch. The rows
+    // are not refuted as orphans by block: canonicity is checked first.
+    let mut node = tx_node(200, &[("r100", 100)]);
+    node.canon.insert((0, 100), "C100".into());
+    let o = case(
+        Some(node),
+        same(bt_answer(&["r100"], false, 1)),
+        BT_DOC,
+        bh(),
+    )
+    .await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("not canonical"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_pact_ours_server_errors_are_unprovable() {
+    // M1: ours' own size limit or node failure is no Pact error to compare.
+    for e in ["[ERROR][RAW_QUERY][LIMIT] input is over 65536 bytes", "{}"] {
+        let a = same(pq(PREC, "error", None, Some(e)));
+        let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+        assert_eq!(o.class, NODE_UNPROVABLE, "{e}: {}", note(&o));
+    }
+    // A Pact error that differs from the node's is still a difference.
+    let a = same(pq(PREC, "error", None, Some("ERROR: boom")));
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+// Review round 2
+
+/// `blocksFromHeight` with a defaulted variable: `$<def>` declared, `<arg>: $<name>` passed.
+fn bl_defaulted(def: &str, arg: &str) -> String {
+    format!(
+        "query Q($startHeight: Int!, $endHeight: Int, {def}) {{ blocksFromHeight(startHeight: \
+         $startHeight, endHeight: $endHeight, {arg}) {{ pageInfo {{ hasNextPage }} edges {{ \
+         node {{ hash height chainId }} }} }} }}"
+    )
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_last_is_a_page() {
+    // M4: `$last: Int = 1` not sent: ours applies the default and lists the last block only.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $last: Int = 1"#,
+        "chainIds: $chainIds, last: $last",
+    );
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_after_is_a_page() {
+    // M4 (the review's probe): `$after: String = "c1"` not sent.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $after: String = "c1""#,
+        "chainIds: $chainIds, after: $after",
+    );
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // Its rows are still proven.
+    let a = same(bl_answer(&[("X101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_defaulted_chain_ids() {
+    // M4 (the review's probe): `$chainIds: [String!] = ["0"]` not sent. The node holds the
+    // other chains' blocks too, so reading every chain would be a false difference.
+    let mut node = bl_node(200);
+    for c in 1..=9u8 {
+        for h in 100..=101 {
+            node.canon.insert((c, h), format!("C{c}-{h}"));
+        }
+    }
+    let doc = bl_defaulted(r#"$chainIds: [String!] = ["0"]"#, "chainIds: $chainIds");
+    let a = same(bl_answer(&[("H100", 100), ("H101", 101)]));
+    let vars = json!({"startHeight": 100, "endHeight": 101});
+    let o = case(Some(node), a, &doc, vars).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_sent_variable_overrides_its_default() {
+    // M4: a sent variable wins over its default, `null` included: `after: null` is a first
+    // page, so ours lacking a block of the range is a difference.
+    let doc = bl_defaulted(
+        r#"$chainIds: [String!], $after: String = "c1""#,
+        "chainIds: $chainIds, after: $after",
+    );
+    let mut v = range(Some(101));
+    v["after"] = Value::Null;
+    let a = same(bl_answer(&[("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, &doc, v).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A sent chain list wins over the default: chain 1 asked, ours lists chain 0's block.
+    let doc = bl_defaulted(r#"$chainIds: [String!] = ["0"]"#, "chainIds: $chainIds");
+    let mut node = bl_node(200);
+    node.canon.insert((1, 100), "C1-100".into());
+    let a = same(bl_answer(&[("H100", 100)]));
+    let vars = json!({"startHeight": 100, "endHeight": 100, "chainIds": ["1"]});
+    let o = case(Some(node), a, &doc, vars).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(
+        note(&o).contains("outside the query's chain"),
+        "{}",
+        note(&o)
+    );
+}
+
+#[tokio::test]
+async fn t6a_blocks_gap_proof_stops_after_the_samples() {
+    // L6: 31 canonical blocks missing from ours; the proof stops after 10 proven gaps.
+    let mut node = bl_node(200);
+    for h in 100..=130 {
+        node.canon.insert((0, h), format!("H{h}"));
+    }
+    let calls = node.calls.clone();
+    let o = case(
+        Some(node),
+        same(bl_empty()),
+        BL_DOC,
+        bl_vars(&["0"], 100, 130),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("lacks 10 "), "{}", note(&o));
+    assert!(note(&o).contains("21 more not read"), "{}", note(&o));
+    let reads = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.contains("header"))
+        .count();
+    assert!(reads <= 20, "{reads} header reads");
+}

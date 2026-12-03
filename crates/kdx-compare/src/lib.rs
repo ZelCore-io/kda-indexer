@@ -9,6 +9,7 @@ pub mod gen;
 pub mod golden;
 pub mod graphql;
 pub mod graphql_balance;
+pub mod graphql_node;
 pub mod graphql_norm;
 pub mod graphql_replica;
 pub mod graphql_scope;

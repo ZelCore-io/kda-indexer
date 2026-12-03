@@ -673,6 +673,10 @@ can name a host, never clear a difference.
   v1 with v2 per hour over the last 24 hours (docs/operations.md, "v2 verdict (shadow)").
 - **The REST referee is capped** at 200 refereed differences per run (each at most seven node
   reads). Past the cap a difference stays `node-undecided`.
+- **Node read budgets.** The REST row checks have their own budget
+  (`node_rows_reads_per_hour`). The GraphQL node checks are capped at 300 node reads per check
+  and share the GraphQL run's node budget with the window referee. When a budget runs out, a
+  later item is not compared (`node-unprovable`), never a difference.
 - **The hourly check clears a re-checked difference only when the pair that differed now
   compares equal** (or allowlisted). A re-check where that pair fails, lags or is not compared
   leaves the difference unexplained.

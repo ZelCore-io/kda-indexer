@@ -115,6 +115,17 @@ pub enum OpKind {
 pub struct VarDef {
     pub name: String,
     pub required: bool,
+    /// The definition's default value (`$x: T = value`), applied when the variable is not sent.
+    pub default: VarDefault,
+}
+
+/// A variable definition's default value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VarDefault {
+    None,
+    Value(Value),
+    /// Declared, but not read as JSON (`parse_op`'s text scan, or a value JSON cannot hold).
+    Unresolved,
 }
 
 #[derive(Debug, Clone)]
@@ -186,10 +197,14 @@ pub fn parse_op(stem: &str, text: &str, captured: bool) -> anyhow::Result<GqlOp>
                 continue;
             };
             let (name, ty) = rest.split_once(':').context("variable without a type")?;
-            let ty = ty.split('=').next().unwrap_or("").trim();
+            let (ty, default) = match ty.split_once('=') {
+                Some((t, _)) => (t.trim(), VarDefault::Unresolved),
+                None => (ty.trim(), VarDefault::None),
+            };
             vars.push(VarDef {
                 name: name.trim().to_string(),
                 required: ty.ends_with('!'),
+                default,
             });
         }
     }
@@ -307,6 +322,14 @@ pub(crate) fn replay_op(query: &str, operation_name: Option<&str>) -> Result<Gql
         .map(|v| VarDef {
             name: v.node.name.node.to_string(),
             required: !v.node.var_type.node.nullable,
+            default: match &v.node.default_value {
+                None => VarDefault::None,
+                Some(d) => d
+                    .node
+                    .clone()
+                    .into_json()
+                    .map_or(VarDefault::Unresolved, VarDefault::Value),
+            },
         })
         .collect();
     let roots: Vec<String> = op
@@ -3633,7 +3656,7 @@ impl Ctx {
         )
     }
 
-    async fn gql_a_data(
+    pub(crate) async fn gql_a_data(
         &self,
         ta: &Target,
         op: &GqlOp,
@@ -4375,7 +4398,8 @@ pub(crate) fn once_route(kind: OpKind, b: Option<TargetKind>) -> OnceRoute {
 /// client sent them; [`replay_op`] rejects anything but queries and ignores `# kdx:` comments)
 /// through every GraphQL pair whose B is a GraphQL server, dispatched by B's kind: the oracle
 /// ([`Ctx::gql_vs_oracle`] and its rules) or a peer of our own build ([`Ctx::gql_vs_replica`]:
-/// exact, tip clamp and re-check, no allowlist); other kinds of B are not replayed. An account
+/// exact, tip clamp and re-check, no allowlist); B `node` runs the node checks of the shapes
+/// [`crate::graphql_node`] knows (tip-only ones included); other kinds of B are not replayed. An account
 /// newer than the oracle's ceiling skips only the oracle pair. The operation keeps the stem of
 /// the captured document with the same root fields, so the allowlist entries scoped to that
 /// document apply; other documents get the stem `replay`. Returns `(class, outcomes)`:
@@ -4409,10 +4433,8 @@ pub(crate) async fn replay_one_tagged(
         .find(|o| o.roots == parsed.roots && o.kind == parsed.kind)
         .map_or_else(|| "replay".to_string(), |o| o.stem.clone());
     let op = GqlOp { stem, ..parsed };
-    match op.kind {
-        OpKind::Tip => return (Some("tip-only"), Vec::new()),
-        OpKind::Subscription => return (Some("subscription"), Vec::new()),
-        _ => {}
+    if op.kind == OpKind::Subscription {
+        return (Some("subscription"), Vec::new());
     }
     let mut out = Vec::new();
     let mut skipped: Option<&'static str> = None;
@@ -4424,6 +4446,13 @@ pub(crate) async fn replay_one_tagged(
         else {
             continue;
         };
+        // The node pair: the shapes the node can check (`graphql_node`), tip ones included.
+        if b == "node" {
+            if let Some(o) = ctx.gql_node_replay(ta, &op, &vars).await {
+                out.push((format!("{a}/{b}"), o));
+            }
+            continue;
+        }
         let Some(tb) = ctx.targets.get(b) else {
             continue;
         };
@@ -4452,7 +4481,12 @@ pub(crate) async fn replay_one_tagged(
         out.push((format!("{a}/{b}"), o));
     }
     if out.is_empty() {
-        return (Some(skipped.unwrap_or("no-pair")), out);
+        let why = if op.kind == OpKind::Tip {
+            "tip-only"
+        } else {
+            skipped.unwrap_or("no-pair")
+        };
+        return (Some(why), out);
     }
     (None, out)
 }

@@ -182,6 +182,49 @@ class PairRoles(unittest.TestCase):
                     self.assertEqual(role, "replica", (ka, kb))
 
 
+class GraphqlNodeChecks(unittest.TestCase):
+    """T6a: the GraphQL node pair's classes in v2, counted toward node coverage only when A
+    is ours."""
+
+    CONF = COMPARE.replace('["bal", "gql"]]', '["bal", "gql"], ["gql", "node"], ["oracle", "node"]]')
+
+    def test_roles(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.toml")
+            with open(p, "w") as f:
+                f.write(self.CONF)
+            roles = H.pair_roles(p)
+        self.assertEqual(roles["gql/node"], "node")
+        self.assertIsNone(roles["oracle/node"])
+
+    def test_classes_in_v2(self):
+        roles = {"gql/node": "node", "oracle/node": None}
+        out = lambda c, pair="gql/node": H.v2_outcome_class({"pair": pair, "class": c}, roles)  # noqa: E731
+        self.assertEqual(out("node-diff"), "unexplained")
+        self.assertEqual(out("node-unreachable"), "not-compared")
+        self.assertEqual(out("node-unprovable"), "not-compared")
+        self.assertEqual(out("skew"), "timing")
+        self.assertEqual(out("match"), "equal")
+        # A stock A side never counts toward ours: unattributed, a difference unexplained.
+        self.assertEqual(out("match", "oracle/node"), "unattributed")
+        self.assertEqual(out("node-diff", "oracle/node"), "unexplained")
+
+    def test_hour(self):
+        def ans(c):
+            return lambda i, again: tagged(i, ("compat/peer", "match"), ("gql/node", c))
+        with Hour(300, ans("node-diff"), compare=self.CONF) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+        with Hour(300, ans("match"), compare=self.CONF) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"])
+            self.assertEqual(rep["v2"]["families"]["node"]["compared"], 300)
+        for c in ("node-unreachable", "node-unprovable"):
+            with Hour(300, ans(c), compare=self.CONF) as rep:
+                n = rep["v2"]["families"]["node"]
+                self.assertEqual((n["attempted"], n["compared"]), (300, 0), c)
+                self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", c)
+                self.assertIn("floor-node", codes(rep), c)
+
+
 class StockVsNodeNeverCountsTowardOurs(unittest.TestCase):
     """M1 (review case): 300 `cwd/node` matches with ours never compared must not pass."""
 

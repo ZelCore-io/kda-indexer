@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -204,6 +205,30 @@ class Classes(unittest.TestCase):
             self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "config-error", c)
         self.assertEqual(H.ORDER[0], "config-error")
         self.assertNotIn("config-error", H.COMPARED)
+
+    def test_graphql_node_check_classes(self):
+        # T6a: the node refuting ours is unexplained, even beside an equal pair; a node that
+        # cannot be read or cannot prove the answer is not compared, never equal; a near-tip
+        # difference a second check cleared is timing.
+        self.assertEqual(H.item_class(verdict_line(1, "node-diff")), "unexplained")
+        self.assertEqual(H.item_class(verdict_line(1, "match", "node-diff")), "unexplained")
+        for c in ("node-unreachable", "node-unprovable"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "not-compared", c)
+            self.assertEqual(H.item_class(verdict_line(1, "diff", c)), "unexplained", c)
+            for group in (H.EQUAL, H.ALLOWED, H.GAP, H.TIMING, H.STOCK):
+                self.assertNotIn(c, group)
+        for group in (H.NOT_COMPARED, H.TIMING, H.EQUAL, H.ALLOWED, H.STOCK, H.GAP, H.CONFIG,
+                      H.OURS, H.LEGACY):
+            self.assertNotIn("node-diff", group)
+        self.assertEqual(H.item_class(verdict_line(1, "skew")), "timing")
+
+    def test_node_diff_is_unexplained_ahead_of_every_group(self):
+        # L3: `node-diff` maps to unexplained by its own branch, not by falling through. Even
+        # if a later group came to hold it, the node refuting ours stays unexplained.
+        for name in ("EQUAL", "ALLOWED", "GAP", "TIMING", "STOCK", "NOT_COMPARED", "OURS",
+                     "LEGACY"):
+            with mock.patch.object(H, name, set(getattr(H, name)) | {"node-diff"}):
+                self.assertEqual(H.item_class(verdict_line(1, "node-diff")), "unexplained", name)
 
     def test_legacy_cmd_without_differences_is_legacy_equal(self):
         # 2026-11-28T09: two old /txs/txs?requestkey= replays came back legacy-cmd on the node
