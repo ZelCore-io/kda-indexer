@@ -1199,13 +1199,38 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   intended).
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
-  v2 pairs at least 200. Probe and golden families are not built yet (`implemented: false`)
-  and are not part of the floor. There is no acceptance path.
+  v2 pairs at least 200; probes at least 15 blocks compared and 50 queries to ours on them
+  (`floor-probe`). The golden family is not built yet (`implemented: false`) and is not part
+  of the floor. There is no acceptance path.
+- Node-forward probes (E1, `kda-compare probe-batch`, run after the replay within the same
+  deadline): `probe_blocks` canonical blocks (default 20) drawn with a seed derived from the
+  hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
+  `max(min_depth, 5)`, so nothing near the tip is probed. Each block is read from the node
+  (header on the cut's branch and payload with outputs, two reads) and asked of ours on every
+  `[<ours>, "node"]` pair: REST `/txs/events?modulename=..&name=..&minheight=h&maxheight=h`
+  per event name (rows of the block's chain) and `/txs/account/{a}?token=..&chain=c&minheight=h&maxheight=h`
+  per transfer account (at most 40 REST queries per block), GraphQL `block(hash)` with its
+  `transactions` and `events`, every page. Ours must list exactly the node's rows: a missing,
+  extra or different row (event params and Pact values compared strictly, amounts by exact
+  decimal value) is `node-diff` and FAILs v2 as `unexplained` once a re-check of that block
+  (`--block <chain>:<height>`, after `recheck_delay_s`) still differs; a block that is equal on
+  the re-check is timing. Ours failing (transport, 5xx, GraphQL errors) is `a-error`
+  (`ours-error`). `node-unreachable` and `node-unprovable` (a node read failed, a payload the
+  decoder cannot read, ours 4xx or 429, the budget spent) are not compared. A probe counts only on a
+  pair whose A is ours. Read budget per run: `probe_max_node_reads` (default 80) node reads
+  and `probe_max_queries` (default 400) queries to ours, all pairs together, on top of each
+  target's rate cap and `node_max_rps`; a block reached with the node budget spent is skipped
+  (`skip: "budget"`). The family is `v2.families.probe` (`attempted`, `compared`,
+  `not_compared`, `queries`, `classes`, `skipped`, `error`), its failing blocks are in
+  `v2.probe_examples`, and the summary prints `v2 probes: <compared> of <attempted> block(s)
+  compared, <queries> queries to ours, ...`. Probe blocks are not sampled requests: they are
+  not in `v2.classes`, but a compared block adds to the total compared. `probe_blocks = 0`
+  turns them off, which leaves v2 INCONCLUSIVE (`floor-probe`).
 
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
-`floor-node`, `floor-total`, `peer-unavailable`. The v2 part of the summary ends with one line
+`floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`. The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.

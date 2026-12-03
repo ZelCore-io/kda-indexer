@@ -40,6 +40,9 @@ max_5xx_share = 0.005    # per route, with at least min_5xx answers
 min_5xx = 2
 min_compared_share = 0.6 # inconclusive (exit 3) below this share of the sample compared ...
 min_compared = 200       # ... or below this many, whichever is higher
+probe_blocks = 20        # node-forward probes (E1) per hour; 0 = off (v2 then INCONCLUSIVE)
+probe_max_node_reads = 80   # node reads of one probe run at most (two per block)
+probe_max_queries = 400     # queries to ours of one probe run at most, all pairs together
 
 # The compare config (/etc/kda-indexer/compare-hourly.toml), in the format of
 # compare.toml.example, with the stock caps: chainweb-data 1 r/s, kda-txs and the GraphQL

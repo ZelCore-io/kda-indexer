@@ -26,6 +26,7 @@ mod h2;
 mod node_gql;
 mod noderows;
 mod orph;
+mod probe;
 mod referee;
 mod replica_gql;
 mod shift;
