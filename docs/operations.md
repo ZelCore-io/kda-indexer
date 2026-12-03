@@ -758,9 +758,19 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened. Listed in the examples (marked `stock-unconfirmed`) with its signature | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
-   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle) | no |
+   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle; a GraphQL node check whose node read failed, `node-unreachable`, or that the node cannot prove, `node-unprovable`) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
+
+   GraphQL node checks (the `["<ours>", "node"]` pair in replay,
+   `crates/kdx-compare/src/graphql_node.rs`): `transaction(requestKey)`,
+   `transactions(blockHash)`, `blocksFromHeight`, `lastBlockHeight` and `pactQuery` are checked
+   against the node with the window referee's row proofs, the block payload's request keys,
+   the canonical headers of a bounded range below the node's cut, the node's cut and the
+   node's own `/local`. `node-diff` (the node refutes ours) is `unexplained`; a near-tip
+   difference that a second check clears is `skew` (`timing`). `match` only when every
+   selected field is proven; cursors are left out, as in the window referee. Other GraphQL
+   documents get no node outcome.
 
    A re-check that answers `ours-error` makes the request `ours-error`; a re-check where only
    stock differed and stock failed is `stock-unconfirmed`; any other re-check (not compared,

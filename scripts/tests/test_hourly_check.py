@@ -205,6 +205,21 @@ class Classes(unittest.TestCase):
         self.assertEqual(H.ORDER[0], "config-error")
         self.assertNotIn("config-error", H.COMPARED)
 
+    def test_graphql_node_check_classes(self):
+        # T6a: the node refuting ours is unexplained, even beside an equal pair; a node that
+        # cannot be read or cannot prove the answer is not compared, never equal; a near-tip
+        # difference a second check cleared is timing.
+        self.assertEqual(H.item_class(verdict_line(1, "node-diff")), "unexplained")
+        self.assertEqual(H.item_class(verdict_line(1, "match", "node-diff")), "unexplained")
+        for c in ("node-unreachable", "node-unprovable"):
+            self.assertEqual(H.item_class(verdict_line(1, c)), "not-compared", c)
+            self.assertEqual(H.item_class(verdict_line(1, "diff", c)), "unexplained", c)
+            for group in (H.EQUAL, H.ALLOWED, H.GAP, H.TIMING, H.STOCK):
+                self.assertNotIn(c, group)
+        for group in (H.NOT_COMPARED, H.TIMING, H.EQUAL, H.ALLOWED, H.STOCK, H.GAP, H.CONFIG):
+            self.assertNotIn("node-diff", group)
+        self.assertEqual(H.item_class(verdict_line(1, "skew")), "timing")
+
     def test_legacy_cmd_without_differences_is_legacy_equal(self):
         # 2026-11-28T09: two old /txs/txs?requestkey= replays came back legacy-cmd on the node
         # pair with diff [] (every field equal) and failed the hour as unexplained.

@@ -3633,7 +3633,7 @@ impl Ctx {
         )
     }
 
-    async fn gql_a_data(
+    pub(crate) async fn gql_a_data(
         &self,
         ta: &Target,
         op: &GqlOp,
@@ -4375,7 +4375,8 @@ pub(crate) fn once_route(kind: OpKind, b: Option<TargetKind>) -> OnceRoute {
 /// client sent them; [`replay_op`] rejects anything but queries and ignores `# kdx:` comments)
 /// through every GraphQL pair whose B is a GraphQL server, dispatched by B's kind: the oracle
 /// ([`Ctx::gql_vs_oracle`] and its rules) or a peer of our own build ([`Ctx::gql_vs_replica`]:
-/// exact, tip clamp and re-check, no allowlist); other kinds of B are not replayed. An account
+/// exact, tip clamp and re-check, no allowlist); B `node` runs the node checks of the shapes
+/// [`crate::graphql_node`] knows (tip-only ones included); other kinds of B are not replayed. An account
 /// newer than the oracle's ceiling skips only the oracle pair. The operation keeps the stem of
 /// the captured document with the same root fields, so the allowlist entries scoped to that
 /// document apply; other documents get the stem `replay`. Returns `(class, outcomes)`:
@@ -4409,10 +4410,8 @@ pub(crate) async fn replay_one_tagged(
         .find(|o| o.roots == parsed.roots && o.kind == parsed.kind)
         .map_or_else(|| "replay".to_string(), |o| o.stem.clone());
     let op = GqlOp { stem, ..parsed };
-    match op.kind {
-        OpKind::Tip => return (Some("tip-only"), Vec::new()),
-        OpKind::Subscription => return (Some("subscription"), Vec::new()),
-        _ => {}
+    if op.kind == OpKind::Subscription {
+        return (Some("subscription"), Vec::new());
     }
     let mut out = Vec::new();
     let mut skipped: Option<&'static str> = None;
@@ -4424,6 +4423,13 @@ pub(crate) async fn replay_one_tagged(
         else {
             continue;
         };
+        // The node pair: the shapes the node can check (`graphql_node`), tip ones included.
+        if b == "node" {
+            if let Some(o) = ctx.gql_node_replay(ta, &op, &vars).await {
+                out.push((format!("{a}/{b}"), o));
+            }
+            continue;
+        }
         let Some(tb) = ctx.targets.get(b) else {
             continue;
         };
@@ -4452,7 +4458,12 @@ pub(crate) async fn replay_one_tagged(
         out.push((format!("{a}/{b}"), o));
     }
     if out.is_empty() {
-        return (Some(skipped.unwrap_or("no-pair")), out);
+        let why = if op.kind == OpKind::Tip {
+            "tip-only"
+        } else {
+            skipped.unwrap_or("no-pair")
+        };
+        return (Some(why), out);
     }
     (None, out)
 }

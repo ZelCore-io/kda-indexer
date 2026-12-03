@@ -155,13 +155,20 @@ STOCK = {"b-error", "oracle-fault"}
 # server fault; once stock is gone nothing else catches a fault of ours on every host, so it
 # fails the hour rather than lowering coverage); replica-diff, replica-tip-unsettled and
 # peer-not-our-build.
-# The node pairs' classes (shared by the REST row checks, kda-compare `node_rows`, and the
-# GraphQL node pairs): `node-unreachable` (a node read failed) and `node-unprovable` (nothing
-# the node can prove, e.g. an empty list or coinbase rows only, a selection that cannot be
-# told, ours not 2xx, or the node read budget spent) are not compared; `node-diff` (a row the
-# node contradicts, or a `/txs/recent` window missing a tx) is unexplained like any other class.
-NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
-                "node-unreachable", "node-unprovable"}
+# The node pairs' classes, shared by the REST row checks (kda-compare `node_rows`) and the
+# GraphQL node checks (`graphql_node.rs`, the `["<ours>", "node"]` pair): `node-diff` is
+# unexplained like any other class (REST: a row the node contradicts, or a `/txs/recent` window
+# missing a tx; GraphQL: the node refutes ours' answer). `node-unreachable` (a node read failed)
+# and `node-unprovable` (nothing the node can prove, e.g. an empty list or coinbase rows only, a
+# selection that cannot be told, ours not 2xx, the node read budget spent, or a GraphQL field or
+# part of a list the node cannot prove: never equal) are not compared. A near-tip GraphQL
+# difference that a second check found equal is `skew` (timing). In v2 the GraphQL node checks
+# count toward node coverage only on a pair whose A side is ours (`pair_roles`): unreachable and
+# unprovable are attempted, not compared.
+NODE_CHECK_DIFF = {"node-diff"}
+NODE_CHECK_NOT_COMPARED = {"node-unreachable", "node-unprovable"}
+NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging"} \
+    | NODE_CHECK_NOT_COMPARED
 CONFIG = {"replica-identity-unread", "replica-same-instance"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
@@ -442,7 +449,7 @@ def outcome_class(o):
     c = o.get("class")
     if c in CONFIG:
         return "config-error"
-    if c in REFEREE or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
+    if c in REFEREE or c in NODE_CHECK_DIFF or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
         return "unexplained"
     if c in EQUAL:
         return "equal"
