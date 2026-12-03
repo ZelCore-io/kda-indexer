@@ -358,15 +358,22 @@ its doc.
   equal, and ours is in that order (`graphql-oracle-row-order`, field rule `oracle_row_order`);
   a `first`/`last` page over other rows, or a row missing, extra or changed, is reported. The
   check reads `transfers` by height only: rows of one height are not ordered by it (as
-  everywhere in GraphQL lists, `graphql-r57-height-ties`). NFT holdings without `version`
-  selected must be one ascending run; a holder of both ledgers is then reported unless the
-  query selects `version`.
+  everywhere in GraphQL lists, `graphql-r57-height-ties`). NFT holdings with `version`
+  selected must be one ascending run per version; without it the ledger boundary is invisible
+  and ours may be at most two ascending runs (one per ledger). A rotated list of one ledger
+  also passes as two runs: accepted, because ours' order is not client-visible and stock's own
+  order is its ingestion id. Three runs or more are reported.
 - NFT holdings (`nonFungibleTokenBalances`, also under `chainAccounts[i]`) compare as unordered
   lists matched by `(chainId, tokenId)` (`tokenId` alone when `chainId` is not selected): stock
   orders them by its own ingestion id (`ORDER BY b.id DESC`), which chain data does not tell
-  (`graphql-oracle-nft-balance-order`, shown only when stock's order differs from ours). Matched
-  rows still compare field by field; a row on one side only, a repeated key or a list without
-  `tokenId` selected stays a positional diff.
+  (`graphql-oracle-nft-balance-order`, shown only when stock's order differs from ours, and
+  only when ours is itself in its documented order, the rule above; ours out of that order is
+  compared by position and reported). Matched rows still compare field by field. A row on one
+  side only does not stop the rest aligning: it is reported at ours' index, past the end of
+  ours' list, or as the chain-rows marker (`/~known-gap-missing-chain-rows`), which matches no
+  entry on the non-fungible operations and so counts as unexplained, not as an accepted gap.
+  A list is compared by position when `tokenId` is not selected, when either side repeats a
+  key (never merged) or when either side is empty.
 - `transactions(isCoinbase: true)` pinned to one chain and one height (`chainId`,
   `minHeight` = `maxHeight`, no other filter): stock counts 1, ours counts the block's
   transactions plus its coinbase (an exact count, see `docs/graphql.md`). Accepted only when
