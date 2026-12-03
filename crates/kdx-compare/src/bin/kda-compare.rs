@@ -141,6 +141,11 @@ enum Cmd {
         #[arg(long)]
         gate: String,
     },
+    /// Golden corpus: capture stock answers for requests whose answers cannot change.
+    Golden {
+        #[command(subcommand)]
+        cmd: GoldenCmd,
+    },
     /// Debug: generate requests and print them.
     #[command(hide = true)]
     Gen {
@@ -151,6 +156,80 @@ enum Cmd {
         /// Only this source: random, seeds, replay or graphql (default: the configured mix).
         #[arg(long)]
         source: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoldenCmd {
+    /// Replay immutable requests (pinned by request key, block hash, or an upper height bound
+    /// at least `--confirmations` below the tip, plus edge and error shapes) against ours and
+    /// stock (chainweb-data for REST, the stock GraphQL indexer for GraphQL) and store the raw
+    /// answers in `--out` (plan.jsonl, families/<family>.jsonl, immature.jsonl,
+    /// manifest.json, retry.jsonl). Running it again on the same `--out` resumes and asks again
+    /// for items whose answer was an error, a timeout, 429 or 5xx. docs/operations.md
+    /// "Golden capture".
+    Capture {
+        /// Output directory (private data; keep it outside the repository).
+        #[arg(long)]
+        out: PathBuf,
+        /// A request log (`[api.request_log]` path); its rotations `<log>.1`, ... are read
+        /// too. Repeatable.
+        #[arg(long = "log")]
+        logs: Vec<PathBuf>,
+        /// A traffic corpus: a `replay-import` TSV or `replay-batch` JSON lines. Repeatable.
+        #[arg(long)]
+        corpus: Vec<PathBuf>,
+        /// The edge seeds file (`compare/seeds/<network>.toml`).
+        #[arg(long)]
+        seeds: Option<PathBuf>,
+        /// Leave out the built-in edge and error shapes.
+        #[arg(long)]
+        no_edges: bool,
+        /// Depth below the lowest tip read that counts as final.
+        #[arg(long, default_value_t = 1000)]
+        confirmations: u64,
+        /// Use this bound height instead of the tips less the confirmations.
+        #[arg(long)]
+        bound_height: Option<u64>,
+        /// Items planned at most.
+        #[arg(long, default_value_t = 30_000)]
+        max_items: usize,
+        /// Items of one shape (route and parameter names; GraphQL document and variables)
+        /// at most.
+        #[arg(long, default_value_t = 300)]
+        per_shape: usize,
+        /// Requests per second to ours (each of compat and GraphQL).
+        #[arg(long, default_value_t = 5.0)]
+        rps_ours: f64,
+        /// Requests per second to the stock GraphQL indexer (never above 1, the cap of every
+        /// compare path; a higher value is lowered to it).
+        #[arg(long, default_value_t = 1.0)]
+        rps_oracle: f64,
+        /// Requests per second to chainweb-data.
+        #[arg(long, default_value_t = 1.0)]
+        rps_cwd: f64,
+        /// Items in progress at the same time (each target keeps one request in flight).
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// Stop (status `partial`) after this many failures in a row on one target (a
+        /// transport error, a timeout, status 429 or 5xx). A rerun resumes.
+        #[arg(long, default_value_t = 10)]
+        max_consecutive_failures: u32,
+        /// Write the plan and the manifest, send nothing but the tip reads.
+        #[arg(long)]
+        plan_only: bool,
+        /// Ours' `/metrics` URL, for the build sha (`kdx_build_info`).
+        #[arg(long)]
+        ours_metrics: Option<String>,
+        /// Target names (default: the first target of each kind in the config).
+        #[arg(long)]
+        rest_ours: Option<String>,
+        #[arg(long)]
+        rest_stock: Option<String>,
+        #[arg(long)]
+        gql_ours: Option<String>,
+        #[arg(long)]
+        gql_stock: Option<String>,
     },
 }
 
@@ -292,6 +371,55 @@ async fn main() -> anyhow::Result<()> {
                 out.display()
             );
             Ok(())
+        }
+        Cmd::Golden {
+            cmd:
+                GoldenCmd::Capture {
+                    out,
+                    logs,
+                    corpus,
+                    seeds,
+                    no_edges,
+                    confirmations,
+                    bound_height,
+                    max_items,
+                    per_shape,
+                    rps_ours,
+                    rps_oracle,
+                    rps_cwd,
+                    concurrency,
+                    max_consecutive_failures,
+                    plan_only,
+                    ours_metrics,
+                    rest_ours,
+                    rest_stock,
+                    gql_ours,
+                    gql_stock,
+                },
+        } => {
+            let o = kdx_compare::golden::capture::Opts {
+                out,
+                logs,
+                corpus,
+                seeds,
+                edges: !no_edges,
+                confirmations,
+                bound_height,
+                max_items,
+                per_shape,
+                rps_ours,
+                rps_oracle,
+                rps_cwd,
+                concurrency,
+                max_consecutive_failures,
+                plan_only,
+                ours_metrics,
+                rest_ours,
+                rest_stock,
+                gql_ours,
+                gql_stock,
+            };
+            kdx_compare::golden::capture::run(&cfg, o).await
         }
         Cmd::Gen {
             count,

@@ -184,9 +184,9 @@ const TIP_REFRESH: Duration = Duration::from_secs(60);
 const SUMMARY_FLUSH: Duration = Duration::from_secs(60);
 /// Consecutive A errors (timeouts, 5xx) that pause all A traffic: a slow chainweb-data keeps
 /// running abandoned queries, so the harness backs off instead of adding more.
-const BACKOFF_AFTER: u32 = 3;
-const BACKOFF_FIRST: Duration = Duration::from_secs(120);
-const BACKOFF_MAX: Duration = Duration::from_secs(900);
+pub(crate) const BACKOFF_AFTER: u32 = 3;
+pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(120);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(900);
 
 /// Canonical text of a value with every number written as its f64.
 fn num_canon_text(v: &Value) -> String {
