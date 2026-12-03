@@ -400,8 +400,10 @@ its doc.
   the value does not percent-decode to a request key (`not-a-request-key`).
 - Stock answers a server fault with no data (GraphQL 5xx or `INTERNAL_SERVER_ERROR` with
   `data` absent, null, or null at every root, seen on `blocksFromHeight` with an `after`
-  cursor; chainweb-data 500 on `/txs/account/{account}`, `/txs/events` or `/txs/search` with a
-  `next` cursor in our format, which it cannot read): class `oracle-fault`, counted with
+  cursor; chainweb-data 5xx, or 400 whose body contains "Invalid next token" (case ignored;
+  any other 400 and every other 4xx stay a compare), on
+  `/txs/account/{account}`, `/txs/events` or `/txs/search` with a `next` cursor in our
+  format, which it cannot read): class `oracle-fault`, counted with
   stock's errors and as `stock-unavailable` in the hourly check (not compared, never equal). A stock answer with
   any data beside the error is compared as usual. Only where ours answered well: on GraphQL
   a 2xx with a `data` object holding every requested root (by alias or name) non-null and
@@ -664,8 +666,11 @@ can name a host, never clear a difference.
   limit. A host named because it lacks a row the other lists is an attribution, not a proof.
 - **`peer-lagging` is coverage loss.** A balance-bearing operation is not compared while the
   peer lags the node by more than 20 blocks. The gate looks at lag only; the gates on dirty
-  balance rows, the drain and not ready, and an alert on the `peer-lagging` share, come with
-  the T5 coverage floor.
+  balance rows, the drain and not ready are still to come. The hourly check's v2 verdict
+  counts `peer-lagging` and `peer-error` items separately and is INCONCLUSIVE when they reach
+  10% of the items with a replica pair (docs/operations.md, "v2 verdict (shadow)").
+  The design's `hourly-v2-*.json` files and the v1/v2 comparison report are deferred to T6;
+  until then v2 is read from the `v2` block of the hourly report and the `v2=` log line.
 - **The REST referee is capped** at 200 refereed differences per run (each at most seven node
   reads). Past the cap a difference stays `node-undecided`.
 - **The hourly check clears a re-checked difference only when the pair that differed now

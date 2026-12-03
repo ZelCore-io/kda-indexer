@@ -4,7 +4,8 @@
 #   python3 /usr/share/kda-indexer/compare/hourly_check.py --config /etc/kda-indexer/hourly-check.toml
 # Exit 0 = pass, 1 = fail, 2 = could not run or busy, 3 = inconclusive. Output: a summary on stdout and
 # <out_dir>/hourly-<YYYY-MM-DDTHH>.json (with `coverage`: sampled, compared, not_compared and
-# not_run by family, compat REST vs graphql, and `deadline_hit`).
+# not_run by family, compat REST vs graphql, and `deadline_hit`; and `v2`, the shadow verdict
+# without the stock oracle, which never sets the exit code: docs/operations.md "v2 verdict (shadow)").
 #
 # To keep a log of the verdicts and accept a quiet hour, run the wrapper instead
 # (docs/operations.md, "The hourly wrapper"; installed as

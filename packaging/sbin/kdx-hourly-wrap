@@ -11,7 +11,9 @@ hourly_check.py only returns INCONCLUSIVE when it found no failure reason at all
 so the wrapper re-checks that from the JSON report and that the one reason is the floor. A
 below-floor hour that fails the coverage rule is logged `INCONCLUSIVE NOT-ACCEPTED (<reason>)`
 and keeps exit 3. Every other exit passes through. Appends one line per run to
-<out_dir>/hourly-verdicts.log (`<UTC time> rc=<n> <status> <note>`).
+<out_dir>/hourly-verdicts.log (`<UTC time> rc=<n> <status> [<note>] v2=<status> <counts>`). The
+v2 part is the shadow verdict hourly_check.py printed on its `v2=` line in this run (`v2=NONE`
+when it printed none); it never changes the exit code or the note.
 
 KDX_HOURLY_CHECK overrides the path of hourly_check.py (tests)."""
 import json
@@ -54,12 +56,21 @@ def decide(rep):
                     for r in (follow.get("chains") or {}).values())
     floor_only = len(reasons) == 1 and "below the floor" in reasons[0]
     if not (rep.get("status") == "INCONCLUSIVE" and floor_only and chains_ok and not follow.get("errors")
-            and not c.get("unexplained") and not c.get("ours-error") and not rep.get("restarts")):
+            and not c.get("unexplained") and not c.get("ours-error") and not c.get("stock-unconfirmed")
+            and not rep.get("restarts")):
         return None, "INCONCLUSIVE kept: not only the coverage floor"
     gaps = coverage_gaps(rep)
     if gaps:
         return None, "INCONCLUSIVE NOT-ACCEPTED (%s)" % ", ".join(gaps)
     return 0, ACCEPTED
+
+
+def v2_note(stdout):
+    """The last `v2=` line of this run's hourly_check.py output (one line, at most 400
+    characters), or `v2=NONE`. Read from this run's output, never from a report file, so a run
+    that wrote no report cannot log an older hour's v2."""
+    lines = [x.strip() for x in (stdout or "").splitlines() if x.startswith("v2=")]
+    return lines[-1][:400] if lines else "v2=NONE"
 
 
 def latest_report(out_dir):
@@ -87,7 +98,8 @@ def main(args):
         if not why:
             final, why = decide(rep)
     status = {0: "PASS", 1: "FAIL", 2: "NOT-RUN", 3: "INCONCLUSIVE"}.get(rc, "rc%d" % rc)
-    line = "%s rc=%d %s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), rc, status, why)
+    parts = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rc=%d" % rc, status]
+    line = " ".join(parts + ([why] if why else []) + [v2_note(p.stdout)])
     print(line)
     try:
         with open(os.path.join(out_dir, "hourly-verdicts.log"), "a") as f:

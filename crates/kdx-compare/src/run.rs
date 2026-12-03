@@ -1106,18 +1106,22 @@ impl Ctx {
         }
         // chainweb-data answers 500 to a `next` cursor in our format (seen live on
         // /txs/account/{account} and /txs/events: the request a client sent with ours'
-        // Chainweb-Next): it cannot read our cursor, so there is no answer of its to compare.
-        // Class `oracle-fault` (errB; the hourly check's stock-unavailable, never equal), and
-        // only where ours answered a 2xx with a JSON list and stock's 5xx carries no data;
-        // ours failing too, any other stock status, or a request without our cursor stays a
-        // normal compare. The routes are the ones that take `next` (`PagingParams`): account,
-        // events and search (`/txs/recent` has no `next`).
+        // Chainweb-Next), or 400 "Invalid next token" (seen live 2026-12-03 on
+        // /txs/events?search=...): it cannot read our cursor, so there is no answer of its to
+        // compare. Class `oracle-fault` (errB; the hourly check's stock-unavailable, never
+        // equal), and only where ours answered a 2xx with a JSON list and stock's 5xx or 400
+        // carries no data; ours failing too, any other stock status (404, 422, 429 and every
+        // other 4xx stay a compare), or a request without our cursor stays a normal compare.
+        // A 400 counts only when its body names the cursor ("Invalid next token", any case):
+        // a 400 for any other parameter (one ours may wrongly accept) stays a compare.
+        // The routes are the ones that take `next` (`PagingParams`): account, events and
+        // search (`/txs/recent` has no `next`).
         if tb.kind == crate::config::TargetKind::ChainwebData
             && matches!(
                 req.route,
                 RouteKind::Account | RouteKind::Events | RouteKind::Search
             )
-            && sb >= 500
+            && (sb >= 500 || (sb == 400 && says_invalid_next_token(&pb.pages[0].body)))
             && !json_has_data(&pb.pages[0].body)
             && (200..300).contains(&sa)
             && pa.items.is_array()
@@ -1135,7 +1139,7 @@ impl Ctx {
                 "oracle-fault",
                 &[],
                 String::new(),
-                Some("chainweb-data 5xx on a next cursor in our format".into()),
+                Some(format!("chainweb-data {sb} on a next cursor in our format")),
             );
             return Outcome {
                 allowlist_ids: Vec::new(),
@@ -4223,6 +4227,14 @@ fn json_has_data(body: &[u8]) -> bool {
         Ok(Value::Object(o)) => !o.is_empty(),
         _ => false,
     }
+}
+
+/// True when a chainweb-data body carries its cursor-rejection message, "Invalid next token"
+/// (a substring, case ignored).
+fn says_invalid_next_token(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("invalid next token")
 }
 
 /// Whether the request's `next` is a cursor in our format (kdx-api `cursor.rs`: unpadded
