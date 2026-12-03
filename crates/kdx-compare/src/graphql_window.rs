@@ -4593,7 +4593,10 @@ impl Ctx {
     /// ours' text exactly. Then the hit is `/~graphql-oracle-decimal-zeros`; otherwise the
     /// entry goes back to the amount difference, with why. A row that names no request key
     /// or chain falls back to its enclosing `transaction(...)` ([`transaction_context`]),
-    /// read from the query's variables `vars` and ours' answer `body`.
+    /// read from the query's variables `vars` and ours' answer `body`. A row naming its own
+    /// key equal to the transaction's (and no chain) takes the transaction's chain, and one
+    /// naming the transaction's chain (and no key) takes its key; a differing key or chain
+    /// gets nothing from the transaction.
     pub(crate) async fn gql_decimal_zeros(
         &self,
         d: &mut [DiffEntry],

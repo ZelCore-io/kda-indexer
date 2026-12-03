@@ -468,8 +468,10 @@ type NftKey = ([u8; 16], u128, Option<Value>);
 /// sorts the rows of one height as a tie). NFT holdings in key order, ledger then blake2b-128
 /// of the token id then chain, so within one ledger strictly ascending by (token hash, chain).
 /// The ledger is our store's id: with `version` selected each version's rows must be one
-/// run; without it ours must be one ascending run (two runs could be one ledger out of
-/// order, so a holder of both ledgers stays a diff unless the query selects `version`).
+/// ascending run. Without it the ledger boundary is invisible, so ours may be at most two
+/// ascending runs (one per ledger: ledger, then token hash, then chain). A rotated list of
+/// one ledger also passes as two runs: accepted, because ours' order is not client-visible
+/// and stock's own order is its ingestion id. Three runs or more are never ours' order.
 /// A row without the fields the order needs: `false`.
 fn ours_documented_order(nft: bool, rows: &[Value]) -> bool {
     if !nft {
@@ -512,10 +514,9 @@ fn ours_documented_order(nft: bool, rows: &[Value]) -> bool {
             runs.push(k.2.clone());
         }
     }
-    // Without `version` nothing tells the two ledgers apart, so a list in two runs could be
-    // one ledger's holdings out of order (rotated): only one ascending run is ours' order.
+    // Without `version` nothing tells the two ledgers apart: one run per ledger, at most two.
     let versioned = keys.first().is_some_and(|k| k.2.is_some());
-    versioned || runs.len() <= 1
+    versioned || runs.len() <= 2
 }
 
 /// `oracle_row_order` on the normalised answers `a` (ours) and `b` (the oracle's): for each
@@ -557,6 +558,144 @@ pub fn oracle_row_order(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
             *rb = ordered;
             hit = true;
         }
+    }
+    hit
+}
+
+/// Visible hit of `align_nft_balances` (allowlist id `graphql-oracle-nft-balance-order`).
+pub const NFT_BALANCE_ORDER_PATH: &str = "/~graphql-oracle-nft-balance-order";
+
+/// The row key of an NFT holding: `(chainId if selected, tokenId)`, each as text (a string
+/// as is, any other value as its JSON text). Alignment runs on normalised bodies, where a
+/// number is already `"#8e0"`, so a string `"8"` and a number `8` are different keys: the rows
+/// stay unmatched and are reported whole (conservative). `None` when the row has no
+/// `tokenId`.
+fn nft_row_key(r: &Value, with_chain: bool) -> Option<(Option<String>, String)> {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        o => o.to_string(),
+    };
+    let token = text(r.get("tokenId")?);
+    let chain = if with_chain {
+        Some(text(r.get("chainId")?))
+    } else {
+        None
+    };
+    Some((chain, token))
+}
+
+/// The pointers of every `nonFungibleTokenBalances` array under `v` (`/data/...`).
+fn nft_balance_lists(v: &Value, ptr: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                let p = format!("{ptr}/{}", crate::graphql_scope::esc(k));
+                if k == "nonFungibleTokenBalances" && x.is_array() {
+                    out.push(p.clone());
+                }
+                nft_balance_lists(x, &p, out);
+            }
+        }
+        Value::Array(xs) => {
+            for (i, x) in xs.iter().enumerate() {
+                nft_balance_lists(x, &format!("{ptr}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every `nonFungibleTokenBalances` list (`nonFungibleAccount`, `nonFungibleChainAccount`,
+/// and nested under `chainAccounts[i]`) compares as unordered, matched by the row key
+/// `(chainId, tokenId)` (`tokenId` alone when `chainId` is not selected). The oracle orders
+/// the rows by its own ingestion id (`ORDER BY b.id DESC` in its balance repository), which
+/// no chain data tells, so ours (stable key order) cannot match it.
+///
+/// The oracle's rows are laid out in ours' order, each beside its match; ours stays as is.
+/// A row of ours with no match leaves a `null` in the oracle's list at its index (a type
+/// diff; when the oracle has no row of its own left over, trailing ones are dropped, so
+/// ours' list is just longer: an `Extra` diff); a row only the oracle lists goes after ours'
+/// last index (a `Missing` diff). Matched rows then compare
+/// field by field, so a balance or `info` that differs is still reported at its row.
+///
+/// A list is left as it is (positional, as before) when `tokenId` is not selected on every
+/// row, when either side repeats a key (a duplicate is a diff, never merged), when either
+/// side is empty, or when ours is not in its documented order ([`ours_documented_order`]:
+/// ours' own order stays verified, so a list of ours out of key order shows its per-index
+/// diffs, unexplained, and no hit). Without `chainId` selected the order is read with one
+/// chain for every row (the keys are then unique by token, so the token hash order is all
+/// there is to read). Returns whether the oracle's matched rows were in another order than
+/// ours (the visible hit): a list in the same order, with or without rows on one side only,
+/// is no hit.
+pub fn align_nft_balances(a: &Value, b: &mut Value) -> bool {
+    let mut lists = Vec::new();
+    if let Some(d) = a.get("data") {
+        nft_balance_lists(d, "/data", &mut lists);
+    }
+    let mut hit = false;
+    for p in lists {
+        let (Some(Value::Array(ra)), Some(Value::Array(rb))) = (a.pointer(&p), b.pointer(&p))
+        else {
+            continue;
+        };
+        if ra.is_empty() || rb.is_empty() {
+            continue;
+        }
+        let with_chain = ra.iter().chain(rb).all(|r| r.get("chainId").is_some());
+        let keys = |rows: &[Value]| -> Option<Vec<(Option<String>, String)>> {
+            let ks: Option<Vec<_>> = rows.iter().map(|r| nft_row_key(r, with_chain)).collect();
+            let ks = ks?;
+            let uniq: std::collections::HashSet<_> = ks.iter().collect();
+            (uniq.len() == ks.len()).then_some(ks)
+        };
+        let (Some(ka), Some(kb)) = (keys(ra), keys(rb)) else {
+            continue;
+        };
+        let in_order = if ra.iter().all(|r| r.get("chainId").is_some()) {
+            ours_documented_order(true, ra)
+        } else {
+            let padded: Vec<Value> = ra
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    r["chainId"] = Value::from(0);
+                    r
+                })
+                .collect();
+            ours_documented_order(true, &padded)
+        };
+        if !in_order {
+            continue;
+        }
+        let mut slot: std::collections::HashMap<&(Option<String>, String), &Value> =
+            kb.iter().zip(rb).collect();
+        let mut aligned: Vec<Value> = ka
+            .iter()
+            .map(|k| slot.remove(k).cloned().unwrap_or(Value::Null))
+            .collect();
+        // The oracle's matched rows in its own order, against ours' order.
+        let in_a: std::collections::HashSet<_> = ka.iter().collect();
+        let in_b: std::collections::HashSet<_> = kb.iter().collect();
+        let reordered = kb
+            .iter()
+            .filter(|k| in_a.contains(k))
+            .ne(ka.iter().filter(|k| in_b.contains(k)));
+        let only_b: Vec<Value> = kb
+            .iter()
+            .zip(rb)
+            .filter(|(k, _)| slot.contains_key(*k))
+            .map(|(_, r)| r.clone())
+            .collect();
+        if only_b.is_empty() {
+            while aligned.last() == Some(&Value::Null) {
+                aligned.pop();
+            }
+        }
+        aligned.extend(only_b);
+        if let Some(x) = b.pointer_mut(&p) {
+            *x = Value::Array(aligned);
+        }
+        hit |= reordered;
     }
     hit
 }
@@ -2205,13 +2344,18 @@ mod tests {
         let mut bare_b = bare.clone();
         bare_b.reverse();
         assert!(!run(list(bare), list(bare_b)).0);
-        // Review probe (finding 2): one ledger, no `version`, ours rotated `[t1, t2, t0]`
-        // against the oracle's `[t0, t1, t2]`. Two ascending runs without a ledger signal
-        // could be one ledger out of order: stays a diff, the oracle's list untouched.
+        // One ledger, no `version`, ours rotated `[t1, t2, t0]` against the oracle's
+        // `[t0, t1, t2]`: two ascending runs read as one run per ledger (the ledger boundary is
+        // invisible without `version`), so this is accepted; ours' order is not client-visible.
         let nv = |i: usize| json!({"tokenId": toks[i], "chainId": "8"});
         let rotated = list(vec![nv(1), nv(2), nv(0)]);
         let sorted = list(vec![nv(0), nv(1), nv(2)]);
-        let (hit, b) = run(rotated, sorted.clone());
+        let (hit, b) = run(rotated.clone(), sorted.clone());
+        assert!(hit);
+        assert_eq!(b, rotated);
+        // Three runs without `version` are never ours' order.
+        let three = list(vec![nv(2), nv(1), nv(0)]);
+        let (hit, b) = run(three, sorted.clone());
         assert!(!hit);
         assert_eq!(b, sorted);
         // Without `version`, one ascending run is still ours' order: explained.

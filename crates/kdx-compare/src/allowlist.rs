@@ -681,6 +681,26 @@ mod tests {
         }
         // The non-fungible operations are no longer covered: the marker is a plain diff.
         assert_eq!(known(&req("QNonFungibleAccount", "k:a"), &q).0, "diff");
+        // A stock-only NFT row after a reorder: the allowlisted hit plus the chain-rows marker
+        // (as `align_nft_balances` leaves them) ends as `diff`, the marker being unexplained.
+        let both = vec![
+            DiffEntry {
+                path: crate::graphql_norm::NFT_BALANCE_ORDER_PATH.into(),
+                kind: DiffKind::Changed,
+                a: None,
+                b: None,
+            },
+            q[0].clone(),
+        ];
+        let c = al.classify_known(
+            &RouteKind::Other,
+            "graphql:QNonFungibleAccount ",
+            &[],
+            &both,
+        );
+        assert_eq!(c.class(&both).0, "diff");
+        assert_eq!(c.unexplained.len(), 1);
+        assert!(c.known_ids.is_empty());
         assert!(
             !al.entries
                 .iter()

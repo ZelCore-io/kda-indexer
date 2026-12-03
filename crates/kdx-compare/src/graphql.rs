@@ -1257,6 +1257,9 @@ pub fn compare_answers_with(
     if crate::graphql_norm::oracle_row_order(rules, &na, &mut nb) {
         hits.push(hit(crate::graphql_norm::ROW_ORDER_PATH));
     }
+    if crate::graphql_norm::align_nft_balances(&na, &mut nb) {
+        hits.push(hit(crate::graphql_norm::NFT_BALANCE_ORDER_PATH));
+    }
     if crate::graphql_norm::count_self_consistent(rules, &na, &mut nb) {
         hits.push(hit(crate::graphql_norm::COUNT_SELF_CONSISTENT_PATH));
     }
@@ -5249,6 +5252,261 @@ mod tests {
     #[test]
     fn base64_matches_the_relay_id_form() {
         assert_eq!(base64_std(b"Block:S6LBhIyO"), "QmxvY2s6UzZMQmhJeU8=");
+    }
+
+    /// `nonFungibleTokenBalances` lists compare unordered, by `(chainId, tokenId)`: the
+    /// oracle orders them by its own ingestion id, which chain data does not tell.
+    mod nft_balance_order {
+        use super::*;
+        use crate::graphql_norm::NFT_BALANCE_ORDER_PATH as HIT;
+
+        fn ans(body: Value) -> Answer {
+            Answer {
+                body,
+                status: 200,
+                raw: String::new(),
+                ms: Vec::new(),
+            }
+        }
+
+        fn paths(a: Value, b: Value) -> Vec<String> {
+            compare_answers_with(&mut ans(a), &mut ans(b), u64::MAX, 10_000, &[], false)
+                .into_iter()
+                .map(|d| d.path)
+                .collect()
+        }
+
+        fn row(chain: &str, token: &str, bal: &str) -> Value {
+            json!({"chainId": chain, "tokenId": token, "balance": bal, "info": {"uri": token}})
+        }
+
+        fn account(rows: Vec<Value>) -> Value {
+            json!({"data": {"nonFungibleAccount": {"accountName": "k:x",
+                "nonFungibleTokenBalances": rows}}})
+        }
+
+        /// Ours' documented order: the token's blake2b-128, then the chain (one ledger).
+        fn sorted(mut rows: Vec<Value>) -> Vec<Value> {
+            rows.sort_by_key(|r| {
+                let c = r["chainId"].as_str().and_then(|c| c.parse::<u64>().ok());
+                let t = r["tokenId"].as_str().unwrap();
+                (kdx_types::hash::blake2b_128(t.as_bytes()), c)
+            });
+            rows
+        }
+
+        const LIST: &str = "/data/nonFungibleAccount/nonFungibleTokenBalances";
+
+        #[test]
+        fn same_rows_in_another_order_are_the_hit_alone() {
+            let ours = sorted(vec![
+                row("1", "t:a", "1"),
+                row("1", "t:b", "2"),
+                row("2", "t:c", "3"),
+            ]);
+            let theirs = vec![ours[2].clone(), ours[0].clone(), ours[1].clone()];
+            assert_eq!(paths(account(ours), account(theirs)), [HIT]);
+        }
+
+        #[test]
+        fn same_order_is_no_hit_at_all() {
+            let rows = vec![row("1", "t:a", "1"), row("2", "t:c", "3")];
+            assert!(paths(account(rows.clone()), account(rows)).is_empty());
+        }
+
+        #[test]
+        fn one_balance_differing_is_reported_at_its_row_in_ours_order() {
+            let ours = sorted(vec![
+                row("1", "t:a", "1"),
+                row("1", "t:b", "2"),
+                row("2", "t:c", "3"),
+            ]);
+            // Stock lists them the other way round, its `t:b` holding with another balance.
+            let theirs: Vec<Value> = ours
+                .iter()
+                .rev()
+                .map(|r| {
+                    if r["tokenId"] == "t:b" {
+                        row("1", "t:b", "9")
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect();
+            let at = ours.iter().position(|r| r["tokenId"] == "t:b").unwrap();
+            assert_eq!(
+                paths(account(ours), account(theirs)),
+                [format!("{LIST}/{at}/balance"), HIT.to_string()],
+            );
+        }
+
+        #[test]
+        fn a_row_only_in_ours_or_only_in_stock_is_reported() {
+            let ours = sorted(vec![row("1", "t:a", "1"), row("1", "t:b", "2")]);
+            // Only in ours, in the middle and at the end.
+            let p = paths(account(ours.clone()), account(vec![ours[1].clone()]));
+            assert_eq!(p, [format!("{LIST}/0")], "{p:?}");
+            let p = paths(account(ours.clone()), account(vec![ours[0].clone()]));
+            assert_eq!(p, [format!("{LIST}/1")], "{p:?}");
+            // Only in stock, listed in another order than ours' rows: with `chainId` selected
+            // the chain-rows marker takes the row out (the rest aligns). The marker is no
+            // accepted gap here: on the non-fungible operations no allowlist entry matches
+            // it, so the record is unexplained (see `allowlist.rs`, the `diff` assertion).
+            let extra = row("3", "t:z", "5");
+            let theirs = vec![extra.clone(), ours[1].clone(), ours[0].clone()];
+            let p = paths(account(ours.clone()), account(theirs));
+            assert_eq!(p, [HIT, "/~known-gap-missing-chain-rows"], "{p:?}");
+            // Without `chainId` selected the row is a `Missing` entry past ours' last index.
+            let r = |t: &str| json!({"tokenId": t, "balance": "1"});
+            let p = paths(
+                account(vec![r("t:a"), r("t:b")]),
+                account(vec![r("t:z"), r("t:b"), r("t:a")]),
+            );
+            assert_eq!(p, [format!("{LIST}/2"), HIT.to_string()], "{p:?}");
+            // One row each side, both left over: two reports, no row compared with the other.
+            let theirs = vec![ours[0].clone(), extra];
+            let p = paths(account(ours), account(theirs));
+            assert_eq!(p, [format!("{LIST}/1"), format!("{LIST}/2")], "{p:?}");
+        }
+
+        #[test]
+        fn the_key_holds_the_chain_the_same_token_on_two_chains() {
+            let ours = sorted(vec![row("1", "t:a", "1"), row("2", "t:a", "2")]);
+            let theirs = vec![ours[1].clone(), ours[0].clone()];
+            assert_eq!(paths(account(ours.clone()), account(theirs)), [HIT]);
+            // The chain-2 holding differs: it is not matched with the chain-1 row.
+            let theirs = vec![row("2", "t:a", "7"), ours[0].clone()];
+            assert_eq!(
+                paths(account(ours), account(theirs)),
+                [format!("{LIST}/1/balance"), HIT.to_string()],
+            );
+        }
+
+        #[test]
+        fn without_chain_id_selected_the_token_alone_is_the_key() {
+            let r = |t: &str, b: &str| json!({"tokenId": t, "balance": b});
+            let ours = sorted(vec![r("t:a", "1"), r("t:b", "2")]);
+            let theirs = vec![r("t:b", "2"), r("t:a", "1")];
+            assert_eq!(paths(account(ours.clone()), account(theirs)), [HIT]);
+            let theirs = vec![r("t:b", "5"), r("t:a", "1")];
+            assert_eq!(
+                paths(account(ours), account(theirs)),
+                [format!("{LIST}/1/balance"), HIT.to_string()],
+            );
+        }
+
+        #[test]
+        fn nonfungible_chain_account_and_nested_chain_accounts_align_too() {
+            let chain = |rows: Vec<Value>| {
+                json!({"data": {"nonFungibleChainAccount": {"chainId": "1",
+                    "nonFungibleTokenBalances": rows}}})
+            };
+            let ours = sorted(vec![row("1", "t:a", "1"), row("1", "t:b", "2")]);
+            let theirs = vec![ours[1].clone(), ours[0].clone()];
+            assert_eq!(paths(chain(ours.clone()), chain(theirs)), [HIT]);
+
+            let nested = |c0: Vec<Value>, c1: Vec<Value>| {
+                json!({"data": {"nonFungibleAccount": {"chainAccounts": [
+                    {"chainId": "0", "nonFungibleTokenBalances": c0},
+                    {"chainId": "1", "nonFungibleTokenBalances": c1}]}}})
+            };
+            let c0 = vec![row("0", "t:k", "4")];
+            let theirs = vec![ours[1].clone(), row("1", "t:a", "8")];
+            assert_eq!(
+                paths(nested(c0.clone(), ours.clone()), nested(c0, theirs)),
+                [
+                    "/data/nonFungibleAccount/chainAccounts/1/nonFungibleTokenBalances/0/balance"
+                        .to_string(),
+                    HIT.to_string()
+                ],
+            );
+        }
+
+        #[test]
+        fn without_token_id_selected_the_order_stays_positional() {
+            let r = |b: &str| json!({"chainId": "1", "balance": b});
+            let p = paths(account(vec![r("1"), r("2")]), account(vec![r("2"), r("1")]));
+            assert_eq!(
+                p,
+                [format!("{LIST}/0/balance"), format!("{LIST}/1/balance")]
+            );
+        }
+
+        /// Rows of two ledgers as ours' list without `version` selected: the first ledger's
+        /// run, then the second's, each ascending by token hash.
+        fn two_ledgers() -> (Vec<Value>, Vec<Value>) {
+            let mut toks: Vec<String> = (0..5).map(|i| format!("t:tok{i}")).collect();
+            toks.sort_by_key(|t| kdx_types::hash::blake2b_128(t.as_bytes()));
+            let r = |i: usize| json!({"chainId": "1", "tokenId": toks[i], "balance": "1"});
+            let v1 = vec![r(1), r(3)];
+            let v2 = vec![r(0), r(2), r(4)];
+            (v1, v2)
+        }
+
+        #[test]
+        fn ours_in_two_ledger_runs_without_version_is_accepted() {
+            let (v1, v2) = two_ledgers();
+            let ours: Vec<Value> = v1.into_iter().chain(v2).collect();
+            let mut theirs = ours.clone();
+            theirs.reverse();
+            assert_eq!(paths(account(ours.clone()), account(theirs)), [HIT]);
+            theirs = ours.clone();
+            theirs.rotate_left(2);
+            assert_eq!(paths(account(ours), account(theirs)), [HIT]);
+        }
+
+        #[test]
+        fn ours_out_of_its_documented_order_is_never_accepted() {
+            let (v1, v2) = two_ledgers();
+            let ours: Vec<Value> = v1.iter().chain(&v2).cloned().collect();
+            // Three runs without `version`: shuffled, stock in ours' documented order.
+            let shuffled = vec![
+                ours[1].clone(),
+                ours[0].clone(),
+                ours[3].clone(),
+                ours[2].clone(),
+                ours[4].clone(),
+            ];
+            let p = paths(account(shuffled), account(ours.clone()));
+            assert!(!p.contains(&HIT.to_string()), "{p:?}");
+            assert!(p.iter().any(|x| x.starts_with(LIST)), "{p:?}");
+            // `version` selected, one ledger's rows in two runs: ours is out of order.
+            let ver = |r: &Value, v: &str| {
+                let mut r = r.clone();
+                r["version"] = json!(v);
+                r
+            };
+            let ours_v: Vec<Value> = [&v1[1], &v1[0]]
+                .into_iter()
+                .map(|r| ver(r, "v1"))
+                .chain(v2.iter().map(|r| ver(r, "v2")))
+                .collect();
+            let mut theirs = ours_v.clone();
+            theirs.reverse();
+            let p = paths(account(ours_v), account(theirs));
+            assert!(!p.contains(&HIT.to_string()), "{p:?}");
+            assert!(p.iter().any(|x| x.starts_with(LIST)), "{p:?}");
+            // `version` selected, each ledger one ascending run: accepted.
+            let ours_ok: Vec<Value> = v1
+                .iter()
+                .map(|r| ver(r, "v1"))
+                .chain(v2.iter().map(|r| ver(r, "v2")))
+                .collect();
+            let mut theirs = ours_ok.clone();
+            theirs.reverse();
+            assert_eq!(paths(account(ours_ok), account(theirs)), [HIT]);
+        }
+
+        #[test]
+        fn a_repeated_key_on_either_side_is_not_merged() {
+            let ours = sorted(vec![row("1", "t:a", "1"), row("1", "t:b", "2")]);
+            let theirs = vec![ours[1].clone(), ours[0].clone(), ours[0].clone()];
+            let p = paths(account(ours.clone()), account(theirs.clone()));
+            assert!(!p.contains(&HIT.to_string()), "{p:?}");
+            assert!(p.iter().any(|x| x.starts_with(LIST)), "{p:?}");
+            let p = paths(account(theirs), account(ours));
+            assert!(p.iter().any(|x| x.starts_with(LIST)), "{p:?}");
+        }
     }
 }
 
