@@ -746,23 +746,40 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      blocks' events; both shift every later page. The rule refetches both sides' pages
      before the offset and the page after it (at most 4 extra chainweb-data GETs, at its
      rate; an offset deeper than 3 pages is not tried) and reads the node. It accepts only
-     when: ours over all its fetched rows is in its order (height desc, request key desc,
-     idx asc) with no repeated (chain, request key, idx); both compared pages lie above the
-     edge (the higher of the two sides' lowest heights on a full next page); every
-     chainweb-data row above the edge that ours does not list is in a block that is not the
-     node's canonical header at that chain and height; at each height above the edge,
-     chainweb-data's canonical rows, repeats counted, are no more than ours'; and every row
-     ours lists that chainweb-data lacks (above the edge, or on the compared page) is on the
-     node: `/poll` in that block and height, the event at that `idx` with that name and
-     params, and the canonical header there. Coinbase rows never pass. Cursor pages are not
-     covered: a `next` in our format is chainweb-data's 5xx (`oracle-fault`).
+     when all of these hold:
+     - Ours, over all its fetched rows, is in its order (height desc, request key desc, idx
+       asc) with no repeated (chain, request key, idx).
+     - Both compared pages lie above the edge. The edge is the higher of chainweb-data's
+       lowest height on its last non-empty fetched page (full or short) and ours' lowest
+       height on its next page when that page is full. A short chainweb-data page is not
+       taken to mean it listed everything: a short or cut answer, or chainweb-data lacking
+       the rows below some height, also ends its list, and its lowest height may then be
+       listed only in part.
+     - Every chainweb-data row above the edge that ours does not list is in a block that is
+       not the node's canonical header at that chain and height.
+     - At each height above the edge, chainweb-data's canonical rows, repeats counted, are
+       no more than ours'.
+     - Every row ours lists that chainweb-data lacks (above the edge, or on the compared
+       page) is on the node: `/poll` in that block and height, the event at that `idx` with
+       that name, params and `moduleHash`, and the canonical header there, whose
+       `creationTime` equals the row's `blockTime` to the microsecond. Coinbase rows never
+       pass.
+     - Every row that leaves the compare and both sides list (on another page of the other
+       side) equals the other side's copy on every field, after the compare's normalisation.
+
+     Not covered: cursor pages (a `next` in our format is chainweb-data's 5xx,
+     `oracle-fault`), and page sets holding two coinbase rows at one `idx` on one chain.
+     Ours' repeat check keys rows by (chain, request key, idx), and coinbase rows of
+     different blocks share the request key `<coinbase>`, so such a set is refused as a
+     repeat (a known coverage gap that fails closed).
    - **`graphql-malformed-input-both-refuse`** (`/~graphql-malformed-input`,
      `malformed_input_both_refuse` in `crates/kdx-compare/src/graphql.rs`). Every root of the
      operation is `block(hash:)` or `transaction(requestKey:)` with a string argument
      (literal or variable) that is not 43 characters of unpadded base64url; ours answered a
      2xx with null data and every error coded `BAD_USER_INPUT`; stock gave no data and at
-     least one error. Anything else stays `/~oracle-fault-ours-unchecked`, and ours answering
-     data for such an argument is that unchecked diff too, never `oracle-fault`.
+     least one error. Anything else stays `/~oracle-fault-ours-unchecked`. Ours answering
+     non-null data at any root with such an argument is that unchecked diff too, never
+     `oracle-fault`, whatever the operation's other roots.
 
    The replay runs after the request was served, up to an hour later. It checks the same
    request's answer now, not the bytes that were served: what moved with the tip in between is

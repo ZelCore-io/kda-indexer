@@ -1131,6 +1131,24 @@ pub(crate) fn hash_shaped(s: &str) -> bool {
 /// that is not [`hash_shaped`]. `None` otherwise: another root, the argument absent, not a
 /// plain string, or hash-shaped, or a document that does not parse.
 pub(crate) fn malformed_hash_roots(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec<String>> {
+    malformed_hash_root_each(op, vars)?.into_iter().collect()
+}
+
+/// The response keys of the operation's roots that are a [`HASH_ARGS`] field with a provably
+/// malformed hash argument (as in [`malformed_hash_roots`]), whatever its other roots are.
+/// Empty when the document does not parse or no root is one.
+pub(crate) fn malformed_hash_root_keys(op: &GqlOp, vars: &Map<String, Value>) -> Vec<String> {
+    malformed_hash_root_each(op, vars)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Per root of the operation, in order: its response key when it is a [`HASH_ARGS`] field
+/// whose hash argument is provably malformed, else `None`. `None` overall when the document
+/// does not parse, the operation is not found, or it has no root.
+fn malformed_hash_root_each(op: &GqlOp, vars: &Map<String, Value>) -> Option<Vec<Option<String>>> {
     use async_graphql_parser::types::{DocumentOperations, Selection};
     let doc = async_graphql_parser::parse_query(&op.query).ok()?;
     let o = match (&doc.operations, op.operation_name.as_deref()) {
@@ -1145,7 +1163,7 @@ pub(crate) fn malformed_hash_roots(op: &GqlOp, vars: &Map<String, Value>) -> Opt
     if items.is_empty() {
         return None;
     }
-    items
+    let each = items
         .iter()
         .map(|s| {
             let Selection::Field(f) = &s.node else {
@@ -1165,7 +1183,8 @@ pub(crate) fn malformed_hash_roots(op: &GqlOp, vars: &Map<String, Value>) -> Opt
             };
             (!hash_shaped(&value)).then(|| f.node.response_key().node.to_string())
         })
-        .collect()
+        .collect();
+    Some(each)
 }
 
 /// Both sides refused a malformed hash argument ([`malformed_hash_roots`]): ours answered a 2xx
@@ -2071,10 +2090,18 @@ impl Ctx {
                     "malformed hash argument; ours BAD_USER_INPUT, oracle server error".into(),
                 );
             }
-            // Ours answering anything else to a malformed hash argument (data for a key no
-            // block or tx can have, or another error) is never the oracle's fault alone.
-            if !answered_well(&a, op) || malformed_hash_roots(op, vars).is_some() {
-                let note = if answered_well(&a, op) {
+            // Ours answering anything else to a malformed hash argument is never the oracle's
+            // fault alone: another error, or data for a key no block or tx can have. That is
+            // checked per root: any root with a malformed hash argument that ours answers with
+            // non-null data, whatever the operation's other roots.
+            let data_for_malformed = malformed_hash_root_keys(op, vars).iter().any(|k| {
+                a.body
+                    .get("data")
+                    .and_then(|d| d.get(k))
+                    .is_some_and(|v| !v.is_null())
+            });
+            if !answered_well(&a, op) || data_for_malformed {
+                let note = if data_for_malformed {
                     "oracle server error; ours answered data for a malformed hash argument"
                 } else {
                     "oracle server error; ours did not answer well"
@@ -4275,6 +4302,21 @@ mod tests {
         assert_eq!(super::malformed_hash_roots(&two, &vars("k:x")), None);
         let other = op("query Q($h: String!) { account(accountName: $h) { balance } }");
         assert_eq!(super::malformed_hash_roots(&other, &vars("k:x")), None);
+        // Per root: the malformed root's key in a mixed operation, none for a well-formed hash
+        // or another field.
+        assert_eq!(
+            super::malformed_hash_root_keys(&two, &vars("k:x")),
+            vec!["block".to_string()]
+        );
+        assert!(super::malformed_hash_root_keys(&two, &vars(good)).is_empty());
+        assert!(super::malformed_hash_root_keys(&other, &vars("k:x")).is_empty());
+        let mixed = op(
+            r#"query Q($h: String!) { a: block(hash: $h) { height } t: transaction(requestKey: "QCOhs8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") { hash } }"#,
+        );
+        assert_eq!(
+            super::malformed_hash_root_keys(&mixed, &vars("k:x")),
+            vec!["a".to_string()]
+        );
     }
 
     /// Ours must refuse with `BAD_USER_INPUT` only and null data; the oracle must give no data

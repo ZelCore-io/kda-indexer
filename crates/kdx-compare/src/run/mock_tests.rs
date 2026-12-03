@@ -9968,6 +9968,7 @@ async fn malformed_hash_argument_both_refuse_is_allowlisted_only_when_ours_refus
             };
             Json(match req["variables"]["mode"].as_str().unwrap_or("") {
                 "data" => json!({"data": {"block": {"height": 1}}}),
+                "mixed" => json!({"data": {"block": {"height": 1}, "lastBlockHeight": 5}}),
                 "ise" => err("INTERNAL_SERVER_ERROR"),
                 _ => err("BAD_USER_INPUT"),
             })
@@ -10012,5 +10013,37 @@ async fn malformed_hash_argument_both_refuse_is_allowlisted_only_when_ours_refus
         let rec = o.record.unwrap();
         assert_eq!(rec.diff.len(), 1, "{mode}: {rec:?}");
         assert_eq!(rec.diff[0].path, path, "{hash} {mode}");
+    }
+    // A mixed operation (a malformed-hash root beside another root): ours answering data for
+    // the malformed root is unchecked, not the oracle's fault; with a well-formed hash the
+    // oracle fault stands as before.
+    let mixed = crate::graphql::parse_op(
+        "QM",
+        "query QM($hash: String!, $mode: String) { block(hash: $hash) { height } lastBlockHeight }",
+        false,
+    )
+    .unwrap();
+    for (hash, want) in [
+        (account, ORACLE_FAULT_OURS_UNCHECKED_PATH),
+        (hash_shaped, ""),
+    ] {
+        let vars = h7_vars(&[("hash", json!(hash)), ("mode", json!("mixed"))]);
+        let o = ctx
+            .gql_vs_oracle(
+                &ctx.targets["a"],
+                &ctx.targets["b"],
+                &mixed,
+                &vars,
+                7_000_000,
+            )
+            .await;
+        if want.is_empty() {
+            assert_eq!(o.class, "oracle-fault", "{hash}: {o:?}");
+        } else {
+            assert_eq!(o.class, "diff", "{hash}: {o:?}");
+            let rec = o.record.unwrap();
+            assert_eq!(rec.diff.len(), 1, "{rec:?}");
+            assert_eq!(rec.diff[0].path, want);
+        }
     }
 }

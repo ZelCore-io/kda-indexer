@@ -8,9 +8,14 @@
 //!
 //! The rule accepts such a page only with proof. It refetches, on both sides, the pages before
 //! the request's offset and the page after it (at most [`SHIFT_STOCK_PAGES`] extra
-//! chainweb-data GETs, through the target's rate limit). The edge is the higher of the two
-//! sides' lowest heights on their next page (a side whose next page is short listed
-//! everything: no edge of its own). It then requires:
+//! chainweb-data GETs, through the target's rate limit). The edge is the higher of:
+//! - chainweb-data's lowest height on its last non-empty fetched page (its next page, or its
+//!   page when the next one is empty), whether or not that page is full;
+//! - ours' lowest height on its next page when that page is full. Ours' short next page adds
+//!   no edge: ours stopping early only lowers ours' row counts and leaves more chainweb-data
+//!   rows that ours does not list, so it can only make the rule refuse.
+//!
+//! It then requires:
 //! - ours internally consistent over all its fetched rows: sorted by its documented order
 //!   (height desc, request key desc bytewise, idx asc) with no repeated (chain, request key,
 //!   idx), and a short page followed by nothing;
@@ -21,16 +26,30 @@
 //!   orphans left out) no more than ours' rows there;
 //! - every row ours lists above the edge that chainweb-data lacks, and every row of ours' page
 //!   that chainweb-data's page lacks, verified on the node: `/poll` puts the request key in the
-//!   row's block at its height, the tx's event at the row's `idx` has the row's name and
-//!   params, and the node's canonical header there is that block (coinbase rows are never
-//!   verified, so they never pass).
+//!   row's block at its height, the tx's event at the row's `idx` has the row's name, params
+//!   and `moduleHash`, and the node's canonical header there is that block, with a
+//!   `creationTime` equal to the row's `blockTime` to the microsecond (coinbase rows are never
+//!   verified, so they never pass);
+//! - every row that leaves the compare and both sides list (a row of ours' page that
+//!   chainweb-data lists on another page, or a row of chainweb-data's page that ours lists on
+//!   another page) equal on every field to the other side's copy, after the compare's own
+//!   normalisation (`normalize`, numbers as f64, then the route's differ).
 //!
-//! With one offset query per page, each height above the lowest height of the last full page
-//! fills exactly its row count of slots across the pages (a repeat at a page boundary stands
-//! for a row skipped there). Slots no more than ours' rows, with every row chainweb-data shows
-//! one ours lists, prove ours lists every canonical row chainweb-data holds above the edge, and
-//! every extra row of ours is on the node: ours' offset is right, and the shift is
-//! chainweb-data's own (its repeats, skips and orphans earlier in the order).
+//! Why the slots prove the shift. With one offset query per page, chainweb-data's fetched pages
+//! hold the positions from 0 to its last fetched row in its own order. Every height above the
+//! lowest height on its last fetched page lies wholly inside them, so it fills exactly its row
+//! count of slots across the pages (a repeat at a page boundary stands for a row skipped
+//! there). A short last page does not show that chainweb-data listed everything: a short or
+//! cut answer, or chainweb-data lacking the rows below some height, also ends its list early,
+//! and the lowest height it returned may then be listed only in part. So that height is never
+//! above the edge. Slots no more than ours' rows, with every row chainweb-data shows one ours
+//! lists, prove ours lists every canonical row chainweb-data holds above the edge, and every
+//! extra row of ours is on the node: ours' offset is right, and the shift is chainweb-data's
+//! own (its repeats, skips and orphans earlier in the order).
+//!
+//! Known gap (fails closed): ours' repeat check keys rows by (chain, request key, idx), and
+//! coinbase rows of different blocks share the request key `<coinbase>`, so a page set holding
+//! two coinbase rows at one idx on one chain is refused as a repeat.
 
 use std::collections::HashSet;
 
@@ -114,17 +133,60 @@ impl ShiftPages {
         it.chain(&self.stock_next).cloned().collect()
     }
 
-    /// The edge: the higher of the two sides' lowest heights on a full next page (0 for a side
-    /// whose next page is short: it listed everything).
-    fn edge(&self) -> u64 {
-        let lo = |v: &[Value]| {
-            if v.len() >= self.limit {
-                v.iter().filter_map(row_height).min().unwrap_or(0)
-            } else {
-                0
-            }
+    /// The edge (module docs): the higher of chainweb-data's lowest height on its last
+    /// non-empty fetched page, full or not, and ours' lowest height on its next page when that
+    /// page is full. `None`: no edge (only when chainweb-data's page and next page are both
+    /// empty, which [`judge`] refuses).
+    fn edge(&self) -> Option<u64> {
+        let low = |v: &[Value]| v.iter().filter_map(row_height).min();
+        let ours = if self.ours_next.len() >= self.limit {
+            low(&self.ours_next)
+        } else {
+            None
         };
-        lo(&self.ours_next).max(lo(&self.stock_next))
+        let stock_last = if self.stock_next.is_empty() {
+            &self.stock_page
+        } else {
+            &self.stock_next
+        };
+        ours.max(low(stock_last))
+    }
+}
+
+/// Whether height `h` is above the edge `e` (every height is, with no edge).
+fn above_edge(h: u64, e: Option<u64>) -> bool {
+    e.is_none_or(|e| h > e)
+}
+
+/// Two copies of one row equal on every field after the compare's own normalisation
+/// (`normalize`, numbers as f64, then the route's differ: times at the coarser fraction,
+/// float keys within its tolerance).
+fn same_row(a: &Value, b: &Value) -> bool {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    for v in [&mut a, &mut b] {
+        normalize(&RouteKind::Events, v);
+        numbers_as_f64(v);
+    }
+    diff_route(&RouteKind::Events, &a, &b).is_empty()
+}
+
+/// Whether a row's `blockTime` text is the header's `creationTime` (microseconds since the
+/// epoch) to the microsecond. Ours writes it as `utc_micros` does (whole seconds, then the
+/// microsecond fraction with trailing zeros trimmed, `Z`); the node side is rendered with
+/// `iso_micros` (six fraction digits), as `oracle::header_fields` does. Unlike the differ's
+/// coarser-fraction rule, a fraction missing or cut short on the row is a mismatch.
+pub(crate) fn block_time_is(text: Option<&str>, micros: Option<u64>) -> bool {
+    let (Some(t), Some(us)) = (text, micros) else {
+        return false;
+    };
+    match (
+        crate::normalize::parse_iso(t),
+        crate::normalize::parse_iso(&crate::normalize::iso_micros(us)),
+    ) {
+        (Some(x), Some(y)) => {
+            x.secs == y.secs && x.frac.trim_end_matches('0') == y.frac.trim_end_matches('0')
+        }
+        _ => false,
     }
 }
 
@@ -189,7 +251,7 @@ pub(crate) fn ours_consistent(rows: &[Value]) -> Result<(), String> {
 /// The rows the node must settle (see [`Obligations`]).
 pub(crate) fn obligations(p: &ShiftPages) -> Obligations {
     let e = p.edge();
-    let above = |r: &Value| row_height(r).is_some_and(|h| h > e);
+    let above = |r: &Value| row_height(r).is_some_and(|h| above_edge(h, e));
     let ours_keys = key_set(&p.ours_all());
     let stock_keys = key_set(&p.stock_all());
     let page_keys = key_set(&p.stock_page);
@@ -238,13 +300,17 @@ pub(crate) fn judge(
         }
     }
     ours_consistent(&p.ours_all())?;
+    // The edge and the slot count read every chainweb-data row's height.
+    if let Some(r) = p.stock_all().iter().find(|r| row_height(r).is_none()) {
+        return Err(format!("chainweb-data row without a height: {r}"));
+    }
     let e = p.edge();
     if p.ours_page
         .iter()
         .chain(&p.stock_page)
-        .any(|r| row_height(r).is_none_or(|h| h <= e))
+        .any(|r| row_height(r).is_none_or(|h| !above_edge(h, e)))
     {
-        return Err(format!("a page row at or below the edge {e}"));
+        return Err(format!("a page row at or below the edge {e:?}"));
     }
     let ob = obligations(p);
     // Every chainweb-data row above the edge that ours does not list is an orphan.
@@ -286,13 +352,13 @@ pub(crate) fn judge(
         if !seen.insert(k) {
             repeats += 1;
         }
-        if let Some(h) = row_height(&r).filter(|h| *h > e) {
+        if let Some(h) = row_height(&r).filter(|h| above_edge(*h, e)) {
             *slots.entry(h).or_default() += 1;
         }
     }
     let mut ours_at: HashMap<u64, usize> = HashMap::new();
     for r in p.ours_all() {
-        if let Some(h) = row_height(&r).filter(|h| *h > e) {
+        if let Some(h) = row_height(&r).filter(|h| above_edge(*h, e)) {
             *ours_at.entry(h).or_default() += 1;
         }
     }
@@ -330,6 +396,21 @@ pub(crate) fn judge(
         .filter(|r| !stock_page_keys.contains(&row_key(r)))
         .cloned()
         .collect();
+    // Rows that leave the compare and both sides list: ours' copy equals chainweb-data's on
+    // every field (the node reads of ours-only rows cover only some of the fields).
+    let (ours_rows, stock_rows) = (p.ours_all(), p.stock_all());
+    for k in ob.ours_only.iter().chain(&stock_only).map(row_key) {
+        for o in ours_rows.iter().filter(|r| row_key(r) == k) {
+            if let Some(s) = stock_rows
+                .iter()
+                .find(|s| row_key(s) == k && !same_row(o, s))
+            {
+                return Err(format!(
+                    "ours' row differs from chainweb-data's copy: {o} against {s}"
+                ));
+            }
+        }
+    }
     Ok(ShiftVerdict {
         ours_only,
         stock_only,
@@ -399,14 +480,44 @@ impl Ctx {
         Ok(rows)
     }
 
+    /// The node's canonical header at `(c, h)` (`header/branch` up to the cut, as
+    /// [`Ctx::canon_cached`] reads it, but the whole header: the row checks need its
+    /// `creationTime`), from `cache` or one read while `checks` is below ORPHAN_CHECKS and the
+    /// referee's run cap allows it; `None` when the budget is spent.
+    async fn canon_header(
+        &self,
+        cache: &mut HashMap<(u8, u64), Option<Value>>,
+        checks: &mut usize,
+        c: u8,
+        h: u64,
+    ) -> Option<Option<Value>> {
+        if let Some(v) = cache.get(&(c, h)) {
+            return Some(v.clone());
+        }
+        if *checks >= ORPHAN_CHECKS || !self.gql.take_node_read() {
+            return None;
+        }
+        *checks += 1;
+        self.count_request("orphan-check", "node", 1);
+        let v = canonical_header(&self.node, &self.tips, c, h)
+            .await
+            .ok()
+            .flatten();
+        cache.insert((c, h), v.clone());
+        Some(v)
+    }
+
     /// Ours' event rows the node confirms one by one: `/poll` puts the request key in the
     /// row's block at the row's height, the tx's event at the row's `idx` has the row's
-    /// (qualified) name and params, and the node's canonical header at (chain, height) is that
-    /// block. Coinbase rows (no request key to poll) are never confirmed.
+    /// (qualified) name, params and `moduleHash`, and the node's canonical header at (chain,
+    /// height) is that block, with a `creationTime` equal to the row's `blockTime`
+    /// ([`block_time_is`]). Coinbase rows (no request key to poll) are never confirmed.
+    /// Header reads count against `checks`, the compare's one canonical-header budget.
     pub(crate) async fn node_events_at_idx(
         &self,
         req: &Request,
         rows: &[Value],
+        checks: &mut usize,
     ) -> HashSet<RowKey> {
         let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
         let mut by_chain: HashMap<u8, Vec<&Value>> = HashMap::new();
@@ -417,7 +528,6 @@ impl Ctx {
             }
         }
         let mut cache = HashMap::new();
-        let mut checks = 0usize;
         let mut out = HashSet::new();
         for (c, rs) in by_chain {
             let mut rks: Vec<String> = rs.iter().filter_map(|r| s(r, "requestKey")).collect();
@@ -453,8 +563,25 @@ impl Ctx {
                 if evs.get(idx as usize) != Some(&want) {
                     continue;
                 }
-                let canon = self.canon_cached(&mut cache, &mut checks, c, h).await;
-                if canon.flatten().as_deref() == Some(bh.as_str()) {
+                // The module hash: the `/poll` event carries it (`oracle::v1txs_events`
+                // drops it); either side without one is not confirmed.
+                let node_mh = v
+                    .get("events")
+                    .and_then(|e| e.get(idx as usize))
+                    .and_then(|e| e.get("moduleHash"))
+                    .and_then(Value::as_str);
+                if node_mh.is_none() || node_mh != r.get("moduleHash").and_then(Value::as_str) {
+                    continue;
+                }
+                let Some(Some(hd)) = self.canon_header(&mut cache, checks, c, h).await else {
+                    continue;
+                };
+                if hd.get("hash").and_then(Value::as_str) == Some(bh.as_str())
+                    && block_time_is(
+                        r.get("blockTime").and_then(Value::as_str),
+                        hd.get("creationTime").and_then(Value::as_u64),
+                    )
+                {
                     out.insert(row_key(r));
                 }
             }
@@ -485,12 +612,15 @@ impl Ctx {
             stock_page,
             ..ShiftPages::default()
         };
+        // Ours' refetches wait on ours' circuit breaker, as the primary fetch does.
         for (o, n) in &chunks {
+            self.wait_backoff().await;
             p.ours_prefix
                 .extend(self.shift_page(req, ta, *o, *n, true).await?);
             p.stock_prefix
                 .extend(self.shift_page(req, tb, *o, *n, true).await?);
         }
+        self.wait_backoff().await;
         p.ours_next = self
             .shift_page(req, ta, offset + limit, limit, false)
             .await?;
@@ -502,8 +632,9 @@ impl Ctx {
         if ob.ours_only.len() > NODE_GAP_CHECKS {
             return Err(format!("{} rows to read on the node", ob.ours_only.len()));
         }
-        let mut canon: HashMap<(u8, u64), Option<String>> = HashMap::new();
+        // One canonical-header budget for the orphan reads and the row checks.
         let mut checks = 0usize;
+        let mut canon: HashMap<(u8, u64), Option<String>> = HashMap::new();
         for r in &ob.stock_unknown {
             if let (Some(c), Some(h)) = (row_chain(r), row_height(r)) {
                 if canon.contains_key(&(c, h)) {
@@ -515,7 +646,9 @@ impl Ctx {
                 canon.insert((c, h), v);
             }
         }
-        let verified = self.node_events_at_idx(req, &ob.ours_only).await;
+        let verified = self
+            .node_events_at_idx(req, &ob.ours_only, &mut checks)
+            .await;
         let v = judge(&p, &canon, &verified)?;
         Ok((v, chunks.len() + 1))
     }
@@ -728,7 +861,8 @@ mod tests {
     #[test]
     fn ours_missing_a_row_stock_lists_stays() {
         let (mut p, mut canon, mut verified) = shape();
-        // Ours never lists i: its page ends on h and j, nothing after.
+        // Ours never lists i: its page ends on h and j, nothing after. chainweb-data's next
+        // page runs on to k at height 5, so the edge (5) leaves ours' page above it.
         p.ours_page = vec![
             ev("f", 0, 8, "B8"),
             ev("e", 0, 8, "B8"),
@@ -736,9 +870,157 @@ mod tests {
             ev("j", 0, 6, "B6"),
         ];
         p.ours_next = vec![];
+        p.stock_next.push(ev("k", 0, 5, "B5"));
         canon.insert((0, 7), Some("B7".into()));
         verified.insert(row_key(&ev("j", 0, 6, "B6")));
         let err = judge(&p, &canon, &verified).unwrap_err();
         assert!(err.contains("does not list"), "{err}");
+    }
+
+    /// Every read the node could give, so only the edge can refuse: canonical headers at
+    /// every height and every row of ours confirmed.
+    fn all_settled(p: &ShiftPages) -> (Canon, HashSet<RowKey>) {
+        let mut canon: Canon = HashMap::new();
+        for r in p.ours_all().iter().chain(&p.stock_all()) {
+            let (h, b) = (row_height(r).unwrap(), r["blockHash"].as_str().unwrap());
+            if b.starts_with('B') {
+                canon.insert((0, h), Some(b.to_string()));
+            }
+        }
+        (canon, key_set(&p.ours_all()))
+    }
+
+    /// The review's probe. limit 4, offset 4; the node holds height 10 {a,b}, 9 {c}, 8
+    /// {e,f,g,h,i}, 7 {j,k,l,m}, 6 {x}, and ours wrongly lacks h. chainweb-data's next page
+    /// comes back empty (or short) while ours' is full. With the edge from ours' full next page
+    /// (6), height 8 would count 4 chainweb-data slots against ours' 4 rows and the page would
+    /// pass with h missing; chainweb-data's last page bounds the edge, so it is refused.
+    #[test]
+    fn a_short_stock_next_page_while_ours_is_full_stays() {
+        let r8 = |k: &str| ev(k, 0, 8, "B8");
+        let r7 = |k: &str| ev(k, 0, 7, "B7");
+        let mut p = ShiftPages {
+            limit: 4,
+            ours_prefix: vec![
+                ev("b", 0, 10, "B10"),
+                ev("a", 0, 10, "B10"),
+                ev("c", 0, 9, "B9"),
+                r8("i"),
+            ],
+            ours_page: vec![r8("g"), r8("f"), r8("e"), r7("m")],
+            ours_next: vec![r7("l"), r7("k"), r7("j"), ev("x", 0, 6, "B6")],
+            stock_prefix: vec![
+                ev("a", 0, 10, "B10"),
+                ev("b", 0, 10, "B10"),
+                ev("c", 0, 9, "X9"),
+                ev("c", 0, 9, "B9"),
+            ],
+            stock_page: vec![r8("e"), r8("f"), r8("g"), r8("i")],
+            stock_next: vec![],
+        };
+        let (canon, verified) = all_settled(&p);
+        assert_eq!(p.edge(), Some(8));
+        let err = judge(&p, &canon, &verified).unwrap_err();
+        assert!(err.contains("edge"), "{err}");
+        // A short next page instead of an empty one: the edge is its lowest height (7).
+        p.stock_next = vec![r7("m")];
+        let (canon, verified) = all_settled(&p);
+        assert_eq!(p.edge(), Some(7));
+        let err = judge(&p, &canon, &verified).unwrap_err();
+        assert!(err.contains("edge"), "{err}");
+    }
+
+    /// Both next pages short. The node holds height 10 {a,b}, 9 {c}, 8 {e,f,g}, 7 {h,i,j};
+    /// ours lacks h, and chainweb-data's list stops early at height 7 without it. Counting
+    /// height 7 would match (i, j on both sides) and hide h; it is chainweb-data's lowest
+    /// height, so it is not above the edge and ours' page reaching it is refused.
+    #[test]
+    fn both_next_pages_short_and_ours_lacking_a_row_at_the_lowest_height_stays() {
+        let r8 = |k: &str| ev(k, 0, 8, "B8");
+        let r7 = |k: &str| ev(k, 0, 7, "B7");
+        let p = ShiftPages {
+            limit: 4,
+            ours_prefix: vec![
+                ev("b", 0, 10, "B10"),
+                ev("a", 0, 10, "B10"),
+                ev("c", 0, 9, "B9"),
+                r8("g"),
+            ],
+            ours_page: vec![r8("f"), r8("e"), r7("j"), r7("i")],
+            ours_next: vec![],
+            stock_prefix: vec![
+                ev("a", 0, 10, "B10"),
+                ev("b", 0, 10, "B10"),
+                ev("c", 0, 9, "X9"),
+                ev("c", 0, 9, "B9"),
+            ],
+            stock_page: vec![r8("e"), r8("f"), r8("g"), r7("i")],
+            stock_next: vec![r7("j")],
+        };
+        let (canon, verified) = all_settled(&p);
+        assert_eq!(p.edge(), Some(7));
+        let err = judge(&p, &canon, &verified).unwrap_err();
+        assert!(err.contains("edge"), "{err}");
+    }
+
+    #[test]
+    fn the_edge_is_an_option_and_height_0_is_an_edge() {
+        let mut p = ShiftPages {
+            limit: 2,
+            ..ShiftPages::default()
+        };
+        assert_eq!(p.edge(), None);
+        assert!(above_edge(0, None));
+        p.stock_page = vec![ev("a", 0, 1, "B1"), ev("g", 0, 0, "G0")];
+        assert_eq!(p.edge(), Some(0));
+        assert!(above_edge(1, Some(0)) && !above_edge(0, Some(0)));
+        // A full next page of ours below chainweb-data's lowest height does not lower it.
+        p.ours_next = vec![ev("a", 0, 1, "B1"), ev("g", 0, 0, "G0")];
+        p.stock_next = vec![ev("b", 0, 3, "B3")];
+        assert_eq!(p.edge(), Some(3));
+    }
+
+    #[test]
+    fn a_row_leaving_the_compare_differs_from_stocks_copy_stays() {
+        // h (ours' page) is on chainweb-data's next page: ours' copy has another module hash.
+        let (mut p, canon, mut verified) = shape();
+        p.ours_page[3]["moduleHash"] = json!("other");
+        verified.insert(row_key(&p.ours_page[3]));
+        let err = judge(&p, &canon, &verified).unwrap_err();
+        assert!(err.contains("copy"), "{err}");
+        // g (chainweb-data's page) is on ours' first page: ours' copy has other params.
+        let (mut p, canon, verified) = shape();
+        p.ours_prefix[3]["params"] = json!(["not g"]);
+        let err = judge(&p, &canon, &verified).unwrap_err();
+        assert!(err.contains("copy"), "{err}");
+        // A copy equal after the normalisation (an integer written as a float) passes.
+        let (mut p, canon, verified) = shape();
+        p.stock_page[1]["idx"] = json!(0.0);
+        assert!(judge(&p, &canon, &verified).is_ok());
+    }
+
+    #[test]
+    fn block_time_is_the_header_creation_time_to_the_microsecond() {
+        let us = 1_704_067_200_500_000u64; // 2024-01-01T00:00:00.5Z
+        assert!(block_time_is(Some("2024-01-01T00:00:00.5Z"), Some(us)));
+        assert!(block_time_is(Some("2024-01-01T00:00:00.500000Z"), Some(us)));
+        assert!(block_time_is(
+            Some("2024-01-01T00:00:00Z"),
+            Some(1_704_067_200_000_000)
+        ));
+        // The fraction dropped or cut short, another second, another unit: not equal.
+        assert!(!block_time_is(Some("2024-01-01T00:00:00Z"), Some(us)));
+        assert!(!block_time_is(Some("2024-01-01T00:00:01.5Z"), Some(us)));
+        assert!(!block_time_is(
+            Some("2024-01-01T00:00:00.5Z"),
+            Some(us / 1_000)
+        ));
+        assert!(!block_time_is(
+            Some("2024-01-01T00:00:00.500001Z"),
+            Some(us)
+        ));
+        assert!(!block_time_is(None, Some(us)));
+        assert!(!block_time_is(Some("2024-01-01T00:00:00.5Z"), None));
+        assert!(!block_time_is(Some("yesterday"), Some(us)));
     }
 }

@@ -1,15 +1,19 @@
 //! The `/txs/events` offset-page window shift against chainweb-data (`offset_shift`), end to
 //! end: the DISPATCH-ID shape settles as `cwd-offset-shift`; an ours-only row the node does
-//! not confirm, ours repeating a row, or a deeper offset than the GET budget stays a diff.
+//! not confirm, ours repeating a row, or a deeper offset than the GET budget stays a diff. An
+//! ours-only row chainweb-data has no copy of passes only with the node's module hash and the
+//! header's creationTime.
 
 use super::*;
 
 const H: u64 = 7_000_000;
+/// Every block's header `creationTime` (microseconds): 2024-01-01T00:00:00.5Z.
+const CT_US: u64 = 1_704_067_200_500_000;
 
 /// A `/txs/events` row of `m.DISPATCH-ID` at `H + dh`, chain 0.
 fn ev(rk: &str, dh: u64, block: &str) -> Value {
     json!({"requestKey": rk, "idx": 0, "chain": 0, "height": H + dh, "blockHash": block,
-        "name": "m.DISPATCH-ID", "params": [rk], "blockTime": "2024-01-01T00:00:00Z",
+        "name": "m.DISPATCH-ID", "params": [rk], "blockTime": "2024-01-01T00:00:00.5Z",
         "moduleHash": "mh"})
 }
 
@@ -52,7 +56,8 @@ async fn stock_server(
     serve(app).await
 }
 
-/// The node: c's canonical block at +9 is B9, i/h's at +7 is B7, and `/poll` holds `polled`.
+/// The node: c's canonical block at +9 is B9, i/h's at +7 is B7 (every header at
+/// [`CT_US`]), and `/poll` holds `polled` (module hash `mh`).
 fn node(polled: &[&str]) -> NodeMock {
     let mut n = NodeMock {
         tip: H + 100_000,
@@ -60,6 +65,10 @@ fn node(polled: &[&str]) -> NodeMock {
     };
     for (dh, b) in [(10, "B10"), (9, "B9"), (8, "B8"), (7, "B7"), (6, "B6")] {
         n.canon.insert((0, H + dh), b.into());
+        n.headers.insert(
+            (0, H + dh),
+            vec![json!({"height": H + dh, "hash": b, "chainId": 0, "creationTime": CT_US})],
+        );
     }
     for rk in polled {
         let r = ev(rk, 7, "B7");
@@ -69,7 +78,7 @@ fn node(polled: &[&str]) -> NodeMock {
                 0,
                 json!({"reqKey": rk, "metaData": {"blockHash": "B7", "blockHeight": H + 7},
                     "events": [{"name": "DISPATCH-ID", "module": {"name": "m", "namespace": null},
-                        "params": r["params"]}]}),
+                        "moduleHash": "mh", "params": r["params"]}]}),
             ),
         );
     }
@@ -84,8 +93,12 @@ async fn run(
     polled: &[&str],
     path: &str,
 ) -> (String, Vec<String>, Vec<String>, Vec<String>) {
-    let dir = tempfile::tempdir().unwrap();
-    let stock = HashMap::from([
+    run_on(ours, polled, path, stock_pages()).await
+}
+
+/// chainweb-data's answers in the DISPATCH-ID shape, by (offset, limit).
+fn stock_pages() -> HashMap<(usize, usize), Vec<Value>> {
+    HashMap::from([
         (
             (0, 4),
             vec![
@@ -105,7 +118,17 @@ async fn run(
             ],
         ),
         ((8, 4), vec![ev("h", 7, "B7"), ev("j", 6, "B6")]),
-    ]);
+    ])
+}
+
+/// [`run`] against chainweb-data answering `stock`.
+async fn run_on(
+    ours: Vec<Value>,
+    polled: &[&str],
+    path: &str,
+    stock: HashMap<(usize, usize), Vec<Value>>,
+) -> (String, Vec<String>, Vec<String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
     let nu = node_server(node(polled)).await;
     let au = ours_server(ours).await;
@@ -182,4 +205,56 @@ async fn shift_an_offset_past_the_budget_is_not_fetched() {
     .await;
     assert_eq!(class, "diff");
     assert_eq!(queries, vec!["16/4"]);
+}
+
+/// chainweb-data never lists h (its next page is j alone), so ours' h has no chainweb-data
+/// copy: the node alone settles it, module hash and block time included.
+fn stock_without_h() -> HashMap<(usize, usize), Vec<Value>> {
+    let mut stock = stock_pages();
+    stock.insert((8, 4), vec![ev("j", 6, "B6")]);
+    stock
+}
+
+/// Ours' rows with h's `field` set to `value`.
+fn ours_with_h(field: &str, value: Value) -> Vec<Value> {
+    let mut rows = ours_rows();
+    rows[7][field] = value;
+    rows
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_without_a_stock_copy_passes_on_the_node() {
+    let (class, ids, paths, _) = run_on(ours_rows(), &["h"], PATH, stock_without_h()).await;
+    assert_eq!(class, "allowlisted", "{paths:?} {ids:?}");
+    assert!(ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_with_a_wrong_block_time_stays_a_diff() {
+    // The header says .5 s; ours drops the fraction (the differ alone would call that equal
+    // at the coarser precision), or is a second off.
+    for t in ["2024-01-01T00:00:00Z", "2024-01-01T00:00:01.5Z"] {
+        let rows = ours_with_h("blockTime", json!(t));
+        let (class, ids, paths, _) = run_on(rows, &["h"], PATH, stock_without_h()).await;
+        assert_eq!(class, "diff", "{t}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn shift_an_ours_only_row_with_a_wrong_module_hash_stays_a_diff() {
+    for mh in [json!("other"), Value::Null] {
+        let rows = ours_with_h("moduleHash", mh.clone());
+        let (class, ids, paths, _) = run_on(rows, &["h"], PATH, stock_without_h()).await;
+        assert_eq!(class, "diff", "{mh}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn shift_an_ours_row_unlike_stocks_copy_stays_a_diff() {
+    // h is on chainweb-data's next page; ours' copy names another module hash.
+    let rows = ours_with_h("moduleHash", json!("other"));
+    let (class, _, paths, _) = run(rows, &["h"], PATH).await;
+    assert_eq!(class, "diff", "{paths:?}");
 }
