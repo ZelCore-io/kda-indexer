@@ -119,16 +119,21 @@ const BIG: f64 = 9_007_199_254_740_992.0;
 const F64_REL: f64 = 1e-14;
 
 /// A numeric leaf as f64: a JSON number, a canonical number (`#<digits>e<exp>`, see
-/// `normalize_gql`) or a decimal text.
+/// `normalize_gql`) or a decimal text. Only for a canonical value whose f64 is finite and
+/// nonzero exactly when the value is ([`crate::diff::canonical_f64`]): an exponent past
+/// [`crate::diff::MAX_DECIMAL_EXP`], or an f64 over- or underflow, is `None`, so it never
+/// meets another value at f64 precision.
 pub fn num_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.to_string().parse().ok(),
+    let f = match v {
+        Value::Number(n) => crate::diff::canonical_f64(&n.to_string()),
         Value::String(s) => match s.strip_prefix('#') {
-            Some(c) => c.parse().ok(),
-            None => decimal_canon(s).and_then(|_| s.parse().ok()),
+            Some(c) => c.parse::<f64>().ok(),
+            None => crate::diff::canonical_f64(s),
         },
         _ => None,
-    }
+    }?;
+    let (_, digits, _) = decimal_value(v)?;
+    (f.is_finite() && (f == 0.0) == digits.is_empty()).then_some(f)
 }
 
 pub fn f64_eq(x: f64, y: f64) -> bool {
@@ -144,7 +149,12 @@ pub(crate) fn decimal_value(v: &Value) -> Option<(bool, String, i64)> {
             Some(c) => {
                 let (m, e) = c.split_once('e')?;
                 let (neg, d) = m.strip_prefix('-').map_or((false, m), |d| (true, d));
-                Some((neg, d.to_string(), e.parse().ok()?))
+                let e: i64 = e.parse().ok()?;
+                let cap = crate::diff::MAX_DECIMAL_EXP;
+                if !d.bytes().all(|b| b.is_ascii_digit()) || !(-cap..=cap).contains(&e) {
+                    return None;
+                }
+                Some((neg, d.to_string(), e))
             }
             None => decimal_canon(s),
         },
@@ -206,10 +216,14 @@ fn same_json_objects(a: &str, b: &str) -> bool {
     }
 }
 
-/// Structural equality with numbers compared by decimal value.
+/// Structural equality with numbers compared by decimal value. A number with no canonical
+/// decimal value (past the exponent cap) never equals anything, not even another such number.
 fn same_by_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(_), Value::Number(_)) => decimal_value(a) == decimal_value(b),
+        (Value::Number(_), Value::Number(_)) => match (decimal_value(a), decimal_value(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        },
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_by_value(p, q))
         }
@@ -290,11 +304,11 @@ pub fn rule_explains(
                 match (
                     decimal_canon(s),
                     decimal_canon(t),
-                    s.parse::<f64>(),
-                    t.parse::<f64>(),
+                    crate::diff::canonical_f64(s),
+                    crate::diff::canonical_f64(t),
                 ) {
-                    (Some(x), Some(y), Ok(p), Ok(q)) => {
-                        x != y && p.is_finite() && p == q && x.1.len() >= y.1.len()
+                    (Some(x), Some(y), Some(p), Some(q)) => {
+                        x != y && p == q && x.1.len() >= y.1.len()
                     }
                     _ => false,
                 }
@@ -2405,6 +2419,44 @@ mod tests {
         assert_eq!(e(other, &s("[1.0]"), &s("[1]")), None);
     }
 
+    /// M2: an exponent past MAX_DECIMAL_EXP, or an f64 under- or overflow, never meets
+    /// another value at f64 precision: not by the f64-rounded rule, not by the float fields'
+    /// tolerance, and reading it never allocates by its exponent.
+    #[test]
+    fn m2_out_of_range_numbers_never_match_at_f64() {
+        let r = [rule("transfers.amount", FieldRuleKind::OracleF64Rounded)];
+        let e = explain(&r, false);
+        let p = "/data/transfers/edges/0/node/amount";
+        let s = |x: &str| Value::String(x.into());
+        // Ours past the cap or below f64 against the oracle's 0 or a neighbour: refused.
+        assert_eq!(e(p, &s("1e-999999999999"), &s("0")), None);
+        assert_eq!(e(p, &s("1.5e-999999999999"), &s("1e-999999999998")), None);
+        assert_eq!(e(p, &s("1.5e-400"), &s("2e-400")), None);
+        assert_eq!(e(p, &s("1.5e400"), &s("2e400")), None);
+        assert_eq!(e(p, &s("1.5e999999999999"), &s("2e999999999999")), None);
+        // Float fields: the tolerance never applies to such a number.
+        let f = explain(&[], false);
+        let fee = "/data/fungibleAccount/totalBalance";
+        let n = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        for (a, b) in [
+            ("1e-999999999999", "0"),
+            ("1e999999999999", "1e999999999998"),
+            ("1e400", "2e400"),
+            ("1e-400", "0"),
+        ] {
+            assert_eq!(num_f64(&n(a)), None, "{a}");
+            assert_eq!(f(fee, &n(a), &n(b)), None, "{a} vs {b}");
+            assert_eq!(f(fee, &s(a), &s(b)), None, "{a} vs {b}");
+        }
+        // A canonical form with an exponent past the cap is not a decimal value.
+        assert_eq!(decimal_value(&s("#1e999999999999")), None);
+        assert_eq!(decimal_value(&s("#x1e5")), None);
+        assert_eq!(decimal_value(&s("#15e-1")), Some((false, "15".into(), -1)));
+        // In range, finite: unchanged.
+        assert_eq!(num_f64(&n("1.5")), Some(1.5));
+        assert_eq!(num_f64(&s("#15e-1")), Some(1.5));
+    }
+
     /// Amendment 2: `transfers.amount`, the oracle's f64-rounded string against
     /// ours, the exact Pact decimal.
     #[test]
@@ -2591,5 +2643,24 @@ mod tests {
         let fa = |rows: Vec<Value>| json!({"data": {"fungibleAccount": {"chainAccounts": rows}}});
         let mut b = fa(vec![row("8")]);
         assert!(missing_chain_rows(&fa(vec![]), &mut b).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod same_by_value_cap_tests {
+    use super::same_by_value;
+    use serde_json::json;
+
+    /// Past the exponent cap two numbers have no decimal value; they must not match.
+    #[test]
+    fn numbers_past_the_exponent_cap_never_match() {
+        let a: serde_json::Value = serde_json::from_str("[1e1001]").unwrap();
+        let b: serde_json::Value = serde_json::from_str("[2e1001]").unwrap();
+        assert!(!same_by_value(&a, &b));
+        assert!(!same_by_value(&a, &a.clone()));
+        assert!(same_by_value(
+            &json!([1.0, {"x": 100}]),
+            &serde_json::from_str("[1, {\"x\": 1e2}]").unwrap()
+        ));
     }
 }

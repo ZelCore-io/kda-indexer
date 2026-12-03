@@ -2425,3 +2425,320 @@ async fn fix3_oracle_count_short_is_settled_on_the_node() {
     assert!(un.contains(&total), "{note}");
     assert!(note.contains("node reads per compare"), "{note}");
 }
+
+/// The stock self-transfer count class: a `transfers(accountName, chainId)` document the count
+/// walk can page.
+fn st_ops(dir: &std::path::Path) -> std::path::PathBuf {
+    let ops = dir.join("ops");
+    std::fs::create_dir_all(&ops).unwrap();
+    let q = "query QH7($accountName: String, $chainId: String, $first: Int, $after: String) { \
+             transfers(accountName: $accountName, chainId: $chainId, first: $first, \
+             after: $after) { totalCount pageInfo { hasNextPage endCursor } edges { cursor \
+             node { requestKey chainId height blockHash orderIndex senderAccount \
+             receiverAccount amount } } } }";
+    std::fs::write(ops.join("QH7.graphql"), format!("# kdx: oracle\n{q}\n")).unwrap();
+    ops
+}
+
+/// Transfer row `i` of the synthetic account `k:s` (`from` -> `to`), at height 100 + i.
+fn st_row(i: u64, from: &str, to: &str) -> Value {
+    let h = 100 + i;
+    json!({"cursor": "c", "node": {"requestKey": format!("rk{i:0>41}"), "chainId": "0",
+        "height": h, "blockHash": format!("B{h}"), "orderIndex": 0,
+        "senderAccount": from, "receiverAccount": to, "amount": "1.0"}})
+}
+
+/// 40 rows of `k:s`, rows 5, 17 and 30 self-transfers, the rest alternately sent and received.
+/// [`st_rows`] with stock's receiver copy of each self-transfer: 43 rows.
+fn twice_self() -> Vec<Value> {
+    let mut rows = st_rows();
+    rows.extend([5u64, 17, 30].map(|i| st_row(i, "k:s", "k:s")));
+    rows
+}
+
+fn st_rows() -> Vec<Value> {
+    (0..40u64)
+        .map(|i| match i {
+            5 | 17 | 30 => st_row(i, "k:s", "k:s"),
+            i if i % 2 == 0 => st_row(i, "k:s", "k:o"),
+            _ => st_row(i, "k:o", "k:s"),
+        })
+        .collect()
+}
+
+/// One count walk of a `transfers(accountName: "k:s", chainId: "0")` record: ours lists `ours`
+/// and counts `na`, the oracle lists `oracle` and counts `nb`. `extra_raw` adds a second raw
+/// difference; `walk_rows` is the walk's row cap. Returns (unexplained, diff, note).
+async fn st_walk(
+    ours: Vec<Value>,
+    na: u64,
+    oracle: Vec<Value>,
+    nb: u64,
+    extra_raw: bool,
+    walk_rows: usize,
+) -> (Vec<String>, Vec<DiffEntry>, String) {
+    st_walk_served(ours, na, na, oracle, nb, extra_raw, walk_rows).await
+}
+
+/// [`st_walk`] where ours' server answers the count `served`, the record holding `na`.
+async fn st_walk_served(
+    ours: Vec<Value>,
+    na: u64,
+    served: u64,
+    oracle: Vec<Value>,
+    nb: u64,
+    extra_raw: bool,
+    walk_rows: usize,
+) -> (Vec<String>, Vec<DiffEntry>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let nu = node_server(NodeMock::default()).await;
+    let au = ours_fn_server(walk_reply("transfers", ours, served)).await;
+    let bu = ours_fn_server(walk_reply("transfers", oracle, nb)).await;
+    let ops = st_ops(dir.path());
+    let ctx = Ctx::new(c3_cfg(&nu, &au, &bu, dir.path(), &ops, ""))
+        .await
+        .unwrap();
+    ctx.gql
+        .walk_rows
+        .store(walk_rows, std::sync::atomic::Ordering::Relaxed);
+    let op = ctx.gql.ops.iter().find(|o| o.stem == "QH7").unwrap();
+    let (ta, tb) = (&ctx.targets["a"], &ctx.targets["b"]);
+    let vars = h7_vars(&[
+        ("accountName", json!("k:s")),
+        ("chainId", json!("0")),
+        ("first", json!(20)),
+    ]);
+    let mut d = vec![DiffEntry {
+        path: "/data/transfers/totalCount".into(),
+        kind: DiffKind::Changed,
+        a: Some(json!(na)),
+        b: Some(json!(nb)),
+    }];
+    if extra_raw {
+        d.push(DiffEntry {
+            path: "/data/transfers/edges/0/node/amount".into(),
+            kind: DiffKind::Changed,
+            a: Some(json!("1.0")),
+            b: Some(json!("2.0")),
+        });
+    }
+    let mut note = None;
+    let mut st = Reads::default();
+    ctx.gql_count_walk(
+        ta,
+        tb,
+        op,
+        &vars,
+        &mut d,
+        &mut note,
+        7_000_000,
+        u64::MAX,
+        &mut st,
+    )
+    .await;
+    (c3_unexplained(&ctx, &d), d, note.unwrap_or_default())
+}
+
+/// Stock counts `transfers(accountName)` as sent plus received, so each self-transfer twice.
+/// Settled only when ours' whole list is walked, ours' count is its rows, stock's walked rows
+/// are ours' rows, and stock's count less ours' is exactly ours' self-transfers. Ours wrong
+/// (its count off its list, a row missing, a self-transfer mislabelled), a gap that is
+/// negative or not the self-transfer count, a list past the walk budget, or another raw
+/// difference stays unexplained.
+#[tokio::test]
+async fn stock_self_transfer_count_is_settled_only_by_ours_rows_and_the_identity() {
+    use crate::graphql_window::{COUNT_WALK_CAPPED_PATH, STOCK_SELF_TRANSFER_COUNT_PATH};
+    let total = "/data/transfers/totalCount".to_string();
+    let cap = crate::graphql_window::COUNT_WALK_ROWS;
+
+    // Explained: 40 rows, 3 self-transfers, stock 43.
+    let (un, d, note) = st_walk(st_rows(), 40, st_rows(), 43, false, cap).await;
+    assert!(un.is_empty(), "{un:?} {d:?} {note}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == STOCK_SELF_TRANSFER_COUNT_PATH)
+        .expect("the class hit");
+    assert_eq!(hit.a.as_ref().unwrap()["selfTransfers"], json!(3));
+    assert_eq!(hit.a.as_ref().unwrap()["walked"], json!(40));
+    assert_eq!(hit.b.as_ref().unwrap()["count"], json!(43));
+    assert!(d.iter().all(|e| e.path != total));
+
+    // Explained too when stock's list repeats its self-transfers (sender and receiver copies).
+    let mut twice = st_rows();
+    twice.extend([5u64, 17, 30].map(|i| st_row(i, "k:s", "k:s")));
+    let (un, _, note) = st_walk(st_rows(), 40, twice.clone(), 43, false, cap).await;
+    assert!(un.is_empty(), "{un:?} {note}");
+
+    // Ours' count one off its own list (beyond the self-transfers): refused, by the identity
+    // when stock's count is right, and by ours' own rows when the gap still matches.
+    let (un, _, note) = st_walk(st_rows(), 39, st_rows(), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    let (un, _, note) = st_walk(st_rows(), 41, st_rows(), 44, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled: ours counts 41 and lists 40 rows"),
+        "{note}"
+    );
+
+    // Ours misses a row (count and list agree) that stock lists: refused.
+    let mut short = st_rows();
+    short.remove(8);
+    let (un, _, note) = st_walk(short.clone(), 39, st_rows(), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    assert!(
+        note.contains("the oracle lists a row ours does not"),
+        "{note}"
+    );
+    // ... and with stock missing it too, the identity alone refuses (gap 4, 3 self).
+    let (un, _, note) = st_walk(short.clone(), 39, short, 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    assert!(
+        note.contains("stock's count less ours is 4, ours lists 3 self-transfers"),
+        "{note}"
+    );
+
+    // Ours mislabels a self-transfer (receiver wrong): 2 self-transfers against a gap of 3.
+    let mut wrong = st_rows();
+    wrong[17] = st_row(17, "k:s", "k:o");
+    let (un, _, note) = st_walk(wrong, 40, st_rows(), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    assert!(note.contains("ours lists 2 self-transfers"), "{note}");
+
+    // A row naming the account on neither side: refused.
+    let mut foreign = st_rows();
+    foreign[3] = st_row(3, "k:o", "k:x");
+    let (un, _, note) = st_walk(foreign, 40, st_rows(), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    assert!(note.contains("names the account on neither side"), "{note}");
+
+    // The gap is not the self-transfer count.
+    let (un, _, note) = st_walk(st_rows(), 40, st_rows(), 44, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("stock self-transfer count not settled"),
+        "{note}"
+    );
+    assert!(note.contains("stock's count less ours is 4"), "{note}");
+
+    // A negative gap (stock below ours) is never this class.
+    let (un, d, note) = st_walk(st_rows(), 40, st_rows(), 38, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(!note.contains("self-transfer"), "{note}");
+    assert!(d.iter().all(|e| e.path != STOCK_SELF_TRANSFER_COUNT_PATH));
+
+    // Ours' list past the walk budget: capped, unexplained.
+    let (un, d, note) = st_walk(st_rows(), 40, st_rows(), 43, false, 30).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(d.iter().any(|e| e.path == COUNT_WALK_CAPPED_PATH), "{d:?}");
+    assert!(d.iter().all(|e| e.path != STOCK_SELF_TRANSFER_COUNT_PATH));
+
+    // Another raw difference beside the count: the walk is not applied.
+    let (un, d, _) = st_walk(st_rows(), 40, st_rows(), 43, true, cap).await;
+    assert!(un.contains(&total), "{un:?}");
+    assert!(d.iter().all(|e| e.path != STOCK_SELF_TRANSFER_COUNT_PATH));
+}
+
+/// L1: rows without their transfer index share their transaction's key, so a self-transfer
+/// and its gas transfer look like one row. Two faults of ours then compensate: ours drops the
+/// gas transfer (k:s to the miner, the self-transfer's request key) and labels a plain row a
+/// self-transfer. Counts, sets and the gap all match; only the index rule refuses. And a stock
+/// key repeated past a self-transfer's two copies is refused even with indexes.
+#[tokio::test]
+async fn stock_self_transfer_count_needs_indexed_rows_and_at_most_two_copies() {
+    use crate::graphql_window::STOCK_SELF_TRANSFER_COUNT_PATH;
+    let total = "/data/transfers/totalCount".to_string();
+    let cap = crate::graphql_window::COUNT_WALK_ROWS;
+    let unindexed = |rows: Vec<Value>| -> Vec<Value> {
+        rows.into_iter()
+            .map(|mut r| {
+                r["node"].as_object_mut().unwrap().remove("orderIndex");
+                r
+            })
+            .collect()
+    };
+    // Stock: the 40 rows, the gas transfer of self-transfer 5, and each self-transfer's
+    // receiver copy: 44.
+    let mut stock = st_rows();
+    stock.push(st_row(5, "k:s", "k:miner"));
+    stock.extend([5u64, 17, 30].map(|i| st_row(i, "k:s", "k:s")));
+    // Ours: no gas row, and row 8 (k:s to k:o) labelled a self-transfer: 40 rows, 4 "self".
+    let mut ours = st_rows();
+    ours[8] = st_row(8, "k:s", "k:s");
+    let (un, d, note) = st_walk(unindexed(ours), 40, unindexed(stock), 44, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(d.iter().all(|e| e.path != STOCK_SELF_TRANSFER_COUNT_PATH));
+    assert!(note.contains("selects no transfer index"), "{note}");
+
+    // Unindexed but otherwise right: still refused (the identity is not decidable).
+    let mut stock = st_rows();
+    stock.extend([5u64, 17, 30].map(|i| st_row(i, "k:s", "k:s")));
+    let (un, _, note) = st_walk(unindexed(st_rows()), 40, unindexed(stock), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(note.contains("selects no transfer index"), "{note}");
+
+    // I1, a swap: ours lists a phantom row (99) in place of row 8, its count still 40.
+    // Only the subset check refuses it (the sets have the same size and the gap matches).
+    let mut swap = st_rows();
+    swap[8] = st_row(99, "k:s", "k:o");
+    let (un, _, note) = st_walk(swap, 40, twice_self(), 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(
+        note.contains("the oracle lists a row ours does not"),
+        "{note}"
+    );
+
+    // Indexed, stock lists self-transfer 5 three times (count 43, gap 3): refused.
+    let mut thrice = st_rows();
+    thrice.extend([5u64, 5].map(|i| st_row(i, "k:s", "k:s")));
+    let (un, _, note) = st_walk(st_rows(), 40, thrice, 43, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(note.contains("self-transfer more than twice"), "{note}");
+}
+
+/// L3: live, the walk runs after the record. Ours undercounts by one; between the record and
+/// the walk a reorg removed two plain rows and added a self-transfer, so the walked list (40
+/// rows, 4 self-transfers) matches the record's count (40) and the gap (44 - 40). Ours' count,
+/// read again after the walk, is still one short (39): refused.
+#[tokio::test]
+async fn stock_self_transfer_count_rereads_ours_count_after_a_live_walk() {
+    use crate::graphql_window::STOCK_SELF_TRANSFER_COUNT_PATH;
+    let total = "/data/transfers/totalCount".to_string();
+    let cap = crate::graphql_window::COUNT_WALK_ROWS;
+    // After the reorg: 40 rows, 4 self-transfers (8 now one too); stock walks the same.
+    let mut after = st_rows();
+    after[8] = st_row(8, "k:s", "k:s");
+    let mut stock = after.clone();
+    stock.extend([5u64, 8, 17, 30].map(|i| st_row(i, "k:s", "k:s")));
+    // The record: ours 40, stock 44 (gap 4 = the 4 self-transfers walked).
+    // Ours' server now answers 39: its count is still one short of its list.
+    let (un, d, note) = st_walk_served(after.clone(), 40, 39, stock.clone(), 44, false, cap).await;
+    assert!(un.contains(&total), "{note}");
+    assert!(d.iter().all(|e| e.path != STOCK_SELF_TRANSFER_COUNT_PATH));
+    assert!(
+        note.contains("ours' count re-read after the walk is 39, not 40"),
+        "{note}"
+    );
+    // The same with ours' count right on the re-read: explained.
+    let (un, _, note) = st_walk_served(after, 40, 40, stock, 44, false, cap).await;
+    assert!(un.is_empty(), "{un:?} {note}");
+}

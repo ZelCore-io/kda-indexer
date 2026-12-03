@@ -61,6 +61,29 @@ pub const WINDOW_PATH: &str = "/~graphql-h7-window-referee";
 pub const ROW_PATH: &str = "/~graphql-h7-row";
 /// The tag that keeps matched rows paired through `normalize_gql`'s tie sort.
 pub const ALIGN_KEY: &str = "kdxH7";
+/// Unknown-hash node checks (`graphql-unknown-block-hash`) one run makes at most. Each holds
+/// the shared header limiter for about 22 reads; past the cap a record stays
+/// `/~oracle-fault-ours-unchecked` (the note names the cap).
+pub const UNKNOWN_HASH_CHECKS: usize = 10;
+
+/// The node's cut as the unknown-hash check last read it: its lowest chain height over the
+/// current graph, and one chain's cut header (the positive control).
+#[derive(Clone, Debug)]
+pub(crate) struct NodeFloor {
+    pub(crate) floor: u64,
+    pub(crate) chain: u8,
+    pub(crate) hash: String,
+    pub(crate) height: u64,
+}
+
+/// A run's unknown-hash state: the node's cut once read, and each hash proven absent with the
+/// node floor of its proof.
+#[derive(Default, Debug)]
+pub(crate) struct UnknownHash {
+    pub(crate) cut: Option<NodeFloor>,
+    pub(crate) proven: HashMap<String, u64>,
+}
+
 /// Node reads per compare at most (single-row reads, both sides together; the orderIndex check, the
 /// `payload.data` matcher and the window referee share it).
 pub const NODE_READS: usize = 300;
@@ -93,6 +116,10 @@ pub const ORACLE_LIST_OVER_COUNT_PATH: &str = "/~graphql-r97-oracle-list-over-co
 /// confirms that row as sent by the account in a canonical block (allowlist id
 /// `graphql-oracle-count-short`).
 pub const ORACLE_COUNT_SHORT_PATH: &str = "/~graphql-oracle-count-short";
+/// The count walk's hit for stock's `transfers(accountName)` totalCount, which counts a
+/// self-transfer twice (once as sender, once as receiver): stock's count less ours equals the
+/// self-transfers in ours' walked list (allowlist id `graphql-stock-self-transfer-count`).
+pub const STOCK_SELF_TRANSFER_COUNT_PATH: &str = "/~graphql-stock-self-transfer-count";
 /// The walk passed [`COUNT_WALK_ROWS`] rows on a side, "count walk capped"
 /// (unexplained, its own reason; never allowlisted).
 pub const COUNT_WALK_CAPPED_PATH: &str = "/~graphql-count-walk-capped";
@@ -665,8 +692,10 @@ pub fn same_amount(a: &Value, b: &Value, f64_ok: bool) -> bool {
     if matches!((dc(&x), dc(&y)), (Some(p), Some(q)) if p == q) {
         return true;
     }
-    f64_ok
-        && matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(p), Ok(q)) if p.is_finite() && p == q)
+    // One f64 rounding only between canonical values whose f64 is finite and nonzero when
+    // the value is: an out-of-range exponent or an f64 under- or overflow never matches.
+    let cf = crate::diff::canonical_f64;
+    f64_ok && matches!((cf(&x), cf(&y)), (Some(p), Some(q)) if p == q)
 }
 
 fn is_number(v: &Value) -> bool {
@@ -3685,6 +3714,155 @@ fn entry(path: &str, a: Option<Value>, b: Option<Value>) -> DiffEntry {
     }
 }
 
+/// The stock self-transfer count class (`graphql-stock-self-transfer-count`): a
+/// `transfers(accountName)` record whose only difference is the root `totalCount`, stock's
+/// `nb` above ours' `na`. Stock's count is its rows with the account as sender plus its rows
+/// with the account as receiver, so a self-transfer (sender = receiver = the account) counts
+/// twice. Settled from ours' whole walked list `wa` (the count walk's, within its row and
+/// byte budget) and the oracle's `wb`, with no read beyond the walk:
+///
+/// - the oracle's list was walked (`wb`), and its rows, by identity (each with its transfer
+///   index), are ours' rows: the same set, a repeat in it only of one of ours' self-transfers,
+///   and at most once (its sender and receiver copies);
+/// - ours' rows at or below `record_height` (the stored form's bound; live, all) are none above
+///   the oracle's height `max`, each has a decidable identity that holds its transfer index
+///   (so a self-transfer and its gas transfer never share a key), none repeats, and ours'
+///   count `na` is their number;
+/// - each names the account as sender or receiver, both selected as strings;
+/// - at least one is a self-transfer, and `nb - na` is exactly their number.
+///
+/// Ours' count one off from its list, a row ours lacks or adds (either kind), or a row
+/// whose sender or receiver ours has wrong breaks one of these. Live, the caller also reads
+/// ours' count again after the walk and requires it to be `na` still. `Err`: why not.
+pub(crate) fn stock_self_transfer_count(
+    account: &str,
+    (na, nb): (u64, u64),
+    wa: &[Value],
+    wb: Option<&[Value]>,
+    max: u64,
+    record_height: u64,
+) -> Result<Vec<DiffEntry>, String> {
+    let root = "transfers";
+    let Some(wb) = wb else {
+        return Err("the oracle's list could not be walked".into());
+    };
+    let gap = nb
+        .checked_sub(na)
+        .filter(|g| *g > 0)
+        .ok_or_else(|| format!("stock's count {nb} is not above ours' {na}"))?;
+    let bounded = record_height < u64::MAX;
+    let mut keys = std::collections::HashSet::new();
+    let mut selfx = std::collections::HashSet::new();
+    let mut rows = 0u64;
+    for e in wa {
+        let id = prepared_id(e, root);
+        match id.height {
+            Some(h) if h > record_height => continue,
+            Some(h) if h > max => {
+                return Err(format!(
+                    "ours lists a row above the oracle's height {max}: {}",
+                    id.evidence()
+                ))
+            }
+            None if bounded => {
+                return Err("a row of ours has no height to bound the walk at".into())
+            }
+            _ => {}
+        }
+        let key = id
+            .key()
+            .ok_or_else(|| format!("a row of ours has no identity: {}", id.evidence()))?;
+        // Without its index a transfer's key is its transaction's: a self-transfer and its
+        // gas transfer would share one.
+        if !id.indexed() {
+            return Err(format!(
+                "a row of ours selects no transfer index: {}",
+                id.evidence()
+            ));
+        }
+        let node = e.get("node").unwrap_or(e);
+        let side = |f: &str| node.get(f).and_then(Value::as_str);
+        let (Some(from), Some(to)) = (side("senderAccount"), side("receiverAccount")) else {
+            return Err(format!(
+                "a row of ours selects no senderAccount and receiverAccount strings: {}",
+                id.evidence()
+            ));
+        };
+        if from != account && to != account {
+            return Err(format!(
+                "a row of ours names the account on neither side: {}",
+                id.evidence()
+            ));
+        }
+        if from == account && to == account {
+            selfx.insert(key.clone());
+        }
+        if !keys.insert(key) {
+            return Err(format!("ours lists a row twice: {}", id.evidence()));
+        }
+        rows += 1;
+    }
+    if rows != na {
+        return Err(format!("ours counts {na} and lists {rows} rows"));
+    }
+    let mut seen = std::collections::HashMap::<String, u32>::new();
+    for e in wb {
+        let id = prepared_id(e, root);
+        let key = id
+            .key()
+            .ok_or_else(|| format!("a row of the oracle's has no identity: {}", id.evidence()))?;
+        if !id.indexed() {
+            return Err(format!(
+                "a row of the oracle's selects no transfer index: {}",
+                id.evidence()
+            ));
+        }
+        if !keys.contains(&key) {
+            return Err(format!(
+                "the oracle lists a row ours does not: {}",
+                id.evidence()
+            ));
+        }
+        // A self-transfer at most twice (its sender and receiver copies); any other row once.
+        let n = seen.entry(key.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 && !selfx.contains(&key) {
+            return Err(format!(
+                "the oracle lists a row twice that is not a self-transfer: {}",
+                id.evidence()
+            ));
+        }
+        if *n > 2 {
+            return Err(format!(
+                "the oracle lists a self-transfer more than twice: {}",
+                id.evidence()
+            ));
+        }
+    }
+    if seen.len() != keys.len() {
+        return Err(format!(
+            "the oracle lists {} of ours' {} rows",
+            seen.len(),
+            keys.len()
+        ));
+    }
+    let n_self = selfx.len() as u64;
+    if n_self == 0 {
+        return Err("ours lists no self-transfer of the account".into());
+    }
+    if gap != n_self {
+        return Err(format!(
+            "stock's count less ours is {gap}, ours lists {n_self} self-transfers"
+        ));
+    }
+    Ok(vec![entry(
+        STOCK_SELF_TRANSFER_COUNT_PATH,
+        Some(json!({"count": na, "walked": rows, "selfTransfers": n_self,
+            "bound": bounded.then_some(record_height)})),
+        Some(json!({"count": nb, "walked": wb.len(), "distinct": seen.len()})),
+    )])
+}
+
 /// The name of the root connection field of `data`.
 /// The root list of `body` that selects `edges` but no `pageInfo`.
 fn bare_root(body: &Value) -> Option<String> {
@@ -4968,6 +5146,39 @@ impl Ctx {
             Err(e) => Err(e.clone()),
         };
         match both {
+            // Stock counts `transfers(accountName)` as the rows sent plus the rows received,
+            // so each self-transfer twice: settled from ours' walked list and the oracle's.
+            Err((capped, why)) if root == "transfers" && nb > na => {
+                let walked = wb.as_ref().ok().map(Vec::as_slice);
+                let settled = crate::graphql::self_transfer_account(op, vars).and_then(|acct| {
+                    stock_self_transfer_count(&acct, (na, nb), &wa, walked, max, record_height)
+                });
+                // Live, the walk ran after the record: ours' count is read again after it
+                // and must still be `na`, so a change between the record and the walk (a
+                // reorg) cannot pair a wrong count with a list that happens to match it.
+                let settled = match settled {
+                    Ok(out) if record_height == u64::MAX => {
+                        st.ours += 1;
+                        self.gql_read_why(ta, &op.query, Value::Object(vars.clone()))
+                            .await
+                            .map_err(|e| format!("ours' count re-read failed: {}", e.text))
+                            .and_then(|d| match d.get(root).and_then(|r| r.get("totalCount")) {
+                                Some(n) if n.as_u64() == Some(na) => Ok(out),
+                                Some(n) => Err(format!(
+                                    "ours' count re-read after the walk is {n}, not {na}"
+                                )),
+                                None => Err("ours' count re-read has no totalCount".into()),
+                            })
+                    }
+                    r => r,
+                };
+                settled.map_err(|w| {
+                    (
+                        capped,
+                        format!("{why}; stock self-transfer count not settled: {w}"),
+                    )
+                })
+            }
             Err((capped, why)) if root == "transactions" && nb.checked_add(1) == Some(na) => {
                 // The oracle's list, when it could be walked, holds no row ours lacks.
                 let key = |e: &Value| prepared_id(e, root).rk;
@@ -5865,42 +6076,183 @@ impl Ctx {
             return v.clone();
         }
         self.h7_take(st)?;
+        let r = self
+            .header_by_hash(chain, hash)
+            .await
+            .map(|v| v.and_then(|v| v.get("height").and_then(Value::as_u64)));
+        st.by_hash.insert(hash.to_string(), r.clone());
+        r
+    }
+
+    /// One read of the node's header-by-hash route (`GET /chain/{c}/header/{hash}`, object
+    /// encoding) at [`crate::config::HEADER_RPS`], one read in flight: `Ok(None)` only on a
+    /// 404, `Ok(Some(header))` on a 200 with a JSON body, `Err` on anything else. The caller
+    /// takes the read from the budget ([`Ctx::h7_take`]).
+    async fn header_by_hash(&self, chain: u8, hash: &str) -> Result<Option<Value>, String> {
         let (client, limiter) = self.gql.header_reader(self.cfg.node.timeout_ms);
         let path = format!(
             "chainweb/0.0/{}/chain/{chain}/header/{hash}",
             self.cfg.network
         );
-        let r = async {
-            let url = self
-                .node
-                .base()
-                .join(&path)
-                .map_err(|e| format!("header url: {e}"))?;
-            let _slot = limiter.slot().await;
-            limiter.acquire().await;
-            let resp = client
-                .get(url)
-                .header("Accept", "application/json;blockheader-encoding=object")
-                .send()
-                .await
-                .map_err(|e| format!("header read failed: {e}"))?;
-            match resp.status().as_u16() {
-                404 => Ok(None),
-                200 => {
-                    let body = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("header read failed: {e}"))?;
-                    let v: Value = serde_json::from_slice(&body)
-                        .map_err(|e| format!("header is not JSON: {e}"))?;
-                    Ok(v.get("height").and_then(Value::as_u64))
+        let url = self
+            .node
+            .base()
+            .join(&path)
+            .map_err(|e| format!("header url: {e}"))?;
+        let _slot = limiter.slot().await;
+        limiter.acquire().await;
+        let resp = client
+            .get(url)
+            .header("Accept", "application/json;blockheader-encoding=object")
+            .send()
+            .await
+            .map_err(|e| format!("header read failed: {e}"))?;
+        match resp.status().as_u16() {
+            404 => Ok(None),
+            200 => {
+                let body = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("header read failed: {e}"))?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| format!("header is not JSON: {e}"))?;
+                Ok(Some(v))
+            }
+            s => Err(format!("header read failed: HTTP {s}")),
+        }
+    }
+
+    /// No chain of the node holds block `hash`, and the node's 404 means that: the class
+    /// `graphql-unknown-block-hash` (see [`crate::graphql::unknown_block_candidate`]).
+    ///
+    /// 1. Ours' tip is read (`lastBlockHeight`, after ours answered, so at or above ours' tip
+    ///    then). A proof for the same hash earlier in the run is reused when its node floor
+    ///    is at or above that tip (no node read).
+    /// 2. At most [`UNKNOWN_HASH_CHECKS`] node checks a run; past it, `Err` (the cap).
+    /// 3. Freshness: the node's cut (read once a run, again only when ours' tip passes it)
+    ///    has every chain of the current graph at or above ours' tip, so the node holds every
+    ///    block ours can hold; else `Err` (the node behind or resyncing).
+    /// 4. Positive control: the same header-by-hash route answers the cut's own header on one
+    ///    chain (a 200 with that hash and height), so a 404 is not a route that answers 404
+    ///    to everything (a wrong network segment, base path or proxy).
+    /// 5. The route answers 404 on every chain of the graph (20 on mainnet).
+    ///
+    /// Node reads go under the compare's cap and the run's budget ([`Ctx::h7_take`]) at the
+    /// header rate. `Ok`: the note. `Err` at the first failed step, a chain that answers a
+    /// header (the node holds the block there, canonical or not), any other status or failed
+    /// read, or an empty graph: why.
+    pub(crate) async fn node_lacks_block(
+        &self,
+        ta: &Target,
+        hash: &str,
+        st: &mut Reads,
+    ) -> Result<String, String> {
+        let chains = self.graph.chains_at(u64::MAX).to_vec();
+        let Some(&first) = chains.first() else {
+            return Err("the node's chain graph names no chain".into());
+        };
+        st.ours += 1;
+        let tip = self
+            .gql_read_why(ta, "query { lastBlockHeight }", json!({}))
+            .await
+            .map_err(|e| format!("ours' tip read failed: {}", e.text))?;
+        let tip = tip
+            .get("lastBlockHeight")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .ok_or_else(|| format!("ours' tip read gave no height: {tip}"))?;
+        let reused = self.gql.unknown_hash_state().proven.get(hash).copied();
+        if let Some(floor) = reused.filter(|f| *f >= tip) {
+            return Ok(format!(
+                "proven earlier in this run: the node's header-by-hash 404 on all {} chains, \
+                 its lowest chain at {floor}, ours' tip {tip}",
+                chains.len()
+            ));
+        }
+        if !self.gql.take_unknown_hash_check() {
+            return Err(format!(
+                "the run's cap of {UNKNOWN_HASH_CHECKS} unknown-hash node checks is reached"
+            ));
+        }
+        let cached = self.gql.unknown_hash_state().cut.clone();
+        let cut = match cached {
+            Some(c) if c.floor >= tip => c,
+            _ => {
+                self.h7_take(st)?;
+                let cut = self
+                    .node
+                    .cut()
+                    .await
+                    .map_err(|e| format!("cut read failed: {e}"))?;
+                let mut floor = u64::MAX;
+                for c in &chains {
+                    let e = cut
+                        .hashes
+                        .get(c)
+                        .ok_or_else(|| format!("the node's cut has no chain {c}"))?;
+                    floor = floor.min(e.height);
                 }
-                s => Err(format!("header read failed: HTTP {s}")),
+                let e = &cut.hashes[&first];
+                let c = NodeFloor {
+                    floor,
+                    chain: first,
+                    hash: e.hash.clone(),
+                    height: e.height,
+                };
+                self.gql.unknown_hash_state().cut = Some(c.clone());
+                c
+            }
+        };
+        if cut.floor < tip {
+            return Err(format!(
+                "the node is behind: its lowest chain is at height {}, ours' tip at {tip}",
+                cut.floor
+            ));
+        }
+        self.h7_take(st)?;
+        match self.header_by_hash(cut.chain, &cut.hash).await {
+            Ok(Some(h))
+                if h.get("hash").and_then(Value::as_str) == Some(cut.hash.as_str())
+                    && h.get("height").and_then(Value::as_u64) == Some(cut.height) => {}
+            Ok(Some(h)) => {
+                return Err(format!(
+                    "positive control: the node's header for its cut hash on chain {} is not \
+                     that header: {h}",
+                    cut.chain
+                ))
+            }
+            Ok(None) => {
+                return Err(format!(
+                    "positive control: the node's header-by-hash route answers 404 for its \
+                     own cut header on chain {}",
+                    cut.chain
+                ))
+            }
+            Err(w) => return Err(format!("positive control: chain {}: {w}", cut.chain)),
+        }
+        for &c in &chains {
+            self.h7_take(st)?;
+            match self.header_by_hash(c, hash).await {
+                Ok(None) => {}
+                Ok(Some(h)) => {
+                    return Err(format!(
+                        "the node holds the block on chain {c} (height {})",
+                        h.get("height").map_or("unknown".into(), Value::to_string)
+                    ))
+                }
+                Err(w) => return Err(format!("chain {c}: {w}")),
             }
         }
-        .await;
-        st.by_hash.insert(hash.to_string(), r.clone());
-        r
+        self.gql
+            .unknown_hash_state()
+            .proven
+            .insert(hash.to_string(), cut.floor);
+        Ok(format!(
+            "the node's header-by-hash 404 on all {} chains, its lowest chain at {} (ours' tip \
+             {tip}), its own cut header on chain {} found by the same route",
+            chains.len(),
+            cut.floor,
+            cut.chain
+        ))
     }
 
     /// The chain of a row that selects none: ours' block for its block hash, else ours'
@@ -7073,6 +7425,24 @@ mod tests {
     /// the gas payer is the node's FIRST TRANSFER event (the gas transfer), not the last: a tx that
     /// pays gas, then receives a cross-chain transfer or moves a token, is inside the account's
     /// filter; a tx whose first TRANSFER is someone else's is outside it.
+    /// M2: one f64 rounding never matches an exponent past MAX_DECIMAL_EXP or an f64 under- or
+    /// overflow (ours `1e-999999999999` is not the oracle's `0`).
+    #[test]
+    fn m2_same_amount_refuses_out_of_range_at_f64() {
+        let s = |t: &str| json!(t);
+        assert!(!same_amount(&s("1e-999999999999"), &s("0"), true));
+        assert!(!same_amount(&s("0"), &s("1e-999999999999"), true));
+        assert!(!same_amount(&s("1e-400"), &s("2e-400"), true));
+        assert!(!same_amount(&s("1e400"), &s("2e400"), true));
+        assert!(!same_amount(
+            &json!({"decimal": "1e999999999999"}),
+            &s("1e999999999998"),
+            true
+        ));
+        assert!(same_amount(&s("0.1"), &s("0.1000000000000000000001"), true));
+        assert!(same_amount(&s("1.50"), &json!({"decimal": "1.5"}), false));
+    }
+
     #[test]
     fn fix3_h7_gas_payer_is_the_first_transfer() {
         let q = "query Q($accountName: String, $first: Int) { transactions(accountName: \
@@ -7489,5 +7859,50 @@ mod tests {
         assert!(bad_result_is(&json!(ours("")), Some(&node)));
         assert!(bad_result_is(&json!(ours("<toplevel>:0")), Some(&node)));
         assert!(!bad_result_is(&json!(ours("other")), Some(&node)));
+    }
+
+    /// The stock self-transfer count proof over ours' and the oracle's walked rows: refusals
+    /// the count-walk tests do not reach (no oracle list, a row above the oracle's height,
+    /// ours repeating a row, the oracle repeating a row that is not a self-transfer, no
+    /// sender selected, no self-transfer at all).
+    #[test]
+    fn stock_self_transfer_count_refuses_each_unproven_case() {
+        let row = |i: u64, from: &str, to: &str| {
+            let h = 100 + i;
+            json!({"cursor": "c", "node": {"requestKey": format!("rk{i:0>41}"),
+                "chainId": "0", "height": h, "blockHash": format!("B{h}"), "orderIndex": 0,
+                "senderAccount": from, "receiverAccount": to, "amount": "1"}})
+        };
+        let rows = vec![
+            row(0, "k:s", "k:s"),
+            row(1, "k:s", "k:o"),
+            row(2, "k:o", "k:s"),
+        ];
+        let f = |wa: &[Value], wb: Option<&[Value]>, na, nb, max| {
+            stock_self_transfer_count("k:s", (na, nb), wa, wb, max, u64::MAX)
+        };
+        let hit = f(&rows, Some(&rows), 3, 4, 1_000).unwrap();
+        assert_eq!(hit[0].path, STOCK_SELF_TRANSFER_COUNT_PATH);
+        let err = |r: Result<Vec<DiffEntry>, String>| r.unwrap_err();
+        assert!(err(f(&rows, None, 3, 4, 1_000)).contains("could not be walked"));
+        assert!(err(f(&rows, Some(&rows), 3, 2, 1_000)).contains("not above"));
+        assert!(err(f(&rows, Some(&rows), 3, 4, 101)).contains("above the oracle's height"));
+        let rep = [rows.clone(), vec![row(1, "k:s", "k:o")]].concat();
+        assert!(err(f(&rep, Some(&rows), 4, 5, 1_000)).contains("ours lists a row twice"));
+        assert!(err(f(&rows, Some(&rep), 3, 4, 1_000)).contains("not a self-transfer"));
+        let mut blind = rows.clone();
+        blind[1]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("senderAccount");
+        assert!(err(f(&blind, Some(&rows), 3, 4, 1_000)).contains("selects no senderAccount"));
+        let plain = vec![row(1, "k:s", "k:o"), row(2, "k:o", "k:s")];
+        assert!(err(f(&plain, Some(&plain), 2, 3, 1_000)).contains("no self-transfer"));
+        assert!(err(f(&rows, Some(&rows[..2]), 3, 4, 1_000)).contains("lists 2 of ours' 3"));
+        // The stored form bounds ours at the record's height; a row with no height refuses.
+        let mut nohead = rows.clone();
+        nohead[2]["node"].as_object_mut().unwrap().remove("height");
+        let r = stock_self_transfer_count("k:s", (3, 4), &nohead, Some(&rows), 1_000, 500);
+        assert!(err(r).contains("no height"));
     }
 }

@@ -379,8 +379,18 @@ pub fn json_exact_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The largest canonical exponent, either sign, a decimal may have to be canonical
+/// ([`decimal_canon`]). Kadena amounts have at most a few dozen digits; a larger exponent from
+/// either side (`1e999999999999`) is not canonical, so it never compares equal to a different
+/// value and never sizes an allocation (writing it out in full would take |exponent| bytes).
+pub const MAX_DECIMAL_EXP: i64 = 1000;
+
 /// A JSON number's exact decimal value as `(negative, significant digits, exponent)`, so
-/// `9.99`, `9.990` and `999e-2` compare equal. `None` for anything that is not a number.
+/// `9.99`, `9.990` and `999e-2` compare equal. `None` for anything that is not a number, and
+/// for a nonzero number whose canonical exponent is past [`MAX_DECIMAL_EXP`] either way
+/// (checked arithmetic first: a wrapped exponent would make `10e9223372036854775807` equal
+/// `1e-9223372036854775808`), so such a value never compares equal to a different one. Zero is
+/// zero at any exponent.
 pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
     let (neg, t) = match t.strip_prefix('-') {
         Some(r) => (true, r),
@@ -395,12 +405,16 @@ pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
         return None;
     }
     let all = format!("{int}{frac}");
-    let mut exp = exp - frac.len() as i64;
     let digits = all.trim_start_matches('0');
     let trimmed = digits.trim_end_matches('0');
-    exp += (digits.len() - trimmed.len()) as i64;
     if trimmed.is_empty() {
         return Some((false, String::new(), 0));
+    }
+    let exp = exp
+        .checked_sub(i64::try_from(frac.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    if !(-MAX_DECIMAL_EXP..=MAX_DECIMAL_EXP).contains(&exp) {
+        return None;
     }
     Some((neg, trimmed.to_string(), exp))
 }
@@ -441,16 +455,34 @@ pub fn exact_decimal_text(v: &Value) -> Option<String> {
         return Some("0".into());
     }
     let sign = if neg { "-" } else { "" };
-    if exp >= 0 {
-        return Some(format!("{sign}{digits}{}", "0".repeat(exp as usize)));
+    // `exact_decimal` keeps the exponent within MAX_DECIMAL_EXP; checked again here, so the
+    // zeros written out never exceed it whatever the caller.
+    if !(-MAX_DECIMAL_EXP..=MAX_DECIMAL_EXP).contains(&exp) {
+        return None;
     }
-    let point = digits.len() as i64 + exp;
+    if exp >= 0 {
+        let zeros = usize::try_from(exp).ok()?;
+        return Some(format!("{sign}{digits}{}", "0".repeat(zeros)));
+    }
+    let point = i64::try_from(digits.len()).ok()?.checked_add(exp)?;
     Some(if point > 0 {
-        let (i, f) = digits.split_at(point as usize);
+        let (i, f) = digits.split_at(usize::try_from(point).ok()?);
         format!("{sign}{i}.{f}")
     } else {
-        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+        let zeros = usize::try_from(point.checked_neg()?).ok()?;
+        format!("{sign}0.{}{digits}", "0".repeat(zeros))
     })
+}
+
+/// A decimal text's f64 value for the comparisons that allow one f64 rounding, only when the
+/// text is canonical ([`decimal_canon`]: an exponent past [`MAX_DECIMAL_EXP`] is not) and the
+/// f64 is finite and nonzero exactly when the decimal is. `None` otherwise, so an overflow to
+/// infinity or an underflow to zero never makes two different values compare equal
+/// (`1e-400` is not `0`, `1e400` is not `2e400`).
+pub fn canonical_f64(t: &str) -> Option<f64> {
+    let (_, digits, _) = decimal_canon(t)?;
+    let f = t.parse::<f64>().ok()?;
+    (f.is_finite() && (f == 0.0) == digits.is_empty()).then_some(f)
 }
 
 /// JSON path of the visible allowlist hit for [`cut_to_common_depth`].
@@ -755,5 +787,108 @@ mod exact_eq_tests {
             &j(r#"{"gasPrice": 0.00000001}"#)
         ));
         assert!(!json_exact_eq(&Value::Null, &json!(false)));
+    }
+
+    /// The canonical exponent is checked arithmetic: past the `i64` bounds the value is not
+    /// canonical (`None`), so it never compares equal to a different value. Unchecked, the
+    /// wrapped pair below compared equal in release builds and panicked in debug ones.
+    #[test]
+    fn decimal_canon_exponent_overflow_is_not_canonical() {
+        let (max, min) = (i64::MAX, i64::MIN);
+        // Trailing zeros push the exponent above i64::MAX; a fraction pushes it below MIN.
+        assert_eq!(decimal_canon(&format!("10e{max}")), None);
+        assert_eq!(decimal_canon(&format!("-10e{max}")), None);
+        assert_eq!(decimal_canon(&format!("1.5e{min}")), None);
+        // The wrapped pair: different values, never equal.
+        let (a, b) = (format!("10e{max}"), format!("1e{min}"));
+        assert!(!json_exact_eq(&j(&a), &j(&b)), "{a} vs {b}");
+        assert!(!same_exact_decimal(&json!(a), &json!(b)));
+        let (va, vb) = (j(&format!("[{a}]")), j(&format!("[{b}]")));
+        assert!(!diff(&va, &vb).is_empty(), "{a} vs {b}");
+        // At the i64 bounds the exponent is past MAX_DECIMAL_EXP: not canonical either.
+        assert_eq!(decimal_canon(&b), None);
+        assert_eq!(decimal_canon(&format!("1e{max}")), None);
+        assert_eq!(decimal_canon(&format!("10e{}", max - 1)), None);
+        assert_eq!(decimal_canon(&format!("1.5e{}", min + 1)), None);
+        // Zero is zero at any exponent.
+        assert_eq!(decimal_canon(&format!("0.0e{min}")), decimal_canon("0"));
+        assert_eq!(decimal_canon(&format!("00e{max}")), decimal_canon("0"));
+    }
+
+    /// M2: no number from stock or ours sizes an allocation by its exponent, panics or aborts.
+    /// Written out in full, `1e999999999999` is a terabyte and `1e1000000000000000` aborted the
+    /// run (`handle_alloc_error`). An exponent past MAX_DECIMAL_EXP is not canonical, so every
+    /// reader gives `None`, and such a value never compares equal to a different one. The
+    /// canonical check comes first in each case, so the unfixed code fails it before it can
+    /// allocate.
+    #[test]
+    fn huge_exponents_are_not_canonical_and_never_allocate() {
+        let (max, min) = (i64::MAX, i64::MIN);
+        let cap = MAX_DECIMAL_EXP;
+        let huge = [
+            "1e999999999999".to_string(),
+            "1e-999999999999".to_string(),
+            "-1e999999999999".to_string(),
+            "-1e-999999999999".to_string(),
+            "1.5e999999999999".to_string(),
+            "1e1000000000000000".to_string(),
+            format!("1e{max}"),
+            format!("1e{min}"),
+            format!("-1e{max}"),
+            format!("9e{}", max - 1),
+            format!("1e{}", cap + 1),
+            format!("1e-{}", cap + 1),
+            format!("10e{cap}"),
+            format!("0.1e-{cap}"),
+            // Past the i64 bounds: the exponent does not parse.
+            "1e9223372036854775808".to_string(),
+            "1e-9223372036854775809".to_string(),
+        ];
+        for t in &huge {
+            assert_eq!(decimal_canon(t), None, "{t}");
+            let n = j(t);
+            assert!(n.is_number(), "{t}");
+            for v in [n.clone(), json!(t), json!({ "decimal": t })] {
+                assert_eq!(exact_decimal(&v), None, "{t}");
+                assert_eq!(exact_decimal_text(&v), None, "{t}");
+            }
+            assert_eq!(canonical_f64(t), None, "{t}");
+            // Never equal to a different value; the same text is still itself.
+            for other in ["0", "1", "-1", "1e1000", "1e-1000"] {
+                assert!(!json_exact_eq(&n, &j(other)), "{t} vs {other}");
+                assert!(!same_exact_decimal(&n, &j(other)), "{t} vs {other}");
+            }
+            assert!(json_exact_eq(&n, &n), "{t}");
+        }
+        // The same value written with another exponent is not shown equal (refused, never
+        // wrongly accepted).
+        assert!(!json_exact_eq(&j("1e999999999999"), &j("10e999999999998")));
+        assert!(!json_exact_eq(&j("1e-999999999999"), &j("1e-999999999998")));
+        assert!(!same_exact_decimal(
+            &j("1e-999999999999"),
+            &j("1e-999999999998")
+        ));
+        // At the cap it still canonicalises and writes out in full (bounded by the cap).
+        let at = |d: &str, e: i64| Some((false, d.to_string(), e));
+        assert_eq!(decimal_canon(&format!("1e{cap}")), at("1", cap));
+        assert_eq!(decimal_canon(&format!("1e-{cap}")), at("1", -cap));
+        let text = exact_decimal_text(&j(&format!("1e{cap}"))).unwrap();
+        assert_eq!(text.len(), 1 + 1000);
+        let text = exact_decimal_text(&j(&format!("1e-{cap}"))).unwrap();
+        assert_eq!(text.len(), 2 + 1000);
+        assert!(text.starts_with("0.000") && text.ends_with("01"), "{text}");
+        // Zero stays zero at any exponent, i64 bounds included.
+        for z in [
+            format!("0e{max}"),
+            format!("0e{min}"),
+            "0e999999999999".into(),
+        ] {
+            assert_eq!(exact_decimal_text(&j(&z)).as_deref(), Some("0"), "{z}");
+        }
+        // f64 under- and overflow never make different values equal.
+        assert_eq!(canonical_f64("1e-400"), None);
+        assert_eq!(canonical_f64("1e400"), None);
+        assert_eq!(canonical_f64("0"), Some(0.0));
+        assert_eq!(canonical_f64("1.5"), Some(1.5));
     }
 }
