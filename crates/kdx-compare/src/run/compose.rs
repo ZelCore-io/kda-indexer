@@ -41,6 +41,24 @@ fn remove_rows(v: &mut Value, rows: &[Value]) {
     }
 }
 
+/// Whether ours (`va`) lists a row of `only_a` (rows only ours lists) more than once: such a
+/// row settles nothing, since each copy would pass the node check on its own. A
+/// self-transfer (from = to, the same requestKey and idx) is listed twice by contract, as
+/// sender and as receiver (cwd does the same), so its two copies count as two rows. A third
+/// copy, or two of any other row, is a duplicate.
+pub(super) fn listed_more_than_once(va: &Value, only_a: &[Value]) -> bool {
+    let mut copies: HashMap<RowKey, (usize, bool)> = HashMap::new();
+    for r in va.as_array().into_iter().flatten() {
+        let c = copies.entry(row_key(r)).or_insert((0, true));
+        c.0 += 1;
+        c.1 &= is_self_transfer(r);
+    }
+    let allowed = |(n, selfx): (usize, bool)| n <= if selfx { 2 } else { 1 };
+    only_a
+        .iter()
+        .any(|r| copies.get(&row_key(r)).is_some_and(|&c| !allowed(c)))
+}
+
 /// A REST account row whose sender is its receiver (a non-empty account).
 fn is_self_transfer(r: &Value) -> bool {
     let acct = |k: &str| r.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -142,7 +160,11 @@ impl Ctx {
     /// `va` (ours) and `vb` (chainweb-data or kda-txs) is explained by exactly one rule's own
     /// check, or nothing moves (`Err`, with why):
     /// - a user row only ours lists: in ours' block on the node's `/poll`, with an event
-    ///   naming the account (cwd-missing-node / kdatxs-missing-node);
+    ///   naming the account (cwd-missing-node / kdatxs-missing-node); an account row also
+    ///   proven field by field on that `/poll` entry ([`Ctx::node_confirms`]); a /v1/txs row
+    ///   (no field proof) only when stock's page as fetched (`stock_rks`) does not list its
+    ///   request key at all, since a stock copy this rule drops as ours-limit-edge, or one
+    ///   in another block, could be the canonical one ours' row was carried over from;
     /// - a coinbase row only ours lists: the node's canonical block at its height is the
     ///   row's and pays the account the row's amount (cwd-missing-node-coinbase);
     /// - a row only the oracle lists: at or below ours' lowest height while ours held its
@@ -162,28 +184,14 @@ impl Ctx {
         full_a: bool,
         lowest_a: Option<u64>,
         horizon: Option<u64>,
+        stock_rks: &std::collections::HashSet<String>,
     ) -> Result<Vec<DiffEntry>, String> {
         let only_a = only_keys_in_first(va, vb);
         let only_b = only_keys_in_first(vb, va);
         if only_a.is_empty() && only_b.is_empty() {
             return Err("no one-sided row".into());
         }
-        // A row only ours lists that ours lists more than once settles nothing
-        // (each copy would pass the node check on its own).
-        // A self-transfer (from = to, the same requestKey and idx) is listed
-        // twice by contract, as sender and as receiver (cwd does the same), so its two copies
-        // count as two rows. A third copy, or two of any other row, is a duplicate.
-        let mut copies: HashMap<RowKey, (usize, bool)> = HashMap::new();
-        for r in va.as_array().into_iter().flatten() {
-            let c = copies.entry(row_key(r)).or_insert((0, true));
-            c.0 += 1;
-            c.1 &= is_self_transfer(r);
-        }
-        let allowed = |(n, selfx): (usize, bool)| n <= if selfx { 2 } else { 1 };
-        if only_a
-            .iter()
-            .any(|r| copies.get(&row_key(r)).is_some_and(|&c| !allowed(c)))
-        {
+        if listed_more_than_once(va, &only_a) {
             return Err("a row only ours lists is listed more than once".into());
         }
         let lowest = lowest_a;
@@ -231,10 +239,17 @@ impl Ctx {
             .iter()
             .cloned()
             .partition(|r| r.get("requestKey").and_then(Value::as_str) == Some("<coinbase>"));
+        if kdatxs && stock_lists_request_key(stock_rks, &users) {
+            return Err(
+                "stock lists the request key of a /v1/txs row only ours lists (a copy cut from \
+                 the compare or in another block), and a /v1/txs row has no field proof"
+                    .into(),
+            );
+        }
         if !users.is_empty() && !self.node_confirms(req, &users, &account).await {
             return Err(
                 "the node does not put every user row only ours lists in its block with an \
-                 event naming the account"
+                 event naming the account (and prove an account row's fields on that /poll)"
                     .into(),
             );
         }
@@ -736,7 +751,16 @@ impl Ctx {
             _ => None,
         };
         let mut d = match self
-            .rest_compose(&req, kdatxs, &mut va, &mut vb, full_a, lowest, horizon)
+            .rest_compose(
+                &req,
+                kdatxs,
+                &mut va,
+                &mut vb,
+                full_a,
+                lowest,
+                horizon,
+                &request_keys(&raw_b),
+            )
             .await
         {
             Ok(h) => h,

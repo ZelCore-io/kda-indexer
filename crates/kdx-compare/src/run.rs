@@ -431,6 +431,30 @@ fn only_keys_in_first(a: &Value, b: &Value) -> Vec<Value> {
     out
 }
 
+/// The request keys of a page's rows.
+fn request_keys(v: &Value) -> std::collections::HashSet<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("requestKey").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `/v1/txs` rows only ours lists, which no rule can prove field by field (the whole tx
+/// output): whether stock's page as fetched (`stock_rks`, [`request_keys`]) lists the request
+/// key of any of them. Then stock's copy is in another block (an orphan copy) or was cut
+/// from the compare (a page edge, the lag window, ours' limit edge), and taking ours' row out
+/// on its block alone could hide a row ours carried over from an orphaned block; the rules
+/// that would (`kdatxs-gap`, `kdatxs-missing-node`) refuse.
+fn stock_lists_request_key(stock_rks: &std::collections::HashSet<String>, rows: &[Value]) -> bool {
+    rows.iter().any(|r| {
+        r.get("requestKey")
+            .and_then(Value::as_str)
+            .is_some_and(|k| stock_rks.contains(k))
+    })
+}
+
 /// The account a `/txs/account/{account}` or `/v1/txs/{account}/...` request names.
 fn query_account(req: &Request) -> String {
     if req.route == RouteKind::V1Txs {
@@ -1072,6 +1096,12 @@ impl Ctx {
             }
         };
         let (mut va, mut vb) = (rows(&mut pa), rows(&mut pb));
+        // /v1/txs: the request keys stock lists as fetched, before any rule cuts its rows.
+        let stock_rks0 = if req.route == RouteKind::V1Txs {
+            request_keys(&vb)
+        } else {
+            std::collections::HashSet::new()
+        };
         // Ours' lowest height as fetched, for the row-by-row rules.
         let lowest_a0 = min_height(&va);
         // Ours' own row count before any cut.
@@ -1376,7 +1406,8 @@ impl Ctx {
         // 1288814, xwallet-xchain-gas chain 5 height 7386167, canonical blocks). /v1/txs rows
         // only A lists, when kda-txs lists no row of its own, are checked against
         // chainweb-data's /txs/tx: same block and an event naming the account. Confirmed rows
-        // leave the diff as the visible hit /~kdatxs-gap.
+        // leave the diff as the visible hit /~kdatxs-gap. A row whose request key kda-txs lists
+        // on its page as fetched (a copy a cut dropped, or in another block) is not asked.
         let mut kt_gap: Vec<Value> = Vec::new();
         if req.route == RouteKind::V1Txs
             && tb.kind == crate::config::TargetKind::KdaTxs
@@ -1387,6 +1418,7 @@ impl Ctx {
             if !only_a.is_empty()
                 && only_a.len() <= GAP_CHECKS
                 && only_in_first(&vb, &va).is_empty()
+                && !stock_lists_request_key(&stock_rks0, &only_a)
             {
                 let account = crate::via_cwd::parse(&req.path_and_query).account;
                 let mut all = true;
@@ -1508,7 +1540,9 @@ impl Ctx {
         // (acc28032.../coin/250: 63, then 54, 404, 47 rows; A 125). When both sides held their
         // full limit they are first cut at the higher of their lowest heights (rows below it
         // cannot be compared). Then, with no row only B lists, every row only A lists is polled
-        // on the node: when each is in A's block and has an event naming the account, those
+        // on the node: when each is in A's block and has an event naming the account (an
+        // account row also proven field by field on that /poll entry; a /v1/txs row only when
+        // B's page as fetched lists its request key nowhere; no row A lists twice), those
         // rows move to the visible hit /~cwd-missing-node or /~kdatxs-missing-node.
         let mut node_gap: Vec<Value> = Vec::new();
         let mut window_cut = 0usize;
@@ -1535,8 +1569,15 @@ impl Ctx {
                 && (cut_rows > 0 || !only_a.is_empty())
             {
                 let account = query_account(req);
+                // A row ours lists twice settles nothing (each copy would pass on its own);
+                // a /v1/txs row whose request key stock lists (its copy cut, or in another
+                // block) has no field proof.
+                let refused = account.is_empty()
+                    || compose::listed_more_than_once(&ca, &only_a)
+                    || (req.route == RouteKind::V1Txs
+                        && stock_lists_request_key(&stock_rks0, &only_a));
                 let ok = only_a.is_empty()
-                    || (!account.is_empty() && self.node_confirms(req, &only_a, &account).await);
+                    || (!refused && self.node_confirms(req, &only_a, &account).await);
                 if ok {
                     if let Value::Array(xa) = &mut ca {
                         for r in &only_a {
@@ -1574,6 +1615,7 @@ impl Ctx {
                     full_a_known,
                     lowest_a0,
                     clamp_to,
+                    &stock_rks0,
                 )
                 .await
             {
@@ -2765,8 +2807,21 @@ impl Ctx {
 
     /// Whether the node's `/poll` puts every row's request key in the row's block, with an
     /// event whose params name `account`. Coinbase rows are not confirmed.
+    ///
+    /// An account row (`cwd-missing-node`) must also be proven field by field on that same
+    /// `/poll` entry, with no other read ([`orphan_rows::account_row_on_poll`]: height,
+    /// `blockTime`, and the TRANSFER at its `idx` with its accounts and exact amount), so a
+    /// row ours carried over from an orphaned block never passes on its block alone. A
+    /// `/v1/txs` row (`kdatxs-missing-node`) has no such proof (the whole tx output); its
+    /// callers refuse it whenever stock lists its request key at all
+    /// ([`stock_lists_request_key`]). Any other route refuses.
     async fn node_confirms(&self, req: &Request, rows: &[Value], account: &str) -> bool {
-        let mut by_chain: HashMap<u8, Vec<(String, String)>> = HashMap::new();
+        let field_proof = match req.route {
+            RouteKind::Account => true,
+            RouteKind::V1Txs => false,
+            _ => return false,
+        };
+        let mut by_chain: HashMap<u8, Vec<(String, String, &Value)>> = HashMap::new();
         for r in rows {
             let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
             let (Some(rk), Some(bh), Some(c)) = (
@@ -2782,7 +2837,7 @@ impl Ctx {
             let Ok(c) = u8::try_from(c) else {
                 return false;
             };
-            by_chain.entry(c).or_default().push((rk, bh));
+            by_chain.entry(c).or_default().push((rk, bh, r));
         }
         for (c, keys) in by_chain {
             for chunk in keys.chunks(NODE_POLL_CHUNK) {
@@ -2790,12 +2845,12 @@ impl Ctx {
                 if !self.gql.take_node_read() {
                     return false;
                 }
-                let rks: Vec<String> = chunk.iter().map(|(rk, _)| rk.clone()).collect();
+                let rks: Vec<String> = chunk.iter().map(|(rk, _, _)| rk.clone()).collect();
                 self.count_request(req.route.as_str(), "node", 1);
                 let Ok(res) = self.node.poll(c, &rks).await else {
                     return false;
                 };
-                for (rk, bh) in chunk {
+                for (rk, bh, row) in chunk {
                     let Some(v) = res.get(rk) else {
                         return false;
                     };
@@ -2812,6 +2867,9 @@ impl Ctx {
                             })
                         });
                     if !(in_block && names) {
+                        return false;
+                    }
+                    if field_proof && orphan_rows::account_row_on_poll(row, v).is_err() {
                         return false;
                     }
                 }
@@ -3189,8 +3247,14 @@ impl Ctx {
             }
         }
         let b_keys: std::collections::HashSet<_> = xb.iter().map(key).collect();
+        // A tx ours lists twice in one block settles nothing (each copy would pass the node
+        // proof on its own): neither copy leaves, so the duplicate stays a difference.
+        let mut a_count: HashMap<_, usize> = HashMap::new();
+        for r in xa.iter() {
+            *a_count.entry(key(r)).or_default() += 1;
+        }
         let only_a: Vec<usize> = (0..xa.len())
-            .filter(|&i| !b_keys.contains(&key(&xa[i])))
+            .filter(|&i| !b_keys.contains(&key(&xa[i])) && a_count[&key(&xa[i])] == 1)
             .collect();
         if only_a.is_empty() {
             return out;

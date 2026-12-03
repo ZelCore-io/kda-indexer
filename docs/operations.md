@@ -1001,8 +1001,18 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       payload: its coinbase output pays the row's `toAccount` exactly the row's amount.
       Any other field, `/v1/txs` rows (the tx's whole output: `gas`, `logs`, `txid`,
       `metadata`, ...) and coinbase event rows refuse. A refusal keeps ours' rows and puts
-      stock's copies back, so the record fails. At most 50 rows a compare, within the
-      compare's node read cap and the run's node budget.
+      stock's copies back. At most 50 rows a compare, within the compare's node read cap and
+      the run's node budget.
+    - **After a refusal** no other rule takes ours' row out on its block alone, even when a
+      page edge then cuts stock's put-back copy (the node-gap cut, `ours-limit-edge`, the
+      lag window or the `/v1/txs` limit edge). `cwd-missing-node` (`node_confirms`) proves
+      each account row field by field on the `/poll` entry it already reads: `height` and
+      `blockTime` as `metaData`'s, and the TRANSFER at its `idx` with its accounts, exact
+      amount and cross-chain fields; any other field and coinbase rows refuse.
+      `kdatxs-missing-node` and `kdatxs-gap` (no field proof for a `/v1/txs` row) refuse a
+      row whose request key kda-txs lists anywhere on its page as fetched. A row ours lists
+      twice settles nothing on the node-gap arm or the `/txs/search` arm (each copy would
+      pass on its own). So the record fails unless the node proves ours' row.
     - **`oracle-gap`** (`/txs/search`; PROPOSED again). A row only ours lists, at or below
       chainweb-data's tip, leaves only when `/poll` puts it in ours' block, that block is
       canonical, and its fields are proven: `result` as the `/poll` outcome, `continuation`

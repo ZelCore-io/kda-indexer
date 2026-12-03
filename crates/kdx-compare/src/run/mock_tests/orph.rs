@@ -1282,3 +1282,239 @@ async fn search_gap_wrong_result_is_refused() {
     let (class, ids, paths) = run("TxFailed").await;
     assert_eq!(class, "diff", "{ids:?} {paths:?}");
 }
+
+// ---- After a refused orphan pairing: no other rule takes ours' row out (PR #111 review) ----
+
+const M1_REQ: &str = "/txs/account/k:a?token=coin&chain=0&limit=1";
+
+/// The review's M1, replayed with its own values: ours carried the orphan's amount 2.5 over
+/// to the canonical `X`, where the node's TRANSFER moved 1.5. The orphan pairing refuses and
+/// puts stock's copy in `Y` back; ours is full and that copy sits at ours' lowest height
+/// inside the lag horizon, so `rest_compose` places it as ours-limit-edge. Ours' row must
+/// not then pass as cwd-missing-node on its block and an event naming the account: the
+/// record fails. RED with `node_confirms`' field proof reverted.
+#[tokio::test]
+async fn m1_limit_edge_drops_the_orphan_copy_and_a_wrong_amount_fails() {
+    let ours = json!([xrow("X", 0, "2.5", T_REST)]);
+    let stock = json!([xrow("Y", 0, "2.5", T_ORPH)]);
+    // The rules themselves.
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(node, SideMock::default(), SideMock::default(), out.path()).await;
+    let (mut va, mut vb) = (ours.clone(), stock.clone());
+    let moved = ctx
+        .oracle_orphans_rows(&RouteKind::Account, &mut va, &mut vb)
+        .await;
+    assert!(moved.is_empty(), "{moved:?}");
+    let req = Request::new(M1_REQ.into(), Origin::Seed, None);
+    let r = ctx
+        .rest_compose(
+            &req,
+            false,
+            &mut va,
+            &mut vb,
+            true,
+            Some(RO),
+            Some(RO - 100),
+            &Default::default(),
+        )
+        .await;
+    assert!(r.is_err(), "wrong amount accepted: {r:?}");
+    // The stored record in the referee, bounded by ours' tip: it stays unexplained.
+    let dir = tempfile::tempdir().unwrap();
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    let nu = node_server(node).await;
+    // The stored form reads no target: their URLs are the node mock's.
+    let cfg = super::e2b::rest_cfg(&nu, &nu, &nu, dir.path(), "chainweb_data");
+    let mut rec = super::e2b::rest_record("account", M1_REQ, &ours, &stock);
+    rec.a_tip_height = Some(RO + 100);
+    rec.a_lowest_height = Some(RO);
+    let rep = super::e2_referee(cfg, dir.path(), &[rec]).await;
+    assert_eq!(rep.explained, 0, "{rep:?}");
+}
+
+/// M1 live: both pages full (limit 2) and stock's page reaching lower, so the node-gap cut
+/// drops stock's orphan copy of `u1` at ours' lowest height as its surplus. Ours' `u1` with
+/// the node's amount (1.5) is proven on the node and leaves; with the orphan's 2.5 the
+/// record is a diff. RED (2.5 allowlisted) with `node_confirms`' field proof reverted.
+#[tokio::test]
+async fn m1_live_node_gap_cut_drops_the_orphan_copy_and_a_wrong_amount_fails() {
+    use super::e2b::{acct_row, reads_server, rest_cfg, rest_node};
+    const REQ: &str = "/txs/account/k:5fd26d23?token=coin&chain=9&limit=2";
+    for (amount, class) in [("1.5", "allowlisted"), ("2.5", "diff")] {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = acct_row("s1", 7_000_106, "2.0");
+        let ours = json!([s1, acct_row("u1", 7_000_105, amount)]);
+        let mut copy = acct_row("u1", 7_000_105, "2.5");
+        copy["blockHash"] = json!("o7000105");
+        let stock = json!([s1, copy, acct_row("e1", 7_000_104, "5.0")]);
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (
+            reads_server(vec![ours]).await,
+            reads_server(vec![stock]).await,
+        );
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        assert_eq!(o.class, class, "amount {amount}: {o:?}");
+        if class == "allowlisted" {
+            assert!(
+                o.allowlist_ids.contains(&"cwd-missing-node".to_string()),
+                "{o:?}"
+            );
+        }
+    }
+}
+
+/// `/v1/txs` rows have no field proof: a row only ours lists whose request key stock lists
+/// in a row `rest_compose` drops (its copy in `Y` at ours' lowest height, placed as
+/// ours-limit-edge) is refused. A row whose key stock does not list at all still passes on
+/// the node (kdatxs-missing-node). RED with the stock request-key check reverted.
+#[tokio::test]
+async fn v1txs_only_ours_row_whose_key_stock_lists_in_a_dropped_row_is_refused() {
+    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(node, SideMock::default(), SideMock::default(), out.path()).await;
+    let v1 = |rk: &str, block: &str, h: u64| json!({"requestKey": rk, "blockHash": block, "chain": 0, "height": h, "amount": 2.5});
+    let req = Request::new("/v1/txs/k:a/coin/1".into(), Origin::Seed, None);
+    for (stock, ok) in [
+        (json!([v1("e1", "E", RO - 1)]), true),
+        (json!([v1("t1", "Y", RO)]), false),
+    ] {
+        let rks = super::super::request_keys(&stock);
+        let (mut va, mut vb) = (json!([v1("t1", "X", RO)]), stock.clone());
+        let r = ctx
+            .rest_compose(
+                &req,
+                true,
+                &mut va,
+                &mut vb,
+                true,
+                Some(RO),
+                Some(RO - 100),
+                &rks,
+            )
+            .await;
+        assert_eq!(r.is_ok(), ok, "{stock}: {r:?}");
+    }
+}
+
+/// The live node-gap arm: ours lists `u1` twice (not a self-transfer), stock not at all.
+/// Each copy would pass the node proof on its own; neither leaves, and the record is a
+/// diff. Listed once, it leaves (cwd-missing-node). RED with the duplicate guard reverted.
+#[tokio::test]
+async fn node_gap_a_row_ours_lists_twice_is_refused() {
+    use super::e2b::{acct_row, reads_server, rest_cfg, rest_node};
+    const REQ: &str = "/txs/account/k:5fd26d23?token=coin&chain=9&limit=5";
+    for (copies, class) in [(1, "allowlisted"), (2, "diff")] {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = acct_row("s1", 7_000_106, "2.0");
+        let mut ours = vec![s1.clone()];
+        for _ in 0..copies {
+            ours.push(acct_row("u1", 7_000_105, "1.5"));
+        }
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (
+            reads_server(vec![Value::Array(ours)]).await,
+            reads_server(vec![json!([s1])]).await,
+        );
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data"))
+            .await
+            .unwrap();
+        let req = Request::new(REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        assert_eq!(o.class, class, "{copies} copies: {o:?}");
+    }
+}
+
+/// The `/txs/search` oracle-gap arm: ours lists `h1` twice in one block, stock not at all.
+/// Each copy would pass the node proof on its own; both stay, and the record is a diff
+/// (listed once it is oracle-gap: `search_rows_the_node_confirms_are_oracle_gap`). RED with
+/// the duplicate guard reverted.
+#[tokio::test]
+async fn search_gap_a_row_ours_lists_twice_is_refused() {
+    let req = "/txs/search?search=Au4cjML8&minheight=7392000&maxheight=7392500&limit=10";
+    let out = tempfile::tempdir().unwrap();
+    let mut node = super::canon_node(&[1], 7_392_000..7_392_500);
+    node.poll.insert("h1".into(), (1, "c7392368".into()));
+    let a = SideMock {
+        search: json!([
+            super::row("h1", 1, 7_392_368, "c7392368"),
+            super::row("h1", 1, 7_392_368, "c7392368"),
+            super::row("t0", 1, 7_392_000, "c7392000"),
+        ]),
+        ..SideMock::default()
+    };
+    let b = SideMock {
+        search: json!([super::row("t0", 1, 7_392_000, "c7392000")]),
+        recent: super::recent_at(7_400_400),
+        ..SideMock::default()
+    };
+    let (ctx, _) = setup(node, a, b, out.path()).await;
+    let (class, ids, paths) = compare(&ctx, req).await;
+    assert_eq!(class, "diff", "{ids:?} {paths:?}");
+}
+
+/// A self-transfer (listed twice by contract, as sender and receiver, under one idx) in
+/// the orphan pairing: idx pairs one to one, so its two rows pair with no single stock copy
+/// and the pairing refuses. Refusing is sound; this pins it.
+#[tokio::test]
+async fn pair_self_transfer_is_refused() {
+    let selfx = |block: &str, time: &str| {
+        let mut r = xrow(block, 0, "1.5", time);
+        r["toAccount"] = json!("k:a");
+        r
+    };
+    assert_refused(
+        pair_node(json!([transfer_ev("k:a", "k:a", "1.5")])),
+        RouteKind::Account,
+        json!([selfx("X", T_REST), selfx("X", T_REST)]),
+        json!([selfx("Y", T_ORPH), selfx("Y", T_ORPH)]),
+    )
+    .await;
+}
+
+/// The live node-gap arm on `/v1/txs` (no field proof): both pages full (limit 2) and the
+/// cut drops kda-txs' copy of `u1` in the orphan `o7000105` as its surplus. Ours' `u1` must
+/// not then leave as kdatxs-missing-node on its block and an event naming the account: a
+/// diff. With no stock copy of `u1` at all, it leaves. RED (allowlisted) with the node-gap
+/// arm's stock request-key check reverted.
+#[tokio::test]
+async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
+    use super::e2b::{reads_server, rest_cfg, rest_node};
+    const REQ: &str = "/v1/txs/k:5fd26d23/coin/2";
+    let v1 = |rk: &str, h: u64, block: &str| {
+        json!({"requestKey": rk, "chain": 9, "height": h, "blockHash": block,
+            "amount": 2.5, "code": "x", "events": [], "gasLimit": 600})
+    };
+    let s1 = v1("s1", 7_000_106, "c7000106");
+    let e1 = v1("e1", 7_000_104, "c7000104");
+    for (copy, class) in [(false, "allowlisted"), (true, "diff")] {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = json!([s1, v1("u1", 7_000_105, "c7000105")]);
+        let mut stock = vec![s1.clone()];
+        if copy {
+            stock.push(v1("u1", 7_000_105, "o7000105"));
+        }
+        stock.push(e1.clone());
+        let nu = node_server(rest_node()).await;
+        let (au, bu) = (
+            reads_server(vec![ours]).await,
+            reads_server(vec![Value::Array(stock)]).await,
+        );
+        let ctx = Ctx::new(rest_cfg(&nu, &au, &bu, dir.path(), "kda_txs"))
+            .await
+            .unwrap();
+        let req = Request::new(REQ.into(), Origin::Seed, None);
+        let o = ctx
+            .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
+            .await;
+        assert_eq!(o.class, class, "copy {copy}: {o:?}");
+    }
+}

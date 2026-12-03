@@ -711,10 +711,15 @@ kind = "{b_kind}"
 
 const ACCT: &str = "k:5fd26d23";
 
+/// The block time of every `acct_row` (2026-12-03T09:00:00.123456Z), in microseconds as
+/// the node's `/poll` `metaData.blockTime` gives it.
+pub(super) const ACCT_TIME_US: u64 = 1_796_288_400_123_456;
+
 pub(super) fn acct_row(rk: &str, h: u64, amount: &str) -> Value {
     json!({"requestKey": rk, "blockHash": format!("c{h}"), "chain": 9, "height": h, "idx": 0,
         "amount": amount, "fromAccount": if rk == "<coinbase>" { "" } else { "x" },
-        "toAccount": ACCT, "token": "coin"})
+        "toAccount": ACCT, "token": "coin", "blockTime": "2026-12-03T09:00:00.123456Z",
+        "crossChainAccount": null, "crossChainId": null})
 }
 
 /// The node of #1854's shape on chain 9: u1 in its block with an event naming the account,
@@ -725,8 +730,10 @@ pub(super) fn rest_node() -> NodeMock {
         "u1".into(),
         (
             9,
-            json!({"reqKey": "u1", "metaData": {"blockHash": "c7000105"},
-                "events": [{"name": "TRANSFER", "params": ["x", ACCT, 1.5]}]}),
+            json!({"reqKey": "u1", "metaData": {"blockHash": "c7000105",
+                    "blockHeight": 7_000_105u64, "blockTime": ACCT_TIME_US},
+                "events": [{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+                    "params": ["x", ACCT, 1.5]}]}),
         ),
     );
     node.headers.insert(
@@ -1650,7 +1657,13 @@ async fn i_rest_a_self_transfer_listed_twice_is_two_rows() {
         let mut rows = vec![u1.clone(), u1];
         rows.extend(a.as_array().unwrap()[2..].iter().cloned());
         let a = Value::Array(rows);
-        let nu = node_server(rest_node()).await;
+        let mut node = rest_node();
+        if selfx {
+            // The node's TRANSFER is the self-transfer ours lists (the field proof).
+            node.polls.get_mut("u1").unwrap().1["events"][0]["params"] =
+                json!([ACCT, ACCT, 0.000031]);
+        }
+        let nu = node_server(node).await;
         let cfg = rest_cfg(
             &nu,
             "http://127.0.0.1:9",

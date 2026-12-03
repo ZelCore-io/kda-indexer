@@ -428,6 +428,50 @@ impl Ctx {
     }
 }
 
+/// A transfer row only ours lists, with no stock copy to pair it with (the `cwd-missing-node`
+/// class, [`Ctx::node_confirms`]), against the node's `/poll` entry `p` for its request key
+/// alone, with no other read: `p` puts the tx in the row's block at the row's height, the
+/// block's `blockTime` is the row's to the microsecond, and the event at the row's `idx` is
+/// its transfer ([`transfer_is`]). Every field of the row is one of these or its identity
+/// (`requestKey`, polled; `chain`, the chain polled; `idx`); any other field refuses.
+/// Coinbase rows (no request key to poll) refuse.
+pub(crate) fn account_row_on_poll(r: &Value, p: &Value) -> Result<(), String> {
+    let rk = s(r, "requestKey").ok_or("ours' row has no request key")?;
+    if rk == "<coinbase>" {
+        return Err("a coinbase row has no request key to poll".into());
+    }
+    if let Some(m) = r.as_object() {
+        if let Some(k) = m
+            .keys()
+            .find(|k| !INTRINSIC.contains(&k.as_str()) && !TRANSFER_PROVEN.contains(&k.as_str()))
+        {
+            return Err(format!("a field {k} the proof does not cover"));
+        }
+    }
+    if p.pointer("/metaData/blockHash").and_then(Value::as_str) != s(r, "blockHash") {
+        return Err(format!(
+            "the node's /poll puts {rk} in another block than ours'"
+        ));
+    }
+    if p.pointer("/metaData/blockHeight").and_then(Value::as_u64) != row_height(r) {
+        return Err(format!("the node's /poll puts {rk} at another height"));
+    }
+    let created = p.pointer("/metaData/blockTime").and_then(Value::as_u64);
+    if !block_time_is(s(r, "blockTime"), created) {
+        return Err(format!(
+            "ours' blockTime of {rk} is not the node's block time"
+        ));
+    }
+    let idx = pair_idx(r).ok_or("ours' row has no idx")?;
+    let idx = usize::try_from(idx).map_err(|_| "ours' idx does not fit".to_string())?;
+    let evs = oracle::v1txs_events(p);
+    let evs = evs.as_array().cloned().unwrap_or_default();
+    let ev = evs
+        .get(idx)
+        .ok_or_else(|| format!("the node's tx {rk} has no event {idx}"))?;
+    transfer_is(r, ev, &evs, idx)
+}
+
 /// A transfer row against the node's `/poll` event `ev` at its `idx` (`evs`: all of the tx's
 /// events, qualified names).
 fn transfer_is(r: &Value, ev: &Value, evs: &[Value], idx: usize) -> Result<(), String> {
@@ -444,7 +488,12 @@ fn transfer_is(r: &Value, ev: &Value, evs: &[Value], idx: usize) -> Result<(), S
         .filter(|p| p.len() == 3)
         .ok_or_else(|| format!("the node's TRANSFER {rk}/{idx} has no (from, to, amount)"))?;
     let (from, to) = (s(r, "fromAccount"), s(r, "toAccount"));
-    if params[0].as_str() != from || params[1].as_str() != to {
+    let (Some(node_from), Some(node_to)) = (params[0].as_str(), params[1].as_str()) else {
+        return Err(format!(
+            "the node's TRANSFER {rk}/{idx} does not name its accounts as strings"
+        ));
+    };
+    if Some(node_from) != from || Some(node_to) != to {
         return Err(format!(
             "ours' accounts of {rk}/{idx} are not the node's TRANSFER's"
         ));
@@ -487,6 +536,21 @@ mod tests {
             exact_decimal(&n("0.000000000002"))
         );
         assert_eq!(exact_decimal(&json!(null)), None);
+    }
+
+    /// A TRANSFER whose sender param is not a string (a malformed event) never equals ours'
+    /// missing sender. RED with the string check reverted (None == None).
+    #[test]
+    fn transfer_is_needs_string_accounts_on_the_node() {
+        let r = json!({"requestKey": "t1", "token": "coin", "fromAccount": null,
+            "toAccount": "k:b", "amount": 1.0, "crossChainAccount": null, "crossChainId": null});
+        let ev = json!({"name": "coin.TRANSFER", "params": [{"int": 5}, "k:b", 1.0]});
+        let evs = vec![ev.clone()];
+        assert!(transfer_is(&r, &ev, &evs, 0).is_err());
+        let mut ok = r.clone();
+        ok["fromAccount"] = json!("k:a");
+        let ev = json!({"name": "coin.TRANSFER", "params": ["k:a", "k:b", 1.0]});
+        assert_eq!(transfer_is(&ok, &ev, std::slice::from_ref(&ev), 0), Ok(()));
     }
 
     #[test]
