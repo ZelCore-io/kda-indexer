@@ -4,7 +4,10 @@
 //! the node confirms:
 //!
 //! - `Float`/`Decimal` fields and numbers above 2^53 compare at f64 precision (the oracle
-//!   computes them as JavaScript floats; ours are exact).
+//!   computes them as JavaScript floats; ours are exact). Balances (`balance`,
+//!   `totalBalance`) are the exception: a difference there is never accepted at f64
+//!   precision alone. [`balance_candidates`] turns it into an unchecked candidate, which
+//!   `Ctx::gql_balance_exact` settles exactly on the node.
 //! - JSON texts that hold objects compare as objects (key order). Numbers keep their text,
 //!   so a decimal format difference inside is not hidden.
 //! - List rows within one height compare as a set (`sort_ties` in `graphql.rs`), and
@@ -95,6 +98,59 @@ pub fn decimal_zeros_candidates(d: &mut [crate::report::DiffEntry], na: &Value) 
         e.path = DECIMAL_ZEROS_UNCHECKED_PATH.into();
     }
 }
+/// Each balance difference (a `balance` or `totalBalance` leaf, [`BALANCE_FIELDS`]) whose two
+/// values are numbers equal within the f64 tolerance (the rule that once explained it as
+/// `graphql-r57-float`) becomes an unchecked candidate ([`BALANCE_UNCHECKED_PATH`]) for
+/// `Ctx::gql_balance_exact` to settle on the node. It carries ours' value, the diff path and
+/// what ours' answer `na` (the normalized answer the diff ran on) says of the row: the account
+/// and module from the row or its nearest enclosing object, the chain from the row itself, and
+/// whether the answer's root is a fungible-account root. A difference past the tolerance stays
+/// the plain difference it was.
+pub fn balance_candidates(d: &mut [crate::report::DiffEntry], na: &Value) {
+    for e in d.iter_mut() {
+        let Some((parent, key)) = e.path.rsplit_once('/') else {
+            continue;
+        };
+        if e.kind != crate::report::DiffKind::Changed || !BALANCE_FIELDS.contains(&key) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (&e.a, &e.b) else {
+            continue;
+        };
+        if !matches!((num_f64(a), num_f64(b)), (Some(x), Some(y)) if f64_eq(x, y)) {
+            continue;
+        }
+        let up = |k: &str| -> Option<String> {
+            let mut p = parent;
+            loop {
+                if let Some(v) = na.pointer(p).and_then(|o| o.get(k)).and_then(Value::as_str) {
+                    return Some(v.to_string());
+                }
+                p = p.rsplit_once('/')?.0;
+            }
+        };
+        let chain = na
+            .pointer(parent)
+            .and_then(|r| r.get("chainId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // `/data/<root>/...`: the root's response key must name a fungible-account root (an
+        // alias does not, and is refused).
+        let root = parent.split('/').nth(2).unwrap_or("");
+        let fungible_root = parent.starts_with("/data/") && root.starts_with("fungible");
+        e.a = Some(serde_json::json!({
+            "field": key,
+            "ours": a,
+            "at": e.path,
+            "account": up("accountName"),
+            "module": up("fungibleName"),
+            "chain": chain,
+            "fungible_root": fungible_root,
+        }));
+        e.path = BALANCE_UNCHECKED_PATH.into();
+    }
+}
+
 /// Visible hit of `creation_time_half_even` (allowlist id `graphql-h9-creation-time-fraction`).
 pub const H9_PATH: &str = "/~graphql-h9-creation-time-fraction";
 
@@ -111,6 +167,21 @@ pub const FLOAT_FIELDS: &[&str] = &[
     "totalDifficulty",
     "gasPrice",
 ];
+
+/// Balance fields: `FungibleChainAccount.balance` (`Float`, ours the stored decimal rounded
+/// once) and `FungibleAccount.totalBalance` (`Decimal`, ours the exact sum). A difference on
+/// them within the f64 tolerance is never explained by [`explain`]: [`balance_candidates`]
+/// makes it a candidate for the node check (`Ctx::gql_balance_exact`). A KDA balance has 12
+/// decimal places, so a unit of 1e-12 is a real wrong answer, and from about 100 KDA up it
+/// fits inside [`F64_REL`].
+pub const BALANCE_FIELDS: &[&str] = &["balance", "totalBalance"];
+/// Visible hit of a balance difference the node settled (allowlist id
+/// `graphql-balance-node-exact`): ours equals the node's balance exactly and did not move
+/// between the reads; the oracle's value is the one off.
+pub const BALANCE_NODE_PATH: &str = "/~graphql-balance-node-exact";
+/// A balance difference within the f64 tolerance before the node check. No allowlist entry
+/// matches it, so a candidate left unchecked stays unexplained.
+pub const BALANCE_UNCHECKED_PATH: &str = "/~graphql-balance-unchecked";
 
 /// Whole numbers at or above this compare at f64 precision whatever their field.
 const BIG: f64 = 9_007_199_254_740_992.0;
@@ -965,7 +1036,9 @@ pub fn explain<'r>(
             // `nonce` (Block.nonce, a numeric cmd nonce) stays exact at any size.
             let float =
                 FLOAT_FIELDS.contains(&key) || (key != "nonce" && x.abs().max(y.abs()) >= BIG);
-            if float && f64_eq(x, y) {
+            // A balance is never explained at f64 precision: the node settles it
+            // ([`balance_candidates`]).
+            if float && !BALANCE_FIELDS.contains(&key) && f64_eq(x, y) {
                 return Some(F2_PATH);
             }
         }
@@ -1505,19 +1578,89 @@ mod tests {
         FieldRule::new(field, rule)
     }
 
+    /// A balance difference inside the old f64 tolerance is no longer explained: it becomes
+    /// a node candidate carrying ours' value and the row's account, module and chain. Ours
+    /// off by 1e-12 on a 250 KDA balance (once accepted as `graphql-r57-float`) is one; a
+    /// difference past the tolerance stays the plain difference; other float fields keep
+    /// the f64 rule.
+    #[test]
+    fn balance_differences_inside_the_tolerance_go_to_the_node() {
+        use crate::report::{DiffEntry, DiffKind};
+        let ex = explain(&[], false);
+        // A number as `normalize_gql` leaves it (`#<digits>e<exp>`).
+        let n = |t: &str| {
+            let (_, d, e) = decimal_canon(t).unwrap();
+            json!(format!("#{d}e{e}"))
+        };
+        // Ours 1e-12 above the node's 250.123456789012, the oracle the node's value.
+        let (ours, theirs) = (n("250.123456789013"), n("250.123456789012"));
+        let p = "/data/fungibleAccount/chainAccounts/0/balance";
+        assert!(f64_eq(num_f64(&ours).unwrap(), num_f64(&theirs).unwrap()));
+        assert_eq!(ex(p, &ours, &theirs), None, "never explained by tolerance");
+        assert_eq!(
+            ex("/data/fungibleChainAccount/balance", &ours, &theirs),
+            None
+        );
+        // gasPrice keeps the f64 rule.
+        assert_eq!(
+            ex("/data/transaction/cmd/meta/gasPrice", &ours, &theirs),
+            Some(F2_PATH)
+        );
+        let na = json!({"data": {"fungibleAccount": {"accountName": "k:abc",
+            "fungibleName": "coin", "chainAccounts": [{"chainId": "3", "balance": ours}]}}});
+        let entry = |path: &str, a: &Value, b: &Value| DiffEntry {
+            path: path.into(),
+            kind: DiffKind::Changed,
+            a: Some(a.clone()),
+            b: Some(b.clone()),
+        };
+        let far = n("251");
+        let mut d = vec![
+            entry(p, &ours, &theirs),
+            entry(p, &ours, &far),
+            entry(
+                "/data/fungibleAccount/accountName",
+                &json!("x"),
+                &json!("y"),
+            ),
+        ];
+        balance_candidates(&mut d, &na);
+        assert_eq!(d[0].path, BALANCE_UNCHECKED_PATH);
+        let c = d[0].a.clone().unwrap();
+        assert_eq!(c["field"], "balance");
+        assert_eq!(c["ours"], ours);
+        assert_eq!(c["at"], p);
+        assert_eq!(c["account"], "k:abc");
+        assert_eq!(c["module"], "coin");
+        assert_eq!(c["chain"], "3");
+        assert_eq!(c["fungible_root"], true);
+        assert_eq!(d[0].b, Some(theirs.clone()));
+        // Past the tolerance, and not a balance: unchanged.
+        assert_eq!(d[1].path, p);
+        assert_eq!(d[2].path, "/data/fungibleAccount/accountName");
+        // An aliased root is not a fungible-account root.
+        let na = json!({"data": {"x": {"balance": ours}}});
+        let mut d = vec![entry("/data/x/balance", &ours, &theirs)];
+        balance_candidates(&mut d, &na);
+        assert_eq!(d[0].path, BALANCE_UNCHECKED_PATH);
+        assert_eq!(d[0].a.as_ref().unwrap()["fungible_root"], false);
+    }
+
     #[test]
     fn f2_floats_and_big_numbers_at_f64_precision_only() {
         let ex = explain(&[], false);
-        // Seen live: difficulty above 2^53 (the oracle's JS rounding), totalBalance float sum.
+        // Seen live: difficulty above 2^53 (the oracle's JS rounding).
         let d = ("/data/block/difficulty", json!("#1308071046363245969e0"));
         assert_eq!(ex(d.0, &d.1, &json!("#1308071046363246e3")), Some(F2_PATH));
+        // Seen live: the totalBalance float sum. A balance is never explained at f64
+        // precision: the node settles it (`balance_candidates`).
         assert_eq!(
             ex(
                 "/data/fungibleAccount/totalBalance",
                 &json!("#382257669e-7"),
                 &json!("#38225766899999996e-15")
             ),
-            Some(F2_PATH)
+            None
         );
         // A real difference on a Float field stays a diff.
         assert_eq!(
@@ -2436,7 +2579,7 @@ mod tests {
         assert_eq!(e(p, &s("1.5e999999999999"), &s("2e999999999999")), None);
         // Float fields: the tolerance never applies to such a number.
         let f = explain(&[], false);
-        let fee = "/data/fungibleAccount/totalBalance";
+        let fee = "/data/transaction/cmd/meta/gasPrice";
         let n = |t: &str| serde_json::from_str::<Value>(t).unwrap();
         for (a, b) in [
             ("1e-999999999999", "0"),

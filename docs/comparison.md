@@ -351,6 +351,14 @@ its doc.
   build sent whole seconds (`graphql-h9-creation-time-fraction`, no longer hit).
 - JSON texts that hold objects (`payload.data`, results) may order keys differently
   (`graphql-r57-json-object`).
+- Balances: stock serves `FungibleChainAccount.balance` as a JSON float and sums
+  `FungibleAccount.totalBalance` as floats, so its balances can be a few ulps off. A balance
+  difference is never accepted at f64 precision alone: KDA has 12 decimals, and a relative
+  tolerance of 1e-14 would let ours off by a unit of 1e-12 pass from about 100 KDA up. It is
+  accepted only when the node shows ours exact (`graphql-balance-node-exact`, PROPOSED; see
+  [operations.md](operations.md#hourly-validation)). The other float fields (`gasPrice`, the
+  `networkInfo` floats) and numbers above 2^53 still compare at f64 precision
+  (`graphql-r57-float`).
 - Row order: `transfers` lists the same rows newest block first, where stock sorts by
   `creationTime` and so lists rows of one `creationTime` at different heights the other way
   round; `nonFungibleTokenBalances` lists holdings in our key order (ledger, blake2b-128 of the

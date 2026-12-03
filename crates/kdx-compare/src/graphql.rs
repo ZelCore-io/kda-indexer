@@ -775,6 +775,9 @@ pub struct GqlState {
     /// Unknown-hash node checks this run may still make
     /// ([`crate::graphql_window::UNKNOWN_HASH_CHECKS`]).
     pub unknown_hash_checks: AtomicUsize,
+    /// Node `/local` reads the balance check may still make in this run
+    /// ([`crate::graphql_balance::BALANCE_NODE_READS`]).
+    pub balance_reads: AtomicUsize,
     /// The run's unknown-hash state (the node's cut, the hashes proven absent).
     unknown_hash: Mutex<crate::graphql_window::UnknownHash>,
 }
@@ -812,6 +815,7 @@ impl GqlState {
             compare_reads: AtomicUsize::new(crate::graphql_window::NODE_READS),
             header: std::sync::OnceLock::new(),
             unknown_hash_checks: AtomicUsize::new(crate::graphql_window::UNKNOWN_HASH_CHECKS),
+            balance_reads: AtomicUsize::new(crate::graphql_balance::BALANCE_NODE_READS),
             unknown_hash: Mutex::new(crate::graphql_window::UnknownHash::default()),
         })
     }
@@ -819,6 +823,13 @@ impl GqlState {
     /// Takes one unknown-hash node check from the run's cap; false once it is spent.
     pub(crate) fn take_unknown_hash_check(&self) -> bool {
         self.unknown_hash_checks
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    /// Takes one balance-check node read from the run's cap; false once it is spent.
+    pub(crate) fn take_balance_read(&self) -> bool {
+        self.balance_reads
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     }
@@ -1546,6 +1557,8 @@ pub fn compare_answers_with(
     let (mut d, fired) = diff_explained(&na, &nb, &explain);
     // An oracle amount with trailing zeros, checked on the node after.
     crate::graphql_norm::decimal_zeros_candidates(&mut d, &na);
+    // A balance within the f64 tolerance, settled on the node after.
+    crate::graphql_norm::balance_candidates(&mut d, &na);
     d.extend(hits);
     d.extend(fired.into_iter().map(hit));
     d
@@ -2591,6 +2604,8 @@ impl Ctx {
         );
         // Ours' amount text against the node's TRANSFER event.
         self.gql_decimal_zeros(&mut d, vars, &a.body, st).await;
+        // A balance difference within the f64 tolerance: ours exact against the node.
+        self.gql_balance_exact(ta, &mut d, vars, st).await;
         // Cut nested lists by prefix, ours' rows against the node's payload.
         self.gql_h6_prefix(&mut d, st).await;
         d.extend(h8);
@@ -2924,7 +2939,7 @@ impl Ctx {
     }
 
     /// The shared `/local` client of the GraphQL node reads.
-    fn gql_local(&self) -> &kdx_node::LocalClient {
+    pub(crate) fn gql_local(&self) -> &kdx_node::LocalClient {
         self.gql.local.get_or_init(|| {
             kdx_node::LocalClient::new(
                 self.node.clone(),
