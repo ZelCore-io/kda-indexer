@@ -1019,6 +1019,17 @@ ruling = "Added after the 2026-12-01 hourly-replay review."
 owner_note = "PROPOSED: seen live, WSt_lYb6klcZ... (a marmalade buy continuation): ours the node's cont.data object, the reference server \"{}\"."
 
 [[entry]]
+id = "graphql-oracle-nft-balance-order"
+route = "other"
+json_path_glob = "/~graphql-oracle-nft-balance-order"
+condition = "any"
+request_contains = "graphql:"
+reason = "Every nonFungibleTokenBalances list (nonFungibleAccount, nonFungibleChainAccount, and nested under chainAccounts[i]) compares as unordered, matched by (chainId, tokenId), by tokenId alone when chainId is not selected. The reference server orders these rows by its own database ingestion id (ORDER BY b.id DESC in its balance repository), which no chain data tells, so ours (stable key order) can never match it. Fired only when the reference server's matched rows come in another order than ours. The matched rows still compare field by field, so a balance, info or guard that differs is reported at its row, and a row only on one side is reported (a missing or extra entry, or the known-gap chain-rows marker); a list is left in its served order, compared by position as before, when tokenId is not selected, when either side repeats a key (never merged) or when either side is empty."
+status = "PROPOSED"
+ruling = "Added after the hourly-replay false FAILs on nonFungibleAccount balance lists."
+owner_note = "PROPOSED: the same rows, another order (ours in key order, the reference server by its ingestion id); no row, balance or field difference is explained."
+
+[[entry]]
 id = "graphql-oracle-row-order"
 route = "other"
 json_path_glob = "/~graphql-oracle-row-order"

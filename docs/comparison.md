@@ -361,6 +361,12 @@ its doc.
   everywhere in GraphQL lists, `graphql-r57-height-ties`). NFT holdings without `version`
   selected must be one ascending run; a holder of both ledgers is then reported unless the
   query selects `version`.
+- NFT holdings (`nonFungibleTokenBalances`, also under `chainAccounts[i]`) compare as unordered
+  lists matched by `(chainId, tokenId)` (`tokenId` alone when `chainId` is not selected): stock
+  orders them by its own ingestion id (`ORDER BY b.id DESC`), which chain data does not tell
+  (`graphql-oracle-nft-balance-order`, shown only when stock's order differs from ours). Matched
+  rows still compare field by field; a row on one side only, a repeated key or a list without
+  `tokenId` selected stays a positional diff.
 - `transactions(isCoinbase: true)` pinned to one chain and one height (`chainId`,
   `minHeight` = `maxHeight`, no other filter): stock counts 1, ours counts the block's
   transactions plus its coinbase (an exact count, see `docs/graphql.md`). Accepted only when

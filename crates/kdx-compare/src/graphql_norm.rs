@@ -561,6 +561,121 @@ pub fn oracle_row_order(rules: &[FieldRule], a: &Value, b: &mut Value) -> bool {
     hit
 }
 
+/// Visible hit of `align_nft_balances` (allowlist id `graphql-oracle-nft-balance-order`).
+pub const NFT_BALANCE_ORDER_PATH: &str = "/~graphql-oracle-nft-balance-order";
+
+/// The row key of an NFT holding: `(chainId if selected, tokenId)`, each as text (a string
+/// as is, a number by its digits, so `"8"` and `8` are one chain). `None` when the row has
+/// no `tokenId`.
+fn nft_row_key(r: &Value, with_chain: bool) -> Option<(Option<String>, String)> {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        o => o.to_string(),
+    };
+    let token = text(r.get("tokenId")?);
+    let chain = if with_chain {
+        Some(text(r.get("chainId")?))
+    } else {
+        None
+    };
+    Some((chain, token))
+}
+
+/// The pointers of every `nonFungibleTokenBalances` array under `v` (`/data/...`).
+fn nft_balance_lists(v: &Value, ptr: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                let p = format!("{ptr}/{}", crate::graphql_scope::esc(k));
+                if k == "nonFungibleTokenBalances" && x.is_array() {
+                    out.push(p.clone());
+                }
+                nft_balance_lists(x, &p, out);
+            }
+        }
+        Value::Array(xs) => {
+            for (i, x) in xs.iter().enumerate() {
+                nft_balance_lists(x, &format!("{ptr}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every `nonFungibleTokenBalances` list (`nonFungibleAccount`, `nonFungibleChainAccount`,
+/// and nested under `chainAccounts[i]`) compares as unordered, matched by the row key
+/// `(chainId, tokenId)` (`tokenId` alone when `chainId` is not selected). The oracle orders
+/// the rows by its own ingestion id (`ORDER BY b.id DESC` in its balance repository), which
+/// no chain data tells, so ours (stable key order) cannot match it.
+///
+/// The oracle's rows are laid out in ours' order, each beside its match; ours stays as is.
+/// A row of ours with no match leaves a `null` in the oracle's list at its index (a type
+/// diff; when the oracle has no row of its own left over, trailing ones are dropped, so
+/// ours' list is just longer: an `Extra` diff); a row only the oracle lists goes after ours'
+/// last index (a `Missing` diff). Matched rows then compare
+/// field by field, so a balance or `info` that differs is still reported at its row.
+///
+/// A list is left as it is (positional, as before) when `tokenId` is not selected on every
+/// row, when either side repeats a key (a duplicate is a diff, never merged), or when either
+/// side is empty. Returns whether the oracle's matched rows were in another order than ours
+/// (the visible hit): a list in the same order, with or without rows on one side only, is no
+/// hit.
+pub fn align_nft_balances(a: &Value, b: &mut Value) -> bool {
+    let mut lists = Vec::new();
+    if let Some(d) = a.get("data") {
+        nft_balance_lists(d, "/data", &mut lists);
+    }
+    let mut hit = false;
+    for p in lists {
+        let (Some(Value::Array(ra)), Some(Value::Array(rb))) = (a.pointer(&p), b.pointer(&p))
+        else {
+            continue;
+        };
+        if ra.is_empty() || rb.is_empty() {
+            continue;
+        }
+        let with_chain = ra.iter().chain(rb).all(|r| r.get("chainId").is_some());
+        let keys = |rows: &[Value]| -> Option<Vec<(Option<String>, String)>> {
+            let ks: Option<Vec<_>> = rows.iter().map(|r| nft_row_key(r, with_chain)).collect();
+            let ks = ks?;
+            let uniq: std::collections::HashSet<_> = ks.iter().collect();
+            (uniq.len() == ks.len()).then_some(ks)
+        };
+        let (Some(ka), Some(kb)) = (keys(ra), keys(rb)) else {
+            continue;
+        };
+        let mut slot: std::collections::HashMap<&(Option<String>, String), &Value> =
+            kb.iter().zip(rb).collect();
+        let mut aligned: Vec<Value> = ka
+            .iter()
+            .map(|k| slot.remove(k).cloned().unwrap_or(Value::Null))
+            .collect();
+        // The oracle's matched rows in its own order, against ours' order.
+        let in_a: std::collections::HashSet<_> = ka.iter().collect();
+        let reordered = kb
+            .iter()
+            .filter(|k| in_a.contains(k))
+            .ne(ka.iter().filter(|k| kb.contains(k)));
+        let only_b: Vec<Value> = kb
+            .iter()
+            .zip(rb)
+            .filter(|(k, _)| slot.contains_key(*k))
+            .map(|(_, r)| r.clone())
+            .collect();
+        if only_b.is_empty() {
+            while aligned.last() == Some(&Value::Null) {
+                aligned.pop();
+            }
+        }
+        aligned.extend(only_b);
+        if let Some(x) = b.pointer_mut(&p) {
+            *x = Value::Array(aligned);
+        }
+        hit |= reordered;
+    }
+    hit
+}
+
 /// Marker: ours lacks chain rows the oracle lists (KNOWN-GAP entry
 /// `known-gap-q-missing-chain-rows`, scoped to the two fungible account operations; on any
 /// other operation, the non-fungible ones included, it is a plain diff; never explained).
