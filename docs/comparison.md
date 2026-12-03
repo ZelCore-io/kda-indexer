@@ -293,8 +293,10 @@ its doc.
 - `NOT_AVAILABLE` texts name the operator command that builds the missing data
   (`kda-indexer reconcile-counts`, `reconcile-holders`); stock has no such state.
 - Event text search covers a bounded recent window; chainweb-data scans further back
-  (`event-search-window`). Only whole rows stock lists and kda-indexer does not are explained;
-  a row only kda-indexer lists, or a field that differs on a row both sides list, is reported.
+  (`event-search-window`). Only whole rows stock lists and kda-indexer does not are explained,
+  and only when kda-indexer's answer carries `X-Search-Truncated`; a row only kda-indexer
+  lists, a field that differs on a row both sides list, and any answer without the header
+  are reported.
 - A `search=` or `pactid=` answer cut by its scan window or the 1,000-tx pact cap carries
   `X-Search-Truncated` (`search-window`, `pactid-cap`).
 - `/txs/search?search=` matches a tx's own code, not the code of a continuation's first step

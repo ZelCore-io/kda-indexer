@@ -578,14 +578,13 @@ async fn gap_a_row_the_query_does_not_select_stays_a_diff() {
 /// `param` or `blockhash` filter the row does not meet was read as matching (`_ => true`),
 /// so the node-true row `h` (`m.DISPATCH-ID`, params `["h"]`) left as
 /// cwd-events-missing-node. The rule refuses each now, as any parameter the filter does
-/// not know: a diff (a `search=` page's remaining difference falls to the owner-accepted
-/// `event-search-window`, which covers every `search=` events diff and is not this rule's).
+/// not know: a diff (`event-search-window` is narrowed to stock-only rows below a declared
+/// `X-Search-Truncated` cut, so a `search=` page's remaining difference stays a plain diff).
 /// A term the row provably holds still settles. RED (the gap rule hit) with the default arm
 /// back to `true`.
 #[tokio::test]
 async fn gap_unread_filters_refuse_the_row() {
-    // The rule's visible hit (a `search=` page's hits are all claimed by the blanket entry,
-    // so the path, not the id, tells whether the rule took the row).
+    // The rule's visible hit: the path, not the id, tells whether the rule took the row.
     let fired = |paths: &[String]| paths.iter().any(|p| p == "/~cwd-events-missing-node");
     for q in [
         "search=zzzz",
@@ -600,8 +599,7 @@ async fn gap_unread_filters_refuse_the_row() {
         let (class, ids, paths, _) =
             run_node(gap_ours(|_| {}), node(&["h"]), &path, gap_stock()).await;
         assert!(!fired(&paths), "{q}: {ids:?} {paths:?}");
-        let blanket = q.starts_with("search=") && ids == vec!["event-search-window".to_string()];
-        assert!(class == "diff" || blanket, "{q}: {class} {ids:?} {paths:?}");
+        assert_eq!(class, "diff", "{q}: {ids:?} {paths:?}");
     }
     for q in ["search=DISPATCH", "param=h", "blockhash=B7"] {
         let path = format!("/txs/events?name=DISPATCH-ID&{q}&limit=4");
