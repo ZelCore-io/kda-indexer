@@ -378,12 +378,16 @@ fn a_payload_output_the_header_does_not_commit_to_does_not_read() {
     let (outs, ph) = committed_roots(&cb, &[&out]);
     let mut p2 = p.clone();
     p2["outputsHash"] = json!(outs);
-    p2["payloadHash"] = json!(ph);
+    let mut ctl = p2.clone();
+    ctl["payloadHash"] = json!(ph);
     let mut hd = t.header.clone();
     hd["payloadHash"] = json!(ph);
-    assert!(payload_tx_committed(&hd, &p2, &t.rk).is_ok(), "control");
+    assert!(payload_tx_committed(&hd, &ctl, &t.rk).is_ok(), "control");
+    // The payload keeps the header's payloadHash, so `decode_checked` reads it and only the
+    // recomputed roots tell it apart. RED (Ok) with that comparison in `outputs_committed` off.
+    assert_eq!(p2["payloadHash"], t.header["payloadHash"]);
     let e = payload_tx_committed(&t.header, &p2, &t.rk).unwrap_err();
-    assert!(!e.is_empty());
+    assert!(e.contains("header's payloadHash"), "{e}");
 }
 
 /// PR #123 M1 through the `kdatxs-gap` arm: the node serves a payload whose output was
