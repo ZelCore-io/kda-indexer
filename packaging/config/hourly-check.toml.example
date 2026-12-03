@@ -8,7 +8,7 @@
 #
 # To keep a log of the verdicts and accept a quiet hour, run the wrapper instead
 # (docs/operations.md, "The hourly wrapper"; installed as
-# /usr/share/kda-indexer/compare/kdx-hourly-wrap, copy or link it to /usr/local/sbin):
+# /usr/share/kda-indexer/compare/kdx-hourly-wrap, link it (never copy: a copy keeps the old wrapper after the next upgrade) as /usr/local/sbin/kdx-hourly-wrap):
 #   /usr/local/sbin/kdx-hourly-wrap --config /etc/kda-indexer/hourly-check.toml
 # It appends one line per run to <out_dir>/hourly-verdicts.log and turns exit 3 into 0 only for a
 # below-the-floor hour in which nothing else is wrong, the deadline was not hit, nothing was

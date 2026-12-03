@@ -774,8 +774,10 @@ of `hourly-check.toml.example`.
 
 ### The hourly wrapper
 
-`kdx-hourly-wrap` (installed as `/usr/share/kda-indexer/compare/kdx-hourly-wrap`; copy or link it
-to `/usr/local/sbin/` for the timer) runs `hourly_check.py` with the same arguments and appends
+`kdx-hourly-wrap` (installed as `/usr/share/kda-indexer/compare/kdx-hourly-wrap`; the timer runs
+`/usr/local/sbin/kdx-hourly-wrap`, which must be a symlink to it, never a copy: a copy keeps the old
+wrapper after the next upgrade:
+`ln -sfn /usr/share/kda-indexer/compare/kdx-hourly-wrap /usr/local/sbin/kdx-hourly-wrap`) runs `hourly_check.py` with the same arguments and appends
 one line per run to `<out_dir>/hourly-verdicts.log`:
 `<UTC time> rc=<exit code of the check> <PASS|FAIL|NOT-RUN|INCONCLUSIVE> <note>`. Exit codes 0, 1
 and 2 pass through. Exit 3 becomes 0 and the line ends with `ACCEPTED (owner ruling 2026-11-28:
