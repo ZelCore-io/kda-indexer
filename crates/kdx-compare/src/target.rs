@@ -124,11 +124,13 @@ fn kept_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
 }
 
 /// How long an idle pooled connection may be reused. Servers close idle keep-alive
-/// connections on their own clock: chainweb-data (Warp), and the stock GraphQL indexer's Node
-/// backend (default `keepAliveTimeout` 5 s) behind its HAProxy. A request sent on a connection the
-/// server is closing at that moment fails with "connection closed before message completed", and a
-/// POST is not retried. At 5 s this matched Node's own timeout, so a request every 5 s (golden
-/// capture at `--rps-oracle 0.2`) hit the race; 2 s keeps every reuse well inside it.
+/// connections on their own clock (chainweb-data's Warp; the stock GraphQL indexer, a Node
+/// backend with a default `keepAliveTimeout` of 5 s behind an HAProxy). A request sent on a
+/// connection the far side is closing at that moment fails with "connection closed before message
+/// completed", and a POST is not retried. With a 5 s pool limit, a golden capture sending one
+/// request every 5 s (`--rps-oracle 0.2`) failed this way twice, each time on the request after
+/// exactly 5 s idle, and stock's HAProxy logged neither request. Which hop closed the connection
+/// is not proven; 2 s keeps every reuse well inside any 5 s idle limit on the path.
 pub(crate) const POOL_IDLE: Duration = Duration::from_secs(2);
 
 /// The HTTP client options of one target.
