@@ -3,7 +3,16 @@
 # Run it a few minutes past each hour for the previous hour:
 #   python3 /usr/share/kda-indexer/compare/hourly_check.py --config /etc/kda-indexer/hourly-check.toml
 # Exit 0 = pass, 1 = fail, 2 = could not run or busy, 3 = inconclusive. Output: a summary on stdout and
-# <out_dir>/hourly-<YYYY-MM-DDTHH>.json.
+# <out_dir>/hourly-<YYYY-MM-DDTHH>.json (with `coverage`: sampled, compared, not_compared and
+# not_run by family, compat REST vs graphql, and `deadline_hit`).
+#
+# To keep a log of the verdicts and accept a quiet hour, run the wrapper instead
+# (docs/operations.md, "The hourly wrapper"; installed as
+# /usr/share/kda-indexer/compare/kdx-hourly-wrap, link it (never copy: a copy keeps the old wrapper after the next upgrade) as /usr/local/sbin/kdx-hourly-wrap):
+#   /usr/local/sbin/kdx-hourly-wrap --config /etc/kda-indexer/hourly-check.toml
+# It appends one line per run to <out_dir>/hourly-verdicts.log and turns exit 3 into 0 only for a
+# below-the-floor hour in which nothing else is wrong, the deadline was not hit, nothing was
+# not-run and every family with sampled requests compared at least one.
 
 # The indexer's request log ([api.request_log] path, resolved under the data dir).
 log = "/opt/coins/data/kadena/kda-indexer/mainnet01/requests/requests.jsonl"
@@ -62,5 +71,37 @@ min_compared = 200       # ... or below this many, whichever is higher
 #   kind = "graphql_oracle"
 #   max_height = <height>   # required: the oracle's stall height minus a margin
 #   rate_rps = 1.0
+#   [graphql]
+#   own_ops_dir = "/usr/share/kda-indexer/compare/graphql"
+
+# The same compare config for use when the GraphQL oracle VM is gone (design M1). Remove the oracle
+# pair and [targets.oracle] (with its max_height and rate_rps) on every host BEFORE the VM is
+# deleted, then run `kda-compare --config /etc/kda-indexer/compare-hourly.toml check-config`.
+# Without a pair for "gql", GraphQL replay items are `no-pair` (not compared): the hour reports
+# graphql sampled N compared 0, and kdx-hourly-wrap logs `INCONCLUSIVE NOT-ACCEPTED (graphql
+# sampled N compared 0)` until a node or replica check covers GraphQL. Do not lower
+# `min_compared` to make those hours pass.
+#
+#   network = "mainnet01"
+#   rate_rps = 4.0
+#   allowlist = "/usr/share/kda-indexer/compare/allowlist.toml"
+#   out_dir = "/var/lib/kda-indexer/hourly/compare"
+#   pairs = [["compat", "cwd"], ["compat", "kdatxs"], ["compat", "node"]]
+#   [node]
+#   url = "http://127.0.0.1:31351"
+#   [targets.compat]
+#   url = "http://127.0.0.1:31362"
+#   kind = "kda_indexer_compat"
+#   [targets.cwd]
+#   url = "http://<chainweb-data host>:31352"
+#   kind = "chainweb_data"
+#   rate_rps = 1.0
+#   [targets.kdatxs]
+#   url = "http://<kda-txs host>:9876"
+#   kind = "kda_txs"
+#   rate_rps = 2.0
+#   [targets.gql]
+#   url = "http://127.0.0.1:31363/graphql"
+#   kind = "kda_indexer_graphql"
 #   [graphql]
 #   own_ops_dir = "/usr/share/kda-indexer/compare/graphql"

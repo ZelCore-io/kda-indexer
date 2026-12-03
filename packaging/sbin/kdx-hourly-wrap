@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""kdx-hourly-wrap [hourly_check.py args...]: runs the hourly check and applies the owner ruling
+of 2026-11-28: an hour that exits 3 (INCONCLUSIVE) only because of the coverage floor, with the
+chain-follow checks clean and 0 unexplained / 0 ours-error, counts as ACCEPTED (exit 0), but
+only when the hour really checked every family of traffic:
+
+  - no deadline hit and no item left not-run, and
+  - every family (compat REST, graphql) that had sampled items compared at least one of them.
+
+hourly_check.py only returns INCONCLUSIVE when it found no failure reason at all (verdict()),
+so the wrapper re-checks that from the JSON report and that the one reason is the floor. A
+below-floor hour that fails the coverage rule is logged `INCONCLUSIVE NOT-ACCEPTED (<reason>)`
+and keeps exit 3. Every other exit passes through. Appends one line per run to
+<out_dir>/hourly-verdicts.log (`<UTC time> rc=<n> <status> <note>`).
+
+KDX_HOURLY_CHECK overrides the path of hourly_check.py (tests)."""
+import json
+import os
+import subprocess
+import sys
+import time
+import tomllib
+
+CHECK = os.environ.get("KDX_HOURLY_CHECK", "/usr/share/kda-indexer/compare/hourly_check.py")
+ACCEPTED = "ACCEPTED (owner ruling 2026-11-28: coverage floor only)"
+
+
+def coverage_gaps(rep):
+    """Reasons the hour did not check everything, [] when it did. Fails closed: a report
+    without the `coverage` block (an older hourly_check.py) has no proof of coverage."""
+    cov = rep.get("coverage")
+    if not isinstance(cov, dict) or not isinstance(cov.get("families"), dict):
+        return ["no coverage data in the report"]
+    gaps = []
+    if cov.get("deadline_hit") or (rep.get("replay") or {}).get("deadline_hit"):
+        gaps.append("deadline hit")
+    not_run = max(int(cov.get("not_run") or 0), int((rep.get("replay") or {}).get("not_run") or 0))
+    if not_run:
+        gaps.append("not_run %d" % not_run)
+    for name, f in sorted(cov["families"].items()):
+        if f.get("sampled", 0) > 0 and f.get("compared", 0) == 0:
+            gaps.append("%s sampled %d compared 0" % (name, f["sampled"]))
+    if not gaps and not any(f.get("compared", 0) for f in cov["families"].values()):
+        gaps.append("nothing compared")
+    return gaps
+
+
+def decide(rep):
+    """(final exit code or None, note) for an hour whose hourly_check exit code was 3."""
+    c = (rep.get("replay") or {}).get("classes", {})
+    reasons = rep.get("reasons") or []
+    follow = rep.get("follow") or {}
+    chains_ok = all(not r.get("halted") and r.get("hash_ok") is not False
+                    for r in (follow.get("chains") or {}).values())
+    floor_only = len(reasons) == 1 and "below the floor" in reasons[0]
+    if not (rep.get("status") == "INCONCLUSIVE" and floor_only and chains_ok and not follow.get("errors")
+            and not c.get("unexplained") and not c.get("ours-error") and not rep.get("restarts")):
+        return None, "INCONCLUSIVE kept: not only the coverage floor"
+    gaps = coverage_gaps(rep)
+    if gaps:
+        return None, "INCONCLUSIVE NOT-ACCEPTED (%s)" % ", ".join(gaps)
+    return 0, ACCEPTED
+
+
+def latest_report(out_dir):
+    hours = sorted((f for f in os.listdir(out_dir) if f.startswith("hourly-2") and f.endswith(".json")),
+                   key=lambda f: os.path.getmtime(os.path.join(out_dir, f)))
+    if not hours:
+        return {}
+    with open(os.path.join(out_dir, hours[-1])) as f:
+        return json.load(f)
+
+
+def main(args):
+    cfg_path = args[args.index("--config") + 1]
+    with open(cfg_path, "rb") as f:
+        out_dir = tomllib.load(f).get("out_dir", "/var/lib/kda-indexer/hourly")
+    p = subprocess.run([sys.executable, CHECK] + args, capture_output=True, text=True)
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    rc, final, why = p.returncode, None, ""
+    if rc == 3:
+        try:
+            rep = latest_report(out_dir)
+        except (OSError, ValueError) as ex:
+            rep, why = {}, "INCONCLUSIVE NOT-ACCEPTED (report unreadable: %s)" % type(ex).__name__
+        if not why:
+            final, why = decide(rep)
+    status = {0: "PASS", 1: "FAIL", 2: "NOT-RUN", 3: "INCONCLUSIVE"}.get(rc, "rc%d" % rc)
+    line = "%s rc=%d %s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), rc, status, why)
+    print(line)
+    try:
+        with open(os.path.join(out_dir, "hourly-verdicts.log"), "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    return rc if final is None else final
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
