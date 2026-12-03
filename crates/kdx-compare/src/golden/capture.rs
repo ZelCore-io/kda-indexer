@@ -17,9 +17,10 @@
 //! A record whose ours or stock side failed (a transport error or timeout, status 429 or 5xx)
 //! is not a capture: it goes to `retry.jsonl`, stays "not done", and a rerun asks again. After
 //! [`MAX_ATTEMPTS`] failed attempts the last answers are kept as a record marked
-//! `persistent_failure`. A target that timed out or answered 5xx is paused (chainweb-data at
-//! least [`CWD_TIMEOUT_PAUSE`] after a timeout, since its database keeps running the abandoned
-//! query), and the run stops as `partial` after `max_consecutive_failures` failures in a row on
+//! `persistent_failure`; a timeout on stock is final at once (`persistent_failure` with
+//! `stock_timeout`), since the query it started most likely keeps running there. A target that
+//! timed out or answered 5xx is paused (chainweb-data at least [`CWD_TIMEOUT_PAUSE`] after a
+//! timeout, since its database keeps running the abandoned query), and the run stops as `partial` after `max_consecutive_failures` failures in a row on
 //! one target. `complete` means nothing is left to retry.
 //!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
@@ -65,6 +66,10 @@ pub struct Opts {
     pub bound_height: Option<u64>,
     pub max_items: usize,
     pub per_shape: usize,
+    /// Widest height window (blocks) a list or search may ask stock for.
+    pub max_window: u64,
+    /// The same for the built-in edge shapes.
+    pub edge_window: u64,
     pub rps_ours: f64,
     pub rps_oracle: f64,
     pub rps_cwd: f64,
@@ -91,6 +96,8 @@ impl Default for Opts {
             bound_height: None,
             max_items: 30_000,
             per_shape: 300,
+            max_window: select::DEFAULT_MAX_WINDOW,
+            edge_window: select::DEFAULT_EDGE_WINDOW,
             rps_ours: 5.0,
             rps_oracle: 1.0,
             rps_cwd: 1.0,
@@ -232,7 +239,7 @@ pub fn pairs(cfg: &CompareConfig, o: &Opts) -> anyhow::Result<Pairs> {
     Ok(p)
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -548,14 +555,20 @@ pub async fn capture_one(
     rec["heights_visible"] = json!(ours_height.is_some() || stock_height.is_some());
     rec["stock_over_bound"] = json!(stock_height.is_some_and(|h| h > bound.height));
     let bad = failed(&ours) || failed(&stock);
+    // A timeout on stock most likely means an expensive query that keeps running on its server
+    // (the harness giving up does not cancel it): asking again would only start another one.
+    let stock_timeout = timed_out(&stock);
     rec["ours"] = ours;
     rec["stock"] = stock;
     if bad {
         rec["attempt"] = json!(attempt);
-        if !last_try {
+        if !last_try && !stock_timeout {
             return Outcome::Failed(rec);
         }
         rec["persistent_failure"] = json!(true);
+        if stock_timeout {
+            rec["stock_timeout"] = json!(true);
+        }
     }
     Outcome::Captured(rec)
 }
@@ -564,7 +577,7 @@ pub async fn capture_one(
 // Files
 // ---------------------------------------------------------------------------------------------
 
-fn open_private(path: &Path, append: bool) -> anyhow::Result<std::fs::File> {
+pub(super) fn open_private(path: &Path, append: bool) -> anyhow::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).write(true);
     if append {
@@ -581,7 +594,7 @@ fn open_private(path: &Path, append: bool) -> anyhow::Result<std::fs::File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(super) fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = open_private(&tmp, false)?;
     f.write_all(text.as_bytes())?;
@@ -591,7 +604,7 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
 }
 
 /// Ids already in a JSONL file (a cut last line is ignored).
-fn ids_in(path: &Path, ids: &mut HashSet<String>) -> anyhow::Result<()> {
+pub(super) fn ids_in(path: &Path, ids: &mut HashSet<String>) -> anyhow::Result<()> {
     let Ok(f) = std::fs::File::open(path) else {
         return Ok(());
     };
@@ -652,7 +665,7 @@ fn seal(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Lines, bytes and sha256 of a file, read in blocks.
-fn file_summary(path: &Path) -> anyhow::Result<Value> {
+pub(super) fn file_summary(path: &Path) -> anyhow::Result<Value> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let (mut lines, mut bytes) = (0u64, 0u64);
@@ -790,6 +803,8 @@ pub fn plan(
         "shapes_per_family": shape_counts,
         "max_items": o.max_items,
         "per_shape": o.per_shape,
+        "max_window": bound.window,
+        "edge_window": bound.edge_window,
     });
     Ok((picked, stats, meta))
 }
@@ -802,6 +817,10 @@ pub async fn run(cfg: &CompareConfig, o: Opts) -> anyhow::Result<()> {
 
 async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::Result<()> {
     anyhow::ensure!(o.concurrency >= 1, "concurrency must be at least 1");
+    anyhow::ensure!(
+        o.max_window >= 1 && o.edge_window >= 1,
+        "max-window and edge-window must be at least 1"
+    );
     anyhow::ensure!(
         o.max_consecutive_failures >= 1,
         "max-consecutive-failures must be at least 1"
@@ -835,6 +854,8 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
             confirmations: manifest["confirmations"]
                 .as_u64()
                 .context("manifest: confirmations")?,
+            window: o.max_window,
+            edge_window: o.edge_window,
         };
         tracing::info!(
             bound = bound.height,
@@ -877,6 +898,8 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         bound = Bound {
             height,
             confirmations: o.confirmations,
+            window: o.max_window,
+            edge_window: o.edge_window,
         };
         let (items, _stats, meta) = plan(&o, bound, &pairs)?;
         let mut f = std::io::BufWriter::new(open_private(&plan_path, false)?);
@@ -957,6 +980,18 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         .into_iter()
         .filter(|it| !done.contains(&it.id))
         .collect();
+    // A plan written by an older build can hold requests stock must not be sent (open windows,
+    // cursors): refuse to resume it until `golden prune` has dropped them.
+    let unsafe_items = todo
+        .iter()
+        .filter(|it| select::unsafe_for_stock(it, bound).is_some())
+        .count();
+    anyhow::ensure!(
+        unsafe_items == 0,
+        "{unsafe_items} planned items are unbounded or scan-shaped for stock under the current \
+         rules: run `kda-compare golden prune --out {}` first",
+        o.out.display()
+    );
     tracing::info!(
         already = done.len(),
         todo = todo.len(),

@@ -835,13 +835,31 @@ indexer, each by its own API, and the node's lowest chain) less `--confirmations
 |---|---|---|
 | Request key | `/txs/tx`, `/txs/txs`, `/txs/events?requestkey=` | `transaction`; `transactions`, `transfers`, `events` with `requestKey` |
 | Block hash | `/txs/events?blockhash=` | `block`; `transactions`, `transfers`, `events` with `blockHash` |
-| Upper height bound at or below the capture bound | `maxheight` on `/txs/account`, `/txs/events`, `/txs/search?search=`; a chainweb-data `next` token whose position is at or below the bound | `maxHeight` on `transactions` and `events`; `endHeight` on `blocksFromHeight` |
-| Error that cannot change | `/txs/tx` without a key; `/txs/search` with neither or both of `search` and `pactid`; an unparsable `maxheight` | |
+| Both height bounds, the upper one at or below the capture bound, the span within `--max-window` | `minheight` and `maxheight` on `/txs/account`, `/txs/events`, `/txs/search?search=` | `minHeight` and `maxHeight` on `transactions` and `events`; `startHeight` and `endHeight` on `blocksFromHeight` |
+| Error that cannot change | `/txs/tx` without a key; `/txs/search` with neither or both of `search` and `pactid`; an unparsable `minheight` or `maxheight` | |
 
-A list of those routes without an upper bound is sent with one added (`maxheight=<bound>`,
-GraphQL `maxHeight`/`endHeight` as an argument or in an unset variable): the account's or the
-event's history up to a fixed height. The record keeps the request as the source had it in
-`original`. Left out (counted by reason in the manifest, with up to three examples each):
+**Never an open or scan-shaped query to stock.** On the first capture run, a few shapes (an
+unknown module or event name or a search under only an upper height bound, a `next` cursor
+without a lower one, an account list without `minheight`) made the stock indexers scan a whole
+table for minutes; stock GraphQL stopped answering until the queries were cancelled by hand,
+and the harness timeout does not cancel a database query. So a list, search or account history
+is sent only with both bounds and a span of at most `--max-window` blocks (default 1,000; the
+built-in edge shapes use `--edge-window`, default 100, and every one of them is a single
+block):
+
+- with one bound missing, the other is derived: a missing lower bound is `maxheight` less the
+  window, a missing upper bound is the lower one plus the window (never above the capture
+  bound), none at all is the capture bound and the window below it (GraphQL: the same on
+  `minHeight`/`maxHeight`, or in an unset variable; `blocksFromHeight` needs its `startHeight`
+  and gets an `endHeight`). The record keeps the request as the source had it in `original`,
+  and `pins` says which bound was added (`minheight+`, `maxheight+`);
+- a request already bounded on both sides but wider than the window is left out as
+  `unbounded-for-stock`, as is any request with a `next`, `after` or `before` cursor that does
+  not already carry both bounds (a cursor belongs to the window that made it, so it is never
+  widened); a cursor inside a narrow window is kept;
+- requests pinned by request key or block hash stay as they are.
+
+Left out (counted by reason in the manifest, with up to three examples each):
 `/txs/recent`, `/stats`, `/coins`, balances, `/v1/txs`, `/txs/search?pactid=` (a pact can
 still continue); GraphQL `lastBlockHeight`, `networkInfo`, `blocksFromDepth`,
 `completedBlockHeights`, account and balance roots, `transactionsByPublicKey`,
@@ -851,7 +869,7 @@ still continue); GraphQL `lastBlockHeight`, `networkInfo`, `blocksFromDepth`,
 `balance`, `totalBalance`, `chainAccounts`, `nonFungibleTokenBalances` or anything of
 `minerAccount` but its name. Two shapes are kept with a caveat in the record:
 `crossChainTransfer` (a late continuation can still fill it in) and an `after`/`before`
-cursor (each side's cursors are its own).
+cursor inside a narrow window (each side's cursors are its own).
 
 A request key or block hash can name a tx or block newer than the bound. Ours is asked first;
 when ours' answer holds a `height` or `blockHeight` above the bound, the item goes to
@@ -862,11 +880,6 @@ found" for a key that is still pending, a selection with no height field such as
 log time, unix ms, of the merged lines) says how old the request is. Such an answer can still
 change when the tx is mined; T8 should drop an unverified "not found" seen within the tx TTL or
 check it against the node.
-
-Rewritten account lists (`/txs/account` with no `minheight`) carry the caveat
-`cwd-no-minheight`: chainweb-data answers an account list without `minheight` from a moving
-recent window (`docs/api.md`), so its captured answer is a stable reference only where ours
-equals it. Use these records at T8 only for that comparison.
 
 **Dedup and pick.** Requests are merged by normalised request (query parameters sorted;
 GraphQL whitespace collapsed, variables with keys sorted); counts add up. The logs are merged
@@ -888,7 +901,10 @@ run below.
 either side is not a capture: the attempt goes to `retry.jsonl`, the item is not done, and a
 rerun asks again (stock is not asked when ours failed). After 3 failed attempts the last
 answers are kept as a record marked `persistent_failure`, so an answer that is always an error
-does not keep the run from completing. A target that timed out or answered 5xx is paused:
+does not keep the run from completing. A timeout on stock is the exception: it is final at
+once (`persistent_failure` and `stock_timeout` on the first attempt, no `retry.jsonl` line),
+because a timeout most likely means an expensive query that is still running on the stock
+side, and asking again would start another. Errors, 429 and 5xx are retried as above. A target that timed out or answered 5xx is paused:
 chainweb-data for at least 60 s after a timeout (its database keeps running the abandoned
 query), any target for 120 s, doubling to 15 minutes, after 3 failures in a row (the run
 mode's oracle pause). After `--max-consecutive-failures` (10) failures in a row on one target
@@ -908,6 +924,7 @@ keep the directory outside the repository and copy it to the other hosts as it i
   `headers`, the raw `body` (text, or `{"base64": ...}`), `body_sha256` and `max_height`, or
   `error` when the request failed.
 - `immature.jsonl`: items whose answer on ours was newer than the bound (ours only).
+- `pruned.jsonl`: plan lines dropped by `golden prune`, with the reason.
 - `retry.jsonl`: failed attempts (see above), kept for the log of what went wrong; they are
   not records.
 - `manifest.json`: format, status (`planned`, `running`, `partial`, `complete`), network, the
@@ -918,7 +935,25 @@ keep the directory outside the repository and copy it to the other hosts as it i
 Running the same command again on the same `--out` resumes: it keeps the plan and its bound
 and skips the ids already written (a line cut by a kill is dropped when the run starts, and
 its item is captured again). The directories are created mode 0750. To plan again,
-use a new `--out`. SIGINT or SIGTERM stops it and writes the manifest as `partial`.
+use a new `--out`.
+
+**Resuming a directory planned by an older build (`golden prune`).** A plan written before
+these rules can hold requests the rules now keep from stock, and `golden capture` refuses to
+resume it ("run `kda-compare golden prune`"). Prune sends nothing, needs no config, and must
+not run while a capture runs in the directory:
+
+```sh
+kda-compare golden prune --out <golden dir> --dry-run   # what would go, by reason
+kda-compare golden prune --out <golden dir>             # drop it, then resume the capture
+```
+
+It drops, from `plan.jsonl` and `retry.jsonl`, the items not yet captured that fail the
+current rules (an open or too wide window, a cursor without both bounds, a stored request that
+would still need a bound added), judged against the plan's own bound. Items that already have
+a record (`families/`, `immature.jsonl`) and their plan lines stay, and so do all records. The
+dropped plan lines are appended to `pruned.jsonl` with the reason, and the manifest gets a
+`prunes` entry and status `partial`. Pass the same `--max-window` and `--edge-window` as the
+capture; to ask for the dropped requests with a window, plan again in a new `--out`. SIGINT or SIGTERM stops it and writes the manifest as `partial`.
 
 ### Running it on a production host
 

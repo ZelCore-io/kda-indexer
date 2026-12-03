@@ -314,20 +314,24 @@ async fn capture_writes_raw_answers_per_family_and_a_manifest() {
     assert_eq!(acct.len(), 1);
     assert_eq!(
         acct[0]["request"]["path"],
-        format!("/txs/account/fluxteam?limit=20&maxheight={}", TIP - 1000)
+        format!(
+            "/txs/account/fluxteam?limit=20&minheight={}&maxheight={}",
+            TIP - 2000,
+            TIP - 1000
+        )
     );
     assert_eq!(
         acct[0]["original"]["path"],
         "/txs/account/fluxteam?limit=20"
     );
-    // ours' answer holds no height: the gate could not decide, and cwd's list has no minheight.
+    // ours' answer holds no height: the gate could not decide.
     assert_eq!(acct[0]["maturity"], "unverified");
     assert_eq!(acct[0]["heights_visible"], false);
-    assert_eq!(acct[0]["caveats"], json!(["cwd-no-minheight"]));
+    assert_eq!(acct[0]["pins"], json!(["minheight+", "maxheight+"]));
     assert_eq!(
         hits(
             &e.calls["cwd"],
-            "/txs/account/fluxteam?limit=20&maxheight=4000"
+            "/txs/account/fluxteam?limit=20&minheight=3000&maxheight=4000"
         ),
         1
     );
@@ -587,6 +591,147 @@ async fn the_run_stops_as_partial_after_consecutive_failures_on_a_target() {
     // The second chainweb-data item was never sent.
     assert_eq!(hits(&e.calls["cwd"], "/txs/tx?requestkey"), 0);
     assert_eq!(read_jsonl(&o.out.join("retry.jsonl")).len(), 1);
+}
+
+/// A chainweb-data side that answers `/txs/recent` at once and holds every other request for
+/// two seconds (longer than the test's client timeout).
+async fn slow_rest_mock(calls: Calls) -> String {
+    let app = Router::new()
+        .fallback(get(
+            |State(calls): State<Calls>, OriginalUri(u): OriginalUri| async move {
+                let pq = u
+                    .path_and_query()
+                    .map(|x| x.to_string())
+                    .unwrap_or_default();
+                calls.lock().unwrap().push(pq.clone());
+                if !pq.starts_with("/txs/recent") {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Json(json!([{ "height": TIP, "blockHeight": 100, "side": "stock" }]))
+            },
+        ))
+        .with_state(calls);
+    serve(app).await
+}
+
+#[tokio::test]
+async fn a_stock_timeout_is_final_and_never_asked_again() {
+    let mut e = env().await;
+    e.cfg.timeout_ms = 300;
+    let slow = slow_rest_mock(e.calls["cwd"].clone()).await;
+    e.cfg.targets.get_mut("cwd").unwrap().url = slow.parse().unwrap();
+    // One chainweb-data item only (a timeout pauses that target for a minute).
+    let log = e.dir.path().join("one.jsonl");
+    std::fs::write(
+        &log,
+        log_line(
+            "compat",
+            "GET",
+            &format!("/txs/tx?requestkey={OLD}"),
+            None,
+            false,
+        ),
+    )
+    .unwrap();
+    let o = opts(&e, log);
+    go(&e.cfg, o.clone()).await.unwrap();
+
+    // A record at once: no retry line, marked as a persistent failure on the first attempt.
+    assert!(read_jsonl(&o.out.join("retry.jsonl")).is_empty());
+    let tx = read_jsonl(&o.out.join("families/rest-tx.jsonl"));
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0]["persistent_failure"], true);
+    assert_eq!(tx[0]["stock_timeout"], true);
+    assert_eq!(tx[0]["attempt"], 1);
+    assert_eq!(tx[0]["stock"]["timeout"], true);
+    let m = manifest(&o);
+    assert_eq!(m["status"], "complete");
+    assert_eq!(m["retry_pending"], 0);
+    assert_eq!(m["runs"][0]["persistent_failures"], 1);
+
+    // A rerun sends nothing to stock but the tip read.
+    let before = e.calls["cwd"].lock().unwrap().len();
+    go(&e.cfg, o.clone()).await.unwrap();
+    assert!(e.calls["cwd"].lock().unwrap()[before..]
+        .iter()
+        .all(|c| c.starts_with("/txs/recent")));
+    assert_eq!(read_jsonl(&o.out.join("families/rest-tx.jsonl")).len(), 1);
+}
+
+#[tokio::test]
+async fn a_5xx_from_stock_is_still_retried_not_final() {
+    // The existing retry path (503 goes to retry.jsonl) is kept for non-timeouts.
+    let fail = Arc::new(AtomicBool::new(true));
+    let e = env_with(Some(fail)).await;
+    let o = opts(&e, write_log(e.dir.path()));
+    go(&e.cfg, o.clone()).await.unwrap();
+    assert_eq!(read_jsonl(&o.out.join("retry.jsonl")).len(), 2);
+    assert!(read_jsonl(&o.out.join("families/rest-tx.jsonl")).is_empty());
+}
+
+#[tokio::test]
+async fn edge_shapes_sent_to_stock_are_all_pinned_or_windowed() {
+    let e = env().await;
+    let log = e.dir.path().join("none.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let mut o = opts(&e, log);
+    o.edges = true;
+    o.plan_only = true;
+    go(&e.cfg, o.clone()).await.unwrap();
+    let plan = read_jsonl(&o.out.join("plan.jsonl"));
+    assert!(!plan.is_empty());
+    let m = manifest(&o);
+    assert_eq!(
+        m["plan"]["filter"]["rewritten"], 0,
+        "no edge needed a bound"
+    );
+    assert_eq!(m["plan"]["filter"]["excluded"], json!({}));
+    let b = Bound::new(TIP - 1000, 1000);
+    for it in &plan {
+        let r = it["request"].to_string();
+        let item: Item = serde_json::from_value(it.clone()).unwrap();
+        assert_eq!(select::unsafe_for_stock(&item, b), None, "{r}");
+        assert!(it.get("original").is_none(), "{r}");
+        // An unknown name is only ever looked up inside a window.
+        if r.contains("no-such") || r.contains("no.such") {
+            assert!(r.contains("minheight=") || r.contains("minHeight:"), "{r}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn resuming_a_plan_with_unsafe_items_is_refused_until_pruned() {
+    let e = env().await;
+    let mut o = opts(&e, write_log(e.dir.path()));
+    o.plan_only = true;
+    go(&e.cfg, o.clone()).await.unwrap();
+    // An old plan: the account list with the upper bound only.
+    let plan_path = o.out.join("plan.jsonl");
+    let text = std::fs::read_to_string(&plan_path).unwrap();
+    let old = format!("limit=20&maxheight={}", TIP - 1000);
+    let new = text.replace(
+        &format!("limit=20&minheight={}&maxheight={}", TIP - 2000, TIP - 1000),
+        &old,
+    );
+    assert_ne!(text, new);
+    std::fs::write(&plan_path, new).unwrap();
+    o.plan_only = false;
+    let err = go(&e.cfg, o.clone()).await.unwrap_err().to_string();
+    assert!(err.contains("golden prune"), "{err}");
+    assert_eq!(hits(&e.calls["cwd"], "/txs/account"), 0);
+    // After the prune the rest runs, and the pruned item is not asked.
+    let rep = super::super::prune::prune(&super::super::prune::PruneOpts {
+        out: o.out.clone(),
+        max_window: 1000,
+        edge_window: 100,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(rep.dropped_total(), 1);
+    go(&e.cfg, o.clone()).await.unwrap();
+    assert_eq!(hits(&e.calls["cwd"], "/txs/account"), 0);
+    assert_eq!(read_jsonl(&o.out.join("families/rest-tx.jsonl")).len(), 1);
+    assert_eq!(manifest(&o)["status"], "complete");
 }
 
 fn cwd_target(e: &Env) -> Target {
