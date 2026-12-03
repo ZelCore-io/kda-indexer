@@ -214,7 +214,7 @@ pub const SETTLE_CLASSES: [&str; 4] = [
     "duplicate",
     "key-only",
 ];
-const ROUTE: &str = "graphql-window-referee";
+pub(crate) const ROUTE: &str = "graphql-window-referee";
 
 fn text(v: &Value) -> Option<String> {
     match v {

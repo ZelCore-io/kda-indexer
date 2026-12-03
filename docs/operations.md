@@ -853,6 +853,71 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      set aside, so they refuse ("the oracle lists a row ours does not"): safe, but on an
      active account the class rarely settles a stored record.
 
+   - **`graphql-balance-node-exact`** (`/~graphql-balance-node-exact`, PROPOSED;
+     `balance_candidates` in `crates/kdx-compare/src/graphql_norm.rs`, `gql_balance_exact` in
+     `crates/kdx-compare/src/graphql_balance.rs`). A `balance` or `totalBalance` difference
+     whose two numbers are equal within the f64 tolerance (relative 1e-14). It used to be the
+     accepted `graphql-r57-float` hit without any check, which let ours off by a few units of
+     1e-12 pass on any balance from about 100 KDA up (KDA has 12 decimals). Now the node must
+     show ours exact, in this order:
+     1. The row is placed from the operation's document (`place_balance`), never from
+        response key or variable names: the root field, by its name whatever its alias, is
+        `fungibleChainAccount`, `fungibleAccount` (its `totalBalance`, or a row of its
+        `chainAccounts`) or `fungibleChainAccounts`; the account, the module and (for
+        `fungibleChainAccount`) the chain are that field's own arguments, a literal or a sent
+        variable of any name (`fungibleName` absent, or a variable not sent with no default
+        of its own, is `coin`; an explicit null or a variable's own default refuses); a row
+        of a list takes its chain from its `chainId`, which it must select under that name;
+        the leaf must be the `balance` or `totalBalance` field under its own name. Without
+        the document, or for any other shape, the candidate refuses.
+     2. Every node read the candidate may make is reserved at once, before any read of ours
+        or the node: one a chain, plus one cut read for `totalBalance` (given back when not
+        made). The compare's node read cap must leave that many, then the run's balance cap
+        and the referee's `--max-reads` budget each give that many, or nothing is taken and
+        the candidate refuses.
+     3. Ours' `lastBlockHeight` is read after ours answered.
+     4. The node's `(<module>.details (read-msg "a"))` on `/local`, the account sent as
+        data (never in the code): on the row's chain for `balance`; on every chain of the
+        current graph for `totalBalance` (20 reads on mainnet, a failed read never taken as
+        no row). Each read that finds a row must answer at a height at or above ours' tip
+        (the freshness rule of `graphql-unknown-block-hash`), else "the node is behind". An
+        answer of no row carries no height, so on `totalBalance` a chain with no row adds 0
+        only when the node's cut, read before the chain reads (or the run's cached cut when
+        its lowest chain is already at or above ours' tip), puts that chain at or above
+        ours' tip; node heights only grow, so the later read is at least that fresh. Else
+        the candidate refuses ("the node is behind: chain N has no row ...").
+     5. Ours equals the node exactly. `totalBalance` (an exact `Decimal` on ours): the node's
+        balances summed exactly, as exact decimals. `balance` (a schema `Float`, which ours
+        fills with its stored decimal rounded once): the node's decimal rounded once to f64,
+        bit for bit. Ours then serves exactly what a correct ours serves; digits of ours'
+        stored decimal past f64 are not visible in this field (the native pair compares them
+        exactly).
+     6. Ours is read again after the node read (`fungibleChainAccount` or `fungibleAccount`
+        on the same account, chain and module) and must equal ours' first value exactly, so a
+        balance that moved between ours' answer and the node read cannot pass.
+
+     Node reads go through the shared `/local` client and its limiter, under the compare's
+     node read cap (and the referee's `--max-reads`) and a run cap of 200 balance reads
+     (`BALANCE_NODE_READS`). A failed or refused read, a node behind ours, a cap reached, a
+     row the check cannot place, any inequality, or ours moving between the reads puts the
+     difference back at its balance path as unexplained, with why in `b.why`. A difference
+     past the tolerance is a plain diff and never reaches the check. In referee mode (stored
+     records) ours' first value is the stored one and the node and ours' second read are
+     current, so an account whose balance moved since the record refuses.
+
+     Known limits of this class:
+     - Not caught: a wrong ours whose value the balance later moves to, exactly, between
+       ours' answer and the node read.
+     - A reorg that lowers a node chain's height between the cut read and a no-row read
+       breaks "node heights only grow" for that read (the node sends no height with a
+       no-row answer); the row reads' own heights are always checked.
+     - On `balance` (an f64 on the wire), from about 4096 KDA up an f64 ulp is about
+       1e-12, so a stored digit of ours wrong past f64 is not visible in this field (see
+       step 5).
+     - A token not deployed on every chain of the graph never settles on `totalBalance`:
+       the node answers "Cannot find module" on the chains without it, a failed read, so
+       the candidate refuses (a safe false refusal).
+
    Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
    `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision
    only, as the whole kda-txs compare does by design (kda-txs writes doubles), so a digit of

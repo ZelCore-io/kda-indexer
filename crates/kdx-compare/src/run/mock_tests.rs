@@ -16,6 +16,7 @@ use crate::config::CompareConfig;
 use crate::gen::{Origin, Request};
 use crate::graphql_window::Reads;
 
+mod bal;
 mod e2b;
 mod e3b;
 mod g;
@@ -36,6 +37,9 @@ pub(super) struct NodeMock {
     /// `/local` answers by (chain, module) for a read whose code names the module, ahead of
     /// `local`; `null` answers "No value found in table <module>_ledger".
     pub local_by_module: HashMap<(u8, String), Value>,
+    /// `/local` on this chain answers a failure with this message (not "no such row"): a
+    /// failed node read.
+    pub local_error: HashMap<u8, String>,
     /// `GET /header` answers by (chain, height): every header the node holds at that height
     /// (orphans included), and `payload/<hash>/outputs` answers by payload hash.
     pub headers: HashMap<(u8, u64), Vec<Value>>,
@@ -65,6 +69,8 @@ pub(super) struct NodeMock {
     pub header_by_hash_all_404: bool,
     /// `/cut` reads so far.
     pub cut_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The cut's height on these chains instead of `tip` (a chain behind or ahead).
+    pub cut_heights: HashMap<u8, u64>,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -110,7 +116,10 @@ async fn node_server(n: NodeMock) -> String {
                     None => (n.tip, String::new()),
                 };
                 let hashes: serde_json::Map<String, Value> = (0..20u8)
-                    .map(|c| (c.to_string(), json!({"height": tip, "hash": format!("cut-{c}{sfx}")})))
+                    .map(|c| {
+                        let h = n.cut_heights.get(&c).copied().unwrap_or(tip);
+                        (c.to_string(), json!({"height": h, "hash": format!("cut-{c}{sfx}")}))
+                    })
                     .collect();
                 Json(json!({"hashes": hashes, "height": n.tip * 20, "weight": "w"}))
             }),
@@ -262,6 +271,10 @@ async fn node_server(n: NodeMock) -> String {
                     let acct = cmd.pointer("/payload/exec/data/a").and_then(Value::as_str).unwrap_or("");
                     n.calls.lock().unwrap().push(format!("local {c} {code} {acct}"));
                     let meta = json!({"blockHeight": n.tip + 1});
+                    if let Some(m) = n.local_error.get(&c) {
+                        return Json(json!({"result": {"status": "failure", "error": {"message": m}},
+                            "metaData": meta}));
+                    }
                     let by_module = n
                         .local_by_module
                         .iter()
