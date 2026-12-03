@@ -912,6 +912,19 @@ async fn an_integer_id_beyond_i64_is_a_200_null() {
 /// `[api.request_log]` on the GraphQL router: posts each body from a given peer and returns
 /// the log lines written.
 async fn logged_lines(posts: Vec<(&'static str, String)>, max_body_bytes: usize) -> Vec<Value> {
+    logged_lines_with(posts, max_body_bytes, &[], &[], None).await
+}
+
+/// [`logged_lines`] with `internal_clients` and `trusted_proxies` (IPs or CIDRs) set, and
+/// `forwarded` sent as `X-Forwarded-For` on every post.
+async fn logged_lines_with(
+    posts: Vec<(&'static str, String)>,
+    max_body_bytes: usize,
+    internal_clients: &[&str],
+    trusted_proxies: &[&str],
+    forwarded: Option<&str>,
+) -> Vec<Value> {
+    use kdx_api::limits::IpNet;
     use kdx_api::reqlog::{layer, ClientIp, RequestLog, Settings};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
@@ -924,6 +937,10 @@ async fn logged_lines(posts: Vec<(&'static str, String)>, max_body_bytes: usize)
         queue: 64,
         queue_max_bytes: 8 << 20,
         client_ip: ClientIp::Hash,
+        internal_clients: internal_clients
+            .iter()
+            .map(|c| IpNet::parse(c).unwrap())
+            .collect(),
     })
     .unwrap();
     let api = Api::new(
@@ -952,7 +969,10 @@ async fn logged_lines(posts: Vec<(&'static str, String)>, max_body_bytes: usize)
             v1txs_deadline: Duration::from_secs(30),
             rate_per_ip: 20,
             rate_burst: 40,
-            trusted_proxies: Vec::new(),
+            trusted_proxies: trusted_proxies
+                .iter()
+                .map(|c| IpNet::parse(c).unwrap())
+                .collect(),
             read_threads: 2,
             ready_max_lag: 10,
             max_event_lists: 64,
@@ -970,10 +990,11 @@ async fn logged_lines(posts: Vec<(&'static str, String)>, max_body_bytes: usize)
                 layer,
             ))
             .with_state(st.clone());
-        let mut req = Request::post("/graphql")
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
+        let mut req = Request::post("/graphql").header("content-type", "application/json");
+        if let Some(f) = forwarded {
+            req = req.header("x-forwarded-for", f);
+        }
+        let mut req = req.body(Body::from(body)).unwrap();
         req.extensions_mut().insert(axum::extract::ConnectInfo(
             format!("{peer}:4000")
                 .parse::<std::net::SocketAddr>()
@@ -1033,4 +1054,62 @@ async fn request_log_marks_loopback_and_keeps_a_non_json_body_length() {
     assert_eq!(lines[5]["gql"]["query"], 1);
     let all = serde_json::to_string(&lines).unwrap();
     assert!(!all.contains("127.0.0.1") && !all.contains("198.51.100.7"));
+}
+
+/// `[api.request_log] internal_clients`: a request from a listed peer (IPv4, IPv6, a CIDR) is
+/// logged `local: true`, an unlisted one is not; with the list empty only loopback is local.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_log_marks_internal_clients_local() {
+    let q = || json!({ "query": "{ __typename }" }).to_string();
+    let lines = logged_lines_with(
+        vec![
+            ("192.0.2.10", q()),
+            ("198.51.100.77", q()),
+            ("[2001:db8::5]", q()),
+            ("198.51.100.7", q()),
+            ("203.0.113.9", q()),
+        ],
+        4096,
+        &["192.0.2.10", "198.51.100.64/26", "2001:db8::/32"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines[0]["local"], true);
+    assert_eq!(lines[1]["local"], true);
+    assert_eq!(lines[2]["local"], true);
+    assert!(lines[3].get("local").is_none(), "{}", lines[3]);
+    assert!(lines[4].get("local").is_none(), "{}", lines[4]);
+    let all = serde_json::to_string(&lines).unwrap();
+    assert!(!all.contains("192.0.2.10") && !all.contains("2001:db8"));
+    // Default: the same peers are ordinary clients.
+    let lines = logged_lines(vec![("192.0.2.10", q())], 4096).await;
+    assert!(lines[0].get("local").is_none(), "{}", lines[0]);
+}
+
+/// The match is on the socket peer: a client behind a trusted proxy cannot become internal by
+/// sending a listed address in `X-Forwarded-For`.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_log_internal_clients_ignore_forwarded_for() {
+    let q = json!({ "query": "{ __typename }" }).to_string();
+    let lines = logged_lines_with(
+        vec![("203.0.113.1", q.clone())],
+        4096,
+        &["192.0.2.0/24"],
+        &["203.0.113.1"],
+        Some("192.0.2.5"),
+    )
+    .await;
+    assert!(lines[0].get("local").is_none(), "{}", lines[0]);
+    // A listed peer stays internal whatever it forwards.
+    let lines = logged_lines_with(
+        vec![("192.0.2.5", q)],
+        4096,
+        &["192.0.2.0/24"],
+        &["203.0.113.1"],
+        Some("198.51.100.9"),
+    )
+    .await;
+    assert_eq!(lines[0]["local"], true);
 }

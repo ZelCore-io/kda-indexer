@@ -53,6 +53,18 @@ impl IpNet {
         Some(IpNet { addr, prefix })
     }
 
+    /// True for a network that covers every address of its family (prefix 0, after an
+    /// IPv4-mapped entry has been reduced to its IPv4 network).
+    pub fn matches_all(&self) -> bool {
+        self.prefix == 0
+    }
+
+    /// True when the two networks share an address. CIDR networks nest or are disjoint, so
+    /// one containing the other's network address is the whole test.
+    pub fn overlaps(&self, other: &IpNet) -> bool {
+        self.contains(other.addr) || other.contains(self.addr)
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = match ip {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),

@@ -634,11 +634,41 @@ max_body_bytes = 16384             # GraphQL bodies larger than this are not wri
 queue = 8192                       # lines waiting for the writer
 queue_mb = 8                       # bytes waiting for the writer (1 to 1024 MB)
 client_ip = "hash"                 # or "omit"
+internal_clients = []              # peers (IP or CIDR) logged as local, see below
 ```
 
 A relative `path` is under the data dir, which the systemd unit may write
 (`ProtectSystem=strict`); an absolute path elsewhere needs its own `ReadWritePaths=`. The file
 is opened at start-up, so a path that cannot be written stops the start with an error.
+
+`internal_clients` lists the other hosts that replay requests against this one (for example
+the hourly check on a peer, which compares its own answers with this host's). A request whose
+socket peer is in the list is logged with `local: true`, like a loopback request, so the
+hourly check skips it. Without it, a peer's replay arrives from a private address, is logged as
+client traffic, and the next hour's sample would replay the replays. Entries are IPs or CIDRs
+of either family, for example:
+
+```toml
+internal_clients = ["192.0.2.11", "192.0.2.12", "2001:db8:10::/64"]
+```
+
+The default is empty: only loopback is local, as before. The match is on the address the
+listener sees as the peer of the connection, not on `X-Forwarded-For` (`api.trusted_proxies`
+does not apply), so a client cannot make itself internal with a header. That is why the
+peers must connect to the compat and GraphQL listeners directly, on the private interface,
+not through the load balancer: through it the peer is the balancer, which must not be listed
+(it would hide all client traffic). The start stops with an error naming the entry when:
+
+- an entry is not an IP or CIDR, or its prefix is not plain decimal digits (no sign, no
+  leading zeros: `/+24` and `/024` are refused, so each network has one spelling);
+- an entry covers a whole address family, however it is written: `0.0.0.0/0`, `::/0`, and also
+  `0.0.0.0/00`, `::/000` or the IPv4-mapped `::ffff:0.0.0.0/96` (a mapped network is its IPv4
+  equivalent), because it would mark every client local;
+- an entry overlaps an `api.trusted_proxies` entry (the error names both), because a listed
+  proxy would hide all client traffic.
+
+The checks run when the config loads, also with `enabled = false`.
+The address itself is never written to the log.
 
 One line, for example:
 
@@ -654,7 +684,7 @@ One line, for example:
 | `route` | the route template that served it (null when none matched) |
 | `status`, `ms` | status the client got (the limits' 429/503/504 included) and the time to the response head |
 | `client` | keyed hash of the client address (after `api.trusted_proxies`); absent with `client_ip = "omit"` |
-| `local` | `true` when the client address (as for `client`, after `api.trusted_proxies`) is loopback (127.0.0.0/8 or ::1); absent otherwise, and written with `client_ip = "omit"` too. The address itself is never written. `hourly_check.py` skips these lines, so its own loopback replays are not sampled again |
+| `local` | `true` when the client address (as for `client`, after `api.trusted_proxies`) is loopback (127.0.0.0/8 or ::1), or the socket peer is in `internal_clients`; absent otherwise, and written with `client_ip = "omit"` too. The address itself is never written. `hourly_check.py` skips these lines, so its own loopback replays, and those of the `internal_clients` peers, are not sampled again |
 | `reject` | which of our own limits refused the request; absent when none did. `rate` (429, the per-client token bucket), `in_flight` (503 with `Retry-After: 1`, `api.max_in_flight`), `deadline` (504, the request deadline passed: the listener cut the request, or its read ran out of time), `heavy_queue` (503 with `Retry-After: 1`, the client already has `api.heavy_waiting_per_client` heavy reads waiting behind its running one; default 32, raise it if wallets with many accounts are refused, lower it to shed one client's load sooner), `v1txs_slots` (503 with `Retry-After: 1`, no `/v1/txs` slot within the deadline), `search_client` (429, the client's search queue is full), `search_wait` (504, the deadline passed while the search waited behind the client's earlier ones), `search_global` (503, `search.concurrency` searches run) |
 | `tip_min`, `tip_max`, `lag_max` | lowest and highest indexed chain height and the largest chain lag, as last sampled for `/metrics` (at most 10 s old) |
 | `gql` | GraphQL POST only: the body's `operationName`, `query` and `variables` (each request of a batch) |

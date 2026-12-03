@@ -373,6 +373,10 @@ pub struct RequestLogConfig {
     pub queue_mb: u64,
     /// `hash` (keyed per process) or `omit`. The raw address is never written.
     pub client_ip: String,
+    /// Peers (IP or CIDR) whose requests are logged with `local: true`, so the hourly check
+    /// does not sample them again: the other hosts' replays. Judged on the socket peer, never
+    /// on `X-Forwarded-For`. Empty by default (only loopback is local).
+    pub internal_clients: Vec<String>,
 }
 
 impl Default for RequestLogConfig {
@@ -387,6 +391,7 @@ impl Default for RequestLogConfig {
             queue: 8192,
             queue_mb: 8,
             client_ip: "hash".into(),
+            internal_clients: Vec::new(),
         }
     }
 }
@@ -426,12 +431,47 @@ impl RequestLogConfig {
             !self.path.as_os_str().is_empty(),
             "api.request_log.path must not be empty"
         );
+        self.internal_nets()?;
         Ok(())
     }
 
+    /// `internal_clients` parsed; a bad entry is an error naming it. A network that covers
+    /// a whole address family is refused, judged on the parsed network (so `0.0.0.0/00`,
+    /// `::/0` and the IPv4-mapped `::ffff:0.0.0.0/96` are all caught): it would mark every
+    /// client local and hide all real traffic from the hourly check. A prefix must be plain
+    /// digits without a sign or leading zeros, so each network has one spelling.
+    fn internal_nets(&self) -> anyhow::Result<Vec<kdx_api::limits::IpNet>> {
+        self.internal_clients
+            .iter()
+            .map(|c| {
+                let bad =
+                    || format!("api.request_log.internal_clients: {c:?} is not an IP or CIDR");
+                if let Some((_, p)) = c.split_once('/') {
+                    let p = p.trim();
+                    anyhow::ensure!(
+                        !p.is_empty()
+                            && p.bytes().all(|b| b.is_ascii_digit())
+                            && (p == "0" || !p.starts_with('0')),
+                        "api.request_log.internal_clients: {c:?} has a prefix that is not plain \
+                         decimal digits without leading zeros"
+                    );
+                }
+                let net = kdx_api::limits::IpNet::parse(c).with_context(bad)?;
+                anyhow::ensure!(
+                    !net.matches_all(),
+                    "api.request_log.internal_clients: {c:?} would match every client"
+                );
+                Ok(net)
+            })
+            .collect()
+    }
+
     /// The writer's settings, with a relative `path` under `data_dir`.
-    pub fn settings(&self, data_dir: &std::path::Path) -> kdx_api::reqlog::Settings {
-        kdx_api::reqlog::Settings {
+    pub fn settings(
+        &self,
+        data_dir: &std::path::Path,
+    ) -> anyhow::Result<kdx_api::reqlog::Settings> {
+        Ok(kdx_api::reqlog::Settings {
             path: data_dir.join(&self.path),
             max_bytes: self.max_mb.saturating_mul(1 << 20),
             keep: self.keep,
@@ -445,7 +485,8 @@ impl RequestLogConfig {
             } else {
                 kdx_api::reqlog::ClientIp::Hash
             },
-        }
+            internal_clients: self.internal_nets()?,
+        })
     }
 }
 
@@ -475,6 +516,24 @@ impl Default for ApiConfig {
 }
 
 impl ApiConfig {
+    /// No `request_log.internal_clients` network may overlap an `api.trusted_proxies` one: a
+    /// load balancer listed as internal would mark every request through it local and hide
+    /// all client traffic. An unparsable proxy entry is left to `settings`.
+    pub fn check_internal_clients_vs_proxies(&self) -> anyhow::Result<()> {
+        let internal = self.request_log.internal_nets()?;
+        for (c, net) in self.request_log.internal_clients.iter().zip(&internal) {
+            for p in &self.trusted_proxies {
+                if kdx_api::limits::IpNet::parse(p).is_some_and(|t| net.overlaps(&t)) {
+                    anyhow::bail!(
+                        "api.request_log.internal_clients: {c:?} overlaps api.trusted_proxies \
+                         entry {p:?}; a proxy listed as internal would hide all client traffic"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parsed listen addresses, one or more per listener. Native and admin must be loopback
     /// or private; compat and graphql may be any address (they bind loopback
     /// until the load-balancer host config adds a private LAN address).
@@ -1301,6 +1360,7 @@ impl Config {
         anyhow::ensure!(b.dict_samples > 0, "backfill.dict_samples must be > 0");
         self.balances.validate()?;
         self.api.request_log.validate()?;
+        self.api.check_internal_clients_vs_proxies()?;
         self.graphql.validate()?;
         self.dex_usd.validate()?;
         let s = &self.search;
@@ -1616,7 +1676,7 @@ mod api_tests {
         .unwrap()
         .request_log;
         assert!(a.enabled && a.validate().is_ok());
-        let s = a.settings(Path::new("/data"));
+        let s = a.settings(Path::new("/data")).unwrap();
         assert_eq!(s.path, Path::new("/data/log/req.jsonl"));
         assert_eq!(s.max_bytes, 64 << 20);
         assert_eq!(s.queue_max_bytes, 8 << 20);
@@ -1625,7 +1685,7 @@ mod api_tests {
             .unwrap()
             .request_log;
         assert_eq!(
-            abs.settings(Path::new("/data")).path,
+            abs.settings(Path::new("/data")).unwrap().path,
             Path::new("/var/tmp/r.jsonl")
         );
         for bad in [
@@ -1644,9 +1704,101 @@ mod api_tests {
             assert!(c.validate().is_err(), "{bad}");
         }
         assert!(api("[request_log]\nheaders = true").is_err());
+        // `internal_clients`: empty by default, IPs and CIDRs of both families, a bad entry
+        // (or one matching everything) stops the start naming the entry.
+        assert!(d.internal_clients.is_empty());
+        assert!(d
+            .settings(Path::new("/data"))
+            .unwrap()
+            .internal_clients
+            .is_empty());
+        let ic = api("[request_log]\ninternal_clients = [\"192.0.2.10\", \"198.51.100.0/24\", \"2001:db8::/32\"]")
+            .unwrap()
+            .request_log;
+        assert!(ic.validate().is_ok());
+        assert_eq!(
+            ic.settings(Path::new("/data"))
+                .unwrap()
+                .internal_clients
+                .len(),
+            3
+        );
+        for bad in [
+            "\"192.0.2.0/33\"",
+            "\"2001:db8::/129\"",
+            "\"192.0.2.0/\"",
+            "\"not-an-ip\"",
+            "\"192.0.2.0/24/8\"",
+            "\"\"",
+            "\"0.0.0.0/0\"",
+            "\"::/0\"",
+            // Other spellings of a network covering a whole family, and non-canonical prefixes.
+            "\"0.0.0.0/00\"",
+            "\"0.0.0.0/+0\"",
+            "\"::/000\"",
+            "\"::ffff:0.0.0.0/96\"",
+            "\"::ffff:0:0/96\"",
+            "\"192.0.2.0/024\"",
+            "\"192.0.2.0/+24\"",
+            "\"192.0.2.0/-0\"",
+            "\"2001:db8::/032\"",
+        ] {
+            let c = api(&format!("[request_log]\ninternal_clients = [{bad}]"))
+                .unwrap()
+                .request_log;
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains("internal_clients"), "{bad}: {e}");
+            assert!(c.settings(Path::new("/data")).is_err(), "{bad}");
+        }
+        // An IPv4-mapped network narrower than /96 of the mapped space is a plain IPv4 one.
+        let mapped = api("[request_log]\ninternal_clients = [\"::ffff:192.0.2.0/120\"]")
+            .unwrap()
+            .request_log;
+        assert!(mapped.validate().is_ok());
         for ok in ["keep = 1000", "max_body_bytes = 8388608"] {
             let c = api(&format!("[request_log]\n{ok}")).unwrap().request_log;
             assert!(c.validate().is_ok(), "{ok}");
+        }
+    }
+
+    /// An `internal_clients` network overlapping a trusted proxy stops the start naming both.
+    #[test]
+    fn internal_clients_may_not_cover_a_trusted_proxy() {
+        let cfg = |proxies: &str, internal: &str| {
+            api(&format!(
+                "trusted_proxies = [{proxies}]\n[request_log]\ninternal_clients = [{internal}]"
+            ))
+            .unwrap()
+        };
+        for (proxies, internal) in [
+            ("\"10.0.0.5\"", "\"10.0.0.0/8\""),
+            ("\"10.0.0.5\"", "\"10.0.0.5\""),
+            // The proxy network is wider than the internal entry: they still share addresses.
+            ("\"10.0.0.0/8\"", "\"10.1.2.3\""),
+            ("\"fd00::/8\"", "\"fd00:1::/32\""),
+            ("\"::ffff:10.0.0.5\"", "\"10.0.0.0/24\""),
+        ] {
+            let e = cfg(proxies, internal)
+                .check_internal_clients_vs_proxies()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(internal.trim_matches('"')) && e.contains(proxies.trim_matches('"')),
+                "{proxies} vs {internal}: {e}"
+            );
+        }
+        for (proxies, internal) in [
+            ("\"10.0.0.5\"", "\"10.0.1.0/24\""),
+            ("\"10.0.0.0/24\"", "\"192.0.2.10\", \"2001:db8::/32\""),
+            ("", "\"192.0.2.10\""),
+            ("\"10.0.0.5\"", ""),
+        ] {
+            assert!(
+                cfg(proxies, internal)
+                    .check_internal_clients_vs_proxies()
+                    .is_ok(),
+                "{proxies} vs {internal}"
+            );
         }
     }
 

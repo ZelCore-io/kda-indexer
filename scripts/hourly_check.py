@@ -12,7 +12,7 @@ the indexer's native and admin listeners, and the node.
 Steps:
   1. Read the hour's lines from the log and its rotations (`<log>`, `<log>.1`, ...); a file
      last written before the hour began is not opened. Lines with `"local": true` (a loopback
-     client: this script's own replays) are skipped and counted as `skipped_local`.
+     client, or a peer in the node's `internal_clients`: replays of this script or its peers) are skipped and counted as `skipped_local`.
   2. Sample: one request of every distinct query shape (route, query-parameter names; for
      GraphQL the operation's document and variable names), then up to `per_route` per route,
      at most `budget` in all. Identical requests are replayed once. Only GET/HEAD compat
@@ -165,7 +165,7 @@ def read_window(paths, start_ms, end_ms, counts):
                     continue
                 if start_ms <= e.get("t", 0) < end_ms:
                     if e.get("local") is True:
-                        counts["skipped-local"] += 1  # loopback: this script's own replays
+                        counts["skipped-local"] += 1  # loopback or internal peer: replays
                         continue
                     yield e
 
