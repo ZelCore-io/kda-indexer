@@ -861,8 +861,8 @@ multiply a field (`signers` included):
 | `result` | `badResult`, `goodResult`, `gas`, `height`, `logs`, `continuation`, `transactionId`, `status`, `eventCount`, `block`, `events(first)`, `transfers(first)` |
 | `events(first)` | `totalCount`, `pageInfo`, `edges { cursor node { id name moduleName orderIndex parameterText parameters qualifiedName requestKey chainId height } }` |
 | `transfers(first)` | `totalCount`, `pageInfo`, `edges { cursor node { id amount creationTime moduleHash moduleName orderIndex receiverAccount requestKey senderAccount tokenId chainId height blockHash crossChainTransfer } }` |
-| `crossChainTransfer` | the transfer's leaves above, `block` (a `Block`), `transaction { hash id result { badResult goodResult gas logs continuation transactionId eventCount status } }` |
-| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `canonical`, `parent` |
+| `crossChainTransfer` | the transfer's leaves above, `block` (the `Block` leaves below, without `parent`), `transaction { hash id result { badResult goodResult gas logs continuation transactionId eventCount status } }` |
+| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `canonical`, `parent` (not under `crossChainTransfer.block`) |
 | `blocksFromHeight` | `edges { cursor node }`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` |
 
 `first` is accepted only on `events` and `transfers` of a transaction's result: absent or null
@@ -876,7 +876,9 @@ other root, and `Block.transactions`, `Block.events` and the root `events` and `
 out. `crossChainTransfer` has no `crossChainTransfer`, `cmd`, `events` or `transfers` of its own.
 
 Evidence for the newest entries (stock source, schema and resolvers; plain `EXPLAIN` on
-production, every plan an index scan, no sequential scan, highest cost about 90):
+production, every plan uses index scans and none a sequential scan, highest cost about 90). The
+index scans do not by themselves bound the rows read: see the bounds on the event, transfer and
+`crossChainTransfer` entries below:
 
 - `cmd.signers`: the resolver calls `getSigners({ transactionId })`, which is `SELECT ... FROM
   "Signers" s JOIN "Transactions" t ON s."transactionId" = t.id WHERE t.id = $1`. Its production
@@ -898,20 +900,30 @@ production, every plan an index scan, no sequential scan, highest cost about 90)
   `TransactionResult`, so the fragment never applies and runs nothing.
 - `result.events(first)`: `Events` joined to `Transactions` and `Blocks` by transaction id, with
   `LIMIT first + 1`. Plan: `Transactions_pkey`, `Blocks_pkey`, `events_transactionid_idx`
-  (cost 74). `totalCount` is `Transactions.num_events` by `Transactions_pkey`. The event leaves are
+  (cost 74). The rows read are bounded by that one transaction's own event count, not by
+  `first`: stock reads and sorts all of the transaction's events, and only then applies the
+  `LIMIT`. `totalCount` is `Transactions.num_events` by `Transactions_pkey`. The event leaves are
   built in memory (`qualifiedName` is `module.name`, `parameterText` is the JSON of `params`);
   `Event.block` and `Event.transaction` have resolvers and stay out.
 - `result.transfers(first)`: `Transfers` joined by transaction id with `LIMIT first + 1`. Plan:
-  `Transactions_pkey`, `Blocks_pkey`, `transfers_transactionid_idx` (cost 74). `totalCount` is a
+  `Transactions_pkey`, `Blocks_pkey`, `transfers_transactionid_idx` (cost 74). As for events, the
+  rows read are bounded by that transaction's own transfer count, not by `first`: stock reads and
+  sorts all of its transfers, then applies the `LIMIT`. `totalCount` is a
   count of one transaction's transfers: `Transactions_pkey` and `transfers_transactionid_idx`
   (cost 54). The transfer leaves are built in memory.
 - `crossChainTransfer`: runs only for a page row with an empty sender or receiver (otherwise null,
   no query), once per such row, so at most 20 per request. Plan:
   `transactiondetails_transactionid_idx` for the pact id, then `transactiondetails_pactid_idx`, `transfers_transactionid_idx`,
-  `Transactions_pkey`, `Blocks_pkey` (cost 58). Its `block` is a `Blocks` read by hash
+  `Transactions_pkey`, `Blocks_pkey` (cost 58). The query has no `LIMIT` and stock takes the
+  first row: the rows read are the transfers of every transaction that shares the pact id,
+  normally 2 (a defpact's init and its continuation steps). Each such row costs three
+  statements in all (this lookup, then its `block` and its `transaction` below), so 60 for a
+  page of 20.
+  Its `block` is a `Blocks` read by hash
   (`blocks_hash_idx`, one row, the lookup of the `block(hash)` root) and its `transaction` a
   read by `Transfers_pkey`, `Transactions_pkey`, `Blocks_pkey` and `transactiondetails_transactionid_idx` (cost 11); the
-  `result` leaves are columns of that row.
+  `result` leaves are columns of that row. The block here is leaves only: its `parent` has a
+  resolver of its own and is refused, so a page of 20 cannot multiply it.
 
 `__typename` is allowed anywhere. Not allowed under a root: every other connection
 (`Block.transactions`, `Block.events`, the connections above under any parent but a pinned

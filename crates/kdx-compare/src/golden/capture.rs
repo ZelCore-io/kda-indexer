@@ -1224,7 +1224,12 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
     write_private(&manifest_path, &serde_json::to_string_pretty(&manifest)?)?;
 
     let health = Arc::new(Health::new(o.max_consecutive_failures));
-    let tip_board = Arc::new(tokio::sync::RwLock::new(tips(cfg, &pairs).await));
+    // The first tip read of the run, like the refresher's: under the target's gate, after the
+    // halt and pause check, and a failed stock answer goes to `health` (a resumed plan, or a
+    // fresh one with `--bound-height`, would otherwise send items after a stock timeout here).
+    let tip_board = Arc::new(tokio::sync::RwLock::new(
+        tips_except(cfg, &pairs, Some(&*health)).await,
+    ));
     // Ours' build is read again with every tip refresh: a deploy during the run must not leave
     // later records under the old build.
     let build_board = Arc::new(tokio::sync::RwLock::new(ours_build.clone()));

@@ -14,8 +14,11 @@
 //!   [`MAX_HEIGHT_SPAN`]) and an explicit list of chain ids. The selection under the root may
 //!   only use the fields of `child`: columns of the row read and objects read by key or hash,
 //!   no list or connection and no argument, except what hangs under `transaction(requestKey)`:
-//!   `signers`, and a result's `events(first)` and `transfers(first)` (at most 20, an index
-//!   scan by transaction id) with their `crossChainTransfer`.
+//!   `signers`, and a result's `events(first)` and `transfers(first)` (`first` at most 20; index
+//!   scans by transaction id, but stock reads and sorts that transaction's rows before it
+//!   applies `first`, so a page is bounded by the transaction's own row count) with their
+//!   `crossChainTransfer` (no `LIMIT`: bounded by the transactions that share the pact id,
+//!   normally 2).
 //!
 //! Everything else is left out with its reason (`<family>: <why>`): events, transfers,
 //! transactions lists, searches, account histories, cursors, `minimumDepth`, empty or malformed
@@ -336,6 +339,10 @@ enum Ty {
     Sig,
     TxResult,
     Block,
+    /// `CrossTransfer.block`: the counterpart's block, leaves only. `parent` has a resolver of
+    /// its own (a read per row), so it stays off here: under a page of up to 20 rows it would
+    /// multiply, and the bound would rest on stock's own depth limits.
+    CrossBlock,
     BlockConnection,
     BlockEdge,
     PageInfo,
@@ -370,10 +377,15 @@ const MAX_CONNECTION_FIRST: u64 = 20;
 /// `Block.events` and the root `events` and `transfers` stay out. The lists are a transaction's
 /// `signers` (stock reads it by the transaction's primary key: an index scan of `Transactions_pkey`
 /// and of `signers_transaction_id_idx`, about three rows, and no field of a `Signer` or of its
-/// `clist` has a resolver of its own), and the two bounded connections of its result: events by
-/// `events_transactionid_idx` and transfers by `transfers_transactionid_idx` (index scans
-/// bounded by `first`, at most 20), `crossChainTransfer` by `transactiondetails_pactid_idx`,
-/// then `Blocks` by hash and `Transfers_pkey`. Nor is any field read now (`balance`, accounts), nor a
+/// `clist` has a resolver of its own), and the two connections of its result: events by
+/// `events_transactionid_idx` and transfers by `transfers_transactionid_idx`. Both are index
+/// scans, but stock reads and sorts every event or transfer of that one transaction before it
+/// applies `first` (at most 20 here), so a page is bounded by the transaction's own row count,
+/// not by `first`. `crossChainTransfer` (at most once per page row) has no `LIMIT`: it reads
+/// the transfers of every transaction that shares the pact id, normally 2, by
+/// `transactiondetails_pactid_idx`, then its `block` (`Blocks` by hash, leaves only: no
+/// `parent`, see [`Ty::CrossBlock`]) and `transaction` (`Transfers_pkey`) are one read each.
+/// Nor is any field read now (`balance`, accounts), nor a
 /// field stock resolves with a call to its node per block (`minerAccount`, a Pact `/local`;
 /// `powHash`, an HTTP fetch without a timeout).
 fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
@@ -428,7 +440,7 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
             | "blockHash",
         ) => None,
         (TxTransfer, "crossChainTransfer") => Some(CrossTransfer),
-        (CrossTransfer, "block") => Some(Block),
+        (CrossTransfer, "block") => Some(CrossBlock),
         (CrossTransfer, "transaction") => Some(CrossTx),
         (CrossTx, "hash" | "id") => None,
         (CrossTx, "result") => Some(CrossResult),
@@ -438,7 +450,7 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
             | "eventCount" | "status",
         ) => None,
         (
-            Block,
+            Block | CrossBlock,
             "hash" | "id" | "height" | "chainId" | "creationTime" | "difficulty" | "epoch"
             | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase" | "canonical",
         ) => None,
@@ -453,8 +465,8 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
 }
 
 /// The fields that take an argument, and the one they take: `first` on a transaction result's
-/// `events` and `transfers`. Stock has no ceiling on `first` (`LIMIT first + 1`), so the value
-/// is bounded here: null or absent (stock's default page of 20) or an integer from 1 to
+/// `events` and `transfers`. Stock has no ceiling on `first` (`LIMIT first + 1`, applied after it
+/// has read and sorted the transaction's rows), so the value is bounded here: null or absent (stock's default page of 20) or an integer from 1 to
 /// [`MAX_CONNECTION_FIRST`]. `last`, `after`, `before` and every other argument are refused.
 fn takes_first(ty: Ty, field: &str) -> bool {
     matches!((ty, field), (Ty::TxResult, "events" | "transfers"))
