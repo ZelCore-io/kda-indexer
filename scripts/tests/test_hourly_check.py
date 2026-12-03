@@ -284,6 +284,94 @@ class Verdict(unittest.TestCase):
         self.assertEqual(status, "PASS")
 
 
+class Coverage(unittest.TestCase):
+    cfg = dict(H.DEFAULTS)
+
+    def test_family_of_route_prefix(self):
+        self.assertEqual(H.family_of("compat:/txs/tx"), "compat")
+        self.assertEqual(H.family_of("graphql:transactions"), "graphql")
+        self.assertEqual(H.family_of("graphql"), "graphql")
+
+    def test_counts_by_family(self):
+        items = [{"route": "compat:/stats"}] * 3 + [{"route": "compat:/txs/tx"}] * 2 + \
+                [{"route": "graphql:transactions"}] * 4
+        per = {"compat:/stats": {"equal": 2, "stock-unavailable": 1},
+               "compat:/txs/tx": {"timing": 1, "not-run": 1},
+               "graphql:transactions": {"not-compared": 3, "not-run": 1}}
+        cov = H.coverage(items, per, deadline_hit=True)
+        self.assertEqual(cov["families"], {
+            "compat": {"sampled": 5, "compared": 3, "not_compared": 1, "not_run": 1},
+            "graphql": {"sampled": 4, "compared": 0, "not_compared": 3, "not_run": 1}})
+        self.assertEqual((cov["sampled"], cov["compared"], cov["not_compared"], cov["not_run"]), (9, 3, 4, 2))
+        self.assertIs(cov["deadline_hit"], True)
+        # Every sampled item is accounted for.
+        for f in cov["families"].values():
+            self.assertEqual(f["sampled"], f["compared"] + f["not_compared"] + f["not_run"])
+        self.assertEqual(H.coverage_text(cov), "compat 3/5 compared, graphql 0/4 compared")
+
+    def test_dry_run_counts_sampled_only(self):
+        cov = H.coverage([{"route": "compat:/stats"}], {})
+        self.assertEqual(cov["families"]["compat"],
+                         {"sampled": 1, "compared": 0, "not_compared": 0, "not_run": 0})
+        self.assertIs(cov["deadline_hit"], False)
+
+    def test_floor_reason_names_the_families_and_stays_one_reason(self):
+        rep = base_report(sampled=300, replay={"classes": {"equal": 100, "not-compared": 200}},
+                          coverage={"families": {"compat": {"sampled": 100, "compared": 100},
+                                                 "graphql": {"sampled": 200, "compared": 0}}})
+        status, why = H.verdict(rep, self.cfg)
+        self.assertEqual(status, "INCONCLUSIVE")
+        self.assertEqual(len(why), 1)
+        self.assertIn("below the floor", why[0])
+        self.assertIn("by family: compat 100/100 compared, graphql 0/200 compared", why[0])
+
+    def test_report_has_coverage_and_deadline_hit_keys(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"FAKE_STATE": os.path.join(d, "n")}):
+            log = os.path.join(d, "r.jsonl")
+            with open(log, "w") as f:
+                for e in (rest("/stats", "/stats"), gql("{ transactions { id } }", op=None)):
+                    f.write(json.dumps(e) + "\n")
+            os.utime(log, (T0 / 1000 + 60, T0 / 1000 + 60))
+            fake = os.path.join(d, "fake-compare")
+            with open(fake, "w") as f:
+                f.write(FAKE)
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+            cfg = dict(H.DEFAULTS, log=log, compare_bin=fake, compare_config="x.toml", out_dir=d,
+                       recheck_delay_s=0, native_url="http://127.0.0.1:9", admin_url="http://127.0.0.1:9",
+                       node_url="http://127.0.0.1:9")
+            rep = H.run(cfg, "2026-11-27T12", T0, T0 + 3_600_000, False)
+            self.assertIs(rep["replay"]["deadline_hit"], False)
+            self.assertEqual(rep["replay"]["not_run"], 0)
+            self.assertEqual(sorted(rep["coverage"]["families"]), ["compat", "graphql"])
+            self.assertEqual(rep["coverage"]["families"]["graphql"]["compared"], 1)
+            self.assertIn("coverage: compat 1/1 compared, graphql 1/1 compared", H.summary_text(rep))
+            # Backward compatible: the existing keys are all still there.
+            for k in ("status", "reasons", "pass", "sampled", "routes", "served", "follow"):
+                self.assertIn(k, rep)
+
+    def test_deadline_hit_and_not_run_are_recorded(self):
+        def fake_run(cmd, input, capture_output, text, timeout):  # noqa: A002
+            raise subprocess.TimeoutExpired(cmd, timeout, output=b"")
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(H.subprocess, "run", fake_run):
+            log = os.path.join(d, "r.jsonl")
+            with open(log, "w") as f:
+                for e in (rest("/stats", "/stats"), rest("/txs/recent", "/txs/recent")):
+                    f.write(json.dumps(e) + "\n")
+            os.utime(log, (T0 / 1000 + 60, T0 / 1000 + 60))
+            cfg = dict(H.DEFAULTS, log=log, compare_bin="x", compare_config="x.toml", out_dir=d,
+                       native_url="http://127.0.0.1:9", admin_url="http://127.0.0.1:9",
+                       node_url="http://127.0.0.1:9")
+            rep = H.run(cfg, "2026-11-27T12", T0, T0 + 3_600_000, False)
+            self.assertIs(rep["replay"]["deadline_hit"], True)
+            self.assertIs(rep["coverage"]["deadline_hit"], True)
+            self.assertEqual((rep["coverage"]["not_run"], rep["coverage"]["compared"]), (2, 0))
+            self.assertEqual(rep["coverage"]["families"]["compat"]["not_run"], 2)
+            self.assertIn("deadline hit", H.summary_text(rep))
+
+
 FAKE = r'''#!/usr/bin/env python3
 import json, os, sys
 state = os.environ["FAKE_STATE"]

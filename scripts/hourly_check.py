@@ -551,8 +551,45 @@ def verdict(rep, cfg):
                 "not-compared %d, not-run %d%s)" % (
                     compared, rep.get("sampled", 0), need, c.get("stock-unavailable", 0),
                     c.get("not-compared", 0), c.get("not-run", 0),
-                    ", deadline hit" if rep["replay"].get("deadline_hit") else "")]
+                    ", deadline hit" if rep["replay"].get("deadline_hit") else "")
+                + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else "")]
     return "PASS", why
+
+
+def family_of(route):
+    """The coverage family of a route key: `graphql` for the GraphQL listener's routes, `compat`
+    for the chainweb-data compatible REST routes (`compat:<route>`); anything else keeps the
+    prefix before the first colon."""
+    return route.split(":", 1)[0]
+
+
+def coverage(items, per_route, deadline_hit=False):
+    """Per-family coverage of the sample: {"families": {fam: {sampled, compared, not_compared,
+    not_run}}, "sampled", "compared", "not_compared", "not_run", "deadline_hit"}. compared =
+    the classes in COMPARED; not_compared = asked but nothing compared (stock-unavailable,
+    not-compared); not_run = no answer (deadline). A family that has sampled items but
+    compared none is not covered, whatever the other families compared. `per_route` is
+    replay.per_route ({} for a dry run: everything counts as sampled only)."""
+    fams = {}
+
+    def fam(route):
+        return fams.setdefault(family_of(route), {"sampled": 0, "compared": 0, "not_compared": 0, "not_run": 0})
+
+    for it in items:
+        fam(it["route"])["sampled"] += 1
+    for route, pc in per_route.items():
+        f = fam(route)
+        f["compared"] += sum(pc.get(k, 0) for k in COMPARED)
+        f["not_run"] += pc.get("not-run", 0)
+        f["not_compared"] += sum(v for k, v in pc.items() if k not in COMPARED and k != "not-run")
+    tot = {k: sum(f[k] for f in fams.values()) for k in ("sampled", "compared", "not_compared", "not_run")}
+    return dict(tot, families=fams, deadline_hit=bool(deadline_hit))
+
+
+def coverage_text(cov):
+    """`compat 95/100 compared, graphql 0/60 compared` (compared/sampled), sorted by family."""
+    return ", ".join("%s %d/%d compared" % (k, f["compared"], f["sampled"])
+                     for k, f in sorted(cov["families"].items()))
 
 
 def run(cfg, label, start_ms, end_ms, dry, deadline=None):
@@ -568,7 +605,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
            "skipped_local": counts["skipped-local"],
            "routes": dict(routes), "skipped": dict(skipped), "sampled": len(items),
            "served": served, "served_lag_max": lag,
-           "replay": {"classes": {}, "per_route": {}, "examples": [], "not_run": 0}}
+           "replay": {"classes": {}, "per_route": {}, "examples": [], "not_run": 0,
+                      "deadline_hit": False}}
     state_path = os.path.join(cfg["out_dir"], "hourly-state.json")
     try:
         with open(state_path) as f:
@@ -621,6 +659,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             rep["replay"]["error"] = err
         elif err == "deadline":
             rep["replay"]["deadline_hit"] = True
+    rep["coverage"] = coverage(items, rep["replay"]["per_route"], rep["replay"]["deadline_hit"])
     rep["follow"] = chain_follow(cfg)
     try:
         m = metrics_facts(parse_metrics(get_text(cfg["admin_url"] + "/metrics")))
@@ -671,6 +710,10 @@ def summary_text(rep):
         bad = pc.get("unexplained", 0) + pc.get("ours-error", 0)
         out.append("  %-4s %-40s %s" % ("ok" if not bad else "FAIL", r,
                                         " ".join("%s=%d" % (k, v) for k, v in sorted(pc.items()))))
+    if rep.get("coverage"):
+        out.append("coverage: %s  not-run %d  deadline hit %s" % (
+            coverage_text(rep["coverage"]), rep["coverage"]["not_run"],
+            "yes" if rep["coverage"]["deadline_hit"] else "no"))
     lags = [r.get("lag") for r in rep["follow"]["chains"].values() if r.get("lag") is not None]
     out.append("follow: chains %d  max lag %s  served lag max %s  hash mismatches %d  halted %s  restarts %s" % (
         len(rep["follow"]["chains"]), max(lags, default=None), rep["served_lag_max"],
