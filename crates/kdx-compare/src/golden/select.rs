@@ -332,7 +332,6 @@ enum Ty {
     Sig,
     TxResult,
     Block,
-    Miner,
     BlockConnection,
     BlockEdge,
     PageInfo,
@@ -342,7 +341,8 @@ enum Ty {
 /// of the row already read), `Some(Some(t))` an object read by primary key or hash, `None` not
 /// allowed. No list or connection is reachable (a block's `transactions` or `events`, a result's
 /// `events` or `transfers`, `signers`, `crossChainTransfer`, `eventCount`), nor any field read
-/// now (`balance`, accounts).
+/// now (`balance`, accounts), nor a field stock resolves with a call to its node per block
+/// (`minerAccount`, a Pact `/local`; `powHash`, an HTTP fetch without a timeout).
 fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
     use Ty::*;
     if field == "__typename" {
@@ -368,11 +368,9 @@ fn child(ty: Ty, field: &str) -> Option<Option<Ty>> {
         (
             Block,
             "hash" | "id" | "height" | "chainId" | "creationTime" | "difficulty" | "epoch"
-            | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase" | "powHash",
+            | "flags" | "nonce" | "payloadHash" | "weight" | "target" | "coinbase",
         ) => None,
         (Block, "parent") => Some(Block),
-        (Block, "minerAccount") => Some(Miner),
-        (Miner, "accountName" | "chainId" | "fungibleName") => None,
         (BlockConnection, "edges") => Some(BlockEdge),
         (BlockConnection, "pageInfo") => Some(PageInfo),
         (BlockEdge, "cursor") => None,
@@ -393,6 +391,10 @@ fn classify_gql(
     b: Bound,
 ) -> Result<Pinned, String> {
     use async_graphql_parser::types::{DocumentOperations, OperationType, Selection};
+    // Stock skips its own complexity check for this operation name.
+    if operation_name == Some("IntrospectionQuery") {
+        return Err("gql: operationName IntrospectionQuery".into());
+    }
     let doc = async_graphql_parser::parse_query(query).map_err(|_| "gql: not parsed")?;
     if doc
         .operations
@@ -546,7 +548,8 @@ fn classify_gql(
             (Ty::BlockConnection, &["startHeight", "endHeight"])
         }
     };
-    check_selection(&f.node.selection_set.node, &doc, ty, 0)
+    let mut budget = Budget::default();
+    check_selection(&f.node.selection_set.node, &doc, ty, 0, &mut budget)
         .map_err(|e| format!("{family}: {e}"))?;
 
     let mut var_names: Vec<&str> = variables
@@ -575,18 +578,52 @@ fn classify_gql(
     })
 }
 
+/// The most fields one document may select, counted after fragments are expanded.
+const MAX_SELECTED_FIELDS: usize = 64;
+/// The most selection items (fields, inline fragments, spreads) one document may visit: a
+/// fragment that spreads others twice over would otherwise be walked exponentially often.
+const MAX_SELECTION_ITEMS: usize = 256;
+
+/// What a selection walk has used so far.
+#[derive(Default)]
+struct Budget {
+    fields: usize,
+    items: usize,
+}
+
 /// Walks a selection under type `ty`: every field must be on [`child`] and take no argument.
+/// Under one parent (fragments expanded into it) a response key or a field name may appear
+/// once, and the document as a whole selects at most [`MAX_SELECTED_FIELDS`] fields.
 fn check_selection(
     set: &async_graphql_parser::types::SelectionSet,
     doc: &async_graphql_parser::types::ExecutableDocument,
     ty: Ty,
     depth: usize,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    walk_selection(set, doc, ty, depth, budget, &mut seen)
+}
+
+fn walk_selection(
+    set: &async_graphql_parser::types::SelectionSet,
+    doc: &async_graphql_parser::types::ExecutableDocument,
+    ty: Ty,
+    depth: usize,
+    budget: &mut Budget,
+    seen: &mut HashSet<String>,
 ) -> Result<(), String> {
     use async_graphql_parser::types::Selection;
     if depth > 32 {
         return Err("selection too deep".into());
     }
     for s in &set.items {
+        budget.items += 1;
+        if budget.items > MAX_SELECTION_ITEMS {
+            return Err(format!(
+                "selection has more than {MAX_SELECTION_ITEMS} items"
+            ));
+        }
         match &s.node {
             Selection::Field(f) => {
                 let n = f.node.name.node.as_str();
@@ -596,8 +633,21 @@ fn check_selection(
                 if !f.node.arguments.is_empty() {
                     return Err(format!("selects {ty:?}.{n} with arguments"));
                 }
+                budget.fields += 1;
+                if budget.fields > MAX_SELECTED_FIELDS {
+                    return Err(format!("selects more than {MAX_SELECTED_FIELDS} fields"));
+                }
+                let key = f.node.response_key().node.as_str();
+                if !seen.insert(format!("key:{key}")) {
+                    return Err(format!("selects response key {key} twice under {ty:?}"));
+                }
+                if !seen.insert(format!("field:{n}")) {
+                    return Err(format!("selects {ty:?}.{n} twice (aliases)"));
+                }
                 match next {
-                    Some(t) => check_selection(&f.node.selection_set.node, doc, t, depth + 1)?,
+                    Some(t) => {
+                        check_selection(&f.node.selection_set.node, doc, t, depth + 1, budget)?
+                    }
                     None if !f.node.selection_set.node.items.is_empty() => {
                         return Err(format!("selects {ty:?}.{n} with a selection"));
                     }
@@ -605,7 +655,7 @@ fn check_selection(
                 }
             }
             Selection::InlineFragment(i) => {
-                check_selection(&i.node.selection_set.node, doc, ty, depth + 1)?
+                walk_selection(&i.node.selection_set.node, doc, ty, depth + 1, budget, seen)?
             }
             Selection::FragmentSpread(fs) => {
                 let n = fs.node.fragment_name.node.as_str();
@@ -614,7 +664,14 @@ fn check_selection(
                     .iter()
                     .find(|(k, _)| k.as_str() == n)
                     .ok_or("unknown fragment")?;
-                check_selection(&fd.1.node.selection_set.node, doc, ty, depth + 1)?;
+                walk_selection(
+                    &fd.1.node.selection_set.node,
+                    doc,
+                    ty,
+                    depth + 1,
+                    budget,
+                    seen,
+                )?;
             }
         }
     }

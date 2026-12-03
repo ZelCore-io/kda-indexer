@@ -24,8 +24,11 @@
 //! there. The first stock timeout or 502/503/504 also stops the whole run (`partial`,
 //! `stopped_on: stock-timeout`): nothing more is sent to stock, items in progress are left for
 //! a later run, and the stock target is paused ([`CWD_TIMEOUT_PAUSE`] for chainweb-data,
-//! [`ORACLE_TIMEOUT_PAUSE`] for the stock GraphQL indexer). A 429 or a refused connection stays
-//! retryable on a later run. The run also stops as `partial` after `max_consecutive_failures`
+//! [`ORACLE_TIMEOUT_PAUSE`] for the stock GraphQL indexer). Any other transport error on a
+//! stock target that is not a failed connection (a reset, a connection closed mid-request) is
+//! treated the same way: stock may have received the request. A 429 or a refused connection
+//! stays retryable on a later run. A run started after such a stop waits out the pause first
+//! ([`resume_wait`]): the pause is not kept in memory only. The run also stops as `partial` after `max_consecutive_failures`
 //! failures in a row on one target. `complete` means nothing is left to retry.
 //!
 //! The node verdict for node-checkable fields is not taken here: T8 classifies the captures
@@ -306,9 +309,20 @@ pub async fn tip(t: &Target) -> Option<u64> {
 
 /// Tips of every target and of the node (`node` = the lowest chain height of its cut).
 pub async fn tips(cfg: &CompareConfig, p: &Pairs) -> BTreeMap<String, Option<u64>> {
+    tips_except(cfg, p, &HashSet::new()).await
+}
+
+/// [`tips`] without reading the targets named in `skip` (they are absent from the result).
+async fn tips_except(
+    cfg: &CompareConfig,
+    p: &Pairs,
+    skip: &HashSet<String>,
+) -> BTreeMap<String, Option<u64>> {
     let mut out = BTreeMap::new();
     for t in p.all() {
-        out.insert(t.name.clone(), tip(t).await);
+        if !skip.contains(&t.name) {
+            out.insert(t.name.clone(), tip(t).await);
+        }
     }
     let node = match cfg.node_client() {
         Ok(n) => n
@@ -379,7 +393,12 @@ pub fn answer(target: &Target, t0: u64, r: anyhow::Result<HttpCapture>) -> Value
                 c.downcast_ref::<reqwest::Error>()
                     .is_some_and(reqwest::Error::is_timeout)
             });
-            json!({ "target": target.name, "t": t0, "error": format!("{e:#}"), "timeout": timeout })
+            // A failed connection (refused, unreachable) never reached stock's query engine.
+            let connect = e.chain().any(|c| {
+                c.downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+            });
+            json!({ "target": target.name, "t": t0, "error": format!("{e:#}"), "timeout": timeout, "connect": connect })
         }
     }
 }
@@ -397,10 +416,18 @@ fn timed_out(a: &Value) -> bool {
     a.get("timeout").and_then(Value::as_bool) == Some(true)
 }
 
-/// A stock answer treated like a timeout: the client gave up, or a proxy in front of stock did
-/// (502, 504). The query most likely keeps running on the server; it is never asked again.
+/// A transport error that is not a failed connection (`connect: false`): the request may have
+/// reached stock. Answers stored without the flag are not read this way.
+fn transport_after_connect(a: &Value) -> bool {
+    a.get("error").is_some() && a.get("connect").and_then(Value::as_bool) == Some(false)
+}
+
+/// A stock answer treated like a timeout: the client gave up, a proxy in front of stock did
+/// (502, 504), or the transport failed after the connection was made. The query most likely
+/// keeps running on the server; it is never asked again.
 pub fn stock_gave_up(a: &Value) -> bool {
     timed_out(a)
+        || transport_after_connect(a)
         || a.get("status")
             .and_then(Value::as_u64)
             .is_some_and(|s| s == 502 || s == 504)
@@ -413,10 +440,45 @@ fn stock_stop(a: &Value) -> bool {
 
 /// The kinds whose load is the point of the stock allowlist.
 fn is_stock(kind: TargetKind) -> bool {
-    matches!(
-        kind,
-        TargetKind::ChainwebData | TargetKind::GraphqlOracle | TargetKind::KdaTxsViaCwd
-    )
+    kind.is_stock()
+}
+
+/// The stock targets nothing may be sent to now: all of them once the run is halted, else the
+/// ones in a pause.
+fn stock_quiet(p: &Pairs, health: &Health, now: Instant) -> HashSet<String> {
+    let halted = health.halted().is_some();
+    p.all()
+        .into_iter()
+        .filter(|t| is_stock(t.kind) && (halted || health.pause_left(&t.name, now).is_some()))
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+/// How much longer a run resuming this manifest must wait: the last run stopped on a stock
+/// timeout (or a stock transport error), and its pause ([`ORACLE_TIMEOUT_PAUSE`] or
+/// [`CWD_TIMEOUT_PAUSE`], by the target named in `stop_detail`; the longer when that is not
+/// known) has not passed since its `ended_ms`.
+pub fn resume_wait(manifest: &Value, now_ms: u64, p: &Pairs) -> Option<Duration> {
+    let last = manifest.get("runs")?.as_array()?.last()?;
+    if last.get("stopped_on")?.as_str()? != STOPPED_ON_STOCK_TIMEOUT {
+        return None;
+    }
+    let ended = last.get("ended_ms")?.as_u64()?;
+    let target = last
+        .get("stop_detail")
+        .and_then(Value::as_str)
+        .and_then(|d| d.split_once(": "))
+        .map(|x| x.0);
+    let pause = match target {
+        Some(n) if p.gql.as_ref().is_some_and(|g| g.stock.name == n) => ORACLE_TIMEOUT_PAUSE,
+        Some(n) if p.rest.as_ref().is_some_and(|r| r.stock.name == n) => CWD_TIMEOUT_PAUSE,
+        _ => ORACLE_TIMEOUT_PAUSE.max(CWD_TIMEOUT_PAUSE),
+    };
+    let until = ended.saturating_add(pause.as_millis() as u64);
+    until
+        .checked_sub(now_ms)
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
 }
 
 /// Per-target failure tracking shared by every item in progress: a pause after trouble (a
@@ -477,8 +539,9 @@ impl Health {
     pub fn note(&self, t: &Target, a: &Value, now: Instant) {
         if is_stock(t.kind) && stock_stop(a) {
             let what = match a.get("status").and_then(Value::as_u64) {
-                Some(s) if !timed_out(a) => format!("{}: status {s}", t.name),
-                _ => format!("{}: timeout", t.name),
+                _ if timed_out(a) => format!("{}: timeout", t.name),
+                Some(s) => format!("{}: status {s}", t.name),
+                None => format!("{}: transport error", t.name),
             };
             let mut h = self.halted.lock().expect("health");
             if h.is_none() {
@@ -938,6 +1001,13 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
             "{}: not a {FORMAT} manifest",
             manifest_path.display()
         );
+        if let Some(left) = resume_wait(&manifest, now_ms(), &pairs) {
+            anyhow::bail!(
+                "the last run in {} stopped on a stock timeout or transport error; {} s of its pause are left: nothing is sent until it has passed (and the stock systems have been checked)",
+                o.out.display(),
+                left.as_secs() + 1
+            );
+        }
         bound = Bound {
             height: manifest["bound_height"]
                 .as_u64()
@@ -1110,6 +1180,7 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
     manifest["ours_build"] = json!(ours_build);
     write_private(&manifest_path, &serde_json::to_string_pretty(&manifest)?)?;
 
+    let health = Arc::new(Health::new(o.max_consecutive_failures));
     let tip_board = Arc::new(tokio::sync::RwLock::new(tips(cfg, &pairs).await));
     // Ours' build is read again with every tip refresh: a deploy during the run must not leave
     // later records under the old build.
@@ -1120,10 +1191,14 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
         let cfg = cfg.clone();
         let pairs = pairs.clone();
         let metrics = o.ours_metrics.clone();
+        let health = health.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let t = tips(&cfg, &pairs).await;
+                // Nothing goes to a halted or paused stock target, not even a tip read.
+                let quiet = stock_quiet(&pairs, &health, Instant::now());
+                let mut t = tb.read().await.clone();
+                t.extend(tips_except(&cfg, &pairs, &quiet).await);
                 for p in [&pairs.rest, &pairs.gql].into_iter().flatten() {
                     if let Some(Some(h)) = t.get(&p.stock.name) {
                         if *h < bound.height {
@@ -1145,7 +1220,6 @@ async fn run_with_pairs(cfg: &CompareConfig, o: Opts, pairs: Pairs) -> anyhow::R
             }
         })
     };
-    let health = Arc::new(Health::new(o.max_consecutive_failures));
 
     let mut writers: BTreeMap<String, std::fs::File> = BTreeMap::new();
     let mut immature = open_private(&immature_path, true)?;

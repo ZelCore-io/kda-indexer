@@ -370,8 +370,10 @@ impl Target {
         };
         let resp = match build(&self.http).send().await {
             Ok(r) => r,
-            // One retry for a failed send on a reused connection (GET is idempotent).
-            Err(e) if !e.is_timeout() => {
+            // One retry for a failed send on a reused connection (GET is idempotent), but never
+            // to a stock system: after a reset it cannot be told whether the first request
+            // reached it, and its query may still be running.
+            Err(e) if !e.is_timeout() && !self.kind.is_stock() => {
                 tracing::debug!(error = %e, "retrying once");
                 self.limiter.acquire().await;
                 build(&self.http)

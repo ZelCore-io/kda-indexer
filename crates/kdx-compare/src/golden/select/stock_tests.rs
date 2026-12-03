@@ -198,6 +198,18 @@ fn nested_lists_under_a_pinned_root_are_excluded() {
             json!({}),
         ),
         g(
+            &format!("{{ block(hash: \"{RK}\") {{ minerAccount {{ accountName chainId fungibleName }} }} }}"),
+            json!({}),
+        ),
+        g(
+            &format!("{{ block(hash: \"{RK}\") {{ powHash }} }}"),
+            json!({}),
+        ),
+        g(
+            &format!("{{ block(hash: \"{RK}\") {{ parent {{ powHash }} }} }}"),
+            json!({}),
+        ),
+        g(
             "{ blocksFromHeight(startHeight: 4999990, endHeight: 4999990, chainIds: [\"0\"]) { edges { node { hash transactions { totalCount } } } } }",
             json!({}),
         ),

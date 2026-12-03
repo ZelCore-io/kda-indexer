@@ -70,7 +70,7 @@ fn well_formed_keys_are_43_base64url_characters() {
 
 #[test]
 fn gql_allowlisted_roots_are_kept_as_written() {
-    let q = "query T($k: String!) { transaction(requestKey: $k) { hash cmd { meta { chainId creationTime sender } payload { ... on ExecutionPayload { code } } } result { ... on TransactionResult { height badResult goodResult gas logs block { hash height chainId minerAccount { accountName } parent { hash } } } } sigs { sig } } }";
+    let q = "query T($k: String!) { transaction(requestKey: $k) { hash cmd { meta { chainId creationTime sender } payload { ... on ExecutionPayload { code } } } result { ... on TransactionResult { height badResult goodResult gas logs block { hash height chainId parent { hash } } } } sigs { sig } } }";
     let p = gql(q, json!({"k": RK})).unwrap();
     assert_eq!(p.family, "gql-transaction");
     assert_eq!(p.pins, ["requestKey"]);
@@ -240,10 +240,110 @@ fn gql_other_roots_and_selections_are_left_out_with_a_reason() {
             json!({})
         )
         .unwrap_err(),
-        "gql-block: selects Miner.balance (not on the stock allowlist)"
+        "gql-block: selects Block.minerAccount (not on the stock allowlist)"
+    );
+    // The two block fields stock resolves with a call to its node per block.
+    for f in ["minerAccount { accountName }", "powHash"] {
+        assert!(
+            gql(&format!("{{ block(hash: \"{BH}\") {{ {f} }} }}"), json!({})).is_err(),
+            "{f}"
+        );
+        assert!(
+            gql(
+                &format!("{{ transaction(requestKey: \"{RK}\") {{ result {{ ... on TransactionResult {{ block {{ parent {{ {f} }} }} }} }} }} }}"),
+                json!({})
+            )
+            .is_err(),
+            "{f} under a transaction's block"
+        );
+    }
+    assert_eq!(
+        gql(
+            &format!("{{ block(hash: \"{BH}\") {{ powHash }} }}"),
+            json!({})
+        )
+        .unwrap_err(),
+        "gql-block: selects Block.powHash (not on the stock allowlist)"
     );
     assert!(gql("mutation { x }", json!({})).is_err());
     assert!(gql("{ nope", json!({})).is_err());
+}
+
+#[test]
+fn gql_introspection_operation_name_is_left_out() {
+    let q = format!("query IntrospectionQuery {{ block(hash: \"{BH}\") {{ hash }} }}");
+    let mut r = Req::gql(&q, json!({}));
+    assert!(classify(&r, B).is_ok(), "the name alone is fine unselected");
+    if let Req::Gql { operation_name, .. } = &mut r {
+        *operation_name = Some("IntrospectionQuery".into());
+    }
+    assert_eq!(
+        classify(&r, B).unwrap_err(),
+        "gql: operationName IntrospectionQuery"
+    );
+}
+
+#[test]
+fn gql_selection_breadth_is_limited_after_expansion() {
+    let block = |sel: &str| format!("{{ block(hash: \"{BH}\") {{ {sel} }} }}");
+    // Alias fan-out: the same field, once under each alias.
+    assert!(gql(&block("a: hash b: hash"), json!({}))
+        .unwrap_err()
+        .contains("twice (aliases)"));
+    // The same response key twice (a repeated field, or an alias onto another field's name).
+    assert!(gql(&block("hash hash"), json!({}))
+        .unwrap_err()
+        .contains("response key hash twice"));
+    assert!(gql(&block("hash height: hash"), json!({}))
+        .unwrap_err()
+        .contains("twice"));
+    assert!(gql(&block("hash id: height"), json!({})).is_ok());
+    assert!(gql(&block("h: hash i: height"), json!({})).is_ok());
+    // A hundred aliases of one field.
+    let many: String = (0..100).map(|i| format!("a{i}: hash ")).collect();
+    assert!(gql(&block(&many), json!({})).is_err());
+    // Fragment-spread fan-out: the same fragment spread under one parent, and the same field
+    // reached through two fragments.
+    let spread = |n: usize| {
+        format!(
+            "{{ block(hash: \"{BH}\") {{ {} }} }} fragment F on Block {{ hash }}",
+            "...F ".repeat(n)
+        )
+    };
+    assert!(gql(&spread(1), json!({})).is_ok());
+    assert!(gql(&spread(2), json!({})).unwrap_err().contains("twice"));
+    assert!(gql(
+        &format!("{{ block(hash: \"{BH}\") {{ ...F ...G }} }} fragment F on Block {{ hash }} fragment G on Block {{ a: hash }}"),
+        json!({})
+    )
+    .is_err());
+    // Nested parents repeat names in distinct objects: that is not fan-out.
+    assert!(gql(&block("hash parent { hash parent { hash } }"), json!({})).is_ok());
+    // Fragments that spread each other twice over would be walked exponentially often.
+    let mut doc = format!("{{ block(hash: \"{BH}\") {{ ...F0 }} }} ");
+    for i in 0..20 {
+        doc.push_str(&format!(
+            "fragment F{i} on Block {{ ...F{n} parent {{ ...F{n} }} }} ",
+            n = i + 1
+        ));
+    }
+    doc.push_str("fragment F20 on Block { hash }");
+    assert!(gql(&doc, json!({})).is_err());
+    // More than 64 selected fields in total, with every name distinct under its parent.
+    let parents: String = (0..40)
+        .map(|i| format!("p{i}: parent {{ hash height }} "))
+        .collect();
+    let e = gql(&block(&parents), json!({})).unwrap_err();
+    assert!(e.contains("aliases") || e.contains("twice"), "{e}");
+    // 70 fields spread over nested levels (each parent once): over the cap.
+    let mut deep = String::from("hash height id");
+    for _ in 0..30 {
+        deep = format!("hash height id parent {{ {deep} }}");
+    }
+    assert_eq!(
+        gql(&block(&deep), json!({})).unwrap_err(),
+        "gql-block: selects more than 64 fields"
+    );
 }
 
 #[test]

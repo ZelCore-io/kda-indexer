@@ -311,6 +311,15 @@ impl TargetKind {
         )
     }
 
+    /// The systems a capture must not load: chainweb-data, the stock GraphQL indexer and the
+    /// kda-txs wrapper over chainweb-data.
+    pub fn is_stock(self) -> bool {
+        matches!(
+            self,
+            TargetKind::ChainwebData | TargetKind::GraphqlOracle | TargetKind::KdaTxsViaCwd
+        )
+    }
+
     pub fn serves(self, route: crate::normalize::RouteKind) -> bool {
         use crate::normalize::RouteKind;
         match self {

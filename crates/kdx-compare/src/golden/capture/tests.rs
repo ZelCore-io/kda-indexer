@@ -243,6 +243,20 @@ fn manifest(o: &Opts) -> Value {
     serde_json::from_str(&std::fs::read_to_string(o.out.join("manifest.json")).unwrap()).unwrap()
 }
 
+/// Moves the end of the last run in the manifest back by an hour: its pause has passed.
+fn pause_has_passed(o: &Opts) {
+    let mut m = manifest(o);
+    let runs = m["runs"].as_array_mut().unwrap();
+    let last = runs.last_mut().unwrap();
+    let ended = last["ended_ms"].as_u64().unwrap();
+    last["ended_ms"] = json!(ended - 3_600_000);
+    std::fs::write(
+        o.out.join("manifest.json"),
+        serde_json::to_string_pretty(&m).unwrap(),
+    )
+    .unwrap();
+}
+
 fn opts(e: &Env, log: PathBuf) -> Opts {
     Opts {
         out: e.dir.path().join("golden"),
@@ -653,8 +667,16 @@ async fn a_stock_timeout_is_final_and_never_asked_again() {
     assert_eq!(m["retry_pending"], 0);
     assert_eq!(m["runs"][0]["persistent_failures"], 1);
 
-    // A rerun never asks for the timed-out item again (here it stops on the other one).
+    // A rerun straight away is refused, and sends nothing at all.
     let before = e.calls["cwd"].lock().unwrap().len();
+    let err = go(&e.cfg, o.clone()).await.unwrap_err().to_string();
+    assert!(err.contains("pause are left"), "{err}");
+    assert_eq!(e.calls["cwd"].lock().unwrap().len(), before);
+    assert_eq!(manifest(&o)["runs"].as_array().unwrap().len(), 1);
+
+    // After the pause a rerun never asks for the timed-out item again (here it stops on the
+    // other one).
+    pause_has_passed(&o);
     go(&e.cfg, o.clone()).await.unwrap();
     assert_eq!(
         e.calls["cwd"].lock().unwrap()[before..]
@@ -861,7 +883,7 @@ async fn the_first_stock_timeout_or_gateway_error_halts_stock() {
     h.note(&cwd, &json!({"status": 500}), now);
     h.note(
         &oracle,
-        &json!({"error": "connection refused", "timeout": false}),
+        &json!({"error": "connection refused", "timeout": false, "connect": true}),
         now,
     );
     assert!(h.halted().is_none());
@@ -921,4 +943,244 @@ fn seal_drops_a_cut_line_and_file_summary_streams() {
     assert_eq!(s["lines"], 40_000);
     assert_eq!(s["bytes"], text.len());
     assert_eq!(s["sha256"], hex::encode(Sha256::digest(text.as_bytes())));
+}
+
+// ---- Fix round 2: transport errors, resume pause, tip refresher ----
+
+/// A chainweb-data side that answers `/txs/recent` and drops the connection of every other
+/// request without a response (a reset after the request was received).
+async fn resetting_rest_mock(calls: Calls) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = l.accept().await.unwrap();
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                calls.lock().unwrap().push(path.clone());
+                if path.starts_with("/txs/recent") {
+                    let body = format!("[{{\"height\":{TIP}}}]");
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                // Anything else: dropped without an answer.
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn two_item_log(e: &Env) -> PathBuf {
+    let log = e.dir.path().join("two.jsonl");
+    std::fs::write(
+        &log,
+        log_line(
+            "compat",
+            "GET",
+            &format!("/txs/tx?requestkey={OLD}"),
+            None,
+            false,
+        ) + &log_line(
+            "compat",
+            "GET",
+            &format!("/txs/txs?requestkey={OLD}"),
+            None,
+            false,
+        ),
+    )
+    .unwrap();
+    log
+}
+
+#[tokio::test]
+async fn a_transport_error_after_connecting_is_final_like_a_timeout() {
+    // The two kinds of transport error, as reqwest reports them.
+    let e = env().await;
+    let cwd = cwd_target(&e);
+    let reset = resetting_rest_mock(Calls::default()).await;
+    let client = reqwest::Client::new();
+    let err = client
+        .get(format!("{reset}/txs/tx"))
+        .send()
+        .await
+        .unwrap_err();
+    let a = answer(&cwd, 1, Err(err.into()));
+    assert_eq!(a["timeout"], false);
+    assert_eq!(a["connect"], false, "{a}");
+    assert!(stock_gave_up(&a) && stock_stop(&a));
+    let err = client.get("http://127.0.0.1:9/").send().await.unwrap_err();
+    let a = answer(&cwd, 1, Err(err.into()));
+    assert_eq!(a["connect"], true, "{a}");
+    assert!(failed(&a) && !stock_gave_up(&a) && !stock_stop(&a));
+    // Answers stored before the flag existed keep their old reading.
+    assert!(!stock_gave_up(&json!({"error": "reset", "timeout": false})));
+
+    // Stock halts the run, and says why.
+    let h = Health::new(10);
+    h.note(
+        &cwd,
+        &json!({"error": "closed", "timeout": false, "connect": false}),
+        Instant::now(),
+    );
+    assert_eq!(h.halted().as_deref(), Some("cwd: transport error"));
+    assert!(h.pause_left("cwd", Instant::now()).is_some());
+    // Ours resetting is no stock stop.
+    let ours = pairs(&e.cfg, &Opts::default()).unwrap().rest.unwrap().ours;
+    let h = Health::new(10);
+    h.note(
+        &ours,
+        &json!({"error": "closed", "timeout": false, "connect": false}),
+        Instant::now(),
+    );
+    assert!(h.halted().is_none());
+}
+
+#[tokio::test]
+async fn a_reset_from_stock_stops_the_run_and_a_rerun_waits_out_the_pause() {
+    let mut e = env().await;
+    let reset = resetting_rest_mock(e.calls["cwd"].clone()).await;
+    e.cfg.targets.get_mut("cwd").unwrap().url = reset.parse().unwrap();
+    let mut o = opts(&e, two_item_log(&e));
+    o.concurrency = 1;
+    go(&e.cfg, o.clone()).await.unwrap();
+    // The first item is a final record, the second was never sent, nothing is left to retry.
+    assert_eq!(hits(&e.calls["cwd"], "/txs/tx?requestkey"), 1);
+    assert_eq!(hits(&e.calls["cwd"], "/txs/txs?requestkey"), 0);
+    let tx = read_jsonl(&o.out.join("families/rest-tx.jsonl"));
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0]["persistent_failure"], true);
+    assert_eq!(tx[0]["stock_timeout"], true);
+    assert_eq!(tx[0]["stock"]["connect"], false);
+    assert!(read_jsonl(&o.out.join("retry.jsonl")).is_empty());
+    let m = manifest(&o);
+    assert_eq!(m["status"], "partial");
+    assert_eq!(m["runs"][0]["stopped_on"], STOPPED_ON_STOCK_TIMEOUT);
+    assert_eq!(m["runs"][0]["stop_detail"], "cwd: transport error");
+
+    // Straight away: refused, nothing sent (not even a tip read), manifest unchanged.
+    let before = e.calls["cwd"].lock().unwrap().len();
+    let err = go(&e.cfg, o.clone()).await.unwrap_err().to_string();
+    assert!(err.contains("pause are left"), "{err}");
+    assert_eq!(e.calls["cwd"].lock().unwrap().len(), before);
+    assert_eq!(manifest(&o)["runs"].as_array().unwrap().len(), 1);
+
+    // After the pause the rerun goes on with the item that was never sent (and stops on it).
+    pause_has_passed(&o);
+    go(&e.cfg, o.clone()).await.unwrap();
+    assert_eq!(hits(&e.calls["cwd"], "/txs/tx?requestkey"), 1);
+    assert_eq!(hits(&e.calls["cwd"], "/txs/txs?requestkey"), 1);
+}
+
+#[tokio::test]
+async fn a_refused_connection_to_stock_stays_retryable_without_a_stop() {
+    let e = env().await;
+    let a = json!({"error": "connection refused", "timeout": false, "connect": true});
+    assert!(failed(&a) && !stock_gave_up(&a) && !stock_stop(&a));
+    let h = Health::new(10);
+    h.note(&cwd_target(&e), &a, Instant::now());
+    assert!(h.halted().is_none());
+    assert!(h.pause_left("cwd", Instant::now()).is_none());
+}
+
+#[tokio::test]
+async fn resume_wait_reads_the_last_run_and_the_target_it_stopped_on() {
+    let e = env().await;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let run = |stopped: Value, detail: &str| {
+        json!({"runs": [
+            {"stopped_on": "stock-timeout", "stop_detail": "oracle: timeout", "ended_ms": 1},
+            {"stopped_on": stopped, "stop_detail": detail, "ended_ms": 1_000_000},
+        ]})
+    };
+    let t = 1_000_000u64;
+    // Stock GraphQL indexer: 120 s; chainweb-data: 60 s; another or no name: the longer.
+    let m = run(json!("stock-timeout"), "oracle: timeout");
+    assert_eq!(
+        resume_wait(&m, t + 1_000, &p),
+        Some(Duration::from_secs(119))
+    );
+    assert_eq!(resume_wait(&m, t + 120_000, &p), None);
+    let m = run(json!("stock-timeout"), "cwd: transport error");
+    assert_eq!(
+        resume_wait(&m, t + 10_000, &p),
+        Some(Duration::from_secs(50))
+    );
+    assert_eq!(resume_wait(&m, t + 60_000, &p), None);
+    let m = run(json!("stock-timeout"), "elsewhere: status 503");
+    assert_eq!(resume_wait(&m, t, &p), Some(Duration::from_secs(120)));
+    let m = run(json!("stock-timeout"), "");
+    assert_eq!(resume_wait(&m, t, &p), Some(Duration::from_secs(120)));
+    // Only the last run counts, and only a stock stop.
+    assert_eq!(resume_wait(&run(Value::Null, ""), t, &p), None);
+    assert_eq!(
+        resume_wait(&run(json!("oracle: 3 consecutive failures"), ""), t, &p),
+        None
+    );
+    assert_eq!(resume_wait(&json!({}), t, &p), None);
+    assert_eq!(resume_wait(&json!({"runs": []}), t, &p), None);
+}
+
+#[tokio::test]
+async fn the_tip_refresher_reads_nothing_from_a_halted_or_paused_stock_target() {
+    let e = env().await;
+    let p = pairs(&e.cfg, &Opts::default()).unwrap();
+    let (cwd, oracle) = (p.rest.clone().unwrap().stock, p.gql.clone().unwrap().stock);
+    let now = Instant::now();
+
+    // Nothing wrong: every target is read, stock included.
+    let h = Health::new(10);
+    assert!(stock_quiet(&p, &h, now).is_empty());
+
+    // A pause on one stock target quiets that one only (ours is never quiet).
+    h.note(&cwd, &json!({"status": 429}), now);
+    for _ in 0..BACKOFF_AFTER {
+        h.note(&cwd, &json!({"status": 429}), now);
+    }
+    let quiet = stock_quiet(&p, &h, now);
+    assert_eq!(quiet, HashSet::from(["cwd".to_string()]));
+    let before = (
+        hits(&e.calls["cwd"], "/txs/recent"),
+        hits(&e.calls["oracle"], "lastBlockHeight"),
+    );
+    let t = tips_except(&e.cfg, &p, &quiet).await;
+    assert!(!t.contains_key("cwd") && t.contains_key("oracle") && t.contains_key("compat"));
+    assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), before.0);
+    assert_eq!(hits(&e.calls["oracle"], "lastBlockHeight"), before.1 + 1);
+
+    // Halted: both stock targets, whatever the pauses.
+    let h = Health::new(10);
+    h.note(
+        &oracle,
+        &json!({"error": "timed out", "timeout": true}),
+        now,
+    );
+    let quiet = stock_quiet(&p, &h, now);
+    assert_eq!(
+        quiet,
+        HashSet::from(["cwd".to_string(), "oracle".to_string()])
+    );
+    let (c0, o0) = (
+        hits(&e.calls["cwd"], "/txs/recent"),
+        e.calls["oracle"].lock().unwrap().len(),
+    );
+    let t = tips_except(&e.cfg, &p, &quiet).await;
+    assert!(t.contains_key("compat") && t.contains_key("gql") && !t.contains_key("oracle"));
+    assert_eq!(hits(&e.calls["cwd"], "/txs/recent"), c0);
+    assert_eq!(e.calls["oracle"].lock().unwrap().len(), o0);
 }

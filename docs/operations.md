@@ -842,22 +842,26 @@ Everything else is left out before the plan is written, whatever its height wind
 | GraphQL `blocksFromHeight(startHeight, endHeight, chainIds[, first])` | both heights present, `1 <= startHeight <= endHeight <=` the capture bound, at most `--max-window` heights (`endHeight - startHeight + 1`, default and cap 20; edges `--edge-window`, default 1), `chainIds` an explicit list of 1 to 20 distinct chain ids, `first` 1 to 100 if given | block height and chain |
 
 A GraphQL document must have one query operation (or `operationName`) and exactly one root
-field; aliases do not change what is checked, and fragments are followed. The selection under
+field; aliases do not change what is checked, and fragments are followed. The operation name
+`IntrospectionQuery` is refused (stock skips its own cost check for it). The selection under
 the root may only use fields read from the row already found or objects read by key or hash,
-none of them with arguments:
+none of them with arguments. Breadth is limited after fragments are expanded: at most 64 selected
+fields in all, and under one parent a response key or a field name may appear only once (so
+aliases and repeated fragment spreads cannot multiply a field):
 
 | Under | Allowed fields |
 |---|---|
 | `Transaction` | `hash`, `id`, `cmd`, `result`, `sigs { sig }` |
 | `cmd` | `networkId`, `nonce`, `meta { chainId creationTime gasLimit gasPrice sender ttl }`, `payload { code data pactId proof rollback step }` |
 | `result` | `badResult`, `goodResult`, `gas`, `height`, `logs`, `continuation`, `transactionId`, `status`, `block` |
-| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `powHash`, `parent`, `minerAccount { accountName chainId fungibleName }` |
+| `Block` | `hash`, `id`, `height`, `chainId`, `creationTime`, `difficulty`, `epoch`, `flags`, `nonce`, `payloadHash`, `weight`, `target`, `coinbase`, `parent` |
 | `blocksFromHeight` | `edges { cursor node }`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` |
 
 `__typename` is allowed anywhere. Not allowed under a root: every list or connection
 (`Block.transactions`, `Block.events`, `TransactionResult.events`, `TransactionResult.transfers`,
-`cmd.signers`), `crossChainTransfer`, `eventCount`, and anything read now (`balance`,
-accounts).
+`cmd.signers`), `crossChainTransfer`, `eventCount`, anything read now (`balance`, accounts), and
+the two block fields stock resolves with a call to its node for every block: `minerAccount` (a
+Pact `/local`) and `powHash` (an HTTP fetch without a timeout).
 
 Left out, with the reason recorded (`<family>: <why>`, counted in the manifest with up to three
 examples each): every other REST route (account histories, events, searches, `/txs/recent`,
@@ -907,8 +911,12 @@ keeps running on the stock side, and asking again would start another. The first
 or 502/503/504 also stops the whole run: nothing more is sent to stock, items in progress stay
 to do, the stock target is paused (chainweb-data 60 s, the stock GraphQL indexer 120 s), and the
 manifest says `partial` with `runs[].stopped_on: "stock-timeout"` and `stop_detail` (which
-target, timeout or status). A 503 stops the run but its item stays retryable; a 429, a refused
-connection or another 5xx is retried on a later run. Any target is also paused for 120 s,
+target, timeout, status or transport error). Any other transport error on a stock target that
+is not a failed connection (a reset, a connection closed before the answer) is treated as a
+timeout, because the request may have reached stock: it is final, stops the run and is never
+sent again (the harness does not retry a failed send to a stock target either). A 503 stops
+the run but its item stays retryable; a 429, a refused connection or another 5xx is retried on
+a later run. The tip refresher sends nothing to a stock target that is halted or paused. Any target is also paused for 120 s,
 doubling to 15 minutes, after 3 failures in a row (the run mode's oracle pause), and after
 `--max-consecutive-failures` (10) failures in a row on one target the run stops with status
 `partial`. Status is `complete` only when the whole plan is done and nothing is left to retry
@@ -938,7 +946,10 @@ keep the directory outside the repository and copy it to the other hosts as it i
 
 Running the same command again on the same `--out` resumes: it keeps the plan and its bound
 and skips the ids already written (a line cut by a kill is dropped when the run starts, and
-its item is captured again). The directories are created mode 0750. To plan again,
+its item is captured again). If the last run in the manifest stopped on `stock-timeout`, the
+resume is refused, with the time left, until its pause (120 s for the stock GraphQL indexer,
+60 s for chainweb-data, counted from that run's `ended_ms`) has passed; it sends nothing
+meanwhile, and there is no option to skip the wait. Check stock's health before the rerun. The directories are created mode 0750. To plan again,
 use a new `--out`.
 
 **Resuming a directory planned by an older build (`golden prune`).** A plan written before
@@ -971,7 +982,14 @@ and check stock's health between slices.
 1. **A fresh `--out`** (for example `<golden dir>/run-2`). Do not resume a directory from an
    older build; keep it as an archive. If one must be resumed, run `golden prune --dry-run`,
    then `golden prune`, first.
-2. **Plan only, and check the plan before anything is sent.** It sends only the tip reads:
+2. **A compare config without a chainweb-data target** (`<compare config gql-only>`: a copy of
+   the compare config with the `chainweb_data` target and its pair removed). Use it for every
+   run below, so REST items have no pair and are left out; the GraphQL slices run as usual.
+   Enable REST (the full config) only after the indexes on chainweb-data's `transactions` and
+   `events` tables are confirmed to lead with `requestkey` (`\d transactions`, `\d events`
+   with read-only access, or the chainweb-data source), and then start again at slice A with a
+   small `--max-items` (for example 20).
+3. **Plan only, and check the plan before anything is sent.** It sends only the tip reads:
 
    ```sh
    sudo install -d -m 0750 -o <service user> -g <service user> <golden dir>/run-2
@@ -979,7 +997,7 @@ and check stock's health between slices.
 
    sudo systemd-run --unit=kdx-golden-plan --uid=<service user> --gid=<service user> \
      -p MemoryMax=4G -p CPUWeight=20 -p IOWeight=20 -p Nice=10 \
-     /usr/bin/kda-compare --config <compare config> golden capture \
+     /usr/bin/kda-compare --config <compare config gql-only> golden capture \
      --out <golden dir>/run-2 --log <request log> --seeds <seeds file> \
      --ours-metrics http://127.0.0.1:<metrics port>/metrics \
      --max-window 20 --edge-window 1 --plan-only
@@ -992,12 +1010,12 @@ and check stock's health between slices.
    ```sh
    jq -r '.family' plan.jsonl | sort -u | grep -vE '^(rest-txs?|gql-(transaction|block|blocksFromHeight))$'
    jq -r '.request.path // empty' plan.jsonl | grep -vE '^/txs/txs?\?requestkey=[A-Za-z0-9_-]{43}$'
-   jq -r 'select(.request.query) | .request.query' plan.jsonl | grep -E 'events|transfers|transactions *[({]|minimumDepth|after:|before:'
+   jq -r 'select(.request.query) | .request.query' plan.jsonl | grep -E 'events|transfers|transactions *[({]|signers|minimumDepth|after:|before:|last:|minerAccount|powHash|totalCount|IntrospectionQuery'
    ```
 
-3. **Rates**: `--concurrency 1 --rps-oracle 0.2 --rps-cwd 0.5 --rps-ours 2
+4. **Rates**: `--concurrency 1 --rps-oracle 0.2 --rps-cwd 0.5 --rps-ours 2
    --max-consecutive-failures 1`. The first stock timeout or 502/503/504 stops the run anyway.
-4. **Slices**, each a fresh `--out` and a small `--max-items` (the pick is stratified, so a
+5. **Slices**, each a fresh `--out` and a small `--max-items` (the pick is stratified, so a
    prefix covers every family), each started when no hourly run is in progress
    (`flock -n <hourly out_dir>/hourly.lock true` succeeds, for example about 12 minutes past
    the hour), with a new `--unit` name:
@@ -1005,7 +1023,7 @@ and check stock's health between slices.
    - B. Edges only: no logs, no seeds, `--max-items 40`.
    - C. Logs: `--max-items 100`, then 500, then the full run, each only after the slices before
      it came out clean.
-5. **Between slices, and every ~5 minutes during one** (stop the capture with
+6. **Between slices, and every ~5 minutes during one** (stop the capture with
    `systemctl stop <unit>` on any hit; SIGTERM writes a `partial` manifest):
    - the stock GraphQL indexer answers `{ lastBlockHeight }` in under 2 s and keeps advancing;
      chainweb-data answers `/txs/recent` in under 2 s;
@@ -1014,7 +1032,9 @@ and check stock's health between slices.
    - `grep -l '"stock_timeout":true' <out>/families/*.jsonl` prints nothing, no stock `ms`
      above 10 s (`jq 'select(.stock.ms > 10000)'`), and `runs[].stopped_on` is empty.
    On any hit, leave stock alone until the checks are clean, then find the shape that caused
-   it and keep it out before going on.
+   it and keep it out before going on. After a `stopped_on: stock-timeout`, wait at least the
+   pause above and until the checks have been clean for 5 minutes; a rerun of the same `--out`
+   is refused until the pause has passed, and a new slice should not repeat the shape.
 
 The full run takes roughly 8 to 9 hours per 30,000 items at 0.5 r/s on the oracle, so at
 0.2 r/s plan with a smaller `--max-items`. Disk is typically 1 to 3 GB; the ceiling is
