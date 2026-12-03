@@ -43,6 +43,12 @@ min_compared = 200       # ... or below this many, whichever is higher
 probe_blocks = 32        # node-forward probes (E1) per hour, ~2x the floor of 15; 0 = off (v2 then INCONCLUSIVE)
 probe_max_node_reads = 400  # node reads of one probe run at most (two per block, empty blocks included)
 probe_max_queries = 800     # queries to ours of one probe run at most, all pairs together
+# Golden corpus (docs/comparison.md "Golden corpus"): the directory `kda-compare golden classify`
+# wrote on this host (private data, outside the repository). No default: unset = off, and v2
+# then stays INCONCLUSIVE (floor-golden). The compare config pins the corpus
+# (golden_manifest_sha256) and names ours' targets through its [<ours>, "node"] pairs.
+# golden_dir = "<corpus dir>"
+golden_slice = 100       # corpus entries replayed per hour (rotating; an integer of at least the floor of 50)
 # Probes, like replays, must reach ours from loopback or a host in its api.request_log
 # internal_clients, or their designed 503s count toward the v1 5xx reason.
 

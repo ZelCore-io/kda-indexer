@@ -1206,8 +1206,26 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 - Floors: differential (a replica pair compared) at least max(ceil(0.6 × sampled), 1);
   node (a node pair compared) at least min(100, items with a node pair); total compared on
   v2 pairs at least 200; probes at least 15 blocks compared and 50 queries to ours on them
-  (`floor-probe`). The golden family is not built yet (`implemented: false`) and is not part
-  of the floor. There is no acceptance path.
+  (`floor-probe`); golden at least 50 entries of the hour's slice compared, counted only on
+  outcomes whose A is ours (`floor-golden`; compared entries top up the total). There is no
+  acceptance path.
+- Golden replay (D, `kda-compare golden replay`, after the probes within the same deadline):
+  `golden_slice` entries (default 100; an integer below the floor of 50 is refused at config
+  load) of the corpus in `golden_dir` (no default: unset, the family is off and v2 is
+  INCONCLUSIVE), slot = the hour since the epoch, so the slices walk the whole corpus. Only
+  ours' local targets are replayed: the A sides of the compare config's `[<ours>, "node"]`
+  pairs, passed by name (`--rest-ours`, `--gql-ours`); with no such pair, or two for one API,
+  nothing is replayed. A replay that does not run (that case, a nonzero exit, a missing
+  binary) is INCONCLUSIVE with its own code, `golden-replay-error`, and the reason. A changed answer (`golden-diff`, `shape-diff`) is unexplained and FAILs
+  v2; a corpus or golden-update manifest error (`golden-config`) is a config error and FAILs
+  v2; ours' designed load shedding (`golden-shed`) is not compared. v1 does not read the
+  golden family. Building and updating the corpus: docs/comparison.md, "Golden corpus".
+- Golden-update builds: an entry of `compare/golden/manifest.toml` applies only when ours'
+  `kdx_build_info` sha equals kda-compare's own sha from a clean tree. kda-compare's sha gets
+  `-dirty` when its tree has uncommitted changes, kda-indexer's never does, so binaries built
+  from a dirty tree never match: every corpus entry an update touches is then `golden-config`
+  (FAIL) each hour it is replayed, never `match` or `allowlisted`, as when ours' `/metrics`
+  cannot be read. Build both from one clean tree (`make build`, one deb).
 - Node-forward probes (E1, `kda-compare probe-batch`, run after the replay within the same
   deadline): `probe_blocks` canonical blocks (default 32) drawn with a seed derived from the
   hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
@@ -1259,7 +1277,8 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 `v2.reasons` are `<code>: <text>`. Codes: FAIL `unexplained`, `ours-error`, `config-error`,
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
-`floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`. The v2 part of the summary ends with one line
+`floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`, `floor-golden`,
+`golden-replay-error`. The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.
@@ -1299,8 +1318,9 @@ removed) shows up as NOT-ACCEPTED, never as a pass.
 
 While the stock services still run, `kda-compare golden capture` records their answers to
 requests whose answers can no longer change, so the set can be replayed against kda-indexer
-after the stock services are gone. It only captures; classifying the captures and replaying
-them is a later step.
+after the stock services are gone. It only captures; `kda-compare golden classify` turns a
+capture into the golden corpus, and the hourly check replays it (docs/comparison.md, "Golden
+corpus").
 
 ```sh
 kda-compare --config /etc/kda-indexer/compare-hourly.toml golden capture \

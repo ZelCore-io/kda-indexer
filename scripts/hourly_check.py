@@ -122,6 +122,13 @@ DEFAULTS = {
     "probe_blocks": 32,
     "probe_max_node_reads": 400,
     "probe_max_queries": 800,
+    # Golden corpus (D, `kda-compare golden replay`): the corpus directory on this host (built
+    # by `kda-compare golden classify`, docs/comparison.md "Golden corpus"; no default: unset
+    # means off, and v2 stays INCONCLUSIVE, floor-golden) and the entries replayed per hour (a
+    # slice that rotates through the whole corpus; an int of at least the floor of 50, checked at
+    # config load, `config_errors`).
+    "golden_dir": None,
+    "golden_slice": 100,
 }
 SIGNATURES_KEPT = 5000
 # Examples kept per report: unexplained ones, and separately the stock-unconfirmed ones (their
@@ -178,10 +185,16 @@ STOCK = {"b-error", "oracle-fault"}
 # count toward node coverage only on a pair whose A side is ours (`pair_roles`): unreachable and
 # unprovable are attempted, not compared.
 NODE_CHECK_DIFF = {"node-diff"}
+# The golden replay's classes (`kda-compare golden replay`): `golden-diff` and `shape-diff` (ours
+# changed an answer that cannot change; `shape-diff` when it also breaks the E6 shape catalogue)
+# are unexplained, `golden-shed` (ours' designed load shedding) is not compared, `golden-config`
+# (a corpus or golden-update manifest error, or an update that cannot apply to this build) is a
+# config error.
+GOLDEN_DIFF = {"golden-diff", "shape-diff"}
 NODE_CHECK_NOT_COMPARED = {"node-unreachable", "node-unprovable"}
-NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging"} \
-    | NODE_CHECK_NOT_COMPARED
-CONFIG = {"replica-identity-unread", "replica-same-instance"}
+NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
+                "golden-shed"} | NODE_CHECK_NOT_COMPARED
+CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
 OURS = {"a-error"}
@@ -236,22 +249,28 @@ V2_COMPARED = set(COMPARED)
 # pass needs fewer than that, and with under 10 such items a single lost one is enough. Probes
 # (E1, `probe_family`): at least 15 blocks compared and 50 queries to ours on them, counted
 # only on pairs whose A is ours (node role); a probe block that compared also tops up the total.
-# The golden (D) family is not built yet (T8): `implemented: false`, not part of the floor.
+# Golden (D, `golden_family`): at least 50 corpus entries compared in the hour's slice, counted
+# only on outcomes whose A is ours (`golden_roles`); a compared entry also tops up the total. A
+# golden diff (`golden-diff`, `shape-diff`: an answer that cannot change on the chain changed)
+# is unexplained; a corpus or golden-update manifest error (`golden-config`) is a config error.
 V2_DIFF_SHARE = 0.6
 V2_NODE_MIN = 100
 V2_TOTAL_MIN = 200
 V2_PEER_UNAVAILABLE_SHARE = 0.1
 V2_PROBE_MIN_BLOCKS = 15
 V2_PROBE_MIN_QUERIES = 50
+V2_GOLDEN_MIN = 50
 # Reason codes of v2 (`<code>: <text>` in the report, codes on the `v2=` summary line).
 # FAIL: unexplained, ours-error, config-error, replay-error, lag, hash, halted,
 # follow-incomplete, served-lag, restart, 5xx, no-lines. INCONCLUSIVE: dry-run, roles,
 # unattributed, deadline, floor-differential, floor-node, floor-total, peer-unavailable,
-# floor-probe.
+# floor-probe, floor-golden, golden-replay-error (the golden replay did not run, with its
+# reason).
 V2_FAIL_CODES = ("unexplained", "ours-error", "config-error", "replay-error", "lag", "hash",
                  "halted", "follow-incomplete", "served-lag", "restart", "5xx", "no-lines")
 V2_INCONCLUSIVE_CODES = ("dry-run", "roles", "unattributed", "deadline", "floor-differential",
-                         "floor-node", "floor-total", "peer-unavailable", "floor-probe")
+                         "floor-node", "floor-total", "peer-unavailable", "floor-probe",
+                         "floor-golden", "golden-replay-error")
 
 
 def write_private(path, text):
@@ -466,7 +485,7 @@ def outcome_class(o):
     c = o.get("class")
     if c in CONFIG:
         return "config-error"
-    if c in REFEREE or c in NODE_CHECK_DIFF or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
+    if c in REFEREE or c in NODE_CHECK_DIFF or c in GOLDEN_DIFF or (isinstance(c, str) and c.startswith(REFEREE_PREFIX)):
         return "unexplained"
     if c in EQUAL:
         return "equal"
@@ -838,6 +857,116 @@ def probe_family(lines, roles, err=None):
     return fam, items
 
 
+def golden_slot(label):
+    """The golden slice's slot for an hour: hours since the epoch, so consecutive hours walk
+    the whole corpus in order."""
+    return calendar.timegm(time.strptime(label, "%Y-%m-%dT%H")) // 3600
+
+
+def golden_roles(path):
+    """{"<target>/golden": "golden"} for every target of the compare config whose kind is ours:
+    a golden outcome counts only when its A is ours. {} when the config cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            conf = tomllib.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    targets = conf.get("targets") if isinstance(conf.get("targets"), dict) else {}
+    return {"%s/golden" % n: "golden" for n, t in targets.items()
+            if isinstance(t, dict) and t.get("kind") in OUR_KINDS}
+
+
+def golden_ours(path):
+    """ours' targets for the golden replay, from the compare config: the A sides of its
+    `[<ours>, "node"]` pairs (loopback, `kda-compare check-config`), one per API. Returns
+    ({"--rest-ours": name, "--gql-ours": name}, None), only the APIs found, or (None, why)
+    when the config cannot be read, has no such pair, or has two for one API: a peer of the
+    same kind is never replayed as ours by name order."""
+    try:
+        with open(path, "rb") as f:
+            conf = tomllib.load(f)
+    except (OSError, ValueError, TypeError) as ex:
+        return None, "compare config unreadable: %s" % ex
+    targets = conf.get("targets") if isinstance(conf.get("targets"), dict) else {}
+    found = {"--rest-ours": set(), "--gql-ours": set()}
+    for p in conf.get("pairs") or []:
+        if not (isinstance(p, list) and len(p) == 2 and p[1] == "node" and isinstance(p[0], str)):
+            continue
+        t = targets.get(p[0])
+        kind = t.get("kind") if isinstance(t, dict) else None
+        if kind == "kda_indexer_compat":
+            found["--rest-ours"].add(p[0])
+        elif kind == "kda_indexer_graphql":
+            found["--gql-ours"].add(p[0])
+    if any(len(v) > 1 for v in found.values()):
+        return None, "several ours targets with a node pair for one API: %s" % ", ".join(
+            "%s %s" % (k, sorted(v)) for k, v in sorted(found.items()) if len(v) > 1)
+    out = {k: next(iter(v)) for k, v in found.items() if v}
+    if not out:
+        return None, "no [<ours>, \"node\"] pair in the compare config: no ours target to replay"
+    return out, None
+
+
+def run_golden(cfg, label, deadline):
+    """Runs `kda-compare golden replay` on the hour's slice against the local ours targets
+    (`golden_ours`): {id: line} and an error (None, "deadline" or the failure)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return {}, "deadline"
+    ours, why = golden_ours(cfg["compare_config"])
+    if why:
+        return {}, why
+    cmd = [cfg["compare_bin"], "--config", cfg["compare_config"], "golden", "replay",
+           "--corpus", cfg["golden_dir"], "--slice", str(cfg["golden_slice"]),
+           "--slot", str(golden_slot(label)), "--ours-metrics", cfg["admin_url"] + "/metrics"]
+    for k, v in sorted(ours.items()):
+        cmd += [k, v]
+    try:
+        p = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=left)
+    except subprocess.TimeoutExpired as ex:
+        out = ex.stdout.decode() if isinstance(ex.stdout, bytes) else (ex.stdout or "")
+        return parse_verdicts(out), "deadline"
+    except OSError as ex:
+        return {}, "kda-compare golden replay did not start: %s" % ex
+    if p.returncode != 0:
+        return parse_verdicts(p.stdout), "kda-compare golden replay exit %d: %s" % (
+            p.returncode, p.stderr.strip()[-300:])
+    return parse_verdicts(p.stdout), None
+
+
+def golden_family(lines, roles, err=None, failed=False):
+    """The v2 `golden` family from the golden replay lines: entries attempted (an outcome whose
+    A is ours), compared (their v2 class is compared), not compared, per-class counts (the
+    corpus or manifest error line included, as config-error), the slice and build summaries,
+    the config errors' notes, and the floor. `failed`: the replay did not run (`err` says why)."""
+    fam = {"implemented": True, "attempted": 0, "compared": 0, "not_compared": 0, "classes": {},
+           "floor": V2_GOLDEN_MIN, "error": err, "failed": bool(failed), "slice": None, "build": None,
+           "config_errors": []}
+    items = []
+    for v in lines.values():
+        if v.get("skip") == "summary":
+            for k in ("slice", "build"):
+                if k in v:
+                    fam[k] = v[k]
+            continue
+        c2 = v2_item_class(v, roles)
+        items.append((v, c2))
+        fam["classes"][c2] = fam["classes"].get(c2, 0) + 1
+        if c2 == "config-error":
+            for o in v.get("outcomes") or []:
+                note = (o.get("record") or {}).get("note")
+                if note:
+                    fam["config_errors"].append(json.dumps(note)[:300])
+        if not any(role_of(o, roles) == "golden" for o in v.get("outcomes") or []):
+            continue
+        fam["attempted"] += 1
+        if c2 in V2_COMPARED:
+            fam["compared"] += 1
+        else:
+            fam["not_compared"] += 1
+    return fam, items
+
+
 def parse_verdicts(text):
     out = {}
     for line in text.splitlines():
@@ -1034,6 +1163,13 @@ def v2_verdict(rep, cfg):
     for code in ("unexplained", "ours-error", "config-error"):
         if pc.get(code):
             fail.append((code, "probes: %d block(s) %s against the node" % (pc[code], code)))
+    gf = (v2.get("families") or {}).get("golden") or {}
+    gc = gf.get("classes") or {}
+    for code in ("unexplained", "ours-error", "config-error"):
+        if gc.get(code):
+            fail.append((code, "golden: %d item(s) %s%s" % (
+                gc[code], code, " (%s)" % "; ".join(gf.get("config_errors") or [])[:300]
+                if code == "config-error" and gf.get("config_errors") else "")))
     if fail:
         return "FAIL", ["%s: %s" % x for x in fail]
     inc = []
@@ -1064,6 +1200,15 @@ def v2_verdict(rep, cfg):
                         p["compared"], p["queries"], p["floor_blocks"], p["floor_queries"], p["attempted"],
                         p["not_compared"], p.get("incomplete", 0), sum(p["skipped"].values()),
                         "; " + p["error"] if p.get("error") else "")))
+    if gf.get("implemented") and not gf.get("dry_run"):
+        if gf.get("failed"):
+            inc.append(("golden-replay-error", "golden: the replay did not run: %s" % gf.get("error")))
+        if gc.get("unattributed"):
+            inc.append(("unattributed", "golden: %d item(s) whose A is not ours" % gc["unattributed"]))
+        if gf.get("compared", 0) < gf.get("floor", V2_GOLDEN_MIN):
+            inc.append(("floor-golden", "golden: %d of %d entries compared, floor %d (not compared %d%s)" % (
+                gf.get("compared", 0), gf.get("attempted", 0), gf.get("floor", V2_GOLDEN_MIN),
+                gf.get("not_compared", 0), "; " + gf["error"] if gf.get("error") else "")))
     lost = d["peer_error"] + d["peer_lagging"]
     if lost and lost >= max(1, math.ceil(V2_PEER_UNAVAILABLE_SHARE * d["attempted"])):
         inc.append(("peer-unavailable", "peer-error %d, peer-lagging %d of %d items with a replica pair"
@@ -1089,7 +1234,7 @@ def v2_families(per_item, sampled):
                                 floor=max(math.ceil(V2_DIFF_SHARE * sampled), 1) if sampled else 0),
            "node": dict(fam["node"], floor=min(V2_NODE_MIN, fam["node"]["attempted"])),
            "internal": fam["internal"],
-           "golden": {"implemented": False}}
+           "golden": {"implemented": True}}
     return out, {"compared": total, "floor": V2_TOTAL_MIN}
 
 
@@ -1248,6 +1393,15 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         probe_err = "probes off (probe_blocks = 0)"
     elif not dry:
         probe_err = "probes off (no compare_config)"
+    golden_lines, golden_err, golden_failed = {}, None, False
+    if not dry and cfg.get("compare_config") and cfg.get("golden_dir"):
+        golden_lines, golden_err = run_golden(cfg, label, deadline)
+        # Not run, or exited nonzero (not the hour's deadline): a named INCONCLUSIVE reason.
+        golden_failed = golden_err is not None and golden_err != "deadline"
+    elif not dry and not cfg.get("golden_dir"):
+        golden_err = "golden off (no golden_dir)"
+    elif not dry:
+        golden_err = "golden off (no compare_config)"
     rep["coverage"] = coverage(items, rep["replay"]["per_route"], rep["replay"]["deadline_hit"])
     rep["follow"] = chain_follow(cfg)
     try:
@@ -1301,6 +1455,24 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                         rep["v2"]["probe_examples"].append(ex)
     else:
         rep["v2"]["families"]["probe"] = {"implemented": True, "dry_run": True}
+    if not dry:
+        groles = golden_roles(cfg["compare_config"]) if cfg.get("compare_config") else {}
+        gf, golden_items = golden_family(golden_lines, groles, golden_err, golden_failed)
+        rep["v2"]["families"]["golden"] = gf
+        # Golden entries are items of their own, like probe blocks: a compared one tops up the
+        # total; a golden diff is unexplained and FAILs v2.
+        rep["v2"]["total"]["compared"] += gf["compared"]
+        rep["v2"]["golden_examples"] = []
+        for v, c2 in golden_items:
+            if c2 in ("unexplained", "ours-error") and len(rep["v2"]["golden_examples"]) < EXAMPLES_KEPT:
+                for o in v.get("outcomes") or []:
+                    rec = o.get("record") or {}
+                    rep["v2"]["golden_examples"].append({
+                        "id": v.get("id"), "pair": o.get("pair"), "class": o.get("class"),
+                        "golden_sha256": rec.get("golden_sha256"), "new_sha256": rec.get("new_sha256"),
+                        "diff": json.dumps({"note": rec.get("note"), "shape": rec.get("shape")})[:600]})
+    else:
+        rep["v2"]["families"]["golden"] = {"implemented": True, "dry_run": True}
     rep["v2"]["families"]["node"]["rows"] = {
         "per_route": node_rows,
         "total": {k: sum(r[k] for r in node_rows.values()) for k in ROW_COUNTS}}
@@ -1382,6 +1554,16 @@ def summary_text(rep):
             for e in v2.get("probe_examples", [])[:5]:
                 out.append("  probe %s %s [%s] %s :: %s%s" % (e["class"], e["id"], e["pair"], e["block"], e["diff"][:200],
                                                          "  (" + e["lag"] + ")" if e.get("lag") else ""))
+        gf = (v2.get("families") or {}).get("golden") or {}
+        if gf.get("implemented") and not gf.get("dry_run"):
+            sl = gf.get("slice") or {}
+            out.append("v2 golden: %d of %d entries compared (slice %s of %s, corpus %s), classes %s%s" % (
+                gf.get("compared", 0), gf.get("attempted", 0), sl.get("index", "-"), sl.get("slices", "-"),
+                sl.get("corpus", "-"),
+                " ".join("%s=%d" % (k, gf["classes"][k]) for k in V2_ORDER if gf.get("classes", {}).get(k)) or "-",
+                "  error: " + gf["error"] if gf.get("error") else ""))
+            for e in v2.get("golden_examples", [])[:5]:
+                out.append("  golden %s %s [%s] %s" % (e["class"], e["id"], e["pair"], e["diff"][:200]))
         out.append(v2_line(rep))
     if rep.get("v1_v2"):
         out.append(v1_v2_text(rep["v1_v2"]))
@@ -1439,6 +1621,16 @@ def v1_v2_text(cmp):
     return "\n".join(out)
 
 
+def config_errors(cfg):
+    """Value errors of the hourly config that would otherwise surface mid-run."""
+    errs = []
+    g = cfg.get("golden_slice")
+    if isinstance(g, bool) or not isinstance(g, int) or g < V2_GOLDEN_MIN:
+        errs.append("golden_slice must be an integer of at least %d (the golden floor), not %r"
+                    % (V2_GOLDEN_MIN, g))
+    return errs
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", required=True)
@@ -1452,6 +1644,10 @@ def main(argv=None):
         print("unknown config keys: %s" % ", ".join(sorted(unknown)), file=sys.stderr)
         return 2
     cfg = dict(DEFAULTS, **user)
+    errs = config_errors(cfg)
+    if errs:
+        print("config: %s" % "; ".join(errs), file=sys.stderr)
+        return 2
     if not cfg["log"] or (not a.dry_run and not cfg["compare_config"]):
         print("config needs log and compare_config", file=sys.stderr)
         return 2

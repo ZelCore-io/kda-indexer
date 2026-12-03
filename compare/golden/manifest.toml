@@ -1,0 +1,23 @@
+# Golden-update manifest (checker-after-oracles design, D; docs/comparison.md "Golden corpus").
+#
+# The golden corpus on the hosts holds answers that cannot change on the chain: any change in
+# ours' answer to one of them is a regression, unless a reviewed entry here names it. This file
+# is compiled into kda-compare, so the entries that apply are the ones of the build that runs;
+# `kda-compare golden replay` applies them only when ours runs that same build (its
+# `kdx_build_info` git sha equals kda-compare's), never across builds.
+#
+# One entry per changed answer:
+#
+#   [[update]]
+#   id = "<the corpus entry id>"
+#   old_sha256 = "<the entry's sha256 in the corpus>"
+#   new_sha256 = "<the sha256 of ours' new answer>"   # `golden replay` prints it in the diff
+#   reason = "<why the answer changed on purpose>"
+#   pr = <the pull request number that changes it>
+#
+# A malformed entry (missing field, a sha256 that is not 64 lowercase hex characters, the same
+# old and new hash, two entries for the same id and old hash) is a config error: every golden
+# replay FAILs until it is fixed. Never put request contents or answers here: this repository
+# is public and the ids are enough.
+
+format = "kdx-golden-update/1"

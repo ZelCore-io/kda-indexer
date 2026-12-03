@@ -727,8 +727,23 @@ fn classify_gql(
         family,
         shape,
         pins: pins.iter().map(|s| s.to_string()).collect(),
-        caveats: Vec::new(),
+        caveats: gql_caveats(query),
     })
+}
+
+/// Known ways a GraphQL answer can still move although its root is pinned: a selected
+/// `crossChainTransfer` is `null` until the continuation lands, at any later height, on
+/// another chain. Whether a captured one is complete cannot be told reliably, so every
+/// document that names the field carries the caveat (golden classify rejects it). A field
+/// name is always written out in the document (an alias renames the key, not the field;
+/// variables cannot name fields), so a text match never misses one; case is ignored, so it
+/// can only over-match.
+pub fn gql_caveats(query: &str) -> Vec<String> {
+    if query.to_ascii_lowercase().contains("crosschaintransfer") {
+        vec!["crossChainTransfer".into()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The most fields one document may select, counted after fragments are expanded. The explorer's

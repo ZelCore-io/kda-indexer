@@ -711,6 +711,134 @@ as proven.
   answers nearly always are. Each item's window outcome is counted in the hourly row stats;
   completeness itself is carried by the E1 probes.
 
+## Golden corpus
+
+Once the stock services are gone, a fixed set of answers that can no longer change on the
+chain keeps their evidence: the golden corpus (checker-after-oracles design, D). Any change in
+ours' answer to one of them is a regression, or a deliberate fix that a reviewed manifest entry
+names. The corpus holds captured client requests and answers: it lives on the hosts only,
+never in this repository. The repository keeps the golden-update manifest
+(`compare/golden/manifest.toml`), which holds ids and hashes only.
+
+**What qualifies.** `kda-compare golden classify` keeps a captured item only when all of
+these hold; every rejection is counted by reason in `classify.json`:
+
+- **Immutable.** The capture's filter still accepts the request (REST `/txs/tx` and `/txs/txs`
+  by one request key; GraphQL `transaction` by request key, `block` by hash, short
+  `blocksFromHeight` ranges with an end height), the bound was at least 1,000 heights below the
+  tip, and no height in either answer is above it. Anything tip-relative or account-state is
+  rejected, whatever its pins: balances, `lastBlockHeight`, `networkInfo`,
+  `completedBlockHeights`, `/txs/recent`, `/stats`, `/coins`, latest-N lists, an answer with a
+  balance or confirmations key. Every GraphQL document that selects `crossChainTransfer` is
+  rejected (`caveat`, set by the capture's own filter): the field is `null` until the
+  continuation lands, at any later height on another chain, and a complete transfer cannot be
+  told from one a later block still changes, so cross-chain transfers stay out of the corpus.
+  (REST `/txs/tx` answers carry only the transaction's own continuation state, which does not
+  change.) An empty 2xx answer and a 404 are rejected: a later block can fill them in.
+- **Stock-confirmed.** Ours and stock answered the same status and the same body (keys
+  sorted, numbers as written) when captured.
+- **Node-verified.** A 2xx answer goes through the compare config's node pairs
+  (`[<ours>, "node"]`, the same checks as the hourly replay) and must be `match` on at least
+  one and on every node pair. Ours' answer at classify time must still be the captured one, so
+  the node judged the answer that becomes golden. A 4xx edge answer (a malformed key, a short
+  search string) has no fact for the node to prove; it is kept on stock confirmation and the
+  live check.
+
+**Build or update the corpus** (an operator, on one host, then copy the directory unchanged to
+every host so that all hosts replay the same corpus):
+
+1. Capture while stock still runs (docs/operations.md, "Golden capture").
+2. Write a compare config whose pairs are only ours against the node, for example
+   `pairs = [["compat", "node"], ["gql", "node"]]`, with ours' compat and GraphQL targets.
+3. Run `kda-compare --config <that config> golden classify --capture <capture dir> --out <corpus dir>`.
+   It writes `corpus.jsonl` (one entry per line, sorted by id), `shapes.json` (the E6 shape
+   catalogue), `manifest.json` (the sha256 of both files and of every entry's answer) and
+   `classify.json`. Keep the directory private (it is created 0750, files 0640) and outside
+   the repository.
+4. Pin it: set `golden_manifest_sha256` in the compare config to the sha256 of
+   `manifest.json` (`sha256sum manifest.json`). `golden replay` refuses an unpinned corpus or
+   one whose manifest hashes otherwise (`golden-config`, a config FAIL), so a consistent but
+   different corpus (smaller, or another host's) is caught too.
+5. Set `golden_dir` in the hourly check's config to the directory. It has no default: unset,
+   the golden family is off and the v2 verdict stays INCONCLUSIVE (`floor-golden`).
+
+Size caps: a load reads at most 64 MiB of `corpus.jsonl` (`MAX_CORPUS_BYTES`), 16 MiB of
+`manifest.json` and of `shapes.json` (`MAX_SIDE_FILE_BYTES`) and 100,000 entries
+(`MAX_CORPUS_ENTRIES`); over a cap is a corpus error (config FAIL), and classify and update
+refuse to write such a corpus.
+
+Never edit `corpus.jsonl` or `manifest.json` by hand: a changed entry, a changed file or a
+manifest that does not list exactly the entries is a corpus error, and every hour's v2 verdict
+FAILs (`config-error`) until the directory is rebuilt or restored. Rebuild from a capture with
+step 3 into a new directory, then swap it in on every host together with its new pin
+(`golden_manifest_sha256`).
+
+**Hourly replay.** The hourly check runs `kda-compare golden replay` on a slice of
+`golden_slice` entries (default 100). The slot is the hour since the epoch, so consecutive
+hours walk the whole corpus; a corpus of N entries is replayed once every `ceil(N / 100)`
+hours. `golden_slice` must be an integer of at least the floor of 50 (checked at config load).
+Ours is the A side of the compare config's `[<ours>, "node"]` pairs (loopback), passed by
+name, so a replica peer of the same kind is never replayed as ours; without such a pair, or
+with two for one API, the replay does not run. A replay that does not run or exits nonzero
+with no lines is INCONCLUSIVE with the code `golden-replay-error` and its reason (any diff it
+did print still FAILs). Classes, pair `<ours>/golden`:
+
+| Class | Meaning | v2 |
+|---|---|---|
+| `match` | Same answer hash as the corpus | equal |
+| `golden-diff` | The answer changed, or ours gives back an answer the running build's golden-update manifest replaces ("superseded answer returned": a revert of a reviewed change) | unexplained (FAIL) |
+| `shape-diff` | The answer changed and breaks the E6 shape catalogue (a status, key or type stock never answered, or a key stock always had is missing) | unexplained (FAIL) |
+| `allowlisted` | The change is a golden-update manifest entry of the running build | allowlisted |
+| `a-error` | Ours failed (transport, 5xx, a GraphQL error) | ours-error (FAIL) |
+| `golden-shed` | Ours' designed load shedding (429, the busy 503s, the GraphQL limit) | not compared |
+| `golden-config` | A corpus or manifest error, or an update that cannot apply to this build | config-error (FAIL) |
+
+The golden family counts only outcomes whose A is one of ours' targets. Its floor is 50
+compared entries per hour (below: INCONCLUSIVE, `floor-golden`), and compared entries top up
+the total floor in quiet hours.
+
+**A deliberate change to old answers** (PR #87, `creationTime`, is the example) needs an entry
+in `compare/golden/manifest.toml` in the same pull request: the entry id, the corpus hash, the
+new hash (both are in the hour's `golden-diff` record), the reason and the pull request number.
+The manifest is compiled into kda-compare, and an entry applies only when ours' `/metrics`
+reports the same git sha (`kdx_build_info`) as kda-compare's own build, from a clean tree. On a
+build mismatch the change is `golden-config`, never `allowlisted`. With the build matching,
+ours answering the entry's old hash is a `golden-diff` (the reviewed change was reverted),
+never a `match`. With ours' build unknown (`/metrics` unreadable, or kda-compare not built
+from a clean tree) that old hash is `golden-config`; only a known other build (a deploy not
+restarted yet) keeps it a `match`. Updates chained on one id (A to B, then B to C) while the
+corpus still holds A are a config error naming the id, until `golden update` has run.
+
+**Carry the change into the corpus** once the build is deployed (stock is no longer needed):
+
+```
+kda-compare --config <compare config> golden update --corpus <corpus dir> --out <new dir> \
+  --ours-metrics http://127.0.0.1:<admin port>/metrics [--rest-ours <name>] [--gql-ours <name>]
+```
+
+It needs the source corpus to verify and to match the config's `golden_manifest_sha256`, and
+ours to run this kda-compare's clean build. Each ours target (named, or the one of its kind)
+must be the A side of a `[<ours>, "node"]` pair, or the command refuses to run. For every
+entry the build's manifest replaces (same id, the corpus hash as `old_sha256`; a chain of
+updates is followed to its last `new_sha256`, the only answer read and verified) it re-reads
+ours and keeps the entry with the new answer only when ours answers that `new_sha256`
+exactly (before and after the node check),
+the answer still passes the immutability rules (filter at the entry's bound, no caveat,
+nothing tip-relative, no height above the bound, a non-empty 2xx JSON answer without GraphQL
+errors) and the config's node pairs verify it as classify does. Otherwise the entry is dropped,
+with its reason, in the printed report. Every other entry is copied as is. The new corpus is
+written to a staging directory beside `--out`, synced, verified and renamed to `--out` in one
+step (`--out` must not exist; nothing is left behind on an error), and the report prints its
+`manifest_sha256`. Copy the new directory to every host, then set `golden_dir` and
+`golden_manifest_sha256` to it together.
+
+**Shape catalogue (E6).** `shapes.json` holds, per captured shape, the statuses stock
+answered and, per JSON path, the value types stock used and the keys it always sent. It is
+learnt from every whole stock answer of the capture, kept or not. Today it is checked on the
+golden slice's changed answers only (to tell `shape-diff` from `golden-diff`). Checking every
+sampled answer of the hour against it (the full E6 catalogue check) is a follow-up: it needs
+ours' bodies from `replay-batch`.
+
 ## What is not compared
 
 - **chainweb-data backfill time, CPU and disk IO:** not measured.
