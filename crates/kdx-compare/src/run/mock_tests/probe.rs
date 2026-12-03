@@ -119,6 +119,8 @@ struct Ours {
     log: Arc<Mutex<Vec<String>>>,
     /// `(substring of the logged request, status, body)`: the first match answers instead.
     faults: Arc<Mutex<Vec<(String, u16, String)>>>,
+    /// Like `faults`, but each answers once (checked first, then dropped).
+    once: Arc<Mutex<Vec<(String, u16, String)>>>,
     /// `/txs/events` always names a next page (an answer that never ends).
     endless: bool,
 }
@@ -126,13 +128,20 @@ struct Ours {
 /// The fault answer for request `what`, logging it.
 fn faulted(o: &Ours, what: String) -> Option<Response> {
     *o.calls.lock().unwrap() += 1;
-    let hit = o
-        .faults
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(k, _, _)| what.contains(k.as_str()))
-        .cloned();
+    let hit = {
+        let mut once = o.once.lock().unwrap();
+        once.iter()
+            .position(|(k, _, _)| what.contains(k.as_str()))
+            .map(|i| once.remove(i))
+    };
+    let hit = hit.or_else(|| {
+        o.faults
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _, _)| what.contains(k.as_str()))
+            .cloned()
+    });
     o.log.lock().unwrap().push(what);
     hit.map(|(_, st, body)| {
         (
@@ -640,6 +649,72 @@ async fn probe_designed_shedding_is_not_compared_and_a_real_5xx_is_ours_error() 
             .count();
         assert_eq!(asked, 2, "asked once more: {st} {body:?}");
     }
+}
+
+/// Answers the next matching request with `status`/`body`, once.
+fn fault_once(o: &Ours, key: &str, status: u16, body: &str) {
+    o.once
+        .lock()
+        .unwrap()
+        .push((key.to_string(), status, body.to_string()));
+}
+
+#[tokio::test]
+async fn probe_wrong_row_in_a_partial_answer_is_a_diff() {
+    let mut o = ours_for(&usual());
+    o.endless = true;
+    for r in o
+        .events
+        .iter_mut()
+        .filter(|r| r["name"] == json!("dex.SWAP"))
+    {
+        r["params"][1] = json!({"decimal": "1.1"});
+    }
+    let l = one(o).await;
+    assert_eq!(class_of(&l, "compat/node"), "node-diff", "{l}");
+    assert!(stat(&l, "compat/node", "partial") > 0, "{l}");
+    assert_eq!(stat(&l, "compat/node", "wrong"), 1, "{l}");
+}
+
+#[tokio::test]
+async fn probe_a_real_5xx_on_any_attempt_is_ours_error() {
+    use crate::probe::HEAVY_BUSY;
+    // (first answer, the retry's answer): a shed and a real 500 in either order.
+    type Answer<'a> = (u16, &'a str);
+    let cases: [(Answer, Answer); 3] = [
+        ((503, HEAVY_BUSY), (500, "internal error")),
+        ((500, "internal error"), (503, HEAVY_BUSY)),
+        ((500, "internal error"), (429, "slow down")),
+    ];
+    for ((s1, b1), (s2, b2)) in cases {
+        let o = ours_for(&usual());
+        fault_once(&o, "name=SWAP", s1, b1);
+        fault(&o, "name=SWAP", s2, b2);
+        let log = o.log.clone();
+        let l = one(o).await;
+        let at = format!("{s1} then {s2}");
+        assert_eq!(class_of(&l, "compat/node"), "a-error", "{at}: {l}");
+        assert_eq!(stat(&l, "compat/node", "ours_error"), 1, "{at}: {l}");
+        assert_eq!(stat(&l, "compat/node", "shed"), 0, "{at}: {l}");
+        assert_eq!(stat(&l, "compat/node", "refused"), 0, "{at}: {l}");
+        let asked = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("name=SWAP"))
+            .count();
+        assert_eq!(asked, 2, "asked once more: {at}");
+    }
+    // GraphQL: a 500, then the designed LIMIT on the retry.
+    let o = ours_for(&usual());
+    fault_once(&o, "gql events", 500, "internal error");
+    let limit =
+        json!({"data": null, "errors": [{"message": "x", "extensions": {"code": "LIMIT"}}]});
+    fault(&o, "gql events", 200, &limit.to_string());
+    let l = one(o).await;
+    assert_eq!(class_of(&l, "gql/node"), "a-error", "{l}");
+    assert_eq!(stat(&l, "gql/node", "ours_error"), 1, "{l}");
+    assert_eq!(stat(&l, "gql/node", "refused"), 0, "{l}");
 }
 
 #[test]

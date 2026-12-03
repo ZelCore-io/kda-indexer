@@ -877,7 +877,9 @@ fn is_heavy_name(name: &str) -> bool {
 }
 
 /// One REST query, every page (`next`) up to [`MAX_PAGES`]. A failed read is tried once more,
-/// a shed one once more after the shed wait.
+/// a shed one once more after the shed wait. A real failure (transport, a non-shed 5xx) on
+/// any attempt makes the query ours-error even when the retry is shed or refused: probe
+/// traffic is kept out of v1's 5xx share, so the probe must never let one disappear.
 async fn rest_rows(
     target: &Target,
     path: &str,
@@ -892,7 +894,7 @@ async fn rest_rows(
             Some(n) => format!("{path}&next={}", enc_query(n)),
             None => path.to_string(),
         };
-        let mut last = None;
+        let mut failed = None;
         let mut shed = None;
         let mut cap = None;
         for attempt in 0..2 {
@@ -917,26 +919,29 @@ async fn rest_rows(
                 }
                 // A refusal, or the rate limiter (429): not an answer to judge.
                 Ok(c) if (400..500).contains(&c.status) => {
-                    return Fetch::Refused(format!("{p}: {}", c.status));
+                    return match failed {
+                        Some(w) => Fetch::Failed(w),
+                        None => Fetch::Refused(format!("{p}: {}", c.status)),
+                    };
                 }
                 Ok(c) if is_shed(c.status, &c.body) => {
                     shed = Some(format!("{p}: {} (load shedding)", c.status));
-                    last = None;
                 }
                 Ok(c) => {
                     shed = None;
-                    last = Some(format!("{p}: status {}", c.status));
+                    failed.get_or_insert(format!("{p}: status {}", c.status));
                 }
                 Err(e) => {
                     shed = None;
-                    last = Some(format!("{p}: {e:#}"));
+                    failed.get_or_insert(format!("{p}: {e:#}"));
                 }
             }
         }
         let Some(cap) = cap else {
-            return match shed {
-                Some(w) => Fetch::Shed(w),
-                None => Fetch::Failed(last.unwrap_or_default()),
+            return match (failed, shed) {
+                (Some(w), _) => Fetch::Failed(w),
+                (None, Some(w)) => Fetch::Shed(w),
+                (None, None) => Fetch::Failed(String::new()),
             };
         };
         match cap.json() {
@@ -962,7 +967,8 @@ const GQL_EVENTS: &str = "query ProbeEvents($h: String!, $after: String) { block
     height } } } } }";
 
 /// One GraphQL block list (`field` of `block(hash)`), every page up to [`MAX_PAGES`]. The
-/// flag: ours has no such block (`block` null).
+/// flag: ours has no such block (`block` null). A failed first attempt (transport, non-2xx,
+/// not JSON) keeps the query ours-error even when the retry is a designed LIMIT.
 async fn gql_rows(
     target: &Target,
     query: &str,
@@ -987,10 +993,11 @@ async fn gql_rows(
                 Ok(c) if (200..300).contains(&c.status) => match c.json() {
                     // ours' designed LIMIT refusal (a cap or a busy slot): not an answer.
                     Some(v) if v.get("errors").is_some_and(is_gql_limit) => {
-                        return (
-                            Fetch::Refused(format!("{field}: LIMIT {}", v["errors"])),
-                            false,
-                        );
+                        let f = match last {
+                            Some(w) => Fetch::Failed(w),
+                            None => Fetch::Refused(format!("{field}: LIMIT {}", v["errors"])),
+                        };
+                        return (f, false);
                     }
                     Some(v) if v.get("errors").is_some_and(|e| !e.is_null()) => {
                         return (
