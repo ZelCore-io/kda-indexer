@@ -598,13 +598,14 @@ const V1TX_FIELDS: &[&str] = &[
 
 /// A `/v1/txs` row only ours lists (`kdatxs-gap`, `kdatxs-missing-node`), every field
 /// proven on the node with strict JSON equality ([`crate::diff::json_exact_eq`]): against
-/// its `/poll` entry `p` (`requestKey`, `blockHash` and `height` in `metaData`, `success`
-/// and `result` from `result`, `gas`, `logs`, `txid`, `continuation`, and `events` by
-/// qualified name and exact params), the canonical header `hd` at its (chain, height) on
-/// the cut's branch (`blockHash`, `height`, `chain`, `blockTime` to the microsecond), and
-/// the signed command `tx` of that block's payload ([`exec_cmd`]: `code`, `data`, `nonce`,
-/// `sender`, `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers`, `sigs`, and the
-/// output's `metadata`). A continuation, or a row with a non-null `pactId`, `step`,
+/// its `/poll` entry `p` (`requestKey`, `blockHash` and `height` in `metaData`, `gas`,
+/// `logs`, `txid`, `continuation`, and `events` by qualified name and exact params), the
+/// canonical header `hd` at its (chain, height) on the cut's branch (`blockHash`, `height`,
+/// `chain`, `blockTime` to the microsecond), and the signed command `tx` of that block's
+/// payload ([`exec_cmd`]: `code`, `data`, `nonce`, `sender`, `gasLimit`, `gasPrice`, `ttl`,
+/// `creationTime`, `signers`, `sigs`) with its output (`success` and `result` from
+/// `result`, and `metadata`). `/poll` does not prove `result`: for older txs it is a lossy
+/// re-rendering of the payload output. A continuation, or a row with a non-null `pactId`, `step`,
 /// `rollback`, `proof`, `initialCode` or `previousSteps`, refuses (the defpact's history is
 /// not proven). The row must also be on the page: one of the node's events is a
 /// `{namespace}.TRANSFER` or `coin.TRANSFER` naming `account` as sender or receiver (the
@@ -657,20 +658,34 @@ pub(crate) fn v1tx_row_proof(
     ) {
         return not("blockTime", "the canonical header's creationTime");
     }
-    // The outcome (/poll).
-    let ok = match p.pointer("/result/status").and_then(Value::as_str) {
+    // The outcome: the block payload's output, which the block hash commits to. Not /poll:
+    // for older txs the node's /poll re-renders the result lossily (seen live: a guard
+    // argument without its `refInfo`; a failure with `callStack: []` and `info:
+    // "<toplevel>:0"` where the payload output has the real call stack and position).
+    let out = &tx.output;
+    if out.is_null() {
+        return Err(format!("the node's payload output of {rk} does not read"));
+    }
+    if tx.out_req_key.as_deref() != Some(rk) {
+        return Err(format!("the node's payload output is not {rk}'s"));
+    }
+    let ok = match out.pointer("/result/status").and_then(Value::as_str) {
         Some("success") => true,
         Some("failure") => false,
-        _ => return Err(format!("the node's /poll gives no result status for {rk}")),
+        _ => {
+            return Err(format!(
+                "the node's payload output gives no result status for {rk}"
+            ))
+        }
     };
     if r["success"] != Value::Bool(ok) {
-        return not("success", "the node's /poll outcome");
+        return not("success", "the payload output's outcome");
     }
-    let res = p
+    let res = out
         .pointer(if ok { "/result/data" } else { "/result/error" })
         .unwrap_or(&null);
     if !eq("result", res) {
-        return not("result", "the node's /poll result");
+        return not("result", "the payload output's result");
     }
     if !eq("gas", p.get("gas").unwrap_or(&null)) {
         return not("gas", "the node's");
@@ -709,10 +724,7 @@ pub(crate) fn v1tx_row_proof(
     if !eq("events", &evs) {
         return not("events", "the node's (name, module and params)");
     }
-    if tx.output.is_null() {
-        return Err(format!("the node's payload output of {rk} does not read"));
-    }
-    if !eq("metadata", tx.output.get("metaData").unwrap_or(&null)) {
+    if !eq("metadata", out.get("metaData").unwrap_or(&null)) {
         return not("metadata", "the payload output's");
     }
     // The signed command (payloadWithOutputs, hashing to the request key).
@@ -936,5 +948,93 @@ mod tests {
             xchain(&mint, 1, "coin", "", "k:b"),
             Some((json!("k:a"), json!(2)))
         );
+    }
+
+    /// A synthetic `/v1/txs` row with the node's `/poll` entry, canonical header and payload
+    /// tx, every field consistent; `out_result` is the payload output's `result`, `poll_result`
+    /// the `/poll` one, and ours' `success`/`result` are the payload output's.
+    fn v1tx_fixture(out_result: Value, poll_result: Value) -> (Value, Value, Value, DecodedTx) {
+        let cmd = r#"{"networkId":"testnet04","payload":{"exec":{"data":{},"code":"(coin.transfer \"k:a\" \"k:b\" 1.0)"}},"signers":[{"pubKey":"aa"}],"meta":{"creationTime":1700000000,"ttl":600,"gasLimit":1000,"chainId":"3","gasPrice":1.0e-8,"sender":"k:a"},"nonce":"n-1"}"#;
+        let hash = kdx_types::blake2b_256(cmd.as_bytes());
+        let rk = hash.to_b64url();
+        let events = json!([{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+            "params": ["k:a", "k:b", 1.0], "moduleHash": "mh"}]);
+        let output = json!({"gas": 10, "result": out_result, "reqKey": rk, "logs": "lg",
+            "events": events, "metaData": null, "continuation": null, "txId": 7});
+        let p = json!({"gas": 10, "result": poll_result, "reqKey": rk, "logs": "lg",
+            "events": events, "metaData": {"blockHash": "bh-1", "blockHeight": 100},
+            "continuation": null, "txId": 7});
+        let hd = json!({"hash": "bh-1", "height": 100, "chainId": 3,
+            "creationTime": 1_700_000_000_000_000u64});
+        let ok = out_result["status"] == "success";
+        let r = json!({"blockHash": "bh-1", "blockTime": "2023-11-14T22:13:20Z", "chain": 3,
+            "code": "(coin.transfer \"k:a\" \"k:b\" 1.0)", "continuation": null,
+            "creationTime": "2023-11-14T22:13:20Z", "data": {},
+            "events": oracle::v1txs_events(&p), "gas": 10, "gasLimit": 1000, "gasPrice": 1.0e-8,
+            "height": 100, "initialCode": null, "logs": "lg", "metadata": null, "nonce": "n-1",
+            "pactId": null, "previousSteps": null, "proof": null, "requestKey": rk,
+            "result": out_result[if ok { "data" } else { "error" }].clone(), "rollback": null,
+            "sender": "k:a", "signers": [{"pubKey": "aa", "clist": []}],
+            "sigs": [{"sig": "00"}], "step": null, "success": ok, "ttl": 600, "txid": 7});
+        let tx = DecodedTx {
+            hash,
+            sigs: vec![json!({"sig": "00"})],
+            cmd: cmd.to_string(),
+            cmd_parsed: serde_json::from_str(cmd).ok(),
+            output,
+            out_req_key: Some(rk),
+            tx_bytes: Vec::new(),
+            output_bytes: Vec::new(),
+            flags: Default::default(),
+        };
+        (r, p, hd, tx)
+    }
+
+    /// The payload output of an older tx with its full failure, and `/poll` re-rendering it
+    /// without the call stack and with `info: "<toplevel>:0"`; and a success whose guard
+    /// argument `/poll` gives without `refInfo`. Ours equals the payload output: a match.
+    /// RED with result/success proven on `/poll` again.
+    #[test]
+    fn v1tx_result_is_the_payload_outputs_not_a_cut_down_poll() {
+        let full = json!({"status": "failure", "error": {"callStack": ["<interactive>:0:12"],
+            "type": "TxFailure", "message": "boom", "info": "<interactive>:0:12"}});
+        let cut = json!({"status": "failure", "error": {"callStack": [],
+            "type": "TxFailure", "message": "boom", "info": "<toplevel>:0"}});
+        let (r, p, hd, tx) = v1tx_fixture(full, cut);
+        assert_eq!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin"), Ok(()));
+
+        let guard = |refinfo: bool| {
+            let mut a = json!({"refSpec": [{"name": "fungible-v2", "namespace": null}],
+                "refName": {"name": "flux", "namespace": "ns"}});
+            if refinfo {
+                a["refInfo"] = json!({"refSpec": ["fungible-v2"]});
+            }
+            json!({"status": "success", "data": {"guard": {"fun": "f", "args": ["k:a", a]}}})
+        };
+        let (r, p, hd, tx) = v1tx_fixture(guard(true), guard(false));
+        assert_eq!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin"), Ok(()));
+    }
+
+    /// Ours' result or success not the payload output's is a node-diff, also where ours
+    /// equals the cut-down `/poll` result. RED with result/success proven on `/poll` again.
+    #[test]
+    fn v1tx_result_differing_from_the_payload_output_is_refused() {
+        let full = json!({"status": "failure", "error": {"callStack": ["<interactive>:0:12"],
+            "type": "TxFailure", "message": "boom", "info": "<interactive>:0:12"}});
+        let cut = json!({"status": "failure", "error": {"callStack": [],
+            "type": "TxFailure", "message": "boom", "info": "<toplevel>:0"}});
+        let (mut r, p, hd, tx) = v1tx_fixture(full.clone(), cut.clone());
+        r["result"] = cut["error"].clone();
+        let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
+        assert!(e.contains("result") && e.contains("payload output"), "{e}");
+
+        let (mut r, p, hd, mut tx) = v1tx_fixture(full.clone(), full);
+        r["success"] = json!(true);
+        assert!(v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").is_err());
+        // The payload output says success where /poll says failure: ours (failure) is refused.
+        tx.output["result"] = json!({"status": "success", "data": "ok"});
+        r["success"] = json!(false);
+        let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
+        assert!(e.contains("success"), "{e}");
     }
 }

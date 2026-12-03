@@ -156,6 +156,16 @@ fn events_as_multiset(a: &mut Value, b: &mut Value) -> u32 {
         if ex == ey || ex.len() != ey.len() {
             return 0;
         }
+        // Equal in their own order, a number only spelled another way (`7.60486248e-3`,
+        // `0.00760486248`): not a reorder. The differ already takes such numbers as equal
+        // (exact decimal value), so nothing about it is a hit.
+        if ex
+            .iter()
+            .zip(ey.iter())
+            .all(|(x, y)| crate::diff::json_exact_eq(x, y))
+        {
+            return 0;
+        }
         // Sort by text with numbers as f64 (the sides can write the same decimal in other
         // forms, e.g. 0.2463053640037912 with more digits); equal means no diff entries.
         let mut sx = ex.clone();
@@ -4992,5 +5002,43 @@ mod tests {
             json!([{"name": "coin.TRANSFER", "params": ["a", "b", 1.5]},
                    {"name": "n.m.X", "params": []}])
         );
+    }
+
+    /// A tx whose events are equal in their own order, with a number only spelled another
+    /// way (`7.60486248e-3` against `0.00760486248`), is not a reorder, and the differ has
+    /// nothing on it. RED with the in-order check reverted (counted as a reorder).
+    #[test]
+    fn event_number_spelling_is_not_a_reorder() {
+        let n = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        let mut a = n(r#"[{"requestKey": "rk-1", "events": [
+            {"name": "coin.TRANSFER", "params": ["k:a", "k:b", 7.60486248e-3]},
+            {"name": "n.m.FEE", "params": ["k:a", 6.3432e-4]}]}]"#);
+        let mut b = n(r#"[{"requestKey": "rk-1", "events": [
+            {"name": "coin.TRANSFER", "params": ["k:a", "k:b", 0.00760486248]},
+            {"name": "n.m.FEE", "params": ["k:a", 0.00063432]}]}]"#);
+        assert_ne!(a, b);
+        let (a0, b0) = (a.clone(), b.clone());
+        assert_eq!(events_as_multiset(&mut a, &mut b), 0);
+        assert_eq!((&a, &b), (&a0, &b0));
+        assert!(crate::diff::diff_route(&RouteKind::V1Txs, &a, &b).is_empty());
+    }
+
+    /// A true order difference is still a reorder, also with a number spelled another way.
+    /// RED if the in-order check took a reorder for equal.
+    #[test]
+    fn event_true_reorder_is_still_counted() {
+        let n = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        let mut a = n(r#"[{"requestKey": "rk-1", "events": [
+            {"name": "coin.TRANSFER", "params": ["k:a", "k:b", 7.60486248e-3]},
+            {"name": "n.m.FEE", "params": ["k:a", 1.0]}]}]"#);
+        let mut b = n(r#"[{"requestKey": "rk-1", "events": [
+            {"name": "n.m.FEE", "params": ["k:a", 1.0]},
+            {"name": "coin.TRANSFER", "params": ["k:a", "k:b", 0.00760486248]}]}]"#);
+        assert_eq!(events_as_multiset(&mut a, &mut b), 1);
+        let mut a =
+            n(r#"{"events": [{"name": "X", "params": [1]}, {"name": "Y", "params": [2]}]}"#);
+        let mut b =
+            n(r#"{"events": [{"name": "Y", "params": [2]}, {"name": "X", "params": [1]}]}"#);
+        assert_eq!(events_as_multiset(&mut a, &mut b), 1);
     }
 }
