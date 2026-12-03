@@ -2,7 +2,9 @@
 //! end: the DISPATCH-ID shape settles as `cwd-offset-shift`; an ours-only row the node does
 //! not confirm, ours repeating a row, or a deeper offset than the GET budget stays a diff. An
 //! ours-only row chainweb-data has no copy of passes only with the node's module hash and the
-//! header's creationTime.
+//! header's creationTime. The node's params must equal ours strictly (exact decimals, strings
+//! byte for byte). Also `cwd-events-missing-node` (the `gap_` tests): a row ours lists at a
+//! height chainweb-data skips passes only on the same node checks.
 
 use super::*;
 
@@ -334,6 +336,46 @@ async fn shift_an_ours_only_row_whose_node_params_differ_past_f64_precision_stay
     }
 }
 
+/// String param pairs the differ matches (an ISO time at the coarser fraction) or that are
+/// equal only as numbers, ours first: strict equality refuses both.
+const LOOSE_STRING_PAIRS: [(&str, &str); 2] = [
+    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.999999Z"),
+    ("1.0", "1.00"),
+];
+
+#[tokio::test]
+async fn shift_an_ours_only_row_whose_node_string_params_differ_stays_a_diff() {
+    // h has no chainweb-data copy: the node's params alone settle it (N3 of the PR 106
+    // review: `…00Z` against `…00.999999Z` was allowlisted).
+    for (ours, node_v) in LOOSE_STRING_PAIRS {
+        let rows = ours_with_h("params", json!(["h", ours]));
+        let n = node_with_h("params", json!(["h", node_v]));
+        let (class, ids, paths, _) = run_node(rows, n, PATH, stock_without_h()).await;
+        assert_eq!(class, "diff", "{ours} vs {node_v}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+        // Control: the node with ours' exact text settles.
+        let rows = ours_with_h("params", json!(["h", ours]));
+        let n = node_with_h("params", json!(["h", ours]));
+        let (class, _, paths, _) = run_node(rows, n, PATH, stock_without_h()).await;
+        assert_eq!(class, "allowlisted", "{ours}: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn shift_an_ours_row_whose_copy_differs_in_a_string_param_stays_a_diff() {
+    // The node holds ours' exact params, so only the copy check (chainweb-data's h) differs.
+    for (ours, stock) in LOOSE_STRING_PAIRS {
+        let params = json!(["h", ours]);
+        let rows = ours_with_h("params", params.clone());
+        let n = node_with_h("params", params.clone());
+        let mut pages = stock_pages();
+        pages.get_mut(&(8, 4)).unwrap()[0]["params"] = json!(["h", stock]);
+        let (class, ids, paths, _) = run_node(rows, n, PATH, pages).await;
+        assert_eq!(class, "diff", "{ours} vs {stock}: {paths:?}");
+        assert!(!ids.contains(&"cwd-offset-shift".to_string()), "{ids:?}");
+    }
+}
+
 #[tokio::test]
 async fn shift_an_ours_only_row_whose_poll_read_fails_stays_a_diff() {
     let mut n = node(&["h"]);
@@ -360,4 +402,150 @@ async fn shift_an_ours_only_row_whose_header_read_fails_or_is_missing_stays_a_di
             "{what}: {ids:?}"
         );
     }
+}
+
+// `cwd-events-missing-node`: chainweb-data lacks a height (+7) that ours lists between two
+// heights both list, so ours' h is a gap row that the node alone settles (P1 of the PR 106
+// review: the check compared through f64 with `contains`, and bound neither the event's idx,
+// moduleHash, blockTime nor the height).
+
+const GAP_PATH: &str = "/txs/events?name=DISPATCH-ID&limit=4";
+const GAP_ID: &str = "cwd-events-missing-node";
+
+/// chainweb-data answers a at +10 and j at +6 (no row at +7).
+fn gap_stock() -> HashMap<(usize, usize), Vec<Value>> {
+    HashMap::from([((0, 4), vec![ev("a", 10, "B10"), ev("j", 6, "B6")])])
+}
+
+/// Ours: a, h (the gap row, edited by `edit`), j.
+fn gap_ours(edit: impl FnOnce(&mut Value)) -> Vec<Value> {
+    let mut h = ev("h", 7, "B7");
+    edit(&mut h);
+    vec![ev("a", 10, "B10"), h, ev("j", 6, "B6")]
+}
+
+/// One gap compare: the class and whether the gap class was hit.
+async fn gap_run(ours: Vec<Value>, n: NodeMock) -> (String, bool, Vec<String>) {
+    let (class, ids, paths, _) = run_node(ours, n, GAP_PATH, gap_stock()).await;
+    let hit = ids.contains(&GAP_ID.to_string());
+    (class, hit, paths)
+}
+
+async fn assert_gap_refused(ours: Vec<Value>, n: NodeMock, what: &str) {
+    let (class, hit, paths) = gap_run(ours, n).await;
+    assert_eq!(class, "diff", "{what}: {paths:?}");
+    assert!(!hit, "{what}");
+}
+
+async fn assert_gap_settled(ours: Vec<Value>, n: NodeMock, what: &str) {
+    let (class, hit, paths) = gap_run(ours, n).await;
+    assert_eq!(class, "allowlisted", "{what}: {paths:?}");
+    assert!(hit, "{what}");
+}
+
+#[tokio::test]
+async fn gap_a_row_the_node_confirms_in_full_is_allowlisted() {
+    assert_gap_settled(gap_ours(|_| {}), node(&["h"]), "control").await;
+}
+
+#[tokio::test]
+async fn gap_params_differing_past_f64_precision_stay_a_diff() {
+    for (ours, node_v) in F64_PAIRS {
+        let rows = gap_ours(|h| h["params"] = json!(["h", num(ours)]));
+        let n = node_with_h("params", json!(["h", num(node_v)]));
+        assert_gap_refused(rows, n, &format!("{ours} vs {node_v}")).await;
+        let rows = gap_ours(|h| h["params"] = json!(["h", num(ours)]));
+        let n = node_with_h("params", json!(["h", num(ours)]));
+        assert_gap_settled(rows, n, &format!("{ours} control")).await;
+    }
+}
+
+#[tokio::test]
+async fn gap_string_params_must_match_byte_for_byte() {
+    // An ISO time cut to the coarser fraction (the differ would match it), and a decimal
+    // string with other trailing zeros (equal as numbers, not as text).
+    for (ours, node_v) in [
+        ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.999999Z"),
+        ("1.0", "1.00"),
+    ] {
+        let rows = gap_ours(|h| h["params"] = json!(["h", ours]));
+        let n = node_with_h("params", json!(["h", node_v]));
+        assert_gap_refused(rows, n, &format!("{ours} vs {node_v}")).await;
+        let rows = gap_ours(|h| h["params"] = json!(["h", node_v]));
+        let n = node_with_h("params", json!(["h", node_v]));
+        assert_gap_settled(rows, n, &format!("{node_v} control")).await;
+    }
+}
+
+#[tokio::test]
+async fn gap_a_row_at_another_idx_stays_a_diff() {
+    // The tx has h's event at idx 0 and another at idx 1; ours lists h's name and params at
+    // idx 1 (any event of the tx used to pass).
+    let mut n = node(&["h"]);
+    let evs = &mut n.polls.get_mut("h").unwrap().1["events"];
+    let mut other = evs[0].clone();
+    other["name"] = json!("OTHER");
+    evs.as_array_mut().unwrap().push(other);
+    assert_gap_refused(gap_ours(|h| h["idx"] = json!(1)), n, "idx 1").await;
+}
+
+#[tokio::test]
+async fn gap_a_wrong_module_hash_stays_a_diff() {
+    for mh in [json!("other"), Value::Null] {
+        let rows = gap_ours(|h| h["moduleHash"] = mh.clone());
+        assert_gap_refused(rows, node(&["h"]), &format!("{mh}")).await;
+    }
+}
+
+#[tokio::test]
+async fn gap_a_wrong_block_time_stays_a_diff() {
+    // The header says .5 s: ours drops the fraction, or is a second off.
+    for t in ["2024-01-01T00:00:00Z", "2024-01-01T00:00:01.5Z"] {
+        let rows = gap_ours(|h| h["blockTime"] = json!(t));
+        assert_gap_refused(rows, node(&["h"]), t).await;
+    }
+}
+
+#[tokio::test]
+async fn gap_a_wrong_height_stays_a_diff() {
+    // Ours puts h's block at +8; /poll has it at +7.
+    let rows = gap_ours(|h| h["height"] = json!(H + 8));
+    assert_gap_refused(rows, node(&["h"]), "height +8").await;
+}
+
+#[tokio::test]
+async fn gap_a_block_that_is_not_canonical_stays_a_diff() {
+    // /poll names X7 at +7, as ours does, but the node's canonical header there is B7.
+    let mut n = node(&["h"]);
+    n.polls.get_mut("h").unwrap().1["metaData"]["blockHash"] = json!("X7");
+    assert_gap_refused(gap_ours(|h| h["blockHash"] = json!("X7")), n, "X7").await;
+}
+
+#[tokio::test]
+async fn gap_a_failed_node_read_stays_a_diff() {
+    let mut poll = node(&["h"]);
+    poll.poll_fail = true;
+    let mut header = node(&["h"]);
+    header.branch_fail_at = Some(H + 7);
+    for (what, n) in [("poll", poll), ("header", header)] {
+        assert_gap_refused(gap_ours(|_| {}), n, what).await;
+    }
+}
+
+#[tokio::test]
+async fn gap_a_coinbase_row_stays_a_diff() {
+    // No request key to poll: the canonical block alone says nothing of its params.
+    let rows = gap_ours(|h| h["requestKey"] = json!("<coinbase>"));
+    assert_gap_refused(rows, node(&["h"]), "coinbase").await;
+}
+
+#[tokio::test]
+async fn gap_ours_listing_a_row_twice_stays_a_diff() {
+    // Ours lists h twice at its (request key, block, idx), once right and once with another
+    // amount: the right copy must not vouch for the wrong one.
+    let mut rows = gap_ours(|_| {});
+    let mut wrong = rows[1].clone();
+    wrong["params"] = json!(["h", 2]);
+    rows.insert(2, wrong);
+    assert_gap_refused(rows, node(&["h"]), "h twice").await;
 }

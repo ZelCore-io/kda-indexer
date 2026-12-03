@@ -351,6 +351,34 @@ fn repeats_boundary(all: &[Value], first: Option<&Value>) -> bool {
     last == first && !self_transfer
 }
 
+/// Strict JSON equality for the node checks that must show ours correct, with none of the
+/// differ's leniency: numbers equal by exact decimal value ([`decimal_canon`]: `1.0` is `1`
+/// and `1e2` is `100`, never through f64), strings byte for byte (no ISO-time matching at
+/// the coarser fraction, no numeric reading of a decimal string: `"1.0"` is not `"1.00"`),
+/// booleans and null by value, arrays position by position, objects on the same key set with
+/// each value compared the same way (no float-key tolerance).
+pub fn json_exact_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            let (ta, tb) = (na.to_string(), nb.to_string());
+            ta == tb || decimal_canon(&ta).is_some_and(|c| Some(c) == decimal_canon(&tb))
+        }
+        (Value::Array(xa), Value::Array(xb)) => {
+            xa.len() == xb.len() && xa.iter().zip(xb).all(|(x, y)| json_exact_eq(x, y))
+        }
+        (Value::Object(ma), Value::Object(mb)) => {
+            ma.len() == mb.len()
+                && ma
+                    .iter()
+                    .all(|(k, x)| mb.get(k).is_some_and(|y| json_exact_eq(x, y)))
+        }
+        (Value::String(_), Value::String(_))
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Null, Value::Null) => a == b,
+        _ => false,
+    }
+}
+
 /// A JSON number's exact decimal value as `(negative, significant digits, exponent)`, so
 /// `9.99`, `9.990` and `999e-2` compare equal. `None` for anything that is not a number.
 pub fn decimal_canon(t: &str) -> Option<(bool, String, i64)> {
@@ -657,5 +685,75 @@ mod explain_tests {
         assert_eq!(hits.into_iter().collect::<Vec<_>>(), ["rule-f"]);
         // Without a hook, the same as `diff`.
         assert_eq!(diff(&a, &b).len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod exact_eq_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// JSON from its text, numbers kept exactly (`arbitrary_precision`).
+    fn j(t: &str) -> Value {
+        serde_json::from_str(t).unwrap()
+    }
+
+    #[test]
+    fn numbers_compare_by_exact_decimal_value() {
+        for (a, b) in [
+            ("1.0", "1"),
+            ("1e2", "100"),
+            ("1E2", "100.000"),
+            ("-0.0", "0"),
+        ] {
+            assert!(json_exact_eq(&j(a), &j(b)), "{a} vs {b}");
+        }
+        for (a, b) in [
+            ("1234567.123456789012", "1234567.123456789011"),
+            ("9007199254740993", "9007199254740992"),
+            ("1", "-1"),
+        ] {
+            assert!(!json_exact_eq(&j(a), &j(b)), "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn strings_compare_byte_for_byte() {
+        // The differ matches these ISO times at the coarser fraction; strict equality does not.
+        let (a, b) = (
+            json!("2024-01-01T00:00:00Z"),
+            json!("2024-01-01T00:00:00.999999Z"),
+        );
+        assert!(diff(&a, &b).is_empty());
+        assert!(!json_exact_eq(&a, &b));
+        // A decimal string is text, not a number.
+        assert!(!json_exact_eq(&json!("1.0"), &json!("1.00")));
+        assert!(!json_exact_eq(&json!("1"), &j("1")));
+        assert!(json_exact_eq(&json!("x"), &json!("x")));
+    }
+
+    #[test]
+    fn arrays_by_order_and_objects_by_key_set() {
+        assert!(json_exact_eq(
+            &j(r#"[1, "a", null, true]"#),
+            &j(r#"[1.0, "a", null, true]"#)
+        ));
+        assert!(!json_exact_eq(&json!([1, 2]), &json!([2, 1])));
+        assert!(!json_exact_eq(&json!([1]), &json!([1, 1])));
+        assert!(json_exact_eq(
+            &j(r#"{"a": 1, "b": [2]}"#),
+            &j(r#"{"b": [2.0], "a": 1e0}"#)
+        ));
+        assert!(!json_exact_eq(
+            &json!({"a": 1}),
+            &json!({"a": 1, "b": null})
+        ));
+        assert!(!json_exact_eq(&json!({"a": 1}), &json!({"b": 1})));
+        // No float-key tolerance under an object key the differ treats as a float.
+        assert!(!json_exact_eq(
+            &j(r#"{"gasPrice": 0.000000010000000001}"#),
+            &j(r#"{"gasPrice": 0.00000001}"#)
+        ));
+        assert!(!json_exact_eq(&Value::Null, &json!(false)));
     }
 }

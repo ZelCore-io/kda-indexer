@@ -763,12 +763,15 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
        page) is on the node: `/poll` in that block and height, the event at that `idx` with
        that name, params and `moduleHash`, and the canonical header there, whose
        `creationTime` equals the row's `blockTime` to the microsecond. Name and params are
-       compared with the differ, numbers as exact decimals (never f64); a value the node
+       compared by strict JSON equality (`json_exact_eq` in `crates/kdx-compare/src/diff.rs`):
+       numbers as exact decimals (never f64), strings byte for byte (no ISO time matched at
+       the coarser fraction), arrays in order, objects on the same keys. A value the node
        writes in another form (Pact's `{"decimal": ..}`) is not confirmed. Coinbase rows
        never pass.
      - Every row that leaves the compare and both sides list (on another page of the other
        side) equals the other side's copy on every field, after the compare's normalisation
-       (the chainweb-data compare's path: numbers as exact decimals, never f64).
+       (the chainweb-data compare's path: numbers as exact decimals, never f64), and its
+       `params` also by strict JSON equality.
 
      Not covered: cursor pages (a `next` in our format is chainweb-data's 5xx,
      `oracle-fault`), and page sets holding two coinbase rows at one `idx` on one chain.
@@ -794,6 +797,11 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      too, never `oracle-fault`, whatever the operation's other roots. A root inside a
      fragment (`{ ...F }` or an inline fragment) is not looked into: such a record goes to
      `oracle-fault`, as it did before this class (a known gap).
+
+   Known limit: `kdatxs-events-node` (`events_node_tiebreak` in
+   `crates/kdx-compare/src/run.rs`) compares ours' events with the node's at f64 precision
+   only, as the whole kda-txs compare does by design (kda-txs writes doubles), so a digit of
+   ours wrong past f64 on a kda-txs pair is not caught there.
 
    The replay runs after the request was served, up to an hour later. It checks the same
    request's answer now, not the bytes that were served: what moved with the tip in between is

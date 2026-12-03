@@ -3384,64 +3384,22 @@ impl Ctx {
         out
     }
 
-    /// Event rows (`/txs/events` shape) confirmed on the node: a user tx is in the row's
-    /// block on `/poll` with an event of the row's name and params; a coinbase row's block is
-    /// the node's canonical block at its (chain, height).
+    /// Event rows (`/txs/events` shape) confirmed on the node, every one by
+    /// [`Ctx::node_events_at_idx`]: `/poll` has the tx in the row's block at the row's height,
+    /// the tx's event at the row's `idx` has the row's name and params (strict JSON equality,
+    /// [`crate::diff::json_exact_eq`]) and `moduleHash`, and the node's canonical header at the
+    /// row's (chain, height) is that block, its `creationTime` the row's `blockTime`. Any
+    /// failed read, a coinbase row (no request key to poll), a row without the fields to check
+    /// or two rows sharing (request key, block, idx) refuses them all. Header reads share one
+    /// canonical-header budget.
     async fn node_confirms_events(&self, req: &Request, rows: &[Value]) -> bool {
-        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
-        let mut by_chain: HashMap<u8, Vec<&Value>> = HashMap::new();
-        let mut cache = HashMap::new();
+        let keys: Vec<RowKey> = rows.iter().map(row_key).collect();
+        if keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len() {
+            return false;
+        }
         let mut checks = 0usize;
-        for r in rows {
-            let (Some(rk), Some(bh), Some(c), Some(h)) = (
-                s(r, "requestKey"),
-                s(r, "blockHash"),
-                row_chain(r),
-                row_height(r),
-            ) else {
-                return false;
-            };
-            if rk == "<coinbase>" {
-                let canon = self.canon_cached(&mut cache, &mut checks, c, h).await;
-                if canon.flatten().as_deref() != Some(bh.as_str()) {
-                    return false;
-                }
-            } else {
-                by_chain.entry(c).or_default().push(r);
-            }
-        }
-        for (c, rs) in by_chain {
-            let mut rks: Vec<String> = rs.iter().filter_map(|r| s(r, "requestKey")).collect();
-            rks.sort();
-            rks.dedup();
-            let mut res = serde_json::Map::new();
-            for chunk in rks.chunks(NODE_POLL_CHUNK) {
-                self.count_request(req.route.as_str(), "node", 1);
-                let Ok(m) = self.node.poll(c, chunk).await else {
-                    return false;
-                };
-                res.extend(m);
-            }
-            for r in rs {
-                let rk = s(r, "requestKey").unwrap_or_default();
-                let Some(v) = res.get(&rk) else {
-                    return false;
-                };
-                if v.pointer("/metaData/blockHash").and_then(Value::as_str)
-                    != s(r, "blockHash").as_deref()
-                {
-                    return false;
-                }
-                let mut want = json!({"name": r.get("name"), "params": r.get("params")});
-                numbers_as_f64(&mut want);
-                let mut evs = oracle::v1txs_events(v);
-                numbers_as_f64(&mut evs);
-                if !evs.as_array().is_some_and(|a| a.contains(&want)) {
-                    return false;
-                }
-            }
-        }
-        true
+        let ok = self.node_events_at_idx(req, rows, &mut checks).await;
+        keys.iter().all(|k| ok.contains(k))
     }
 
     /// `/txs/recent` rows of B whose request key A lists in another block, when the node's

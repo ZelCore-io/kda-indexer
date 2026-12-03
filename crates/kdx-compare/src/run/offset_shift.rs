@@ -176,13 +176,23 @@ fn above_edge(h: u64, e: Option<u64>) -> bool {
 /// Two copies of one row equal on every field after the compare's own normalisation, the
 /// same path the chainweb-data compare takes (`normalize`, then the route's differ: numbers
 /// as exact decimals, so `0` and `0.0` match but no digit is rounded away; times at the
-/// coarser fraction; float keys within its tolerance). Never through f64.
+/// coarser fraction; float keys within its tolerance), and with `params` (the event's Pact
+/// values, which both sides take verbatim from Pact's output) also equal strictly
+/// ([`crate::diff::json_exact_eq`]: no time string matched at the coarser fraction, no float
+/// key tolerance inside a param object). Never through f64. The row's own fields keep the
+/// differ's rules (chainweb-data writes `blockTime` at its own fraction): there the check is
+/// as strict as the chainweb-data compare that the rows leave, so it hides nothing that
+/// compare would show.
 fn same_row(a: &Value, b: &Value) -> bool {
     let (mut a, mut b) = (a.clone(), b.clone());
     for v in [&mut a, &mut b] {
         normalize(&RouteKind::Events, v);
     }
     diff_route(&RouteKind::Events, &a, &b).is_empty()
+        && crate::diff::json_exact_eq(
+            a.get("params").unwrap_or(&Value::Null),
+            b.get("params").unwrap_or(&Value::Null),
+        )
 }
 
 /// Whether a row's `blockTime` text is the header's `creationTime` (microseconds since the
@@ -524,8 +534,9 @@ impl Ctx {
 
     /// Ours' event rows the node confirms one by one: `/poll` puts the request key in the
     /// row's block at the row's height, the tx's event at the row's `idx` has the row's
-    /// (qualified) name, params and `moduleHash` (name and params through the differ: numbers
-    /// as exact decimals, never f64), and the node's canonical header at (chain, height) is
+    /// (qualified) name, params and `moduleHash` (name and params by strict JSON equality:
+    /// numbers as exact decimals, never f64; strings byte for byte), and the node's canonical
+    /// header at (chain, height) is
     /// that block, with a `creationTime` equal to the row's `blockTime`
     /// ([`block_time_is`]). Coinbase rows (no request key to poll) are never confirmed.
     /// Header reads count against `checks`, the compare's one canonical-header budget.
@@ -572,14 +583,15 @@ impl Ctx {
                 {
                     continue;
                 }
-                // Name and params compared with the differ (numbers as exact decimals, never
-                // f64). A value the node writes in a form ours does not (Pact's
-                // `{"decimal": ..}`) is not confirmed: fails closed.
+                // Name and params compared strictly ([`crate::diff::json_exact_eq`]: numbers
+                // as exact decimals, never f64; strings byte for byte, so no ISO time matched
+                // at the coarser fraction). A value the node writes in a form ours does not
+                // (Pact's `{"decimal": ..}`) is not confirmed: fails closed.
                 let want = json!({"name": r.get("name"), "params": r.get("params")});
                 let evs = oracle::v1txs_events(v);
                 if !evs
                     .get(idx as usize)
-                    .is_some_and(|ev| crate::diff::diff(&want, ev).is_empty())
+                    .is_some_and(|ev| crate::diff::json_exact_eq(&want, ev))
                 {
                     continue;
                 }
