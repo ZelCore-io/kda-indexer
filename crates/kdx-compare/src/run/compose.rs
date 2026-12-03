@@ -242,7 +242,7 @@ impl Ctx {
         if kdatxs && stock_lists_request_key(stock_rks, &users) {
             return Err(
                 "stock lists the request key of a /v1/txs row only ours lists (a copy cut from \
-                 the compare or in another block), and a /v1/txs row has no field proof"
+                 the compare or in another block): which copy is right is not settled here"
                     .into(),
             );
         }
@@ -456,6 +456,10 @@ impl Ctx {
         }
         if r.get("toAccount").and_then(Value::as_str) != Some(account) {
             return Err("a coinbase row not paying the queried account".into());
+        }
+        // On the page the request asks for: its token, chain and height bounds.
+        if !super::account_row_is_queried(req, r, account) {
+            return Err("a coinbase row the request's filters do not select".into());
         }
         let plain = r.get("idx").and_then(Value::as_u64) == Some(0)
             && r.get("token").and_then(Value::as_str) == Some("coin")

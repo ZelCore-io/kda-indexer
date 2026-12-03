@@ -298,7 +298,9 @@ its doc.
 - A `search=` or `pactid=` answer cut by its scan window or the 1,000-tx pact cap carries
   `X-Search-Truncated` (`search-window`, `pactid-cap`).
 - `/txs/search?search=` matches a tx's own code, not the code of a continuation's first step
-  (`search-cont-history`).
+  (`search-cont-history`). Stock's continuation rows leave the compare; ours' page is cut to
+  stock's remaining count only when stock's page was full (its limit, or a pending page),
+  else ours stays whole and any extra row of ours is reported.
 - Rows of one height have no defined order in `/txs/search` (`search-tie-order`,
   `pactid-tie-order`) or in GraphQL lists (`graphql-r57-height-ties`); a page cut inside one block
   lists the node's order (`graphql-r75-single-block-cut`). On the first page of a block larger
@@ -546,7 +548,39 @@ wrong. Each entry names the function and the read in `node_read`:
   `kdatxs-missing-node`, `kdatxs-events-node`, `oracle-gap`, `graphql-r75-h7-unindexed`,
   `graphql-r75-h7-off-chain`, `graphql-h7-window-referee`). The corpus replay met them in `/v1/txs`
   ([api.md](api.md#compat-notes)) and as funded balance rows stock lacks
-  ([graphql.md](graphql.md#accounts));
+  ([graphql.md](graphql.md#accounts)). A row only ours lists leaves only when it is proven
+  correct on the node and on the requested page; a third side's word (chainweb-data's
+  `/txs/tx` for `cwd-transfers-gap` and `kdatxs-gap`) only names the class. What each proves,
+  and what refuses (the record then fails):
+  - an account row (`cwd-missing-node`, `cwd-transfers-gap`): the `/poll` entry puts it in its
+    block at its height with its `blockTime`, and the event at its `idx` is its
+    `<token>.TRANSFER` with its accounts and exact amount; a coinbase row
+    (`cwd-missing-node-coinbase`) is proven on the canonical block's coinbase output. Both
+    must meet every filter of the request: the account as sender or receiver, `token`
+    (default `coin`), `chain`, and `minheight` / `maxheight`; any other parameter refuses;
+  - a `/v1/txs` row (`kdatxs-missing-node`, `kdatxs-gap`): every field of the `TxDetail`,
+    strictly: `blockHash`, `height`, `success`, `result`, `gas`, `logs`, `txid`,
+    `continuation` and `events` (qualified name and exact params) from `/poll`; `blockTime`
+    from the canonical header at its chain and height; `code`, `data`, `nonce`, `sender`,
+    `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers` and `sigs` from the signed
+    command in that block's `payloadWithOutputs` (it must hash to the request key), and
+    `metadata` from the payload's output. The tx must carry a `<namespace>.TRANSFER` or
+    `coin.TRANSFER` naming the account. A continuation refuses (its `initialCode` and
+    `previousSteps` come from the defpact's other transactions, which no read proves), as
+    does a field missing or not in `TxDetail`, and a fractional or text `creationTime`,
+    `gasLimit` or `ttl`;
+  - a `/txs/search` row (`oracle-gap`): block, height, result, continuation and `blockTime` as
+    above, and `code`, `sender` and `creationTime` from the signed command. The query must
+    select it under stock's `LIKE '%term%'`: exactly one `search` term without `%`, `_` or
+    `\` that the node's code holds (case-sensitive), `minheight` / `maxheight`, paging. A
+    `pactid` query, a `+` in the query, a row with `initialCode` or `previousSteps`, and any
+    other parameter refuse;
+  - an event row (`cwd-events-missing-node`, `cwd-offset-shift`): the event at its `idx` on
+    `/poll`, its module hash and the canonical header's time. The query must select it:
+    `requestkey`, `chain`, `modulename` and `blockhash` exactly, the height bounds, `name` a
+    term without `%`, `_` or `\` that the name holds, `param` a term of letters, digits,
+    `:`, `.` and `-` that a string param holds, `search` either of those. Any other
+    parameter, one given twice, or a `+` in the query refuses;
 - wrong counts: stock's `totalCount` disagrees with the rows the node holds
   (`graphql-oracle-count-short`, `graphql-r97-oracle-list-over-count`,
   `graphql-r75-oracle-counts-heights`, `graphql-r58-by-key-extra-row`), stock's

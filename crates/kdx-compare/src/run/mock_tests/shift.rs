@@ -573,3 +573,41 @@ async fn gap_a_row_the_query_does_not_select_stays_a_diff() {
     let rows = gap_ours(|h| h["memo"] = json!("x"));
     assert_gap_refused(rows, node(&["h"]), "an extra field").await;
 }
+
+/// The re-review's M3 (PR #111 round 2), with its values: on the gap fixture, a `search`,
+/// `param` or `blockhash` filter the row does not meet was read as matching (`_ => true`),
+/// so the node-true row `h` (`m.DISPATCH-ID`, params `["h"]`) left as
+/// cwd-events-missing-node. The rule refuses each now, as any parameter the filter does
+/// not know: a diff (a `search=` page's remaining difference falls to the owner-accepted
+/// `event-search-window`, which covers every `search=` events diff and is not this rule's).
+/// A term the row provably holds still settles. RED (the gap rule hit) with the default arm
+/// back to `true`.
+#[tokio::test]
+async fn gap_unread_filters_refuse_the_row() {
+    // The rule's visible hit (a `search=` page's hits are all claimed by the blanket entry,
+    // so the path, not the id, tells whether the rule took the row).
+    let fired = |paths: &[String]| paths.iter().any(|p| p == "/~cwd-events-missing-node");
+    for q in [
+        "search=zzzz",
+        "param=zzzz",
+        "blockhash=OTHER",
+        "unknown=1",
+        "name=DISPATCH_ID",
+        "param=h%25",
+        "search=DISPATCH-ID+",
+    ] {
+        let path = format!("/txs/events?name=DISPATCH-ID&{q}&limit=4");
+        let (class, ids, paths, _) =
+            run_node(gap_ours(|_| {}), node(&["h"]), &path, gap_stock()).await;
+        assert!(!fired(&paths), "{q}: {ids:?} {paths:?}");
+        let blanket = q.starts_with("search=") && ids == vec!["event-search-window".to_string()];
+        assert!(class == "diff" || blanket, "{q}: {class} {ids:?} {paths:?}");
+    }
+    for q in ["search=DISPATCH", "param=h", "blockhash=B7"] {
+        let path = format!("/txs/events?name=DISPATCH-ID&{q}&limit=4");
+        let (class, ids, paths, _) =
+            run_node(gap_ours(|_| {}), node(&["h"]), &path, gap_stock()).await;
+        assert_eq!(class, "allowlisted", "{q}: {ids:?} {paths:?}");
+        assert!(fired(&paths), "{q}: {ids:?} {paths:?}");
+    }
+}

@@ -3270,11 +3270,9 @@ impl Ctx {
             if !coin(row.get("fungibleName")) {
                 continue;
             }
-            let chain = match text_decimal(row.get("chainId")) {
-                Some(c) => c.parse::<u8>().ok(),
-                None => self.gql_key_chain(ta, account, pk).await,
-            };
-            let Some(chain) = chain else {
+            // The chain ours lists the key's account on (a row naming its own `chainId`
+            // refused above: that field is not proven).
+            let Some(chain) = self.gql_key_chain(ta, account, pk).await else {
                 continue;
             };
             // The referee's run cap counts this read; spent, the row stays.

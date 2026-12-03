@@ -19,6 +19,7 @@ use crate::graphql_window::Reads;
 mod bal;
 mod e2b;
 mod e3b;
+mod fullrow;
 mod g;
 mod h;
 mod h2;
@@ -568,13 +569,17 @@ async fn search_rows_above_oracle_tip_are_oracle_lag() {
 }
 
 /// Rows kda-indexer lists and chainweb-data lacks below its tip: oracle gap only when the
-/// node's /poll puts the tx in kda-indexer's block and that block is canonical.
+/// node's /poll puts the tx in kda-indexer's block, that block is canonical, and the row is
+/// the node's command (`fullrow::search_gap_proves_the_command_and_the_term`).
 #[tokio::test]
 async fn search_rows_the_node_confirms_are_oracle_gap() {
+    use fullrow::NodeTx;
     let req = "/txs/search?search=Au4cjML8&minheight=7392000&maxheight=7392500&limit=10";
+    let h2 = NodeTx::exec(1, 7_392_417, "(free.Au4cjML8.g 2)");
+    let h1 = NodeTx::exec(1, 7_392_368, "(free.Au4cjML8.f 1)");
     let a_rows = json!([
-        row("h2", 1, 7_392_417, "c7392417"),
-        row("h1", 1, 7_392_368, "c7392368"),
+        h2.search_row(),
+        h1.search_row(),
         row("t0", 1, 7_392_000, "c7392000"),
     ]);
     let b = || SideMock {
@@ -586,38 +591,41 @@ async fn search_rows_the_node_confirms_are_oracle_gap() {
         search: a_rows.clone(),
         ..SideMock::default()
     };
+    let node = || {
+        let mut node = canon_node(&[1], 7_392_000..7_392_500);
+        h2.install(&mut node);
+        h1.install(&mut node);
+        node
+    };
     // Both confirmed.
     let out = tempfile::tempdir().unwrap();
-    let mut node = canon_node(&[1], 7_392_000..7_392_500);
-    node.poll.insert("h2".into(), (1, "c7392417".into()));
-    node.poll.insert("h1".into(), (1, "c7392368".into()));
-    let (ctx, _) = setup(node, a(), b(), out.path()).await;
+    let (ctx, _) = setup(node(), a(), b(), out.path()).await;
     let (class, ids, paths) = compare(&ctx, req).await;
     assert_eq!(class, "allowlisted", "unexplained: {paths:?}");
     assert_eq!(ids, vec!["oracle-gap".to_string()]);
     // The node puts h1 in another block: h1 stays a diff.
     let out = tempfile::tempdir().unwrap();
-    let mut node = canon_node(&[1], 7_392_000..7_392_500);
-    node.poll.insert("h2".into(), (1, "c7392417".into()));
-    node.poll.insert("h1".into(), (1, "other".into()));
-    let (ctx, _) = setup(node, a(), b(), out.path()).await;
+    let mut n = node();
+    n.polls.get_mut(&h1.rk).unwrap().1["metaData"]["blockHash"] = json!("other");
+    let (ctx, _) = setup(n, a(), b(), out.path()).await;
     let (class, _, _) = compare(&ctx, req).await;
     assert_eq!(class, "diff");
     // /poll agrees but the block is not canonical on the cut's branch: still a diff.
     let out = tempfile::tempdir().unwrap();
-    let mut node = canon_node(&[1], 7_392_000..7_392_500);
-    node.canon.insert((1, 7_392_368), "canonical".into());
-    node.poll.insert("h2".into(), (1, "c7392417".into()));
-    node.poll.insert("h1".into(), (1, "c7392368".into()));
-    let (ctx, _) = setup(node, a(), b(), out.path()).await;
+    let mut n = node();
+    n.branch.remove(&(1, 7_392_368));
+    n.canon.insert((1, 7_392_368), "canonical".into());
+    let (ctx, _) = setup(n, a(), b(), out.path()).await;
     let (class, _, _) = compare(&ctx, req).await;
     assert_eq!(class, "diff");
 }
 
-/// A full kda-indexer `pactid` page whose newest row chainweb-data lacks: the node confirms
-/// it (oracle gap), and chainweb-data's rows past kda-indexer's last row leave the compare.
+/// A full kda-indexer `pactid` page whose newest row chainweb-data lacks: the node puts it
+/// in ours' canonical block, but a `pactid` row is a continuation (its history is not
+/// proven) and the query is not one the arm reads, so it stays a diff (PR #111 round 3;
+/// before, oracle-gap).
 #[tokio::test]
-async fn pactid_gap_on_a_full_page() {
+async fn pactid_gap_on_a_full_page_is_refused() {
     let out = tempfile::tempdir().unwrap();
     let mut node = canon_node(&[2], 7_399_000..7_399_400);
     node.poll.insert("n1".into(), (2, "c7399313".into()));
@@ -641,8 +649,8 @@ async fn pactid_gap_on_a_full_page() {
     };
     let (ctx, _) = setup(node, a, b, out.path()).await;
     let (class, ids, paths) = compare(&ctx, "/txs/search?pactid=Zq9GapPact&limit=3").await;
-    assert_eq!(class, "allowlisted", "unexplained: {paths:?}");
-    assert_eq!(ids, vec!["oracle-gap".to_string()]);
+    assert_eq!(class, "diff", "{ids:?} {paths:?}");
+    assert!(!ids.contains(&"oracle-gap".to_string()), "{ids:?}");
 }
 
 /// /coins against a chainweb-data 145 heights behind: 2,621.7 KDA lower is that gap (the
@@ -995,6 +1003,20 @@ max_height = 6400000
         ]
     );
     assert!(calls.iter().all(|c| !c.contains("/header?")), "{calls:?}");
+    // A row with a field the node read does not prove (a balance, a chain) stays a diff,
+    // though the node's guard holds the key. RED (dropped) with the field guard reverted.
+    for (k, v) in [("totalBalance", json!(9.9)), ("chainId", json!("7"))] {
+        let mut rich = acct("k:251efb06");
+        rich[k] = v;
+        let mut a = list(vec![acct("251efb06"), rich.clone()]);
+        let mut b = list(vec![acct("251efb06")]);
+        let hits = ctx.gql_row_rules(ta, &vars, &mut a, &mut b).await;
+        assert!(hits.is_empty(), "{k}: {hits:?}");
+        assert_eq!(
+            a.body["data"]["fungibleAccountsByPublicKey"],
+            json!([acct("251efb06"), rich])
+        );
+    }
     // The row rules' node reads count against the referee's run cap. Spent,
     // they read nothing and drop nothing (the rows stay a diff); the orphan check alike.
     ctx.gql

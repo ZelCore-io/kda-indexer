@@ -1244,38 +1244,42 @@ async fn pair_v1txs_rows_are_refused() {
     .await;
 }
 
-/// `/txs/search`, the oracle-gap arm: ours' row in the canonical `X`, stock's orphan copy in
-/// `Y` moved out. Ours' `result` must be the node's /poll outcome: a carried-over `TxFailed`
+/// `/txs/search`, the oracle-gap arm: ours' row in the canonical block (the node serves the
+/// tx in full), stock's orphan copy in `Y` moved out. Ours' `result` must be the node's /poll outcome: a carried-over `TxFailed`
 /// (the orphan's) is refused. RED with the result check reverted.
 #[tokio::test]
 async fn search_gap_wrong_result_is_refused() {
     let req = "/txs/search?search=coin.transfer&minheight=6999000&maxheight=7000005&limit=10";
     let t0 = || super::row("t0", 0, RO - 5, "B5");
-    let run = |result: &'static str| async move {
-        let out = tempfile::tempdir().unwrap();
-        let mut node = NodeMock {
-            tip: RO + 10,
-            ..NodeMock::default()
-        };
-        node.canon.insert((0, RO), "X".into());
-        node.canon.insert((0, RO - 5), "B5".into());
-        node.poll.insert("t1".into(), (0, "X".into()));
-        let mut ours = super::row("t1", 0, RO, "X");
-        ours["result"] = json!(result);
-        let mut stock = super::row("t1", 0, RO, "Y");
-        stock["result"] = json!(result);
-        let a = SideMock {
-            search: json!([ours, t0()]),
-            recent: super::recent_at(RO + 10),
-            ..SideMock::default()
-        };
-        let b = SideMock {
-            search: json!([stock, t0()]),
-            recent: super::recent_at(RO + 10),
-            ..SideMock::default()
-        };
-        let (ctx, _) = setup(node, a, b, out.path()).await;
-        compare(&ctx, req).await
+    let t1 = super::fullrow::NodeTx::exec(0, RO, "(coin.transfer \"k:a\" \"k:b\" 1.5)");
+    let run = |result: &'static str| {
+        let t1 = t1.clone();
+        async move {
+            let out = tempfile::tempdir().unwrap();
+            let mut node = NodeMock {
+                tip: RO + 10,
+                ..NodeMock::default()
+            };
+            node.canon.insert((0, RO - 5), "B5".into());
+            t1.install(&mut node);
+            let mut ours = t1.search_row();
+            ours["result"] = json!(result);
+            let mut stock = t1.search_row();
+            stock["blockHash"] = json!("Y");
+            stock["result"] = json!(result);
+            let a = SideMock {
+                search: json!([ours, t0()]),
+                recent: super::recent_at(RO + 10),
+                ..SideMock::default()
+            };
+            let b = SideMock {
+                search: json!([stock, t0()]),
+                recent: super::recent_at(RO + 10),
+                ..SideMock::default()
+            };
+            let (ctx, _) = setup(node, a, b, out.path()).await;
+            compare(&ctx, req).await
+        }
     };
     let (class, ids, paths) = run("TxSucceeded").await;
     assert_eq!(class, "allowlisted", "{ids:?} {paths:?}");
@@ -1370,23 +1374,30 @@ async fn m1_live_node_gap_cut_drops_the_orphan_copy_and_a_wrong_amount_fails() {
     }
 }
 
-/// `/v1/txs` rows have no field proof: a row only ours lists whose request key stock lists
-/// in a row `rest_compose` drops (its copy in `Y` at ours' lowest height, placed as
-/// ours-limit-edge) is refused. A row whose key stock does not list at all still passes on
-/// the node (kdatxs-missing-node). RED with the stock request-key check reverted.
+/// A `/v1/txs` row only ours lists whose request key stock lists in a row `rest_compose`
+/// drops (its copy in `Y` at ours' lowest height, placed as ours-limit-edge) is refused:
+/// which copy is right is not settled there. A row whose key stock does not list at all
+/// still passes, proven whole on the node (kdatxs-missing-node). RED with the stock
+/// request-key check reverted.
 #[tokio::test]
 async fn v1txs_only_ours_row_whose_key_stock_lists_in_a_dropped_row_is_refused() {
-    let node = pair_node(json!([transfer_ev("k:a", "k:b", "1.5")]));
+    use super::fullrow::{NodeTx, ACCT};
+    let t1 = NodeTx::exec(0, RO, "(coin.transfer \"k:5fd26d23\" \"k:z\" 1.5)");
+    let mut node = NodeMock {
+        tip: RO + 10,
+        ..NodeMock::default()
+    };
+    t1.install(&mut node);
     let out = tempfile::tempdir().unwrap();
     let (ctx, _) = setup(node, SideMock::default(), SideMock::default(), out.path()).await;
     let v1 = |rk: &str, block: &str, h: u64| json!({"requestKey": rk, "blockHash": block, "chain": 0, "height": h, "amount": 2.5});
-    let req = Request::new("/v1/txs/k:a/coin/1".into(), Origin::Seed, None);
+    let req = Request::new(format!("/v1/txs/{ACCT}/coin/1"), Origin::Seed, None);
     for (stock, ok) in [
         (json!([v1("e1", "E", RO - 1)]), true),
-        (json!([v1("t1", "Y", RO)]), false),
+        (json!([v1(&t1.rk, "Y", RO)]), false),
     ] {
         let rks = super::super::request_keys(&stock);
-        let (mut va, mut vb) = (json!([v1("t1", "X", RO)]), stock.clone());
+        let (mut va, mut vb) = (json!([t1.v1_row()]), stock.clone());
         let r = ctx
             .rest_compose(
                 &req,
@@ -1480,11 +1491,11 @@ async fn pair_self_transfer_is_refused() {
     .await;
 }
 
-/// The live node-gap arm on `/v1/txs` (no field proof): both pages full (limit 2) and the
-/// cut drops kda-txs' copy of `u1` in the orphan `o7000105` as its surplus. Ours' `u1` must
-/// not then leave as kdatxs-missing-node on its block and an event naming the account: a
-/// diff. With no stock copy of `u1` at all, it leaves. RED (allowlisted) with the node-gap
-/// arm's stock request-key check reverted.
+/// The live node-gap arm on `/v1/txs`: both pages full (limit 2) and the cut drops
+/// kda-txs' copy of `u1` in the orphan `o7000105` as its surplus. Ours' `u1` must not then
+/// leave as kdatxs-missing-node: a diff. With no stock copy of `u1` at all, it leaves,
+/// proven whole on the node. RED (allowlisted) with the node-gap arm's stock request-key
+/// check reverted.
 #[tokio::test]
 async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
     use super::e2b::{reads_server, rest_cfg, rest_node};
@@ -1493,17 +1504,23 @@ async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
         json!({"requestKey": rk, "chain": 9, "height": h, "blockHash": block,
             "amount": 2.5, "code": "x", "events": [], "gasLimit": 600})
     };
+    let u1 =
+        super::fullrow::NodeTx::exec(9, 7_000_105, "(coin.transfer \"k:5fd26d23\" \"k:z\" 1.5)");
     let s1 = v1("s1", 7_000_106, "c7000106");
     let e1 = v1("e1", 7_000_104, "c7000104");
     for (copy, class) in [(false, "allowlisted"), (true, "diff")] {
         let dir = tempfile::tempdir().unwrap();
-        let ours = json!([s1, v1("u1", 7_000_105, "c7000105")]);
+        let ours = json!([s1, u1.v1_row()]);
         let mut stock = vec![s1.clone()];
         if copy {
-            stock.push(v1("u1", 7_000_105, "o7000105"));
+            let mut c = u1.v1_row();
+            c["blockHash"] = json!("o7000105");
+            stock.push(c);
         }
         stock.push(e1.clone());
-        let nu = node_server(rest_node()).await;
+        let mut node = rest_node();
+        u1.install(&mut node);
+        let nu = node_server(node).await;
         let (au, bu) = (
             reads_server(vec![ours]).await,
             reads_server(vec![Value::Array(stock)]).await,
@@ -1666,18 +1683,21 @@ async fn node_gap_takes_only_the_queried_accounts_rows() {
 
 /// The `kdatxs-gap` arm (kda-txs as stock, chainweb-data as the third target): a `/v1/txs`
 /// row only ours lists, whose `/txs/tx` on chainweb-data is in ours' block with an event
-/// naming the account, leaves as kdatxs-gap. Listed twice by ours it settles nothing, and
+/// naming the account, and which the node proves whole, leaves as kdatxs-gap. Listed twice by ours it settles nothing, and
 /// the record is a diff. RED (allowlisted) with the arm's duplicate guard reverted.
 #[tokio::test]
 async fn kdatxs_gap_a_row_ours_lists_twice_is_refused() {
-    use super::e2b::{reads_server, v1_row, V1_REQ};
+    use super::e2b::{reads_server, V1_REQ};
     let mut bad = Vec::new();
-    let tx = json!({"requestKey": "r1", "blockHash": "c7006546", "events": [
+    let r1 = super::fullrow::NodeTx::exec(0, 7_006_546, "(coin.transfer \"k:5fd26d23\" \"z\" 1.5)");
+    let tx = json!({"requestKey": r1.rk, "blockHash": r1.block, "events": [
         {"name": "coin.TRANSFER", "params": ["k:5fd26d23", "z", 1.5]}]});
     for (copies, class) in [(1, "allowlisted"), (2, "diff")] {
         let dir = tempfile::tempdir().unwrap();
-        let ours = Value::Array(vec![v1_row("r1", 7_006_546); copies]);
-        let nu = node_server(super::canon_node(&[0], 7_006_500..7_006_600)).await;
+        let ours = Value::Array(vec![r1.v1_row(); copies]);
+        let mut node = super::canon_node(&[0], 7_006_500..7_006_600);
+        r1.install(&mut node);
+        let nu = node_server(node).await;
         let (au, bu, cu) = (
             reads_server(vec![ours]).await,
             reads_server(vec![json!([])]).await,

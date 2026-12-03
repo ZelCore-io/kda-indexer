@@ -28,6 +28,8 @@
 //! so the difference fails the record. Reads go through the compare's node read cap, the run's
 //! node budget and the node client's limiter ([`Ctx::h7_poll`], [`Ctx::canon_header`]).
 
+use kdx_decode::DecodedTx;
+
 use super::offset_shift::block_time_is;
 use super::*;
 
@@ -361,15 +363,55 @@ impl Ctx {
 
     /// A `/txs/search` row only ours lists (the oracle-gap arm), its node-checked fields
     /// against the node's `/poll` entry `p` for it and the canonical header `hd` at its
-    /// (chain, height) (module notes), and its command fields against stock's orphan copy
-    /// `copy` when stock lists one.
+    /// (chain, height) (module notes), its command fields (`code`, `sender`,
+    /// `creationTime`) against the node's signed command `tx` from that block's payload
+    /// ([`exec_cmd`]; a continuation, or a row with `initialCode` or `previousSteps`,
+    /// refuses), the query `path_and_query` selecting it ([`search_row_fits_query`]), and
+    /// its command fields against stock's orphan copy `copy` when stock lists one.
     pub(crate) fn search_row_proof(
         r: &Value,
         p: &Value,
         hd: Option<&Value>,
         copy: Option<&Value>,
+        tx: &DecodedTx,
+        path_and_query: &str,
     ) -> Result<(), String> {
         let rk = s(r, "requestKey").unwrap_or("");
+        if !search_row_fits_query(path_and_query, r) {
+            return Err(format!(
+                "the query does not provably select ours' row {rk} (module notes)"
+            ));
+        }
+        if tx.hash.to_b64url() != rk {
+            return Err(format!("the node's payload tx is not {rk}"));
+        }
+        let (c, exec) = exec_cmd(tx)?;
+        let meta = c.get("meta").unwrap_or(&Value::Null);
+        for k in ["initialCode", "previousSteps"] {
+            if r.get(k).is_some_and(|v| !v.is_null()) {
+                return Err(format!("ours' {k} of {rk} (a continuation's history)"));
+            }
+        }
+        let code = exec.get("code").filter(|v| v.is_string());
+        if !r.get("code").zip(code).is_some_and(|(x, y)| x == y) {
+            return Err(format!(
+                "ours' code of {rk} is not the node's signed command's"
+            ));
+        }
+        let sender = meta.get("sender").unwrap_or(&Value::Null);
+        if !r
+            .get("sender")
+            .is_some_and(|x| crate::diff::json_exact_eq(x, sender))
+        {
+            return Err(format!(
+                "ours' sender of {rk} is not the node's signed command's"
+            ));
+        }
+        if r.get("creationTime").and_then(Value::as_str) != cmd_creation_time(meta).as_deref() {
+            return Err(format!(
+                "ours' creationTime of {rk} is not the node's signed command's"
+            ));
+        }
         let keys: Vec<&String> = r
             .as_object()
             .map(|m| m.keys().collect())
@@ -426,6 +468,312 @@ impl Ctx {
         }
         Ok(())
     }
+}
+
+/// The node's signed exec command of `tx` and its `payload.exec`: the command hashes to the
+/// request key (so every field of it is the signed one), parses, and is an exec. A
+/// continuation refuses: its row's `initialCode` and `previousSteps` come from the
+/// defpact's earlier txs (possibly on another chain), which no read here proves.
+fn exec_cmd(tx: &DecodedTx) -> Result<(&Value, &Value), String> {
+    let rk = tx.hash.to_b64url();
+    if !oracle::cmd_hashes(tx) {
+        return Err(format!("the node's command of {rk} does not hash to it"));
+    }
+    let c = tx
+        .cmd_parsed
+        .as_ref()
+        .ok_or_else(|| format!("the node's command of {rk} does not parse"))?;
+    if c.pointer("/payload/cont").is_some_and(|v| !v.is_null()) {
+        return Err(format!(
+            "{rk} is a continuation: its initialCode and previousSteps are not proven"
+        ));
+    }
+    let exec = c
+        .pointer("/payload/exec")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| format!("the node's command of {rk} has no exec payload"))?;
+    Ok((c, exec))
+}
+
+/// The signed command's `meta.creationTime` as chainweb-data shows it (whole seconds,
+/// `YYYY-MM-DDTHH:MM:SSZ`); `None` unless it is a whole number (a fractional or text one
+/// refuses: its rounding is not pinned here).
+fn cmd_creation_time(meta: &Value) -> Option<String> {
+    meta.get("creationTime")
+        .and_then(Value::as_u64)
+        .map(crate::report::iso_secs)
+}
+
+/// A `meta` integer (`gasLimit`, `ttl`) written as a JSON integer or a decimal integer
+/// string; anything else (a float, `{"int": ..}`) is `None` (refuses).
+fn meta_int(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(t) => t.parse().ok(),
+        _ => None,
+    }
+}
+
+/// A SQL `LIKE '%term%'` term that is a plain substring: no `%` or `_` wildcard and no `\`
+/// escape. Then the match is exactly a case-sensitive substring test (Postgres `LIKE`,
+/// kdx-api's `Like`); any other term is ambiguous here and refuses.
+fn like_is_plain(term: &str) -> bool {
+    !term.contains(['%', '_', '\\'])
+}
+
+/// Whether the `/txs/search` query `path_and_query` provably selects ours' row `r` under
+/// stock's semantics (chainweb-data `searchTxs`, kdx-api `compat/search.rs`): `search` is
+/// a `LIKE '%term%'` on the exec code. Accepted only where that reading is exact: exactly
+/// one `search`, a plain term ([`like_is_plain`]) the row's code holds (the caller proves
+/// the code on the node's signed command); `minheight`/`maxheight` bound the row's height;
+/// `limit`, `offset` and `next` select no row. Anything else refuses: `pactid` (a
+/// continuation's pact; such rows refuse anyway), a `+` in the query (form decoding reads
+/// it as a space, which stock's server need not), and every other parameter.
+pub(crate) fn search_row_fits_query(path_and_query: &str, r: &Value) -> bool {
+    let q = path_and_query.split_once('?').map_or("", |(_, q)| q);
+    if q.contains('+') {
+        return false;
+    }
+    let code = r.get("code").and_then(Value::as_str);
+    let h = row_height(r);
+    let mut searches = 0;
+    let all = url::form_urlencoded::parse(q.as_bytes()).all(|(k, v)| match k.as_ref() {
+        "search" => {
+            searches += 1;
+            like_is_plain(&v) && code.is_some_and(|c| c.contains(v.as_ref()))
+        }
+        "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
+        "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
+        "limit" | "offset" | "next" => true,
+        _ => false,
+    });
+    all && searches == 1
+}
+
+/// Every key of ours' `/v1/txs` row (a `TxDetail`, kdx-api `compat/schemas.rs`).
+const V1TX_FIELDS: &[&str] = &[
+    "blockHash",
+    "blockTime",
+    "chain",
+    "code",
+    "continuation",
+    "creationTime",
+    "data",
+    "events",
+    "gas",
+    "gasLimit",
+    "gasPrice",
+    "height",
+    "initialCode",
+    "logs",
+    "metadata",
+    "nonce",
+    "pactId",
+    "previousSteps",
+    "proof",
+    "requestKey",
+    "result",
+    "rollback",
+    "sender",
+    "signers",
+    "sigs",
+    "step",
+    "success",
+    "ttl",
+    "txid",
+];
+
+/// A `/v1/txs` row only ours lists (`kdatxs-gap`, `kdatxs-missing-node`), every field
+/// proven on the node with strict JSON equality ([`crate::diff::json_exact_eq`]): against
+/// its `/poll` entry `p` (`requestKey`, `blockHash` and `height` in `metaData`, `success`
+/// and `result` from `result`, `gas`, `logs`, `txid`, `continuation`, and `events` by
+/// qualified name and exact params), the canonical header `hd` at its (chain, height) on
+/// the cut's branch (`blockHash`, `height`, `chain`, `blockTime` to the microsecond), and
+/// the signed command `tx` of that block's payload ([`exec_cmd`]: `code`, `data`, `nonce`,
+/// `sender`, `gasLimit`, `gasPrice`, `ttl`, `creationTime`, `signers`, `sigs`, and the
+/// output's `metadata`). A continuation, or a row with a non-null `pactId`, `step`,
+/// `rollback`, `proof`, `initialCode` or `previousSteps`, refuses (the defpact's history is
+/// not proven). The row must also be on the page: one of the node's events is a
+/// `{namespace}.TRANSFER` or `coin.TRANSFER` naming `account` as sender or receiver (the
+/// `/v1/txs` selection, [`crate::via_cwd`]). A field missing or not in [`V1TX_FIELDS`]
+/// refuses.
+pub(crate) fn v1tx_row_proof(
+    r: &Value,
+    p: &Value,
+    hd: &Value,
+    tx: &DecodedTx,
+    account: &str,
+    namespace: &str,
+) -> Result<(), String> {
+    let rk = s(r, "requestKey").ok_or("ours' row has no request key")?;
+    let m = r.as_object().ok_or("ours' row is not an object")?;
+    if let Some(k) = m.keys().find(|k| !V1TX_FIELDS.contains(&k.as_str())) {
+        return Err(format!("a field {k} the proof does not cover"));
+    }
+    if let Some(k) = V1TX_FIELDS.iter().find(|k| !m.contains_key(**k)) {
+        return Err(format!("ours' row {rk} has no {k}"));
+    }
+    let null = Value::Null;
+    let eq = |k: &str, want: &Value| crate::diff::json_exact_eq(&r[k], want);
+    let not = |k: &str, by: &str| Err(format!("ours' {k} of {rk} is not {by}"));
+    if tx.hash.to_b64url() != rk || s(p, "reqKey") != Some(rk) {
+        return Err(format!("the node's /poll or payload tx is not {rk}"));
+    }
+    // The block: /poll's, and the canonical one at the row's (chain, height).
+    let hash = s(hd, "hash");
+    if hash.is_none()
+        || s(r, "blockHash") != hash
+        || p.pointer("/metaData/blockHash").and_then(Value::as_str) != hash
+    {
+        return not("blockHash", "the canonical block /poll puts it in");
+    }
+    let height = hd.get("height").and_then(Value::as_u64);
+    if height.is_none()
+        || row_height(r) != height
+        || p.pointer("/metaData/blockHeight").and_then(Value::as_u64) != height
+    {
+        return not("height", "the node's");
+    }
+    let chain = hd.get("chainId").and_then(Value::as_u64);
+    if chain.is_none() || r["chain"].as_u64() != chain {
+        return not("chain", "the node's");
+    }
+    if !block_time_is(
+        s(r, "blockTime"),
+        hd.get("creationTime").and_then(Value::as_u64),
+    ) {
+        return not("blockTime", "the canonical header's creationTime");
+    }
+    // The outcome (/poll).
+    let ok = match p.pointer("/result/status").and_then(Value::as_str) {
+        Some("success") => true,
+        Some("failure") => false,
+        _ => return Err(format!("the node's /poll gives no result status for {rk}")),
+    };
+    if r["success"] != Value::Bool(ok) {
+        return not("success", "the node's /poll outcome");
+    }
+    let res = p
+        .pointer(if ok { "/result/data" } else { "/result/error" })
+        .unwrap_or(&null);
+    if !eq("result", res) {
+        return not("result", "the node's /poll result");
+    }
+    if !eq("gas", p.get("gas").unwrap_or(&null)) {
+        return not("gas", "the node's");
+    }
+    let logs = match p.get("logs") {
+        Some(Value::String(l)) => l.as_str(),
+        None | Some(Value::Null) => "",
+        Some(_) => return Err(format!("the node's logs of {rk} are not text")),
+    };
+    if s(r, "logs") != Some(logs) {
+        return not("logs", "the node's");
+    }
+    let txid_ok = match p.get("txId") {
+        Some(n @ Value::Number(_)) => eq("txid", n),
+        None | Some(Value::Null) => eq("txid", &json!(0)),
+        Some(_) => false,
+    };
+    if !txid_ok {
+        return not("txid", "the node's");
+    }
+    if !eq("continuation", p.get("continuation").unwrap_or(&null)) {
+        return not("continuation", "the node's");
+    }
+    let raw = match p.get("events") {
+        Some(Value::Array(a)) => a.as_slice(),
+        None | Some(Value::Null) => &[],
+        Some(_) => return Err(format!("the node's events of {rk} are not a list")),
+    };
+    if raw
+        .iter()
+        .any(|e| !e.get("params").is_some_and(Value::is_array))
+    {
+        return Err(format!("a node event of {rk} has no params list"));
+    }
+    let evs = oracle::v1txs_events(p);
+    if !eq("events", &evs) {
+        return not("events", "the node's (name, module and params)");
+    }
+    if tx.output.is_null() {
+        return Err(format!("the node's payload output of {rk} does not read"));
+    }
+    if !eq("metadata", tx.output.get("metaData").unwrap_or(&null)) {
+        return not("metadata", "the payload output's");
+    }
+    // The signed command (payloadWithOutputs, hashing to the request key).
+    let (c, exec) = exec_cmd(tx)?;
+    let meta = c.get("meta").unwrap_or(&null);
+    for k in [
+        "pactId",
+        "rollback",
+        "step",
+        "proof",
+        "initialCode",
+        "previousSteps",
+    ] {
+        if !r[k].is_null() {
+            return Err(format!("ours' {k} of {rk} is set (a continuation's field)"));
+        }
+    }
+    if !exec
+        .get("code")
+        .is_some_and(|x| x.is_string() && eq("code", x))
+    {
+        return not("code", "the signed command's");
+    }
+    if !eq("data", exec.get("data").unwrap_or(&null)) {
+        return not("data", "the signed command's");
+    }
+    if !eq("nonce", c.get("nonce").unwrap_or(&null)) {
+        return not("nonce", "the signed command's");
+    }
+    if !eq("sender", meta.get("sender").unwrap_or(&null)) {
+        return not("sender", "the signed command's");
+    }
+    for k in ["gasLimit", "ttl"] {
+        let want = meta.get(k).and_then(meta_int);
+        if want.is_none() || r[k].as_u64() != want {
+            return not(k, "the signed command's");
+        }
+    }
+    // ours writes gasPrice as a double (chainweb-data's aeson Double): the double nearest
+    // the signed text, compared as doubles.
+    let gp = meta
+        .get("gasPrice")
+        .and_then(|v| oracle::meta_num(v.clone()).as_f64());
+    if gp.is_none() || r["gasPrice"].as_f64() != gp {
+        return not("gasPrice", "the signed command's");
+    }
+    if s(r, "creationTime").is_none() || s(r, "creationTime") != cmd_creation_time(meta).as_deref()
+    {
+        return not("creationTime", "the signed command's");
+    }
+    let signers = oracle::signers_with_clist(c.get("signers").cloned().unwrap_or(Value::Null));
+    if signers.as_array().map(Vec::len) != Some(tx.sigs.len()) || !eq("signers", &signers) {
+        return not("signers", "the signed command's");
+    }
+    if !eq("sigs", &Value::Array(tx.sigs.clone())) {
+        return not("sigs", "the payload tx's");
+    }
+    // On the page: the account's transfer of the namespace (or coin).
+    let names = [format!("{namespace}.TRANSFER"), "coin.TRANSFER".to_string()];
+    let on_page = !account.is_empty()
+        && evs.as_array().is_some_and(|a| {
+            a.iter().any(|e| {
+                names.iter().any(|n| s(e, "name") == Some(n.as_str()))
+                    && e.get("params")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ps| ps.iter().take(2).any(|x| x.as_str() == Some(account)))
+            })
+        });
+    if !on_page {
+        return Err(format!(
+            "no {namespace}.TRANSFER or coin.TRANSFER of {rk} names {account} as sender or receiver"
+        ));
+    }
+    Ok(())
 }
 
 /// A transfer row only ours lists, with no stock copy to pair it with (the `cwd-missing-node`

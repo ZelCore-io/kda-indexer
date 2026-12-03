@@ -467,24 +467,41 @@ fn query_account(req: &Request) -> String {
 }
 
 /// Whether an account row belongs to the queried account's page: it names `account` as its
-/// sender or receiver, and its token is the request's `token` when one is given. The node
-/// proof of a row ([`orphan_rows::account_row_on_poll`]) shows the row is a true transfer,
-/// not that it belongs on this page (a tx with a gas or second transfer of the account
-/// names it in another event).
-fn account_row_is_queried(req: &Request, row: &Value, account: &str) -> bool {
+/// sender or receiver, its token is the request's `token` (default `coin`), and it meets
+/// every other filter of the request: `chain` exactly, `minheight`/`maxheight` as inclusive
+/// bounds; `limit`, `offset` and `next` select no row. Any other parameter, or one given
+/// twice, refuses. The node proof of a row ([`orphan_rows::account_row_on_poll`]) shows the
+/// row is a true transfer, not that it belongs on this page (a tx with a gas or second
+/// transfer of the account names it in another event).
+pub(super) fn account_row_is_queried(req: &Request, row: &Value, account: &str) -> bool {
     let s = |k: &str| row.get(k).and_then(Value::as_str);
     if account.is_empty() || (s("fromAccount") != Some(account) && s("toAccount") != Some(account))
     {
         return false;
     }
-    let token = url::Url::parse(&format!("http://h{}", req.path_and_query))
-        .ok()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.into_owned())
-        });
-    token.is_none_or(|t| s("token") == Some(t.as_str()))
+    let Ok(u) = url::Url::parse(&format!("http://h{}", req.path_and_query)) else {
+        return false;
+    };
+    let h = row_height(row);
+    let mut seen = std::collections::HashSet::new();
+    let mut token = None;
+    let fits = u.query_pairs().all(|(k, v)| {
+        if !seen.insert(k.to_string()) {
+            return false;
+        }
+        match k.as_ref() {
+            "token" => {
+                token = Some(v.to_string());
+                true
+            }
+            "chain" => row_chain(row).is_some_and(|c| c.to_string() == v),
+            "minheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h >= m)),
+            "maxheight" => v.parse::<u64>().is_ok_and(|m| h.is_some_and(|h| h <= m)),
+            "limit" | "offset" | "next" => true,
+            _ => false,
+        }
+    });
+    fits && s("token") == Some(token.as_deref().unwrap_or("coin"))
 }
 
 /// Seconds per block height on every chain (Kadena's block time).
@@ -1432,7 +1449,8 @@ impl Ctx {
         // kda-txs leaves out some rows of an account (seen live: 28481ce2... chain 0 height
         // 1288814, xwallet-xchain-gas chain 5 height 7386167, canonical blocks). /v1/txs rows
         // only A lists, when kda-txs lists no row of its own, are checked against
-        // chainweb-data's /txs/tx: same block and an event naming the account. Confirmed rows
+        // chainweb-data's /txs/tx: same block and an event naming the account (the label),
+        // and proven whole on the node (`node_confirms`). Confirmed rows
         // leave the diff as the visible hit /~kdatxs-gap. A row whose request key kda-txs lists
         // on its page as fetched (a copy a cut dropped, or in another block) is not asked, and
         // a row A lists twice settles nothing (each copy would pass on its own).
@@ -1457,7 +1475,11 @@ impl Ctx {
                         break;
                     }
                 }
-                if all {
+                // chainweb-data's word only labels the class: every row must also be proven
+                // whole on the node (`node_confirms`: /poll, the canonical header and the
+                // signed command), so a row ours kept from an orphaned block, or with any
+                // wrong field, stays in the compare.
+                if all && self.node_confirms(req, &only_a, &account).await {
                     if let Value::Array(xa) = &mut va {
                         for r in &only_a {
                             if let Some(i) = xa.iter().position(|x| x == r) {
@@ -1780,17 +1802,21 @@ impl Ctx {
         {
             // chainweb-data also matches `cont` txs through their initial tx's code
             // (`code` null, `initialCode` set there); kda-indexer matches a tx's own exec code
-            // only. Drop those rows, cut our page to the rows left, and report the visible hit.
+            // only. Drop those rows and report the visible hit. Only when stock's page was
+            // full (cut by its limit or a pending page) are ours' rows past stock's remaining
+            // count the next page's, and cut; otherwise ours stays whole, so any row ours lists
+            // past them stays in the compare.
             let mut dropped = 0usize;
             if let Value::Array(xb) = &mut vb {
                 let before = xb.len();
+                let stock_full = pb.truncated || page_cut || row_limit.is_some_and(|l| before >= l);
                 xb.retain(|r| {
                     !(r.get("code").is_some_and(Value::is_null)
                         && r.get("initialCode").is_some_and(|c| !c.is_null()))
                 });
                 dropped = before - xb.len();
                 let n = xb.len();
-                if dropped > 0 {
+                if dropped > 0 && stock_full {
                     if let Value::Array(xa) = &mut va {
                         xa.truncate(n);
                     }
@@ -2798,6 +2824,77 @@ impl Ctx {
         Ok(b.txs.into_iter().find(|t| t.hash.to_b64url() == rk))
     }
 
+    /// The tx `rk` of the block whose header `hd` is (the canonical one, read by the caller),
+    /// decoded from its `payloadWithOutputs` and checked against the header's payload hash
+    /// ([`Self::payload_tx`]'s decode), the read through the compare's node read cap, the
+    /// run's node budget and the client's limiter (`st`, [`Ctx::h7_payload`]).
+    pub(crate) async fn node_payload_tx(
+        &self,
+        chain: u8,
+        hd: &Value,
+        rk: &str,
+        st: &mut crate::graphql_window::Reads,
+    ) -> Result<kdx_decode::DecodedTx, String> {
+        let ph = hd
+            .get("payloadHash")
+            .and_then(Value::as_str)
+            .ok_or("the header has no payloadHash")?;
+        let payload = self.h7_payload(chain, ph, st).await?;
+        let b = crate::gen::random::decode_checked(hd, &payload).map_err(|e| format!("{e:#}"))?;
+        b.txs
+            .into_iter()
+            .find(|t| t.hash.to_b64url() == rk)
+            .ok_or_else(|| format!("the block's payload has no tx {rk}"))
+    }
+
+    /// Ours' `/v1/txs` rows `rows`, each proven on the node field by field
+    /// ([`orphan_rows::v1tx_row_proof`]): its `/poll` entry, the canonical header at its
+    /// (chain, height) and the signed command of that block's payload, and on the page of
+    /// `account` (the request's namespace or coin). Reads go through one compare's caps.
+    async fn v1txs_rows_on_node(&self, req: &Request, rows: &[Value], account: &str) -> bool {
+        let ns = crate::via_cwd::parse(&req.path_and_query).namespace;
+        let mut cache = CanonCache::default();
+        let mut checks = 0usize;
+        for r in rows {
+            if let Err(why) = self
+                .v1tx_row_on_node(r, account, &ns, &mut cache, &mut checks)
+                .await
+            {
+                tracing::debug!(%why, "a /v1/txs row only ours lists is not proven on the node");
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn v1tx_row_on_node(
+        &self,
+        r: &Value,
+        account: &str,
+        ns: &str,
+        cache: &mut CanonCache,
+        checks: &mut usize,
+    ) -> Result<(), String> {
+        let rk = r
+            .get("requestKey")
+            .and_then(Value::as_str)
+            .ok_or("ours' row has no request key")?;
+        let (Some(c), Some(h)) = (row_chain(r), row_height(r)) else {
+            return Err(format!("ours' row {rk} has no chain or height"));
+        };
+        let p = self
+            .h7_poll(c, rk, &mut cache.st)
+            .await?
+            .ok_or_else(|| format!("the node's /poll does not know {rk}"))?;
+        let hd = self
+            .canon_header(cache, checks, c, h)
+            .await
+            .flatten()
+            .ok_or_else(|| format!("no canonical header at chain {c} height {h}"))?;
+        let tx = self.node_payload_tx(c, &hd, rk, &mut cache.st).await?;
+        orphan_rows::v1tx_row_proof(r, &p, &hd, &tx, account, ns)
+    }
+
     /// chainweb-data's `/txs/tx` for `row`'s request key is in the same block and has an
     /// event whose params name `account`.
     async fn cwd_names_account(&self, req: &Request, row: &Value, account: &str) -> bool {
@@ -2839,15 +2936,15 @@ impl Ctx {
     /// `/poll` entry, with no other read ([`orphan_rows::account_row_on_poll`]: height,
     /// `blockTime`, and the TRANSFER at its `idx` with its accounts and exact amount), so a
     /// row ours carried over from an orphaned block never passes on its block alone. A
-    /// `/v1/txs` row (`kdatxs-missing-node`) has no such proof (the whole tx output); its
-    /// callers refuse it whenever stock lists its request key at all
-    /// ([`stock_lists_request_key`]). Any other route refuses.
+    /// `/v1/txs` row (`kdatxs-missing-node`, `kdatxs-gap`) is proven whole on the node
+    /// instead ([`Self::v1txs_rows_on_node`]: `/poll`, the canonical header and the signed
+    /// command; continuations refuse). Any other route refuses.
     async fn node_confirms(&self, req: &Request, rows: &[Value], account: &str) -> bool {
-        let field_proof = match req.route {
-            RouteKind::Account => true,
-            RouteKind::V1Txs => false,
+        match req.route {
+            RouteKind::Account => {}
+            RouteKind::V1Txs => return self.v1txs_rows_on_node(req, rows, account).await,
             _ => return false,
-        };
+        }
         let mut by_chain: HashMap<u8, Vec<(String, String, &Value)>> = HashMap::new();
         for r in rows {
             let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
@@ -2896,9 +2993,8 @@ impl Ctx {
                     if !(in_block && names) {
                         return false;
                     }
-                    if field_proof
-                        && (!account_row_is_queried(req, row, account)
-                            || orphan_rows::account_row_on_poll(row, v).is_err())
+                    if !account_row_is_queried(req, row, account)
+                        || orphan_rows::account_row_on_poll(row, v).is_err()
                     {
                         return false;
                     }
@@ -3328,8 +3424,10 @@ impl Ctx {
     /// Per row: the node's `/poll` puts its request key in the row's block, that block is
     /// the canonical one at the row's (chain, height) on the cut's branch, and every field of
     /// the row is proven ([`Ctx::search_row_proof`]: `result` and `continuation` by the
-    /// `/poll` entry, `blockTime` by the canonical header, the command fields by stock's
-    /// orphan copy in `copies` when stock lists one). At most NODE_GAP_CHECKS rows are asked,
+    /// `/poll` entry, `blockTime` by the canonical header, `code`, `sender` and
+    /// `creationTime` by the signed command in that block's payload, the query selecting the
+    /// row, and the command fields by stock's orphan copy in `copies` when stock lists one).
+    /// At most NODE_GAP_CHECKS rows are asked,
     /// in `/poll` calls of NODE_POLL_CHUNK; the others, and rows the node does not answer,
     /// are not confirmed.
     async fn node_in_canonical_block(
@@ -3374,21 +3472,21 @@ impl Ctx {
                     if polled != Some(bh.as_str()) {
                         continue;
                     }
-                    // The whole header when the row has a blockTime to prove, else the hash.
-                    let (canon, hd) = if r.get("blockTime").is_some() {
-                        let hd = self.canon_header(cache, checks, c, h).await.flatten();
-                        let hash = hd
-                            .as_ref()
-                            .and_then(|x| x.get("hash"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        (hash, hd)
-                    } else {
-                        (self.canon_cached(cache, checks, c, h).await.flatten(), None)
+                    // The whole header: its creationTime proves a blockTime, its payload
+                    // hash names the payload holding the signed command.
+                    let Some(hd) = self.canon_header(cache, checks, c, h).await.flatten() else {
+                        continue;
                     };
-                    if canon.as_deref() != Some(bh.as_str()) {
+                    if hd.get("hash").and_then(Value::as_str) != Some(bh.as_str()) {
                         continue;
                     }
+                    let tx = match self.node_payload_tx(c, &hd, &rk, &mut cache.st).await {
+                        Ok(t) => t,
+                        Err(why) => {
+                            tracing::debug!(%why, rk, "search oracle gap refused");
+                            continue;
+                        }
+                    };
                     let mut stock = copies
                         .iter()
                         .filter(|b| s(b, "requestKey").as_deref() == Some(rk.as_str()));
@@ -3397,7 +3495,7 @@ impl Ctx {
                         // Two orphan copies: which one to compare is not known.
                         _ => continue,
                     };
-                    match Self::search_row_proof(r, p, hd.as_ref(), copy) {
+                    match Self::search_row_proof(r, p, Some(&hd), copy, &tx, &req.path_and_query) {
                         Ok(()) => ok[i] = true,
                         Err(why) => tracing::debug!(%why, rk, "search oracle gap refused"),
                     }
