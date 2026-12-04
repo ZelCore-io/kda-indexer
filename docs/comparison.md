@@ -394,6 +394,25 @@ its doc.
   rule `oracle_coinbase_count_one` on `transactions.totalCount`). Ours off by any amount, a
   height range, a failed node read or a spent read budget is reported; the rows still compare
   one by one.
+- All-history `transactions { totalCount }` (no argument with a value but paging, or
+  `chainId` alone): stock's indexer lacks whole canonical blocks in three windows on all 20
+  chains (2025-10-01 09:31-09:50 UTC, heights about 6227288 to 6227328; 2025-10-13
+  13:42-13:56 UTC, about 6262327 to 6262355; 2026-02-05 06:00-06:30 UTC, about 6591938 to
+  6591998). Checked by hand on 2026-12-04: for sampled heights in each window the node's
+  canonical block and its payload transaction count equal ours, and stock answers that it has
+  no such block. Over all history ours counted 3,795 more transactions (chain 0 +2,894, chain
+  19 +610, chain 2 about +142, chain 1 +105, the others +1 to +12); the windows explain 3,602,
+  exactly on 16 chains, and about 193 on chains 0, 2, 1 and 14 are not attributed yet. Both
+  sides index new blocks, so the gap does not grow. Accepted only when ours is above stock,
+  the excess is at most a pinned ceiling (`[graphql] stock_missing_blocks_max_excess`, 3,795
+  plus 50 for tip skew, or the chain's own pin in `stock_missing_blocks_max_excess_by_chain`:
+  chain 0 2,944, chain 1 155, chain 2 192, chain 19 660; a chain with no pin is reported) and
+  stock's count is not below the highest one it answered earlier in the same run (kept in
+  memory only: a new run starts fresh) (`oracle-missing-blocks`, field rule
+  `oracle_missing_blocks` on `transactions.totalCount`). Ours at or below stock, a larger
+  excess, a filtered count (`chainId` with heights, an account, `isCoinbase` or any other
+  argument) or an aliased root is reported. `networkInfo` (`transactionCount`,
+  `countersOfEachChain`) is a tip root and never sent to stock, so no rule covers it.
 - A `/txs/tx` or `/txs/txs` request key that is not one (clients send `requestkey=<coinbase>`)
   is not asked of the node; ours and chainweb-data both answer 404, compared in the
   chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row and

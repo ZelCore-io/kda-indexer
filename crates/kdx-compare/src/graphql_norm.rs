@@ -389,6 +389,7 @@ pub fn rule_explains(
         | FieldRuleKind::CountSelfConsistent
         | FieldRuleKind::OracleCountsHeights
         | FieldRuleKind::OracleCoinbaseCountOne
+        | FieldRuleKind::OracleMissingBlocks
         | FieldRuleKind::OracleRowOrder => false,
     };
     ok.then_some(match r.rule {
@@ -507,6 +508,11 @@ pub fn count_self_consistent(rules: &[FieldRule], a: &Value, b: &mut Value) -> b
 /// the oracle's count 1 on a one-block `isCoinbase: true` list, ours' count the node's block
 /// transactions plus its coinbase (node-checked in [`crate::run::Ctx::gql_coinbase_count_one`]).
 pub const COINBASE_COUNT_ONE_PATH: &str = "/~graphql-oracle-coinbase-count-one";
+
+/// Visible hit of `oracle_missing_blocks` (allowlist id `oracle-missing-blocks`): ours'
+/// all-history transaction count above stock's by no more than the pinned ceiling, stock
+/// lacking whole canonical blocks (checked in [`crate::run::Ctx::gql_missing_blocks`]).
+pub const MISSING_BLOCKS_PATH: &str = "/~oracle-missing-blocks";
 
 /// Visible hit of `oracle_row_order` (allowlist id `graphql-oracle-row-order`).
 pub const ROW_ORDER_PATH: &str = "/~graphql-oracle-row-order";

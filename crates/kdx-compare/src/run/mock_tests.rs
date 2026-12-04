@@ -10788,3 +10788,222 @@ async fn unknown_hash_sides() -> (String, String, Arc<std::sync::atomic::AtomicU
         tip,
     )
 }
+
+/// An all-history `transactions` count with optional filters (each a variable, so a request
+/// sets only the ones it names).
+const MISSING_BLOCKS_DOC: &str = "query QM($chainId: String, $minHeight: Int, \
+    $maxHeight: Int, $accountName: String, $first: Int) { transactions(chainId: $chainId, \
+    minHeight: $minHeight, maxHeight: $maxHeight, accountName: $accountName, first: $first) \
+    { totalCount pageInfo { hasNextPage endCursor } edges { cursor node { id hash } } } }";
+
+/// One `oracle_missing_blocks` compare through the rules (stored, so stock is not read): ours
+/// counts `na` and stock `nb` over the same 25 rows.
+async fn missing_blocks_run(
+    ctx: &Ctx,
+    doc: &str,
+    vars: &serde_json::Map<String, Value>,
+    (na, nb): (u64, u64),
+) -> (Vec<crate::report::DiffEntry>, Option<String>) {
+    let op = crate::graphql::parse_op("QM", doc, false).unwrap();
+    let page = |n: u64| crate::graphql::Answer {
+        body: json!({"data": {"transactions": {"totalCount": n,
+            "pageInfo": {"hasNextPage": true, "endCursor": "e"},
+            "edges": (0..25).map(|i| d3_row("BLKMB", &format!("t{i:03}"))).collect::<Vec<_>>()}}}),
+        status: 200,
+        raw: String::new(),
+        ms: vec![0],
+    };
+    let (mut a, mut b) = (page(na), page(nb));
+    ctx.gql_rules(
+        &ctx.targets["a"],
+        crate::graphql::H6::Stored(&[]),
+        &op,
+        vars,
+        &mut a,
+        &mut b,
+        7_000_000,
+    )
+    .await
+}
+
+/// A fresh context for `oracle_missing_blocks`, with `rules` as `field_rules` (and any
+/// extra `[graphql]` lines after it).
+async fn missing_blocks_ctx(rules: &str) -> (tempfile::TempDir, Ctx) {
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let au = ours_fn_server(|_: &Value| json!({"data": null})).await;
+    let ctx = known_class_ctx(
+        node,
+        dir.path(),
+        "kda_indexer_graphql",
+        au.trim_end_matches('/'),
+        r#"[["a", "b"]]"#,
+        rules,
+    )
+    .await;
+    (dir, ctx)
+}
+
+const MISSING_BLOCKS_RULE: &str =
+    r#"[{ field = "transactions.totalCount", rule = "oracle_missing_blocks" }]"#;
+
+/// Kind `oracle_missing_blocks` (2026-12-04 audit: stock lacks whole canonical blocks, ours
+/// +3,795 over all history): an excess within the pinned ceiling is the allowlisted hit.
+#[tokio::test]
+async fn oracle_missing_blocks_excess_within_the_ceiling_is_allowlisted() {
+    use crate::graphql_norm::MISSING_BLOCKS_PATH;
+    const OURS: u64 = 230_571_558;
+    let count = "/data/transactions/totalCount";
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let all = h7_vars(&[("first", json!(25))]);
+    let (_dir, ctx) = missing_blocks_ctx(MISSING_BLOCKS_RULE).await;
+    // Stock's count rises from one compare to the next, as it does live.
+    for excess in [3_845, 3_795, 1] {
+        let (d, note) =
+            missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (OURS, OURS - excess)).await;
+        assert!(
+            has(&d, MISSING_BLOCKS_PATH) && !has(&d, count),
+            "{excess}: {d:?}"
+        );
+        assert!(only_hits(&d) && note.is_none(), "{excess}: {d:?} {note:?}");
+        let req = Ctx::gql_request(
+            &crate::graphql::parse_op("QM", MISSING_BLOCKS_DOC, false).unwrap(),
+            &all,
+        );
+        let c = ctx
+            .allow
+            .classify_known(&crate::normalize::RouteKind::Other, &req, &[], &d);
+        assert_eq!(c.class(&d).0, "allowlisted", "{d:?}");
+    }
+    // One chain alone, within its own pin (chain 0: 2,894 + 50).
+    let c0 = h7_vars(&[("chainId", json!("0")), ("first", json!(25))]);
+    let (d, _) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &c0, (9_000, 9_000 - 2_944)).await;
+    assert!(has(&d, MISSING_BLOCKS_PATH) && only_hits(&d), "{d:?}");
+    // A configured ceiling replaces the default.
+    let (_dir2, ctx) = missing_blocks_ctx(&format!(
+        "{MISSING_BLOCKS_RULE}\nstock_missing_blocks_max_excess = 10"
+    ))
+    .await;
+    let (d, _) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (100, 90)).await;
+    assert!(has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+    let (d, _) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (100, 89)).await;
+    assert!(has(&d, count) && !has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+}
+
+/// Above the pinned ceiling (all chains, or one chain's pin, or a chain with no pin) the
+/// count diff stays, with why in the note.
+#[tokio::test]
+async fn oracle_missing_blocks_excess_above_the_ceiling_is_a_diff() {
+    use crate::graphql_norm::MISSING_BLOCKS_PATH;
+    const OURS: u64 = 230_571_558;
+    let count = "/data/transactions/totalCount";
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let (_dir, ctx) = missing_blocks_ctx(MISSING_BLOCKS_RULE).await;
+    let chain = |c: &str| h7_vars(&[("chainId", json!(c)), ("first", json!(25))]);
+    for (what, v, n) in [
+        ("all chains", h7_vars(&[]), (OURS, OURS - 3_846)),
+        ("all chains, far", h7_vars(&[]), (OURS, OURS - 50_000)),
+        ("chain 0", chain("0"), (9_000, 9_000 - 2_945)),
+        ("chain 19", chain("19"), (9_000, 9_000 - 661)),
+        ("chain 5, no pin", chain("5"), (9_000, 8_999)),
+    ] {
+        let (d, note) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &v, n).await;
+        assert!(
+            has(&d, count) && !has(&d, MISSING_BLOCKS_PATH),
+            "{what}: {d:?}"
+        );
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("stock missing blocks not settled")),
+            "{what}: {note:?}"
+        );
+    }
+}
+
+/// Ours below stock is a diff, whatever the size; and stock's count going back below the one
+/// it answered earlier this run is a diff even within the ceiling.
+#[tokio::test]
+async fn oracle_missing_blocks_ours_below_stock_is_a_diff() {
+    use crate::graphql_norm::MISSING_BLOCKS_PATH;
+    const OURS: u64 = 230_571_558;
+    let count = "/data/transactions/totalCount";
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let (_dir, ctx) = missing_blocks_ctx(MISSING_BLOCKS_RULE).await;
+    let all = h7_vars(&[]);
+    for below in [1, 100, 3_795] {
+        let (d, note) =
+            missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (OURS, OURS + below)).await;
+        assert!(
+            has(&d, count) && !has(&d, MISSING_BLOCKS_PATH),
+            "{below}: {d:?}"
+        );
+        assert!(
+            note.unwrap_or_default().contains("not above stock"),
+            "{below}"
+        );
+    }
+    // Stock went back: the highest stock count seen so far is OURS + 3,795.
+    let (d, note) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (OURS, OURS - 10)).await;
+    assert!(has(&d, count) && !has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+    assert!(
+        note.unwrap_or_default().contains("answered earlier"),
+        "went back"
+    );
+    // A fresh run starts with no stock count seen.
+    let (_dir2, ctx) = missing_blocks_ctx(MISSING_BLOCKS_RULE).await;
+    let (d, _) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &all, (OURS, OURS - 10)).await;
+    assert!(has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+}
+
+/// A filtered count is no all-history count: `chainId` with heights, an account, a height
+/// alone, an aliased root, or the rule not configured leave the count diff, with no note.
+#[tokio::test]
+async fn oracle_missing_blocks_filtered_query_is_not_covered() {
+    use crate::graphql_norm::MISSING_BLOCKS_PATH;
+    const OURS: u64 = 9_000;
+    let count = "/data/transactions/totalCount";
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let (_dir, ctx) = missing_blocks_ctx(MISSING_BLOCKS_RULE).await;
+    for (what, v) in [
+        (
+            "chainId and heights",
+            h7_vars(&[
+                ("chainId", json!("0")),
+                ("minHeight", json!(6_227_288)),
+                ("maxHeight", json!(6_227_328)),
+            ]),
+        ),
+        (
+            "chainId and minHeight",
+            h7_vars(&[("chainId", json!("0")), ("minHeight", json!(1))]),
+        ),
+        (
+            "maxHeight alone",
+            h7_vars(&[("maxHeight", json!(6_227_328))]),
+        ),
+        ("account", h7_vars(&[("accountName", json!("k:abc"))])),
+        (
+            "account on a chain",
+            h7_vars(&[("chainId", json!("0")), ("accountName", json!("k:abc"))]),
+        ),
+    ] {
+        let (d, note) = missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &v, (OURS, OURS - 10)).await;
+        assert!(
+            has(&d, count) && !has(&d, MISSING_BLOCKS_PATH),
+            "{what}: {d:?}"
+        );
+        assert!(note.is_none(), "{what}: {note:?}");
+    }
+    // A literal filter.
+    let lit = MISSING_BLOCKS_DOC.replace("first: $first)", "first: $first, isCoinbase: false)");
+    let (d, _) = missing_blocks_run(&ctx, &lit, &h7_vars(&[]), (OURS, OURS - 10)).await;
+    assert!(has(&d, count) && !has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+    // Without the rule configured, an all-history count stays the diff.
+    let (_dir2, ctx) = missing_blocks_ctx("[]").await;
+    let (d, _) =
+        missing_blocks_run(&ctx, MISSING_BLOCKS_DOC, &h7_vars(&[]), (OURS, OURS - 10)).await;
+    assert!(has(&d, count) && !has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+}

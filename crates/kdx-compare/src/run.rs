@@ -804,6 +804,11 @@ pub struct Ctx {
     /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
     /// the same instance as ours ([`crate::graphql_replica`]).
     pub(crate) replica_refused: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Field rule `oracle_missing_blocks`: the highest all-history `transactions` count stock
+    /// answered this run, per scope (`None`: all chains; `Some(c)`: chain `c` alone). A
+    /// stock count below it is never explained (stock went back). In memory only: a new
+    /// run starts with none.
+    pub(crate) stock_counts_seen: Mutex<HashMap<Option<u8>, u64>>,
 }
 
 /// What one compare produced.
@@ -878,6 +883,7 @@ impl Ctx {
                 replica_referee::REST_REFEREE_RUN_CHECKS,
             ),
             replica_refused: Mutex::default(),
+            stock_counts_seen: Mutex::default(),
             rows_budget: std::sync::atomic::AtomicUsize::new(cfg.node_rows_reads_per_hour),
             cfg,
         };

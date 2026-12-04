@@ -109,6 +109,15 @@ pub struct GraphqlConfig {
     /// stays inside its budget). A list it cannot finish within it stays a diff, marked as a
     /// harness limit.
     pub list_page_budget: usize,
+    /// Field rule `oracle_missing_blocks`: the most ours' all-history `transactions`
+    /// `totalCount` (all chains) may exceed stock's. Pinned 2026-12-04: stock lacks whole
+    /// canonical blocks (3,795 transactions over all chains), plus 50 for tip skew. The gap
+    /// does not grow: both index new blocks.
+    pub stock_missing_blocks_max_excess: u64,
+    /// Field rule `oracle_missing_blocks` on a count of one chain (`chainId` alone): the
+    /// chain's own ceiling, keyed by chain id ("0".."19"). A chain with no pin is never
+    /// explained. Pinned 2026-12-04, each the chain's gap plus 50 for tip skew.
+    pub stock_missing_blocks_max_excess_by_chain: BTreeMap<String, u64>,
 }
 
 /// One per-field normaliser: at `field`, a difference that `rule` explains is
@@ -226,6 +235,16 @@ pub enum FieldRuleKind {
     /// amount, a height range or an oracle count other than 1 stays a diff; the rows still
     /// compare as usual. Visible hit `/~graphql-oracle-coinbase-count-one`.
     OracleCoinbaseCountOne,
+    /// Pinned stock gap; `field` is `transactions.totalCount` (no alias, no other root). An
+    /// all-history count (no argument with a value but paging, or `chainId` alone) where
+    /// stock lacks whole canonical blocks (three windows of 2025-10-01, 2025-10-13 and
+    /// 2026-02-05; node-checked by hand on 2026-12-04). Explained only when ours is above
+    /// stock, the excess is at most the pinned ceiling (`stock_missing_blocks_max_excess`, or
+    /// the chain's own pin in `stock_missing_blocks_max_excess_by_chain`; a chain with no pin
+    /// is never explained) and stock's count is not below the highest stock count this run
+    /// has seen for the same scope. Ours at or below stock, an excess above the ceiling, any
+    /// other filter or an alias stays a diff. Visible hit `/~oracle-missing-blocks`.
+    OracleMissingBlocks,
 }
 
 impl FieldRuleKind {
@@ -245,6 +264,7 @@ impl FieldRuleKind {
             FieldRuleKind::CountSelfConsistent
                 | FieldRuleKind::OracleCountsHeights
                 | FieldRuleKind::OracleCoinbaseCountOne
+                | FieldRuleKind::OracleMissingBlocks
         )
     }
 
@@ -270,6 +290,18 @@ impl Default for GraphqlConfig {
             redraws: 4,
             field_rules: Vec::new(),
             list_page_budget: 40,
+            stock_missing_blocks_max_excess: 3_795 + 50,
+            // Chains 0, 19, 2 and 1 (+2894, +610, about +142, +105); the other chains' gaps
+            // (+1 to +12) are not pinned one by one.
+            stock_missing_blocks_max_excess_by_chain: [
+                ("0", 2_894 + 50),
+                ("1", 105 + 50),
+                ("2", 142 + 50),
+                ("19", 610 + 50),
+            ]
+            .into_iter()
+            .map(|(c, n)| (c.to_string(), n))
+            .collect(),
         }
     }
 }
@@ -527,6 +559,13 @@ impl CompareConfig {
         if self.graphql.node_step_ms == 0 {
             bail!("graphql.node_step_ms must be > 0");
         }
+        for c in self.graphql.stock_missing_blocks_max_excess_by_chain.keys() {
+            if c.parse::<u8>()
+                .map_or(true, |n| n > 19 || n.to_string() != *c)
+            {
+                bail!("graphql.stock_missing_blocks_max_excess_by_chain: bad chain id {c:?}");
+            }
+        }
         for r in &self.graphql.field_rules {
             if r.field.is_empty() || r.field.split('.').any(str::is_empty) {
                 bail!("graphql.field_rules: bad field {:?}", r.field);
@@ -548,8 +587,10 @@ impl CompareConfig {
                     r.field
                 );
             }
-            if r.rule == FieldRuleKind::OracleCoinbaseCountOne
-                && r.field != "transactions.totalCount"
+            if matches!(
+                r.rule,
+                FieldRuleKind::OracleCoinbaseCountOne | FieldRuleKind::OracleMissingBlocks
+            ) && r.field != "transactions.totalCount"
             {
                 bail!(
                     "graphql.field_rules: {:?} takes `transactions.totalCount`, not {:?}",
@@ -911,6 +952,53 @@ field_rules = [
             text.replace("\" }", "\", ours = \"1\" }"),
             // A root that is not `transactions` could never apply: refused at load.
             text.replace("\"transactions.totalCount\"", "\"transfers.totalCount\""),
+        ] {
+            let c: CompareConfig = toml::from_str(&bad).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// The deploy line of `oracle_missing_blocks` parses and validates with the pinned
+    /// ceilings (3,795 + 50 over all chains; chain pins as keys "0".."19"); another field or
+    /// a bad chain key is refused.
+    #[test]
+    fn oracle_missing_blocks_rule_parses_and_validates() {
+        let line = r#"{ field = "transactions.totalCount", rule = "oracle_missing_blocks" }"#;
+        let text = BASE.replace(
+            "[node]",
+            &format!("[graphql]\nfield_rules = [\n  {line},\n]\n[node]"),
+        );
+        let c: CompareConfig = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            c.graphql.field_rules[0].rule,
+            FieldRuleKind::OracleMissingBlocks
+        );
+        assert_eq!(c.graphql.stock_missing_blocks_max_excess, 3_845);
+        assert_eq!(
+            c.graphql.stock_missing_blocks_max_excess_by_chain["0"],
+            2_944
+        );
+        assert_eq!(
+            c.graphql.stock_missing_blocks_max_excess_by_chain["19"],
+            660
+        );
+        assert!(!c
+            .graphql
+            .stock_missing_blocks_max_excess_by_chain
+            .contains_key("5"));
+        let pins = text.replace(
+            "field_rules = [",
+            "stock_missing_blocks_max_excess_by_chain = { \"3\" = 20 }\nfield_rules = [",
+        );
+        let c: CompareConfig = toml::from_str(&pins).unwrap();
+        c.validate().unwrap();
+        for bad in [
+            text.replace("\"transactions.totalCount\"", "\"transfers.totalCount\""),
+            text.replace("\"transactions.totalCount\"", "\"networkInfo.totalCount\""),
+            pins.replace("\"3\" = 20", "\"20\" = 20"),
+            pins.replace("\"3\" = 20", "\"03\" = 20"),
+            pins.replace("\"3\" = 20", "\"c3\" = 20"),
         ] {
             let c: CompareConfig = toml::from_str(&bad).unwrap();
             assert!(c.validate().is_err(), "{bad}");
