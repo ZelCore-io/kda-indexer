@@ -536,9 +536,12 @@ wrong. Each entry names the function and the read in `node_read`:
   a transfer's accounts and exact amount, an event's name and params, a search row's result
   and continuation; a kda-txs `/v1/txs` row, one per request key on each side, by the
   canonical header at its chain and height being ours' block and not stock's, ours'
-  `blockTime` its `creationTime`, ours' events that block's payload output events for the
-  request key, all also in stock's copy, and every other field equal to stock's copy), else
-  both stay. No other rule then takes ours' row out on its block
+  `blockTime` its `creationTime`, then ours' whole row proven on the node as
+  `kdatxs-missing-node` proves one: payload output, `/poll`, signed command, events in
+  order; stock's copy only needs the same request key, chain and height), else both stay.
+  Where ours lists no row at the chain and height of an account or `/v1/txs` page's stock
+  row, that row stays unless the canonical block's payload has no tx of its request key
+  naming the page's account. No other rule then takes ours' row out on its block
   alone when a page edge cuts stock's copy: `cwd-missing-node` proves an account row field
   by field on the node's `/poll`, and `kdatxs-missing-node` / `kdatxs-gap` refuse a `/v1/txs`
   row whose request key kda-txs lists at all, so the record fails
