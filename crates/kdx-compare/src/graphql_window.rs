@@ -3622,21 +3622,24 @@ Rejection::Refuted,
             ));
             continue;
         }
+        // Under `isCoinbase: true` a row at the same creationTime as stock's last row may sit
+        // inside stock's page by tie-break (an order the harness does not model): only a
+        // strictly earlier (later, ascending) row counts as outside.
+        let strict = w.filter.coinbase == Some(true) && ra.id.kind == Some(Kind::Tx);
         let outside = p.b_cut
             && match (ct(ra), b_last) {
-                (Some(t), Some((lo, _))) => {
-                    if w.asc {
-                        t >= lo
-                    } else {
-                        t <= lo
-                    }
-                }
+                (Some(t), Some((lo, _))) => match (w.asc, strict) {
+                    (true, false) => t >= lo,
+                    (true, true) => t > lo,
+                    (false, false) => t <= lo,
+                    (false, true) => t < lo,
+                },
                 _ => false,
             };
         // Under `isCoinbase: true` only a row whose order puts it outside the oracle's page
         // settles: one inside it that the oracle lacks stays a diff (the coinbase rows'
         // place in stock's creationTime order is not modelled, so a gap there proves nothing).
-        if !outside && w.filter.coinbase == Some(true) && ra.id.kind == Some(Kind::Tx) {
+        if !outside && strict {
             d.rejected.push((
                 Some(ra.edge.clone()),
                 None,

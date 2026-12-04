@@ -188,7 +188,9 @@ impl Ctx {
         }
         self.canonical_reread(c, h, st).await.ok_or_else(|| {
             format!(
-                "no canonical header at chain {c} height {h} (read failed, cap or above the cut)"
+                "{}canonical header at chain {c} height {h}: none (read failed, cap or above \
+                 the cut)",
+                super::orphan_rows::NODE_READ
             )
         })
     }
@@ -488,7 +490,9 @@ impl Ctx {
                         rb["blockTime"] = ra.get("blockTime").cloned().unwrap_or_default();
                     }
                 }
-                Err(why) => tracing::debug!(%why, rk, "recent orphan block refused"),
+                Err(why) => {
+                    super::orphan_rows::log_refusal("cwd-recent-orphan-block", "recent", &rk, &why)
+                }
             }
         }
         for i in drop.into_iter().rev() {
@@ -528,7 +532,13 @@ impl Ctx {
         }
         let p = self
             .h7_poll(c, rk, st)
-            .await?
+            .await
+            .map_err(|e| {
+                format!(
+                    "{}/poll of {rk} at chain {c} height {h}: {e}",
+                    super::orphan_rows::NODE_READ
+                )
+            })?
             .ok_or_else(|| format!("the node's /poll does not know {rk} on chain {c}"))?;
         if p.pointer("/metaData/blockHash").and_then(Value::as_str) != Some(ours) {
             return Err(format!(

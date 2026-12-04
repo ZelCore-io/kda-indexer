@@ -108,6 +108,23 @@ async fn ccp_coinbase_row_inside_stocks_page_stays_a_diff() {
     );
 }
 
+/// B: ours' u3 has the same creationTime (10:04) as stock's last row u4, so stock's
+/// tie-break may hold it inside the page: a diff. RED with a non-strict page edge (`<=`).
+#[tokio::test]
+async fn ccp_coinbase_row_at_stocks_last_time_stays_a_diff() {
+    let (un, note) = cb_run(
+        cb_node("B100", &format!("{T}04:00Z")),
+        &[("u1", "05:00"), ("u4", "04:00"), ("u3", "04:00")],
+        &[("u1", "05:00"), ("u4", "04:00")],
+    )
+    .await;
+    assert!(!un.is_empty(), "{note}");
+    assert!(
+        note.contains("inside the oracle's page under isCoinbase"),
+        "{note}"
+    );
+}
+
 /// B: the ours-only row outside stock's page fails the node proof: the node's /poll puts u3
 /// in another block, or its command's creationTime is not ours'. Both diffs.
 #[tokio::test]

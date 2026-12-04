@@ -2226,3 +2226,46 @@ async fn ccp_recent_duplicate_negatives_stay_diffs() {
         assert_eq!(class, "diff", "{why}: {paths:?}");
     }
 }
+
+/// A, a single stock copy at RH - 1 whose block is the canonical header at its own height:
+/// not an orphan, so a diff. RED with the `hb != h` canonical check on stock's block reverted.
+#[tokio::test]
+async fn ccp_recent_single_copy_canonical_at_its_height_stays_a_diff() {
+    let mut stock = recent("wK2Dw", T_REST);
+    stock[0]["blockHash"] = json!("ORPH1");
+    stock[0]["height"] = json!(RH - 1);
+    let (class, _, paths, _) =
+        recent_compare(recent_node_below("ORPH1"), recent("wK2Dw", T_REST), stock).await;
+    assert_eq!(class, "diff", "{paths:?}");
+}
+
+/// A, the node's cut moves mid-proof: the compare's first cut tops at `tip` (RH - 1), below
+/// ours' height, so the canonical read at RH re-reads the cut (now at RH). The proof spans
+/// two cuts and refuses. With the cut fixed above RH the same rows settle. RED with the
+/// `cut_rereads` check reverted.
+#[tokio::test]
+async fn ccp_recent_cut_moved_mid_proof_refuses() {
+    for (tip, want) in [(RH + 50, "allowlisted"), (RH - 1, "diff")] {
+        let cut = Arc::new(Mutex::new(0u64));
+        let mut node = recent_node_below("PARNT");
+        node.tip = tip;
+        node.moving_cut = Some(cut.clone());
+        let mut stock = recent("wK2Dw", T_REST);
+        stock[0]["blockHash"] = json!("ORPH1");
+        stock[0]["height"] = json!(RH - 1);
+        let out = tempfile::tempdir().unwrap();
+        let a = SideMock {
+            recent: recent("wK2Dw", T_REST),
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            recent: stock,
+            ..SideMock::default()
+        };
+        let (ctx, _) = setup(node, a, b, out.path()).await;
+        // The run's own cut reads at setup do not count: the compare's first cut is at `tip`.
+        *cut.lock().unwrap() = 0;
+        let (class, _, paths) = compare(&ctx, "/txs/recent").await;
+        assert_eq!(class, want, "tip {tip}: {paths:?}");
+    }
+}
