@@ -44,16 +44,25 @@
 //! compare and every field of theirs, nested lists included, is compared as usual.
 //!
 //! **The block hash (`/txs/recent`).** chainweb-data can serve a recent tx in an orphaned
-//! block. For a row both sides list once by request key, a `blockHash` difference is accepted
-//! only when both rows name the same chain and height, the node's `/poll` puts the request key
-//! in ours' block (and at that height when it reports one), and ours' block is the canonical
-//! header at that (chain, height), so stock's block is not. Stock's copy is the orphan's
+//! block, at ours' height or another one (seen live 2026-12-04: one height lower), and can
+//! list the tx twice: once in ours' block and once in the orphan. For a request key ours lists
+//! exactly once, and stock once or twice (then one copy in ours' block), a stock copy in
+//! another block on the same chain is accepted as an orphan copy only when the node's `/poll`
+//! puts the request key in ours' block (and at ours' height when it reports one), ours' block
+//! is the canonical header at ours' (chain, height), and, when stock's copy is at another
+//! height, stock's block is not the canonical header at its own height (both reads on one
+//! cut). Stock's copy is the orphan's
 //! execution, so the fields that depend on the block are proven on the node, not against it:
 //! ours' `result` is the `/poll` outcome (`success` = `TxSucceeded`, `failure` = `TxFailed`),
 //! ours' `continuation` is the `/poll` one (strict JSON equality), and ours' `blockTime` is
 //! the canonical header's `creationTime` to the microsecond, also when it equals stock's. Then
-//! stock's row takes ours' `blockHash` (and `blockTime` when it differs), and every other
-//! field still compares: a row that differs anywhere else stays a diff.
+//! a single stock row takes ours' `blockHash`, `height` (and `blockTime` when it differs),
+//! and every other field still compares: a row that differs anywhere else stays a diff. A
+//! duplicate orphan copy leaves stock's answer, and stock's copy in ours' block compares
+//! with ours' row on every field. Stock's other copies (three or more), ours listing the key
+//! twice, a copy on another chain, or no node all stay diffs. `/txs/events` orphan copies
+//! are `oracle-orphan-rows`' (`run/orphan_rows.rs`), which proves ours' event row against the
+//! canonical block's payload.
 
 use std::collections::BTreeMap;
 
@@ -405,7 +414,7 @@ impl Ctx {
     }
 
     /// The block-hash class on `/txs/recent` rows (module docs): returns its visible hit when
-    /// at least one row of `vb` was settled (and rewritten).
+    /// at least one row of `vb` was settled (rewritten, or a duplicate orphan copy removed).
     pub(crate) async fn recent_orphan_blocks(
         &self,
         va: &Value,
@@ -415,19 +424,23 @@ impl Ctx {
             return None;
         };
         let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
-        let once = |xs: &[Value], rk: &str| {
+        let count = |xs: &[Value], rk: &str| {
             xs.iter()
                 .filter(|r| s(r, "requestKey").as_deref() == Some(rk))
                 .count()
-                == 1
         };
         let mut st = Reads::default();
         let (mut tried, mut done) = (0usize, Vec::new());
+        // Stock's duplicate orphan copies to remove (indexes into `xb`).
+        let mut drop: Vec<usize> = Vec::new();
         for i in 0..xb.len() {
             let Some(rk) = s(&xb[i], "requestKey") else {
                 continue;
             };
-            if !once(xa, &rk) || !once(xb, &rk) {
+            // Ours lists the tx exactly once; stock once, or twice with one copy in ours'
+            // block (the canonical-equal copy, which stays and compares on every field).
+            let n_b = count(xb, &rk);
+            if count(xa, &rk) != 1 || !(1..=2).contains(&n_b) {
                 continue;
             }
             let ra = xa
@@ -440,6 +453,16 @@ impl Ctx {
             if abh == bbh {
                 continue;
             }
+            let dup = n_b == 2;
+            if dup {
+                let other = xb
+                    .iter()
+                    .enumerate()
+                    .find(|(j, r)| *j != i && s(r, "requestKey").as_deref() == Some(rk.as_str()));
+                if other.and_then(|(_, r)| s(r, "blockHash")).as_deref() != Some(abh.as_str()) {
+                    continue;
+                }
+            }
             if tried >= RECENT_MAX_ROWS {
                 break;
             }
@@ -448,16 +471,28 @@ impl Ctx {
                 Ok(time) => {
                     let rb = &mut xb[i];
                     let stock_time = rb.get("blockTime").cloned();
+                    let stock_height = rb.get("height").cloned();
+                    done.push(json!({"requestKey": rk, "chain": row_chain(ra),
+                        "height": row_height(ra), "ours": abh, "stock": bbh,
+                        "stockHeight": stock_height, "duplicate": dup,
+                        "stockBlockTime": if time || dup { stock_time } else { None }}));
+                    if dup {
+                        drop.push(i);
+                        continue;
+                    }
                     rb["blockHash"] = Value::String(abh.clone());
+                    if let Some(h) = ra.get("height") {
+                        rb["height"] = h.clone();
+                    }
                     if time {
                         rb["blockTime"] = ra.get("blockTime").cloned().unwrap_or_default();
                     }
-                    done.push(json!({"requestKey": rk, "chain": row_chain(ra),
-                        "height": row_height(ra), "ours": abh, "stock": bbh,
-                        "stockBlockTime": if time { stock_time } else { None }}));
                 }
                 Err(why) => tracing::debug!(%why, rk, "recent orphan block refused"),
             }
+        }
+        for i in drop.into_iter().rev() {
+            xb.remove(i);
         }
         (!done.is_empty()).then(|| DiffEntry {
             path: RECENT_ORPHAN_BLOCK_PATH.into(),
@@ -479,9 +514,14 @@ impl Ctx {
         let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
             return Err("ours' row has no chain or height".into());
         };
-        if row_chain(rb) != Some(c) || row_height(rb) != Some(h) {
-            return Err("stock's row is at another chain or height".into());
+        if row_chain(rb) != Some(c) {
+            return Err("stock's row is on another chain".into());
         }
+        // Both canonical reads on one cut: a re-read cut partway refuses.
+        let cut0 = st.cut_rereads();
+        let Some(hb) = row_height(rb) else {
+            return Err("stock's row has no height".into());
+        };
         let ours = ra.get("blockHash").and_then(Value::as_str).unwrap_or("");
         if !self.take_orph_read() {
             return Err("the orphan classes' run cap is reached".into());
@@ -527,6 +567,20 @@ impl Ctx {
             return Err(format!(
                 "ours' block {ours} is not canonical at chain {c} height {h}"
             ));
+        }
+        // Stock's block at another height: not the canonical header at its own height (at
+        // ours' height it differs from ours', the canonical one).
+        if hb != h {
+            let theirs = rb.get("blockHash").and_then(Value::as_str).unwrap_or("");
+            let hdb = self.orph_canonical(c, hb, st).await?;
+            if hdb.get("hash").and_then(Value::as_str) == Some(theirs) {
+                return Err(format!(
+                    "stock's block {theirs} is canonical at chain {c} height {hb}"
+                ));
+            }
+        }
+        if st.cut_rereads() != cut0 {
+            return Err("the node's cut moved during the proof".into());
         }
         // Ours' blockTime is always the canonical header's, also when stock's (the orphan's)
         // equals it: equal to stock's proves nothing.

@@ -17,6 +17,7 @@ use crate::gen::{Origin, Request};
 use crate::graphql_window::Reads;
 
 mod bal;
+mod ccp_gql;
 mod e2b;
 mod e3b;
 mod fullrow;
@@ -99,6 +100,8 @@ pub(super) struct SideMock {
     pub truncated: bool,
     pub recent: Value,
     pub coins: String,
+    /// `/txs/events` answer (any query).
+    pub events: Value,
 }
 
 async fn serve(app: Router) -> String {
@@ -364,6 +367,10 @@ async fn side_server(s: SideMock) -> String {
         .route(
             "/coins",
             get(|State(s): State<SideMock>| async move { s.coins.clone() }),
+        )
+        .route(
+            "/txs/events",
+            get(|State(s): State<SideMock>| async move { Json(s.events.clone()) }),
         )
         .with_state(s);
     serve(app).await

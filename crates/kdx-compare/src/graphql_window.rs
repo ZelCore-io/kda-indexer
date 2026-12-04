@@ -2098,6 +2098,10 @@ pub struct Filter {
     pub rk: Option<String>,
     /// `publicKey`, checked against the signers of the node's command.
     pub public_key: Option<String>,
+    /// `transactions(isCoinbase:)` as a literal `true`/`false` or a set boolean variable
+    /// ([`coinbase_arg`]). It stays in `unchecked` too: only the window referee reads it
+    /// ([`Filter::outside_window`]), every other rule still refuses it.
+    pub coinbase: Option<bool>,
     /// The root's other arguments with a non-null value or a literal (`first`,
     /// `after`, `last` and `before` aside). The harness does not check them, so they refuse
     /// the ours-only excuse.
@@ -2525,6 +2529,28 @@ fn unchecked_args(
     out
 }
 
+/// The value of root `root`'s `isCoinbase` argument: a literal `true` or `false`, or a
+/// variable set to a boolean. `None` when it is absent, null, a variable left to a default,
+/// or anything else (it then stays an unchecked argument).
+fn coinbase_arg(
+    query: Option<&str>,
+    root: Option<&str>,
+    vars: &Map<String, Value>,
+) -> Option<bool> {
+    let (q, root) = (query?, root?);
+    let (_, value) = root_args(q, root)?
+        .into_iter()
+        .find(|(name, _)| name == "isCoinbase")?;
+    match value.strip_prefix('$') {
+        Some(var) => vars.get(var)?.as_bool(),
+        None => match value.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+    }
+}
+
 fn params_filter(t: &str) -> Result<Vec<Value>, String> {
     let bad = || format!("a parametersFilter the harness cannot read: {t}");
     let v: Value = serde_json::from_str(t).map_err(|_| bad())?;
@@ -2568,8 +2594,27 @@ impl Filter {
             block: s("blockHash"),
             rk: s("requestKey"),
             public_key: s("publicKey"),
+            coinbase: coinbase_arg(query, root, vars),
             unchecked: root.map_or_else(Vec::new, |_| unchecked_args(query, root, vars)),
         }
+    }
+
+    /// [`Filter::outside`] for the window referee, which also models `isCoinbase: true` on
+    /// `transactions` (stock's semantics, docs/graphql.md: it drops its `sender !=
+    /// 'coinbase'` filter and nothing else, so the list is the user txs the other filters
+    /// keep plus the coinbase rows; the node counts the block's txs plus one). A row of that
+    /// list passes the flag itself; every other filter is checked as usual. `isCoinbase:
+    /// false` and any other root still refuse.
+    pub fn outside_window(&self, r: &Row, h: Option<u64>, v: &Verdict) -> Option<String> {
+        if self.coinbase == Some(true)
+            && r.id.kind == Some(Kind::Tx)
+            && self.unchecked.iter().any(|a| a == "isCoinbase")
+        {
+            let mut f = self.clone();
+            f.unchecked.retain(|a| a != "isCoinbase");
+            return f.outside(r, h, v);
+        }
+        self.outside(r, h, v)
     }
 
     /// Why a canonical ours-only row is outside the filter, if it is: by the row's own fields
@@ -3545,7 +3590,7 @@ Rejection::Refuted,
                 continue;
             }
         }
-        let outside_filter = w.filter.outside(ra, ha[i], v);
+        let outside_filter = w.filter.outside_window(ra, ha[i], v);
         if let Some(why) = outside_filter {
             d.rejected.push((
                 Some(ra.edge.clone()),
@@ -3588,6 +3633,18 @@ Rejection::Refuted,
                 }
                 _ => false,
             };
+        // Under `isCoinbase: true` only a row whose order puts it outside the oracle's page
+        // settles: one inside it that the oracle lacks stays a diff (the coinbase rows'
+        // place in stock's creationTime order is not modelled, so a gap there proves nothing).
+        if !outside && w.filter.coinbase == Some(true) && ra.id.kind == Some(Kind::Tx) {
+            d.rejected.push((
+                Some(ra.edge.clone()),
+                None,
+                "an ours-only row inside the oracle's page under isCoinbase: true".into(),
+                Rejection::Unchecked,
+            ));
+            continue;
+        }
         let why = if outside {
             "outside-oracle-window"
         } else {
