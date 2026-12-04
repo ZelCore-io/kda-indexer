@@ -109,15 +109,20 @@ pub struct GraphqlConfig {
     /// stays inside its budget). A list it cannot finish within it stays a diff, marked as a
     /// harness limit.
     pub list_page_budget: usize,
-    /// Field rule `oracle_missing_blocks`: the most ours' all-history `transactions`
-    /// `totalCount` (all chains) may exceed stock's. Pinned 2026-12-04: stock lacks whole
-    /// canonical blocks (3,795 transactions over all chains), plus 50 for tip skew. The gap
-    /// does not grow: both index new blocks.
-    pub stock_missing_blocks_max_excess: u64,
+    /// Field rule `oracle_missing_blocks`: the expected excess of ours' all-history
+    /// `transactions` `totalCount` (all chains) over stock's. Measured 2026-12-04 (3,795):
+    /// stock lacks whole canonical blocks. Accepted only in the band
+    /// `pin - MISSING_BLOCKS_LOW_SLACK ..= pin + stock_missing_blocks_margin`. Must be
+    /// re-measured if stock is ever reindexed.
+    pub stock_missing_blocks_pin: u64,
+    /// The band's high side over `stock_missing_blocks_pin` (all chains), for tip skew.
+    pub stock_missing_blocks_margin: u64,
     /// Field rule `oracle_missing_blocks` on a count of one chain (`chainId` alone): the
-    /// chain's own ceiling, keyed by chain id ("0".."19"). A chain with no pin is never
-    /// explained. Pinned 2026-12-04, each the chain's gap plus 50 for tip skew.
-    pub stock_missing_blocks_max_excess_by_chain: BTreeMap<String, u64>,
+    /// chain's expected excess, keyed by chain id ("0".."19"). Measured 2026-12-04 on all 20
+    /// chains. A chain pinned at 0, or with no pin, is never explained.
+    pub stock_missing_blocks_pin_by_chain: BTreeMap<String, u64>,
+    /// The band's high side over a chain's pin.
+    pub stock_missing_blocks_chain_margin: u64,
 }
 
 /// One per-field normaliser: at `field`, a difference that `rule` explains is
@@ -239,11 +244,14 @@ pub enum FieldRuleKind {
     /// all-history count (no argument with a value but paging, or `chainId` alone) where
     /// stock lacks whole canonical blocks (three windows of 2025-10-01, 2025-10-13 and
     /// 2026-02-05; node-checked by hand on 2026-12-04). Explained only when ours is above
-    /// stock, the excess is at most the pinned ceiling (`stock_missing_blocks_max_excess`, or
-    /// the chain's own pin in `stock_missing_blocks_max_excess_by_chain`; a chain with no pin
-    /// is never explained) and stock's count is not below the highest stock count this run
-    /// has seen for the same scope. Ours at or below stock, an excess above the ceiling, any
-    /// other filter or an alias stays a diff. Visible hit `/~oracle-missing-blocks`.
+    /// stock by an excess inside the band around the measured pin
+    /// (`stock_missing_blocks_pin` with `stock_missing_blocks_margin`, or the chain's pin in
+    /// `stock_missing_blocks_pin_by_chain` with `stock_missing_blocks_chain_margin`): at
+    /// least the pin less 5 (`MISSING_BLOCKS_LOW_SLACK`), at most the pin plus the margin. A
+    /// chain pinned at 0 or with no pin is never explained, nor is a stock count below the
+    /// highest one this run has seen for the same scope. Ours at or below stock, an excess
+    /// outside the band, any other filter or an alias stays a diff. Visible hit
+    /// `/~graphql-oracle-missing-blocks`.
     OracleMissingBlocks,
 }
 
@@ -290,18 +298,17 @@ impl Default for GraphqlConfig {
             redraws: 4,
             field_rules: Vec::new(),
             list_page_budget: 40,
-            stock_missing_blocks_max_excess: 3_795 + 50,
-            // Chains 0, 19, 2 and 1 (+2894, +610, about +142, +105); the other chains' gaps
-            // (+1 to +12) are not pinned one by one.
-            stock_missing_blocks_max_excess_by_chain: [
-                ("0", 2_894 + 50),
-                ("1", 105 + 50),
-                ("2", 142 + 50),
-                ("19", 610 + 50),
+            stock_missing_blocks_pin: 3_795,
+            stock_missing_blocks_margin: 50,
+            // Measured 2026-12-04, ours minus stock per chain (sum 3,795).
+            stock_missing_blocks_pin_by_chain: [
+                2_894, 105, 140, 6, 12, 5, 2, 1, 1, 1, 1, 3, 1, 2, 3, 1, 2, 3, 2, 610,
             ]
             .into_iter()
+            .enumerate()
             .map(|(c, n)| (c.to_string(), n))
             .collect(),
+            stock_missing_blocks_chain_margin: 10,
         }
     }
 }
@@ -559,11 +566,11 @@ impl CompareConfig {
         if self.graphql.node_step_ms == 0 {
             bail!("graphql.node_step_ms must be > 0");
         }
-        for c in self.graphql.stock_missing_blocks_max_excess_by_chain.keys() {
+        for c in self.graphql.stock_missing_blocks_pin_by_chain.keys() {
             if c.parse::<u8>()
                 .map_or(true, |n| n > 19 || n.to_string() != *c)
             {
-                bail!("graphql.stock_missing_blocks_max_excess_by_chain: bad chain id {c:?}");
+                bail!("graphql.stock_missing_blocks_pin_by_chain: bad chain id {c:?}");
             }
         }
         for r in &self.graphql.field_rules {
@@ -958,9 +965,9 @@ field_rules = [
         }
     }
 
-    /// The deploy line of `oracle_missing_blocks` parses and validates with the pinned
-    /// ceilings (3,795 + 50 over all chains; chain pins as keys "0".."19"); another field or
-    /// a bad chain key is refused.
+    /// The deploy line of `oracle_missing_blocks` parses and validates with the measured
+    /// pins (3,795 over all chains, margin 50; all 20 chains pinned as keys "0".."19",
+    /// margin 10); another field or a bad chain key is refused.
     #[test]
     fn oracle_missing_blocks_rule_parses_and_validates() {
         let line = r#"{ field = "transactions.totalCount", rule = "oracle_missing_blocks" }"#;
@@ -974,22 +981,24 @@ field_rules = [
             c.graphql.field_rules[0].rule,
             FieldRuleKind::OracleMissingBlocks
         );
-        assert_eq!(c.graphql.stock_missing_blocks_max_excess, 3_845);
+        let g = &c.graphql;
         assert_eq!(
-            c.graphql.stock_missing_blocks_max_excess_by_chain["0"],
-            2_944
+            (g.stock_missing_blocks_pin, g.stock_missing_blocks_margin),
+            (3_795, 50)
         );
+        assert_eq!(g.stock_missing_blocks_chain_margin, 10);
+        assert_eq!(g.stock_missing_blocks_pin_by_chain.len(), 20);
+        assert_eq!(g.stock_missing_blocks_pin_by_chain["0"], 2_894);
+        assert_eq!(g.stock_missing_blocks_pin_by_chain["2"], 140);
+        assert_eq!(g.stock_missing_blocks_pin_by_chain["19"], 610);
+        // The chain pins add up to the all-chain pin.
         assert_eq!(
-            c.graphql.stock_missing_blocks_max_excess_by_chain["19"],
-            660
+            g.stock_missing_blocks_pin_by_chain.values().sum::<u64>(),
+            g.stock_missing_blocks_pin
         );
-        assert!(!c
-            .graphql
-            .stock_missing_blocks_max_excess_by_chain
-            .contains_key("5"));
         let pins = text.replace(
             "field_rules = [",
-            "stock_missing_blocks_max_excess_by_chain = { \"3\" = 20 }\nfield_rules = [",
+            "stock_missing_blocks_pin_by_chain = { \"3\" = 20 }\nfield_rules = [",
         );
         let c: CompareConfig = toml::from_str(&pins).unwrap();
         c.validate().unwrap();
