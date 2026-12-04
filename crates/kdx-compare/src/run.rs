@@ -3424,6 +3424,21 @@ impl Ctx {
                 .canon_cached(&mut canon_at, &mut checks, c, h)
                 .await
                 .is_some_and(|ch| ch == Some(abh));
+            // An account's page (/txs/account, /v1/txs) where ours lists no row of this tx but
+            // another row at (c, h): the canonical block may still hold this tx touching the
+            // account, a row ours lacks. Stock's orphan copy stays unless the canonical
+            // payload shows no such tx, as in the second arm below.
+            if let (true, Some((route, path)), Some(rk)) = (orphan[i], route, s(r, "requestKey")) {
+                if rk != "<coinbase>"
+                    && !a_block.contains_key(&rk)
+                    && matches!(route, RouteKind::Account | RouteKind::V1Txs)
+                {
+                    let account = path_account(route, path);
+                    orphan[i] = !self
+                        .canon_block_may_list(&mut canon_at, &mut checks, c, h, &rk, &account)
+                        .await;
+                }
+            }
         }
         // B rows (coinbase or not) at a (chain, height) where A lists no row: an orphan when
         // the node's canonical block there is another one (seen live: 99cb7008...?chain=1,

@@ -1446,6 +1446,71 @@ async fn orphan_copy_of_a_tx_ours_lacks_stays() {
     assert!(moved.is_empty(), "{moved:?}");
 }
 
+/// The review's L1 probe, round 2 (`/v1/txs`): ours lists another tx (`t1`) in the canonical
+/// block at the (chain, height) of stock's orphan copy, but no row of the copy's tx, which
+/// the canonical block holds touching the page's account. Ours lacks that row: stock's copy
+/// stays in the compare. With the canonical block not holding the copy's tx, it moves; with
+/// the payload unreadable, it stays. RED with the canonical payload check of the `a_at` path
+/// reverted.
+#[tokio::test]
+async fn v1txs_orphan_copy_beside_another_row_of_ours_stays() {
+    const T2: &str = "t2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let (node, ours, stock) = v1_pair();
+    let mut other_ours = ours;
+    other_ours["requestKey"] = json!(T1);
+    let (moved, va, vb) = pair_run(
+        node.clone(),
+        RouteKind::V1Txs,
+        json!([other_ours.clone()]),
+        json!([stock.clone()]),
+    )
+    .await;
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(
+        (va, vb),
+        (json!([other_ours.clone()]), json!([stock.clone()]))
+    );
+    // A tx of the orphan the canonical block does not hold: moved.
+    let mut gone = stock.clone();
+    gone["requestKey"] = json!(T2);
+    let (moved, _, vb) = pair_run(
+        node.clone(),
+        RouteKind::V1Txs,
+        json!([other_ours.clone()]),
+        json!([gone.clone()]),
+    )
+    .await;
+    assert_eq!((moved, vb), (vec![gone], json!([])));
+    // The canonical payload unreadable: stays.
+    let mut n = node;
+    n.payloads.clear();
+    let (moved, _, _) = pair_run(n, RouteKind::V1Txs, json!([other_ours]), json!([stock])).await;
+    assert!(moved.is_empty(), "{moved:?}");
+}
+
+/// The review's L1 probe, round 2 (`/txs/account`): two transfers of the account in one
+/// canonical block, ours lists only `t1`'s, stock lists the other tx's in the orphan `Y`.
+/// Ours lacks that row: stock's copy stays in the compare. RED with the canonical payload
+/// check of the `a_at` path reverted.
+#[tokio::test]
+async fn account_orphan_copy_beside_another_row_of_ours_stays() {
+    let (node, ours, stock) = v1_pair();
+    let mut a = xrow(ours["blockHash"].as_str().unwrap(), 1, "0.25", T_REST);
+    a["fromAccount"] = json!(fullrow::ACCT);
+    let mut x = xrow(BY, 0, "1.5", T_ORPH);
+    x["requestKey"] = stock["requestKey"].clone();
+    x["fromAccount"] = json!(fullrow::ACCT);
+    let out = tempfile::tempdir().unwrap();
+    let (ctx, _) = setup(node, SideMock::default(), SideMock::default(), out.path()).await;
+    let (mut va, mut vb) = (json!([a.clone()]), json!([x.clone()]));
+    let path = "/txs/account/k:5fd26d23?token=coin";
+    let moved = ctx
+        .oracle_orphans_rows(&RouteKind::Account, path, &mut va, &mut vb)
+        .await;
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!((va, vb), (json!([a]), json!([x])));
+}
+
 /// `/txs/search`, the oracle-gap arm: ours' row in the canonical block (the node serves the
 /// tx in full), stock's orphan copy in `Y` moved out. Ours' `result` must be the node's /poll outcome: a carried-over `TxFailed`
 /// (the orphan's) is refused. RED with the result check reverted.
