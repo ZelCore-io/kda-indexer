@@ -22,9 +22,13 @@
 //! - any other field on either side refuses (an unknown field could depend on the block).
 //!
 //! Every key of ours' rows of the request key must pair with exactly one stock orphan copy
-//! and the other way round. Coinbase rows (no request key to poll) and `/v1/txs` rows (the
-//! whole tx output: `gas`, `logs`, `txid`, `metadata`, ... which `/poll` does not carry as
-//! ours renders it) are refused. A refusal keeps ours' rows and stock's copies in the compare,
+//! and the other way round. Event coinbase rows (no request key to poll) are refused. A
+//! `/v1/txs` row (the whole tx output, which `/poll` does not carry as ours renders it) pairs
+//! one to one with stock's copy and is not proven field by field on `/poll`: every field but
+//! `blockHash`, `blockTime` and `events` must equal stock's copy exactly, the canonical header
+//! at its (chain, height) must be ours' block, not stock's, with ours' `blockTime` as its
+//! `creationTime`, and ours' events must be that block's payload output's for the request key,
+//! all of them also in stock's copy ([`v1tx_orphan_pair`]). A refusal keeps ours' rows and stock's copies in the compare,
 //! so the difference fails the record. Reads go through the compare's node read cap, the run's
 //! node budget and the node client's limiter ([`Ctx::h7_poll`], [`Ctx::canon_header`]).
 
@@ -179,11 +183,9 @@ impl Ctx {
             RouteKind::Account => TRANSFER_PROVEN,
             RouteKind::Events => EVENT_PROVEN,
             RouteKind::V1Txs => {
-                return Err(
-                    "a /v1/txs row carries the tx's whole output, which /poll does not \
-                     prove as ours renders it"
-                        .into(),
-                )
+                return self
+                    .v1tx_orphan_pair_proof(rk, ours, copies, cache, checks, budget)
+                    .await
             }
             r => return Err(format!("no field proof for {} rows", r.as_str())),
         };
@@ -321,6 +323,44 @@ impl Ctx {
             }
         }
         Ok(())
+    }
+
+    /// Ours' `/v1/txs` row of `rk` and stock's one orphan copy of it (kda-txs): the canonical
+    /// header at ours' (chain, height) on the cut's branch ([`Ctx::canon_header`], counted in
+    /// `checks`) and that block's payload tx `rk` ([`Ctx::node_payload_tx`], its bytes
+    /// recomputed up to the header's `payloadHash`), then [`v1tx_orphan_pair`]. No header or
+    /// payload read (a failed read, a spent cap) refuses. One row of `budget`.
+    async fn v1tx_orphan_pair_proof(
+        &self,
+        rk: &str,
+        ours: &[&Value],
+        copies: &[&Value],
+        cache: &mut CanonCache,
+        checks: &mut usize,
+        budget: &mut usize,
+    ) -> Result<(), String> {
+        let ([ra], [rb]) = (ours, copies) else {
+            return Err(format!(
+                "ours lists {} /v1/txs rows of {rk}, stock's orphan copies {}",
+                ours.len(),
+                copies.len()
+            ));
+        };
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| format!("over {ORPHAN_PAIR_ROWS} rows to prove in one compare"))?;
+        let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+            return Err(format!("ours' /v1/txs row {rk} has no chain or height"));
+        };
+        let hd = self
+            .canon_header(cache, checks, c, h)
+            .await
+            .flatten()
+            .ok_or_else(|| format!("no canonical header read at chain {c} height {h}"))?;
+        // Before the payload read: a row the header refuses costs no more node reads.
+        v1tx_orphan_block(ra, rb, &hd, rk)?;
+        let tx = self.node_payload_tx(c, &hd, rk, &mut cache.st).await?;
+        v1tx_orphan_pair(ra, rb, &hd, &tx, rk)
     }
 
     /// Ours' coinbase transfer rows (no request key to poll) at `(c, h)` in block `bh`, paired
@@ -850,6 +890,133 @@ pub(crate) fn v1tx_row_proof(
     Ok(())
 }
 
+/// `/v1/txs` rows (`TxDetail`): the fields of ours' row that can differ from stock's orphan
+/// copy, each proven on the node by [`v1tx_orphan_pair`]. Every other field must equal the
+/// copy's exactly.
+const V1TX_ORPHAN_PROVEN: &[&str] = &["blockHash", "blockTime", "events"];
+
+/// The block half of [`v1tx_orphan_pair`]: the identity (`requestKey`, `chain`, `height`)
+/// equal on both rows and present; `hd`, the canonical header at that (chain, height) on the
+/// cut's branch, is ours' `blockHash` and not stock's, and its `creationTime` is ours'
+/// `blockTime` to the microsecond ([`block_time_is`]).
+fn v1tx_orphan_block(ra: &Value, rb: &Value, hd: &Value, rk: &str) -> Result<(), String> {
+    for k in ["requestKey", "chain", "height"] {
+        let eq = match (ra.get(k), rb.get(k)) {
+            (Some(x), Some(y)) => !x.is_null() && crate::diff::json_exact_eq(x, y),
+            _ => false,
+        };
+        if !eq {
+            return Err(format!("ours' {k} differs from stock's copy of {rk}"));
+        }
+    }
+    if s(ra, "requestKey") != Some(rk) {
+        return Err(format!("ours' row is not {rk}'s"));
+    }
+    let canon = s(hd, "hash").ok_or("the canonical header has no hash")?;
+    if hd.get("chainId").and_then(Value::as_u64) != row_chain(ra).map(u64::from)
+        || hd.get("height").and_then(Value::as_u64) != row_height(ra)
+    {
+        return Err(format!(
+            "the canonical header is not at ours' chain and height of {rk}"
+        ));
+    }
+    if s(ra, "blockHash") != Some(canon) {
+        return Err(format!("ours' block of {rk} is not the canonical {canon}"));
+    }
+    if s(rb, "blockHash").is_none_or(|b| b == canon) {
+        return Err(format!("stock's copy of {rk} is not in another block"));
+    }
+    if !block_time_is(
+        s(ra, "blockTime"),
+        hd.get("creationTime").and_then(Value::as_u64),
+    ) {
+        return Err(format!(
+            "ours' blockTime of {rk} is not the canonical header's creationTime"
+        ));
+    }
+    Ok(())
+}
+
+/// `want` is in `have` as a multiset (each of `want` matched to a distinct one of `have` by
+/// strict JSON equality, [`crate::diff::json_exact_eq`]).
+fn events_within(want: &[Value], have: &[Value]) -> bool {
+    let mut used = vec![false; have.len()];
+    want.iter().all(|w| {
+        let hit = have
+            .iter()
+            .enumerate()
+            .find(|(i, h)| !used[*i] && crate::diff::json_exact_eq(w, h));
+        hit.map(|(i, _)| used[i] = true).is_some()
+    })
+}
+
+/// Ours' `/v1/txs` row `ra` against stock's orphan copy `rb` of request key `rk`, both
+/// normalized for the compare: [`v1tx_orphan_block`] on the canonical header `hd`; every
+/// field but [`V1TX_ORPHAN_PROVEN`] present on both and equal exactly (a field on one side
+/// only refuses); ours' `events` are the canonical block's payload output's for `rk`
+/// ([`payload_output`], read as [`oracle::v1txs_events`] renders them, a modref's `refSpec`
+/// as a set as the compare normalized ours), as a multiset of the same size; stock's
+/// `events` hold all of ours' (seen live: kda-txs lists the orphan's and the canonical
+/// execution's events together, 4 `coin.TRANSFER` where the payload has 2). Any `Err`
+/// keeps both rows in the compare.
+pub(crate) fn v1tx_orphan_pair(
+    ra: &Value,
+    rb: &Value,
+    hd: &Value,
+    tx: &DecodedTx,
+    rk: &str,
+) -> Result<(), String> {
+    v1tx_orphan_block(ra, rb, hd, rk)?;
+    let (Some(ma), Some(mb)) = (ra.as_object(), rb.as_object()) else {
+        return Err(format!("a /v1/txs row of {rk} is not an object"));
+    };
+    for k in ma.keys().chain(mb.keys()) {
+        // The identity is v1tx_orphan_block's.
+        if V1TX_ORPHAN_PROVEN.contains(&k.as_str())
+            || ["requestKey", "chain", "height"].contains(&k.as_str())
+        {
+            continue;
+        }
+        let eq = match (ma.get(k), mb.get(k)) {
+            (Some(x), Some(y)) => crate::diff::json_exact_eq(x, y),
+            _ => false,
+        };
+        if !eq {
+            return Err(format!("ours' {k} differs from stock's copy of {rk}"));
+        }
+    }
+    let out = payload_output(tx, rk)?;
+    match out.get("events") {
+        Some(Value::Array(a))
+            if a.iter()
+                .all(|e| e.get("params").is_some_and(Value::is_array)) => {}
+        None | Some(Value::Null) => {}
+        _ => {
+            return Err(format!(
+                "the payload output's events of {rk} are not a list of events with params"
+            ))
+        }
+    }
+    let mut want = oracle::v1txs_events(out);
+    crate::normalize::refspec_as_set(&mut want);
+    let want = want.as_array().cloned().unwrap_or_default();
+    let (Some(Value::Array(ea)), Some(Value::Array(eb))) = (ma.get("events"), mb.get("events"))
+    else {
+        return Err(format!("a /v1/txs row of {rk} has no events list"));
+    };
+    if ea.len() != want.len() || !events_within(ea, &want) {
+        return Err(format!(
+            "ours' events of {rk} are not the canonical payload output's"
+        ));
+    }
+    if !events_within(ea, eb) {
+        return Err(format!(
+            "stock's orphan copy of {rk} lacks one of the canonical payload output's events"
+        ));
+    }
+    Ok(())
+}
+
 /// A transfer row only ours lists, with no stock copy to pair it with (the `cwd-missing-node`
 /// class, [`Ctx::node_confirms`]), against the node's `/poll` entry `p` for its request key
 /// alone, with no other read: `p` puts the tx in the row's block at the row's height, the
@@ -1233,5 +1400,112 @@ mod tests {
         ));
         tx.output = Value::Null;
         assert!(with_payload_events(&p, &tx, &rk).is_err());
+    }
+
+    /// A `/v1/txs` pair after a reorg: ours' row (the fixture's, in the canonical `bh-1`) with
+    /// the canonical payload output's two events, and stock's copy in the orphan `bh-orph`
+    /// with its own time, listing the orphan's and the canonical execution's events together
+    /// (four, as seen live). Made-up hashes.
+    fn v1_orphan_fixture() -> (Value, Value, Value, DecodedTx, String) {
+        let (mut ra, _, hd, mut tx) = v1tx_fixture(
+            json!({"status": "success", "data": "ok"}),
+            json!({"status": "success", "data": "ok"}),
+        );
+        let rk = tx.hash.to_b64url();
+        let ev = |to: &str, amount: f64| {
+            json!({"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
+                "params": ["k:a", to, amount], "moduleHash": "mh"})
+        };
+        tx.output["events"] = json!([ev("k:b", 1.0), ev("k:m", 0.5)]);
+        ra["events"] = oracle::v1txs_events(&tx.output);
+        let mut rb = ra.clone();
+        rb["blockHash"] = json!("bh-orph");
+        rb["blockTime"] = json!("2023-11-14T22:13:19.521801Z");
+        let mut four = ra["events"].as_array().unwrap().clone();
+        four.extend(four.clone());
+        rb["events"] = Value::Array(four);
+        (ra, rb, hd, tx, rk)
+    }
+
+    /// The live shape: ours in the canonical block at its creationTime with the payload's
+    /// events, stock in the orphan with extra events, every other field equal. Accepted; so
+    /// is stock's copy differing only in block and time.
+    #[test]
+    fn v1_orphan_canonical_matching_ours_is_accepted() {
+        let (ra, rb, hd, tx, rk) = v1_orphan_fixture();
+        assert_eq!(v1tx_orphan_pair(&ra, &rb, &hd, &tx, &rk), Ok(()));
+        let mut same = rb.clone();
+        same["events"] = ra["events"].clone();
+        assert_eq!(v1tx_orphan_pair(&ra, &same, &hd, &tx, &rk), Ok(()));
+    }
+
+    /// Ours' block not the canonical one at its height, stock's block the canonical one, or
+    /// ours' time not the canonical header's: each a difference.
+    #[test]
+    fn v1_orphan_ours_not_canonical_is_a_diff() {
+        let (ra, rb, hd, tx, rk) = v1_orphan_fixture();
+        let mut other = ra.clone();
+        other["blockHash"] = json!("bh-other");
+        assert!(v1tx_orphan_pair(&other, &rb, &hd, &tx, &rk).is_err());
+        let mut canon_b = rb.clone();
+        canon_b["blockHash"] = json!("bh-1");
+        assert!(v1tx_orphan_pair(&ra, &canon_b, &hd, &tx, &rk).is_err());
+        let mut late = ra.clone();
+        late["blockTime"] = rb["blockTime"].clone();
+        assert!(v1tx_orphan_pair(&late, &rb, &hd, &tx, &rk).is_err());
+    }
+
+    /// Ours' events not the canonical payload output's: ours carrying stock's four, ours
+    /// lacking one, ours with another amount (stock holding it too). Each a difference; so is
+    /// stock's copy lacking one of ours' events, or another field differing.
+    #[test]
+    fn v1_orphan_ours_events_not_the_payloads_is_a_diff() {
+        let (ra, rb, hd, tx, rk) = v1_orphan_fixture();
+        let mut four = ra.clone();
+        four["events"] = rb["events"].clone();
+        assert!(v1tx_orphan_pair(&four, &rb, &hd, &tx, &rk).is_err());
+        let mut one = ra.clone();
+        one["events"].as_array_mut().unwrap().pop();
+        assert!(v1tx_orphan_pair(&one, &rb, &hd, &tx, &rk).is_err());
+        let mut amount = ra.clone();
+        amount["events"][1]["params"][2] = json!(0.6);
+        let mut rb_amount = rb.clone();
+        rb_amount["events"][1]["params"][2] = json!(0.6);
+        assert!(v1tx_orphan_pair(&amount, &rb_amount, &hd, &tx, &rk).is_err());
+        let mut short = rb.clone();
+        short["events"] = json!([ra["events"][0].clone()]);
+        assert!(v1tx_orphan_pair(&ra, &short, &hd, &tx, &rk).is_err());
+        let mut gas = rb.clone();
+        gas["gas"] = json!(11);
+        assert!(v1tx_orphan_pair(&ra, &gas, &hd, &tx, &rk).is_err());
+        let mut extra = rb.clone();
+        extra["fee"] = json!(1);
+        assert!(v1tx_orphan_pair(&ra, &extra, &hd, &tx, &rk).is_err());
+    }
+
+    /// No payload output to prove the events on (unreadable, or another tx's): a difference.
+    #[test]
+    fn v1_orphan_without_the_payload_is_a_diff() {
+        let (ra, rb, hd, mut tx, rk) = v1_orphan_fixture();
+        let mut other = tx.clone();
+        other.out_req_key = Some("other".into());
+        assert!(v1tx_orphan_pair(&ra, &rb, &hd, &other, &rk).is_err());
+        tx.output = Value::Null;
+        assert!(v1tx_orphan_pair(&ra, &rb, &hd, &tx, &rk).is_err());
+    }
+
+    /// Stock's copy under another request key, chain or height: a difference.
+    #[test]
+    fn v1_orphan_other_identity_is_a_diff() {
+        let (ra, rb, hd, tx, rk) = v1_orphan_fixture();
+        for (k, v) in [
+            ("requestKey", json!("other-rk")),
+            ("height", json!(101)),
+            ("chain", json!(4)),
+        ] {
+            let mut b = rb.clone();
+            b[k] = v;
+            assert!(v1tx_orphan_pair(&ra, &b, &hd, &tx, &rk).is_err(), "{k}");
+        }
     }
 }

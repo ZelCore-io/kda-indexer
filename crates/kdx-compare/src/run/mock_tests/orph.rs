@@ -1237,17 +1237,88 @@ async fn pair_coinbase_row_needs_the_payload_proof() {
     .await;
 }
 
-/// `/v1/txs` rows carry the whole tx output: refused, both sides kept.
+/// A kda-txs `/v1/txs` row of `t1` in `block` at `time`, with `events` and the tx's other
+/// fields (equal on both sides).
+fn v1row(block: &str, time: &str, events: Value) -> Value {
+    json!({"requestKey": T1, "blockHash": block, "blockTime": time, "chain": 0,
+        "height": RO, "events": events, "gas": 10, "logs": "lg", "result": "ok",
+        "success": true, "txid": 7})
+}
+
+/// The canonical payload's events of `t1` (two coin TRANSFERs), the node's form, and as
+/// `/v1/txs` renders them.
+fn v1_events() -> (Value, Value) {
+    let node = json!([
+        transfer_ev("k:a", "k:b", "1.5"),
+        transfer_ev("k:a", "k:m", "0.25")
+    ]);
+    let rows = crate::oracle::v1txs_events(&json!({ "events": node }));
+    (node, rows)
+}
+
+/// Stock's events: the orphan's and the canonical execution's together (seen live).
+fn doubled(evs: &Value) -> Value {
+    let mut a = evs.as_array().unwrap().clone();
+    a.extend(a.clone());
+    Value::Array(a)
+}
+
+/// `/v1/txs`: ours in the canonical `X` at its creationTime with the payload's events,
+/// stock's only copy in the orphan `Y` with its own time and the events doubled. Proven on
+/// the canonical header and payload: stock's copy goes under `/orphans`, ours leaves. RED
+/// with the `/v1/txs` arm refused again.
 #[tokio::test]
-async fn pair_v1txs_rows_are_refused() {
-    let v1 = |block: &str| json!({"requestKey": T1, "blockHash": block, "chain": 0, "height": RO});
-    assert_refused(
-        pair_node(json!([])),
+async fn pair_v1txs_row_proven_on_the_payload_leaves() {
+    let (node_evs, evs) = v1_events();
+    let stock = v1row(BY, T_ORPH, doubled(&evs));
+    let (moved, va, vb) = pair_run(
+        pair_node(node_evs),
         RouteKind::V1Txs,
-        json!([v1(BX)]),
-        json!([v1(BY)]),
+        json!([v1row(BX, T_REST, evs)]),
+        json!([stock.clone()]),
     )
     .await;
+    assert_eq!(moved, vec![stock]);
+    assert_eq!((va, vb), (json!([]), json!([])));
+}
+
+/// `/v1/txs` near misses, each refused with both rows kept: ours' events carried over from
+/// stock (not the payload's), stock's copy at another height, ours' block not canonical,
+/// no canonical header read, no payload. RED with each check reverted.
+#[tokio::test]
+async fn pair_v1txs_near_misses_are_refused() {
+    let (node_evs, evs) = v1_events();
+    let stock = || json!([v1row(BY, T_ORPH, doubled(&evs))]);
+    let ours = || json!([v1row(BX, T_REST, evs.clone())]);
+    assert_refused(
+        pair_node(node_evs.clone()),
+        RouteKind::V1Txs,
+        json!([v1row(BX, T_REST, doubled(&evs))]),
+        stock(),
+    )
+    .await;
+    let mut higher = v1row(BY, T_ORPH, doubled(&evs));
+    higher["height"] = json!(RO + 1);
+    assert_refused(
+        pair_node(node_evs.clone()),
+        RouteKind::V1Txs,
+        ours(),
+        json!([higher]),
+    )
+    .await;
+    assert_refused(
+        pair_node(node_evs.clone()),
+        RouteKind::V1Txs,
+        json!([v1row(BY, T_REST, evs.clone())]),
+        json!([v1row(BX, T_ORPH, doubled(&evs))]),
+    )
+    .await;
+    let mut node = pair_node(node_evs.clone());
+    node.branch_fail = true;
+    assert_refused(node, RouteKind::V1Txs, ours(), stock()).await;
+    let mut node = pair_node(node_evs);
+    node.payloads.clear();
+    assert_refused(node, RouteKind::V1Txs, ours(), stock()).await;
 }
 
 /// `/txs/search`, the oracle-gap arm: ours' row in the canonical block (the node serves the
@@ -1499,9 +1570,11 @@ async fn pair_self_transfer_is_refused() {
 
 /// The live node-gap arm on `/v1/txs`: both pages full (limit 2) and the cut drops
 /// kda-txs' copy of `u1` in the orphan `o7000105` as its surplus. Ours' `u1` must not then
-/// leave as kdatxs-missing-node: a diff. With no stock copy of `u1` at all, it leaves,
-/// proven whole on the node. RED (allowlisted) with the node-gap arm's stock request-key
-/// check reverted.
+/// leave as kdatxs-missing-node: a diff. The copy differs from ours in `gasLimit` too (the
+/// orphan pairing refuses it, [`orphan_rows::v1tx_orphan_pair`]). With no stock copy of `u1`
+/// at all, it leaves, proven whole on the node; with a copy differing only in its block, it
+/// leaves under `/orphans` (oracle-orphan-rows). RED (allowlisted) with the node-gap arm's
+/// stock request-key check reverted.
 #[tokio::test]
 async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
     use super::e2b::{reads_server, rest_cfg, rest_node};
@@ -1514,13 +1587,18 @@ async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
         super::fullrow::NodeTx::exec(9, 7_000_105, "(coin.transfer \"k:5fd26d23\" \"k:z\" 1.5)");
     let s1 = v1("s1", 7_000_106, "c7000106");
     let e1 = v1("e1", 7_000_104, "c7000104");
-    for (copy, class) in [(false, "allowlisted"), (true, "diff")] {
+    for (copy, class) in [
+        (None, "allowlisted"),
+        (Some(1001), "diff"),
+        (Some(1000), "allowlisted"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let ours = json!([s1, u1.v1_row()]);
         let mut stock = vec![s1.clone()];
-        if copy {
+        if let Some(gas_limit) = copy {
             let mut c = u1.v1_row();
             c["blockHash"] = json!("o7000105");
+            c["gasLimit"] = json!(gas_limit);
             stock.push(c);
         }
         stock.push(e1.clone());
@@ -1538,7 +1616,13 @@ async fn v1txs_live_node_gap_cut_drops_the_orphan_copy_and_is_refused() {
         let o = ctx
             .vs_target(&req, &ctx.targets["a"], &ctx.targets["b"], None)
             .await;
-        assert_eq!(o.class, class, "copy {copy}: {o:?}");
+        assert_eq!(o.class, class, "copy {copy:?}: {o:?}");
+        if copy == Some(1000) {
+            assert!(
+                o.allowlist_ids.contains(&"oracle-orphan-rows".to_string()),
+                "{o:?}"
+            );
+        }
     }
 }
 
