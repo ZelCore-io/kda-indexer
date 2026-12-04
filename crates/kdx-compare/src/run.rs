@@ -478,10 +478,15 @@ fn stock_lists_request_key(stock_rks: &std::collections::HashSet<String>, rows: 
 
 /// The account a `/txs/account/{account}` or `/v1/txs/{account}/...` request names.
 fn query_account(req: &Request) -> String {
-    if req.route == RouteKind::V1Txs {
-        return crate::via_cwd::parse(&req.path_and_query).account;
+    path_account(&req.route, &req.path_and_query)
+}
+
+/// [`query_account`] of a request's `route` and `path_and_query`.
+fn path_account(route: &RouteKind, path_and_query: &str) -> String {
+    if *route == RouteKind::V1Txs {
+        return crate::via_cwd::parse(path_and_query).account;
     }
-    let path = req.path_and_query.split('?').next().unwrap_or("");
+    let path = path_and_query.split('?').next().unwrap_or("");
     path.strip_prefix("/txs/account/")
         .map(crate::via_cwd::pct_decode)
         .unwrap_or_default()
@@ -1530,7 +1535,9 @@ impl Ctx {
         ) && sa == 200
             && sb == 200
         {
-            orphans = self.oracle_orphans_rows(&req.route, &mut va, &mut vb).await;
+            orphans = self
+                .oracle_orphans_rows(&req.route, &req.path_and_query, &mut va, &mut vb)
+                .await;
         }
         // chainweb-data's /txs/recent can list a tx in an orphaned block (seen live:
         // qTm3DYap... chain 14 height 7395953, chainweb-data block G33Rgc_P beside the canonical
@@ -3346,18 +3353,20 @@ impl Ctx {
     /// those copies ([`Ctx::orphan_pair_proof`], `run/orphan_rows.rs`): then ours' rows leave
     /// `va`; else stock's copies go back to `vb` where they were, and the difference stays.
     /// Returns the moved stock rows.
+    /// `path`: the request's path and query (its account and namespace).
     pub(crate) async fn oracle_orphans_rows(
         &self,
         route: &RouteKind,
+        path: &str,
         va: &mut Value,
         vb: &mut Value,
     ) -> Vec<Value> {
-        self.oracle_orphans_in(Some(route), va, vb).await
+        self.oracle_orphans_in(Some((route, path)), va, vb).await
     }
 
     async fn oracle_orphans_in(
         &self,
-        route: Option<&RouteKind>,
+        route: Option<(&RouteKind, &str)>,
         va: &mut Value,
         vb: &mut Value,
     ) -> Vec<Value> {
@@ -3415,6 +3424,21 @@ impl Ctx {
                 .canon_cached(&mut canon_at, &mut checks, c, h)
                 .await
                 .is_some_and(|ch| ch == Some(abh));
+            // An account's page (/txs/account, /v1/txs) where ours lists no row of this tx but
+            // another row at (c, h): the canonical block may still hold this tx touching the
+            // account, a row ours lacks. Stock's orphan copy stays unless the canonical
+            // payload shows no such tx, as in the second arm below.
+            if let (true, Some((route, path)), Some(rk)) = (orphan[i], route, s(r, "requestKey")) {
+                if rk != "<coinbase>"
+                    && !a_block.contains_key(&rk)
+                    && matches!(route, RouteKind::Account | RouteKind::V1Txs)
+                {
+                    let account = path_account(route, path);
+                    orphan[i] = !self
+                        .canon_block_may_list(&mut canon_at, &mut checks, c, h, &rk, &account)
+                        .await;
+                }
+            }
         }
         // B rows (coinbase or not) at a (chain, height) where A lists no row: an orphan when
         // the node's canonical block there is another one (seen live: 99cb7008...?chain=1,
@@ -3442,10 +3466,22 @@ impl Ctx {
                 .await
                 .flatten();
             orphan[j] = canon_hash.is_some_and(|ch| ch != bh);
+            // An account's page (/txs/account, /v1/txs): ours lists nothing at (c, h), so a
+            // tx the canonical block there holds, touching the account, is a row ours lacks.
+            // Stock's orphan copy of it stays in the compare unless the canonical payload
+            // shows no such tx ([`Ctx::canon_block_may_list`]).
+            if let (true, Some((route, path)), Some(rk)) = (orphan[j], route, s(r, "requestKey")) {
+                if rk != "<coinbase>" && matches!(route, RouteKind::Account | RouteKind::V1Txs) {
+                    let account = path_account(route, path);
+                    orphan[j] = !self
+                        .canon_block_may_list(&mut canon_at, &mut checks, c, h, &rk, &account)
+                        .await;
+                }
+            }
         }
         // Ours' rows whose only stock copies are orphans: proven field by field on the node
         // against those copies, or the copies stay (module notes of `run/orphan_rows.rs`).
-        if let Some(route) = route {
+        if let Some((route, path)) = route {
             let mut rks: Vec<String> = Vec::new();
             for (i, r) in xb.iter().enumerate() {
                 if let Some(rk) = s(r, "requestKey") {
@@ -3472,6 +3508,7 @@ impl Ctx {
                 let proof = self
                     .orphan_pair_proof(
                         route,
+                        path,
                         &rk,
                         &ours,
                         &copies,

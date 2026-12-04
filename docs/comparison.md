@@ -534,7 +534,14 @@ wrong. Each entry names the function and the read in `node_read`:
   stock's only copy of ours' row was an orphan (`oracle-orphan-rows`, `oracle-gap`), ours'
   row is paired with that copy and proven on the node field by field (block, height, time,
   a transfer's accounts and exact amount, an event's name and params, a search row's result
-  and continuation), else both stay. No other rule then takes ours' row out on its block
+  and continuation; a kda-txs `/v1/txs` row, one per request key on each side, by the
+  canonical header at its chain and height being ours' block and not stock's, ours'
+  `blockTime` its `creationTime`, then ours' whole row proven on the node as
+  `kdatxs-missing-node` proves one: payload output, `/poll`, signed command, events in
+  order; stock's copy only needs the same request key, chain and height), else both stay.
+  Where ours lists no row of a stock row's request key on an account or `/v1/txs` page
+  (whether or not ours lists other rows at that chain and height), the stock row stays unless the canonical block's payload has no tx of its request key
+  naming the page's account. No other rule then takes ours' row out on its block
   alone when a page edge cuts stock's copy: `cwd-missing-node` proves an account row field
   by field on the node's `/poll`, and `kdatxs-missing-node` / `kdatxs-gap` refuse a `/v1/txs`
   row whose request key kda-txs lists at all, so the record fails

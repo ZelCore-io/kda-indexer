@@ -765,7 +765,9 @@ impl Ctx {
         let (mut va, mut vb) = (raw_a.clone(), raw_b.clone());
         normalize(&route, &mut va);
         normalize(&route, &mut vb);
-        let orphans = self.oracle_orphans_rows(&route, &mut va, &mut vb).await;
+        let orphans = self
+            .oracle_orphans_rows(&route, &rec.request, &mut va, &mut vb)
+            .await;
         let limit = if route == RouteKind::V1Txs {
             crate::via_cwd::parse(&rec.request)
                 .limit
