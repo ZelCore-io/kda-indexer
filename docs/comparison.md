@@ -394,6 +394,31 @@ its doc.
   rule `oracle_coinbase_count_one` on `transactions.totalCount`). Ours off by any amount, a
   height range, a failed node read or a spent read budget is reported; the rows still compare
   one by one.
+- All-history `transactions { totalCount }` (no argument with a value but paging, or
+  `chainId` alone): stock's indexer lacks whole canonical blocks in three windows on all 20
+  chains (2025-10-01 09:31-09:50 UTC, heights about 6227288 to 6227328; 2025-10-13
+  13:42-13:56 UTC, about 6262327 to 6262355; 2026-02-05 06:00-06:30 UTC, about 6591938 to
+  6591998). Checked by hand on 2026-12-04: for sampled heights in each window the node's
+  canonical block and its payload transaction count equal ours, and stock answers that it has
+  no such block. Over all history ours counted 3,795 more transactions, measured per chain
+  twice on 2026-12-04 and stable (chain 0 +2,894, 1 +105, 2 +140, 3 +6, 4 +12, 5 +5, 6 +2,
+  7 to 10 +1 each, 11 +3, 12 +1, 13 +2, 14 +3, 15 +1, 16 +2, 17 +3, 18 +2, 19 +610); the
+  windows explain 3,602, exactly on 16 chains, and about 193 on chains 0, 2, 1 and 14 are not
+  attributed yet. Both sides index new blocks, so the gap does not grow. These deltas are the
+  pins (`[graphql] stock_missing_blocks_pin` 3,795 for all chains,
+  `stock_missing_blocks_pin_by_chain` for each of the 20 chains). Accepted only when ours is
+  above stock by an excess inside the band around the pin: at least the pin less 5 (ours may
+  lose at most 5) and at most the pin plus the margin (`stock_missing_blocks_margin` 50 for
+  all chains, `stock_missing_blocks_chain_margin` 10 for one chain); a chain pinned at 0 or
+  with no pin is reported. Stock's count must also not be below the highest one it answered
+  earlier in the same run (kept in memory only: a new run starts fresh)
+  (`graphql-oracle-missing-blocks`, field rule `oracle_missing_blocks` on
+  `transactions.totalCount`). Ours at or below stock, an excess below or above the band, a
+  filtered count (`chainId` with heights, an account, `isCoinbase` or any other argument), a
+  variable left to a default or an aliased root is reported. The pins must be re-measured if
+  stock is ever reindexed; the rule goes away when the stock pair is removed. `networkInfo`
+  (`transactionCount`, `countersOfEachChain`) is a tip root and never sent to stock, so no
+  rule covers it.
 - A `/txs/tx` or `/txs/txs` request key that is not one (clients send `requestkey=<coinbase>`)
   is not asked of the node; ours and chainweb-data both answer 404, compared in the
   chainweb-data pair. The node pair accepts it only when ours answers a 4xx with no row and

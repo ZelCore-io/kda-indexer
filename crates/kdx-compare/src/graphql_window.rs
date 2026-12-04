@@ -2437,6 +2437,59 @@ pub fn coinbase_one_block(
     }
 }
 
+/// Kind `oracle_missing_blocks`: the scope of an all-history count for root `key` of document
+/// `query` (the rule applies to the response key `transactions` only, so an aliased request is
+/// never explained). The root must be the `transactions` field with no argument holding a
+/// value but paging (`Ok(None)`: all chains), or `chainId` alone with one chain id
+/// (`Ok(Some(chain))`). Any other argument with a value (heights, account, key, hash, code,
+/// `isCoinbase`, ...), a variable left to a default or a literal the harness cannot read
+/// refuses. `Err`: why the request is no all-history count.
+pub fn all_history_scope(
+    query: &str,
+    key: &str,
+    vars: &Map<String, Value>,
+) -> Result<Option<u8>, String> {
+    let (field, _) = root_selection(query, key).ok_or("the root is not found")?;
+    if field != "transactions" {
+        return Err(format!("the root field is {field}, not transactions"));
+    }
+    let args = root_args(query, key).ok_or("the root's arguments cannot be read")?;
+    let mut chain: Option<Value> = None;
+    for (name, value) in args {
+        if PAGE_ARGS.contains(&name.as_str()) || value == "null" {
+            continue;
+        }
+        let v = match value.strip_prefix('$') {
+            Some(var) => match vars.get(var) {
+                Some(v) if !v.is_null() => v.clone(),
+                Some(_) => continue,
+                None if var_default(query, var) => {
+                    return Err(format!(
+                        "{name} is left to a default the harness does not read"
+                    ))
+                }
+                None => continue,
+            },
+            None => serde_json::from_str(&value)
+                .map_err(|_| format!("a literal {name} the harness cannot read"))?,
+        };
+        if name != "chainId" {
+            return Err(format!("under a filter: {name}"));
+        }
+        if chain.replace(v).is_some() {
+            return Err("chainId given twice".into());
+        }
+    }
+    match chain {
+        None => Ok(None),
+        Some(v) => text(&v)
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|t| t.parse::<u8>().ok())
+            .map(Some)
+            .ok_or_else(|| "the request names no single chain".into()),
+    }
+}
+
 /// The arguments of the root `root` the harness does not check: any other than
 /// the paging ones with a literal value, or with a variable that is set (or has a default),
 /// unless [`Filter`] reads it from that variable. Without a document: none (the tests'
@@ -6772,6 +6825,112 @@ impl Ctx {
                 None => why,
             });
         }
+    }
+
+    /// Kind `oracle_missing_blocks` (`[graphql] field_rules`, `transactions.totalCount`): the
+    /// count entry left in the diff `d` of an all-history count ([`all_history_scope`]: no
+    /// filter, or `chainId` alone) becomes the visible hit
+    /// [`crate::graphql_norm::MISSING_BLOCKS_PATH`] only when ours is above stock by an excess
+    /// inside the band around the measured pin: from the pin less
+    /// [`crate::graphql_norm::MISSING_BLOCKS_LOW_SLACK`] (ours lost no more than that) to the
+    /// pin plus the margin (`stock_missing_blocks_pin` and `stock_missing_blocks_margin` for
+    /// all chains; the chain's pin in `stock_missing_blocks_pin_by_chain` and
+    /// `stock_missing_blocks_chain_margin` for one; a chain pinned at 0 or with no pin, no
+    /// hit), and stock's count is not below the highest one this run has seen for the scope.
+    /// Stock lacks whole canonical blocks in three windows (2025-10-01, 2025-10-13,
+    /// 2026-02-05), node-checked by hand on 2026-12-04; ours equals the node there. Anything
+    /// else leaves the entry, with why in `note` once the request is such a count. No node
+    /// read.
+    pub(crate) fn gql_missing_blocks(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        d: &mut [DiffEntry],
+        note: &mut Option<String>,
+    ) {
+        let g = &self.cfg.graphql;
+        if !g.field_rules.iter().any(|r| {
+            r.rule == crate::config::FieldRuleKind::OracleMissingBlocks
+                && r.field == "transactions.totalCount"
+        }) {
+            return;
+        }
+        let Some(i) = d
+            .iter()
+            .position(|e| e.path == "/data/transactions/totalCount")
+        else {
+            return;
+        };
+        let count = |v: &Option<Value>| v.as_ref().and_then(Value::as_u64);
+        let (Some(na), Some(nb)) = (count(&d[i].a), count(&d[i].b)) else {
+            return;
+        };
+        let Ok(scope) = all_history_scope(&op.query, "transactions", vars) else {
+            return;
+        };
+        // The highest stock count this run has seen for the scope, before this one.
+        let seen = {
+            let mut m = self.stock_counts_seen.lock().expect("stock_counts_seen");
+            let prev = m.get(&scope).copied();
+            m.insert(scope, prev.map_or(nb, |p| p.max(nb)));
+            prev
+        };
+        let (pin, margin) = match scope {
+            None => (
+                Some(g.stock_missing_blocks_pin),
+                g.stock_missing_blocks_margin,
+            ),
+            Some(c) => (
+                g.stock_missing_blocks_pin_by_chain
+                    .get(&c.to_string())
+                    .copied(),
+                g.stock_missing_blocks_chain_margin,
+            ),
+        };
+        let what = scope.map_or_else(|| "all chains".to_string(), |c| format!("chain {c}"));
+        let band = |pin: u64| {
+            (
+                pin.saturating_sub(crate::graphql_norm::MISSING_BLOCKS_LOW_SLACK),
+                pin.saturating_add(margin),
+            )
+        };
+        let why = match (na.checked_sub(nb).filter(|x| *x > 0), pin) {
+            (None, _) => format!("ours {na} is not above stock {nb}"),
+            (Some(_), None) => format!("no pin for {what}"),
+            (Some(x), Some(0)) => {
+                format!("ours exceeds stock by {x} on {what}, pinned at 0 (stock lacks none)")
+            }
+            (Some(x), Some(pin)) if x < band(pin).0 => format!(
+                "ours exceeds stock by only {x}, below the band {}..={} around the pin {pin} \
+                 for {what} (ours lost transactions?)",
+                band(pin).0,
+                band(pin).1
+            ),
+            (Some(x), Some(pin)) if x > band(pin).1 => format!(
+                "ours exceeds stock by {x}, above the band {}..={} around the pin {pin} for {what}",
+                band(pin).0,
+                band(pin).1
+            ),
+            (Some(_), Some(_)) if seen.is_some_and(|p| nb < p) => format!(
+                "stock's count {nb} is below the {} it answered earlier this run",
+                seen.unwrap_or_default()
+            ),
+            (Some(x), Some(pin)) => {
+                let (lo, hi) = band(pin);
+                d[i] = entry(
+                    crate::graphql_norm::MISSING_BLOCKS_PATH,
+                    Some(json!({"scope": what, "ours": na, "excess": x, "pin": pin,
+                        "band": [lo, hi]})),
+                    Some(json!({"oracle": nb, "seenBefore": seen})),
+                );
+                return;
+            }
+        };
+        let why = format!("stock missing blocks not settled: {why}");
+        *note = Some(match note.take() {
+            Some(n) => format!("{n}; {why}"),
+            None => why,
+        });
     }
 
     /// The node's canonical block at `(chain, h)` (the cut branch's header) and the number of

@@ -2575,6 +2575,8 @@ impl Ctx {
         // The oracle's count 1 on a one-block coinbase list, against the node's block.
         self.gql_coinbase_count_one(op, vars, &mut d, &mut note, st)
             .await;
+        // Ours' all-history count above stock's, within the pinned missing-blocks gap.
+        self.gql_missing_blocks(op, vars, &mut d, &mut note);
         d.extend(h6);
         d.extend(n_hit);
         d.extend(orphan_shift);
