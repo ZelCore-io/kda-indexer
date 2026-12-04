@@ -1048,18 +1048,21 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       `recent_orphan_blocks` in `crates/kdx-compare/src/run/orphan_blocks.rs`).
       chainweb-data's `/txs/recent` can serve a tx in an orphaned block (seen 2026-12-03:
       three txs on chain 1 at h7458308 in `WIPHEThW`, a header the node holds off the
-      branch; ours and the node's `/poll` `-wK2DwF6`). For a row both sides list once by
-      request key, a `blockHash` difference is accepted only when both rows name the same
-      chain and height, the node's `/poll` puts the request key in ours' block (at that
-      height when it reports one), and ours' block is the canonical header at that chain and
-      height on the current cut's branch, so stock's block is not. Stock's copy is the
+      branch; ours and the node's `/poll` `-wK2DwF6`; 2026-12-04: a tx listed twice, the
+      orphan copy one height lower). For a request key ours lists exactly once and stock once
+      or twice (then one copy in ours' block), stock's copy in another block on the same
+      chain is accepted only when the node's `/poll` puts the request key in ours' block (at
+      ours' height when it reports one), ours' block is the canonical header at ours' chain
+      and height on the current cut's branch, and, when stock's copy is at another height,
+      its block is not the canonical header at its own height (both reads on one cut). Stock's copy is the
       orphan's execution, so ours' block-dependent fields are proven on the node: `result` is
       the `/poll` outcome (`success` = `TxSucceeded`, `failure` = `TxFailed`), `continuation`
       the `/poll` one, and `blockTime` that header's `creationTime` to the microsecond, also
-      when it equals stock's. Then stock's row takes ours' `blockHash` (and `blockTime` when it
-      differs) and every other field still compares: a row that differs anywhere else stays a
-      diff. At most 10 rows a compare (one `/poll` and
-      one branch read per row, one cut read per compare). It replaces the old `/txs/recent`
+      when it equals stock's. Then a single stock row takes ours' `blockHash` and `height` (and
+      `blockTime` when it differs) and every other field still compares: a row that differs
+      anywhere else stays a diff; a duplicate orphan copy leaves stock's answer and its copy
+      in ours' block compares on every field. At most 10 rows a compare (one `/poll` and
+      one or two branch reads per row, one cut read per compare). It replaces the old `/txs/recent`
       arm of `orphan-rows-txs`, which swapped in ours' whole row (hiding its other fields)
       and read canonicity from the run's cut, so a recent row above that cut never settled.
 

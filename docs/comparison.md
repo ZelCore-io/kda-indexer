@@ -394,6 +394,18 @@ its doc.
   rule `oracle_coinbase_count_one` on `transactions.totalCount`). Ours off by any amount, a
   height range, a failed node read or a spent read budget is reported; the rows still compare
   one by one.
+- `transactions(isCoinbase: true)` page edges (kadscan's one-block `first: 25` page of a
+  busy block): stock orders by `creationTime`, ours by block order, so a user row can sit on
+  ours' page and past stock's page edge. The window referee models the flag as stock reads it
+  ([graphql.md](graphql.md#zelcore-extensions): stock drops its `sender !=
+  'coinbase'` filter and nothing else, so the list is the user txs the other filters keep
+  plus the coinbase rows, the node's count being the block's txs + 1). A literal `true` or a
+  variable set to `true` is then no unchecked filter for a `transactions` row, and the
+  ours-only row is node-proven as any other (canonical block, `/poll`, the payload's
+  command). Only a row whose order puts it outside stock's cut page settles
+  (`outside-oracle-window`); an ours-only row inside stock's page stays a diff, never an
+  `oracle-gap`. `isCoinbase: false`, a variable left to a default, and every other rule
+  (the node checks, the count rules) still treat `isCoinbase` as unchecked.
 - All-history `transactions { totalCount }` (no argument with a value but paging, or
   `chainId` alone): stock's indexer lacks whole canonical blocks in three windows on all 20
   chains (2025-10-01 09:31-09:50 UTC, heights about 6227288 to 6227328; 2025-10-13
@@ -554,10 +566,17 @@ wrong. Each entry names the function and the read in `node_read`:
     `coinbase` or other nested data is refused). The blocks both sides list still compare
     on every field
     ([operations.md](operations.md#hourly-validation));
-  - `cwd-recent-orphan-block`: on `/txs/recent`, a `blockHash` (and `blockTime`) difference
-    on a row both sides list is accepted only when the node's `/poll` puts the tx in ours'
-    block and that block is canonical at the row's height; the row's other fields still
-    compare.
+  - `cwd-recent-orphan-block`: on `/txs/recent`, stock's copy of a tx in another block is
+    accepted only when ours lists the tx exactly once, the node's `/poll` puts it in ours'
+    block at ours' height, that block is the canonical header there, and stock's block is
+    not the canonical header at its own height (the copy may sit at another height: seen
+    one lower). A single stock copy takes ours' `blockHash`, `height` and `blockTime` and its
+    other fields still compare; when stock lists the tx twice, once in ours' block, the
+    orphan copy leaves and the copy in ours' block compares on every field. Three or more
+    stock copies, ours listing the tx twice, another chain or no node stay diffs.
+    `/txs/events` orphan copies (a changed `blockHash` and `blockTime` at one height, or a
+    duplicate at another) are `oracle-orphan-rows`', which proves ours' event row against
+    the canonical block's payload.
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
   ours lists once (block roots only: `blocksFromHeight`, `blocksFromDepth`,

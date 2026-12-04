@@ -2029,3 +2029,243 @@ kind = "chainweb_data"
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+// /txs/events and /txs/recent: stock's orphan copies settled on the node (hourly
+// 2026-12-04 T10-T12 shapes; hashes synthetic)
+
+const EV_SEARCH: &str = "/txs/events?search=ns.dex.SWAP&limit=100";
+
+/// A `/txs/events` SWAP row of `t1` at `h` in `block`, event idx 3.
+fn swaprow(block: &str, h: u64, time: &str) -> Value {
+    json!({"name": "ns.dex.SWAP", "params": ["k:a", "k:a", 1.5, "coin", 2.25, "ns.tok"],
+        "moduleHash": "mh", "chain": 0, "height": h, "blockTime": time, "blockHash": block,
+        "requestKey": T1, "idx": 3})
+}
+
+/// Ten SWAP rows: `t1` at RO in `block`, nine others equal on both sides.
+fn swaps(block: &str, time: &str) -> Value {
+    let mut v = vec![swaprow(block, RO, time)];
+    for i in 1..10u64 {
+        let mut r = swaprow(&format!("Z{i}"), RO - i, T_REST);
+        r["requestKey"] = json!(format!("other{i}"));
+        r["chain"] = json!(4);
+        v.push(r);
+    }
+    Value::Array(v)
+}
+
+/// The node: `/poll` (and the payload) put `t1` in BX at RO with its four events, SWAP at 3.
+fn swap_node() -> NodeMock {
+    let ev = |name: &str, params: Value| {
+        json!({"name": name, "module": {"name": "dex", "namespace": "ns"}, "params": params,
+            "moduleHash": "mh"})
+    };
+    pair_node(json!([
+        transfer_ev("k:a", "k:p", "1.5"),
+        transfer_ev("k:p", "k:a", "2.25"),
+        ev("UPDATE", json!(["p", 1, 2])),
+        ev("SWAP", json!(["k:a", "k:a", 1.5, "coin", 2.25, "ns.tok"])),
+    ]))
+}
+
+async fn events_compare(
+    node: NodeMock,
+    ours: Value,
+    stock: Value,
+) -> (String, Vec<String>, Vec<String>) {
+    let out = tempfile::tempdir().unwrap();
+    let a = SideMock {
+        events: ours,
+        ..SideMock::default()
+    };
+    let b = SideMock {
+        events: stock,
+        ..SideMock::default()
+    };
+    let (ctx, _) = setup(node, a, b, out.path()).await;
+    compare(&ctx, EV_SEARCH).await
+}
+
+/// A, events: stock's row of `t1` is the orphan BY's copy at the same height; ours' BX is the
+/// node's /poll block and the canonical header, ours' blockTime its creationTime, the SWAP
+/// the payload's event 3. Explained.
+#[tokio::test]
+async fn ccp_events_orphan_copy_is_explained() {
+    let (class, ids, paths) =
+        events_compare(swap_node(), swaps(BX, T_REST), swaps(BY, T_ORPH)).await;
+    assert_eq!(class, "allowlisted", "unexplained: {paths:?} {ids:?}");
+}
+
+/// A, events: stock lists the canonical copy and an orphan copy one height lower. The orphan
+/// copy leaves; the canonical copies compare.
+#[tokio::test]
+async fn ccp_events_duplicate_orphan_copy_one_height_lower_is_explained() {
+    let mut stock = swaps(BX, T_REST);
+    stock
+        .as_array_mut()
+        .unwrap()
+        .insert(1, swaprow(BY, RO - 1, T_ORPH));
+    let (class, ids, paths) = events_compare(swap_node(), swaps(BX, T_REST), stock).await;
+    assert_eq!(class, "allowlisted", "unexplained: {paths:?} {ids:?}");
+}
+
+/// A, events negatives: ours' block not canonical (the branch names the orphan), ours
+/// listing the event row twice, and no node (every read 500) all stay diffs.
+#[tokio::test]
+async fn ccp_events_orphan_copy_negatives_stay_diffs() {
+    let mut not_canon = swap_node();
+    not_canon.branch.insert(
+        (0, RO),
+        json!({"chainId": 0, "height": RO, "hash": BY, "creationTime": T_US}),
+    );
+    let mut twice = swaps(BX, T_REST);
+    twice
+        .as_array_mut()
+        .unwrap()
+        .insert(1, swaprow(BX, RO, T_REST));
+    let mut down = swap_node();
+    down.poll_fail = true;
+    down.branch_fail = true;
+    for (why, node, ours) in [
+        ("not canonical", not_canon, swaps(BX, T_REST)),
+        ("ours twice", swap_node(), twice),
+        ("no node", down, swaps(BX, T_REST)),
+    ] {
+        let (class, _, paths) = events_compare(node, ours, swaps(BY, T_ORPH)).await;
+        assert_eq!(class, "diff", "{why}: {paths:?}");
+    }
+}
+
+/// The live T12 shape: ours lists `k0` once in wK2Dw at RH; stock lists it there too and
+/// again in the orphan ORPH1 at RH - 1 (the orphan's execution failed).
+fn recent_dup_stock() -> Value {
+    let mut stock = recent("wK2Dw", T_REST);
+    let mut orphan = rrow("k0", "ORPH1", "2026-12-03T08:59:31.5Z");
+    orphan["height"] = json!(RH - 1);
+    orphan["result"] = json!("TxFailed");
+    stock.as_array_mut().unwrap().insert(1, orphan);
+    stock
+}
+
+/// `recent_node` with the canonical header at (1, RH - 1) `canon_below`.
+fn recent_node_below(canon_below: &str) -> NodeMock {
+    let mut node = recent_node("wK2Dw", "wK2Dw");
+    node.branch.insert(
+        (1, RH - 1),
+        json!({"chainId": 1, "height": RH - 1, "hash": canon_below, "creationTime": T_US - 30}),
+    );
+    node
+}
+
+/// A, duplicate at h-1: the orphan copy leaves, stock's copy in ours' block compares on
+/// every field. RED with the duplicate arm reverted (the extra stock row stays a diff).
+#[tokio::test]
+async fn ccp_recent_duplicate_orphan_copy_one_height_lower_is_explained() {
+    let (class, ids, paths, calls) = recent_compare(
+        recent_node_below("PARNT"),
+        recent("wK2Dw", T_REST),
+        recent_dup_stock(),
+    )
+    .await;
+    assert_eq!(class, "allowlisted", "unexplained: {paths:?}");
+    assert_eq!(ids, vec![ID_B.to_string()]);
+    assert!(!calls.iter().any(|c| c.contains("/header?")), "{calls:?}");
+}
+
+/// A, a single stock copy one height lower: settled the same way (its height rewritten).
+#[tokio::test]
+async fn ccp_recent_single_orphan_copy_one_height_lower_is_explained() {
+    let mut stock = recent("wK2Dw", T_REST);
+    stock[0]["blockHash"] = json!("ORPH1");
+    stock[0]["height"] = json!(RH - 1);
+    let (class, ids, paths, _) =
+        recent_compare(recent_node_below("PARNT"), recent("wK2Dw", T_REST), stock).await;
+    assert_eq!(class, "allowlisted", "unexplained: {paths:?}");
+    assert_eq!(ids, vec![ID_B.to_string()]);
+}
+
+/// A, duplicate negatives, each a diff: ours' block not canonical at RH; stock's other
+/// block canonical at its own height; ours listing the tx twice; the canonical-equal copy
+/// differing from ours in another field; no node (every read 500).
+#[tokio::test]
+async fn ccp_recent_duplicate_negatives_stay_diffs() {
+    let mut not_canon = recent_node_below("PARNT");
+    not_canon.branch.insert(
+        (1, RH),
+        json!({"chainId": 1, "height": RH, "hash": "OTHER", "creationTime": T_US}),
+    );
+    let mut twice = recent("wK2Dw", T_REST);
+    twice
+        .as_array_mut()
+        .unwrap()
+        .insert(1, rrow("k0", "wK2Dw", T_REST));
+    let mut differs = recent_dup_stock();
+    differs[0]["sender"] = json!("x");
+    let mut down = recent_node_below("PARNT");
+    down.poll_fail = true;
+    down.branch_fail = true;
+    let ours = || recent("wK2Dw", T_REST);
+    for (why, node, a, b) in [
+        ("ours not canonical", not_canon, ours(), recent_dup_stock()),
+        (
+            "stock's canonical",
+            recent_node_below("ORPH1"),
+            ours(),
+            recent_dup_stock(),
+        ),
+        (
+            "ours twice",
+            recent_node_below("PARNT"),
+            twice,
+            recent_dup_stock(),
+        ),
+        ("copy differs", recent_node_below("PARNT"), ours(), differs),
+        ("no node", down, ours(), recent_dup_stock()),
+    ] {
+        let (class, _, paths, _) = recent_compare(node, a, b).await;
+        assert_eq!(class, "diff", "{why}: {paths:?}");
+    }
+}
+
+/// A, a single stock copy at RH - 1 whose block is the canonical header at its own height:
+/// not an orphan, so a diff. RED with the `hb != h` canonical check on stock's block reverted.
+#[tokio::test]
+async fn ccp_recent_single_copy_canonical_at_its_height_stays_a_diff() {
+    let mut stock = recent("wK2Dw", T_REST);
+    stock[0]["blockHash"] = json!("ORPH1");
+    stock[0]["height"] = json!(RH - 1);
+    let (class, _, paths, _) =
+        recent_compare(recent_node_below("ORPH1"), recent("wK2Dw", T_REST), stock).await;
+    assert_eq!(class, "diff", "{paths:?}");
+}
+
+/// A, the node's cut moves mid-proof: the compare's first cut tops at `tip` (RH - 1), below
+/// ours' height, so the canonical read at RH re-reads the cut (now at RH). The proof spans
+/// two cuts and refuses. With the cut fixed above RH the same rows settle. RED with the
+/// `cut_rereads` check reverted.
+#[tokio::test]
+async fn ccp_recent_cut_moved_mid_proof_refuses() {
+    for (tip, want) in [(RH + 50, "allowlisted"), (RH - 1, "diff")] {
+        let cut = Arc::new(Mutex::new(0u64));
+        let mut node = recent_node_below("PARNT");
+        node.tip = tip;
+        node.moving_cut = Some(cut.clone());
+        let mut stock = recent("wK2Dw", T_REST);
+        stock[0]["blockHash"] = json!("ORPH1");
+        stock[0]["height"] = json!(RH - 1);
+        let out = tempfile::tempdir().unwrap();
+        let a = SideMock {
+            recent: recent("wK2Dw", T_REST),
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            recent: stock,
+            ..SideMock::default()
+        };
+        let (ctx, _) = setup(node, a, b, out.path()).await;
+        // The run's own cut reads at setup do not count: the compare's first cut is at `tip`.
+        *cut.lock().unwrap() = 0;
+        let (class, _, paths) = compare(&ctx, "/txs/recent").await;
+        assert_eq!(class, want, "tip {tip}: {paths:?}");
+    }
+}

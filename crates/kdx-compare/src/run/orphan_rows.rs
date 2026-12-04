@@ -40,6 +40,39 @@ use super::*;
 /// Ours' rows one compare proves at most against stock's orphan copies; past it, refused.
 pub(crate) const ORPHAN_PAIR_ROWS: usize = 50;
 
+/// Prefix of a refusal a node read caused (the read failed, or a canonical lookup found
+/// nothing): [`log_refusal`] logs those at warn, so a live refusal is explained.
+pub(crate) const NODE_READ: &str = "node read: ";
+
+/// One line per refusal of an orphan rule (`rule`, on `route`, for request key `rk`): warn
+/// when a node read caused it ([`NODE_READ`]), else debug.
+pub(crate) fn log_refusal(rule: &str, route: &str, rk: &str, why: &str) {
+    if why.starts_with(NODE_READ) {
+        tracing::warn!(rule, route, rk, %why, "orphan rule refused on a node read");
+    } else {
+        tracing::debug!(rule, route, rk, %why, "orphan rule refused");
+    }
+}
+
+/// One warn line when an `oracle-orphan-rows` candidate's canonical lookup
+/// ([`Ctx::canon_cached`]) found nothing: the stock copy stays, and the record says why.
+pub(crate) fn canon_none_warn(canon: &Option<Option<String>>, route: &str, c: u8, h: u64) {
+    if !matches!(canon, Some(Some(_))) {
+        let why = if canon.is_none() {
+            "read failed or cap spent"
+        } else {
+            "none on the cut's branch"
+        };
+        tracing::warn!(
+            rule = "oracle-orphan-rows",
+            route,
+            chain = c,
+            height = h,
+            "orphan rule refused on a node read: canonical header {why}"
+        );
+    }
+}
+
 /// Account transfer rows: the block-dependent fields, each proven on the node.
 pub(super) const TRANSFER_PROVEN: &[&str] = &[
     "blockHash",
@@ -273,7 +306,8 @@ impl Ctx {
         }
         let p = self
             .h7_poll(c, rk, &mut cache.st)
-            .await?
+            .await
+            .map_err(|e| format!("{NODE_READ}/poll of {rk} at chain {c} height {h}: {e}"))?
             .ok_or_else(|| format!("the node's /poll does not know {rk} on chain {c}"))?;
         if p.pointer("/metaData/blockHash").and_then(Value::as_str) != Some(bh) {
             return Err(format!(
@@ -287,7 +321,12 @@ impl Ctx {
             .canon_header(cache, checks, c, h)
             .await
             .flatten()
-            .ok_or_else(|| format!("no canonical header read at chain {c} height {h}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{NODE_READ}canonical header at chain {c} height {h}: none (read failed, \
+                     cap spent or above the cut)"
+                )
+            })?;
         if s(&hd, "hash") != Some(bh) {
             return Err(format!(
                 "ours' block {bh} is not canonical at chain {c} height {h}"
@@ -372,12 +411,18 @@ impl Ctx {
             .canon_header(cache, checks, c, h)
             .await
             .flatten()
-            .ok_or_else(|| format!("no canonical header read at chain {c} height {h}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{NODE_READ}canonical header at chain {c} height {h}: none (read failed, \
+                     cap spent or above the cut)"
+                )
+            })?;
         // Before the /poll and payload reads: a row the header refuses costs no more reads.
         v1tx_orphan_block(ra, rb, &hd, rk)?;
         let p = self
             .h7_poll(c, rk, &mut cache.st)
-            .await?
+            .await
+            .map_err(|e| format!("{NODE_READ}/poll of {rk} at chain {c} height {h}: {e}"))?
             .ok_or_else(|| format!("the node's /poll does not know {rk}"))?;
         let tx = self.node_payload_tx(c, &hd, rk, &mut cache.st).await?;
         v1tx_orphan_pair(ra, rb, &hd, &p, &tx, rk, account, namespace)
@@ -390,6 +435,7 @@ impl Ctx {
     /// ([`Ctx::h7_payload`], its outputs recomputed up to the header's `payloadHash`) read and
     /// the block has no tx `rk`, or its output's events name `account` in no param. A failed
     /// read or a spent cap is `true`: the stock row stays and the difference fails the record.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn canon_block_may_list(
         &self,
         cache: &mut CanonCache,
@@ -398,15 +444,37 @@ impl Ctx {
         h: u64,
         rk: &str,
         account: &str,
+        route: &str,
     ) -> bool {
         let Some(hd) = self.canon_header(cache, checks, c, h).await.flatten() else {
+            tracing::warn!(
+                rule = "oracle-orphan-rows",
+                route,
+                chain = c,
+                height = h,
+                rk,
+                "orphan rule refused on a node read: canonical header none (read failed, cap \
+                 spent or above the cut)"
+            );
             return true;
         };
         let Some(ph) = s(&hd, "payloadHash") else {
             return true;
         };
-        let Ok(payload) = self.h7_payload(c, ph, &mut cache.st).await else {
-            return true;
+        let payload = match self.h7_payload(c, ph, &mut cache.st).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    rule = "oracle-orphan-rows",
+                    route,
+                    chain = c,
+                    height = h,
+                    rk,
+                    error = %e,
+                    "orphan rule refused on a node read: payload"
+                );
+                return true;
+            }
         };
         let Ok(b) = crate::gen::random::decode_checked(&hd, &payload) else {
             return true;
@@ -440,14 +508,22 @@ impl Ctx {
             .canon_header(cache, checks, c, h)
             .await
             .flatten()
-            .ok_or_else(|| format!("no canonical header read at chain {c} height {h}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{NODE_READ}canonical header at chain {c} height {h}: none (read failed, \
+                     cap spent or above the cut)"
+                )
+            })?;
         if s(&hd, "hash") != Some(bh) {
             return Err(format!(
                 "ours' block {bh} is not canonical at chain {c} height {h}"
             ));
         }
         let ph = s(&hd, "payloadHash").ok_or("the canonical header has no payloadHash")?;
-        let payload = self.h7_payload(c, ph, &mut cache.st).await?;
+        let payload = self
+            .h7_payload(c, ph, &mut cache.st)
+            .await
+            .map_err(|e| format!("{NODE_READ}payload at chain {c} height {h}: {e}"))?;
         let created = hd.get("creationTime").and_then(Value::as_u64);
         for (ra, _) in pairs {
             if !block_time_is(s(ra, "blockTime"), created) {

@@ -3112,7 +3112,13 @@ impl Ctx {
             .get("payloadHash")
             .and_then(Value::as_str)
             .ok_or("the header has no payloadHash")?;
-        let payload = self.h7_payload(chain, ph, st).await?;
+        let payload = self.h7_payload(chain, ph, st).await.map_err(|e| {
+            let h = hd.get("height").unwrap_or(&Value::Null);
+            format!(
+                "{}payload at chain {chain} height {h}: {e}",
+                orphan_rows::NODE_READ
+            )
+        })?;
         crate::gen::random::payload_tx_committed(hd, &payload, rk)
     }
 
@@ -3374,6 +3380,7 @@ impl Ctx {
             return Vec::new();
         };
         let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        let route_name = route.map_or("graphql", |(r, _)| r.as_str());
         let mut a_block: HashMap<String, (String, u8, u64)> = HashMap::new();
         // A's block per (chain, height): oracle rows at an A height in another block (coinbase
         // rows carry no request key to match) are orphan candidates too.
@@ -3420,10 +3427,9 @@ impl Ctx {
             let Some((abh, c, h)) = hit else {
                 continue;
             };
-            orphan[i] = self
-                .canon_cached(&mut canon_at, &mut checks, c, h)
-                .await
-                .is_some_and(|ch| ch == Some(abh));
+            let canon = self.canon_cached(&mut canon_at, &mut checks, c, h).await;
+            orphan_rows::canon_none_warn(&canon, route_name, c, h);
+            orphan[i] = canon.is_some_and(|ch| ch == Some(abh));
             // An account's page (/txs/account, /v1/txs) where ours lists no row of this tx but
             // another row at (c, h): the canonical block may still hold this tx touching the
             // account, a row ours lacks. Stock's orphan copy stays unless the canonical
@@ -3435,7 +3441,15 @@ impl Ctx {
                 {
                     let account = path_account(route, path);
                     orphan[i] = !self
-                        .canon_block_may_list(&mut canon_at, &mut checks, c, h, &rk, &account)
+                        .canon_block_may_list(
+                            &mut canon_at,
+                            &mut checks,
+                            c,
+                            h,
+                            &rk,
+                            &account,
+                            route_name,
+                        )
                         .await;
                 }
             }
@@ -3461,10 +3475,9 @@ impl Ctx {
             if a_at.contains_key(&(c, h)) {
                 continue;
             }
-            let canon_hash = self
-                .canon_cached(&mut canon_at, &mut checks, c, h)
-                .await
-                .flatten();
+            let canon = self.canon_cached(&mut canon_at, &mut checks, c, h).await;
+            orphan_rows::canon_none_warn(&canon, route_name, c, h);
+            let canon_hash = canon.flatten();
             orphan[j] = canon_hash.is_some_and(|ch| ch != bh);
             // An account's page (/txs/account, /v1/txs): ours lists nothing at (c, h), so a
             // tx the canonical block there holds, touching the account, is a row ours lacks.
@@ -3474,7 +3487,15 @@ impl Ctx {
                 if rk != "<coinbase>" && matches!(route, RouteKind::Account | RouteKind::V1Txs) {
                     let account = path_account(route, path);
                     orphan[j] = !self
-                        .canon_block_may_list(&mut canon_at, &mut checks, c, h, &rk, &account)
+                        .canon_block_may_list(
+                            &mut canon_at,
+                            &mut checks,
+                            c,
+                            h,
+                            &rk,
+                            &account,
+                            route_name,
+                        )
                         .await;
                 }
             }
@@ -3520,7 +3541,7 @@ impl Ctx {
                 match proof {
                     Ok(()) => proven.push(rk),
                     Err(why) => {
-                        tracing::debug!(%why, rk, "oracle orphan rows refused");
+                        orphan_rows::log_refusal("oracle-orphan-rows", route_name, &rk, &why);
                         for (i, r) in xb.iter().enumerate() {
                             if mine(r) {
                                 orphan[i] = false;
