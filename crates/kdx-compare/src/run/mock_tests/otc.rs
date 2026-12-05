@@ -112,6 +112,8 @@ struct Case {
     branch_top: Option<u64>,
     stock_fault: Option<Fault>,
     stock_moved: Option<(u8, u64)>,
+    /// The node's header-by-hash route answers 500 on this chain.
+    header_fail: Option<u8>,
     /// Call the class directly (not through the count walk); the note is its result.
     direct: bool,
     budget: Option<usize>,
@@ -154,6 +156,7 @@ fn base() -> Case {
         branch_top: None,
         stock_fault: None,
         stock_moved: None,
+        header_fail: None,
         direct: false,
         budget: None,
         stock_reads: None,
@@ -171,6 +174,7 @@ async fn run(k: Case) -> (Vec<String>, Vec<DiffEntry>, String) {
         canon: k.canon,
         headers: k.headers,
         branch_top: k.branch_top,
+        header_by_hash_fail: k.header_fail,
         ..NodeMock::default()
     };
     let nu = node_server(node).await;
@@ -280,6 +284,53 @@ async fn orphan_transfer_count_explained_when_every_extra_row_is_an_orphan() {
     assert!(d
         .iter()
         .all(|e| e.path != TOTAL && e.path != COUNT_WALK_CAPPED_PATH));
+}
+
+/// One tx with two transfers (orderIndex 0 and 1, same block and request key), on both
+/// sides, in a canonical block, next to the proven orphan rows: the two rows are two rows, not
+/// a row listed twice, so explained. Every edge has its own cursor.
+#[tokio::test]
+async fn orphan_transfer_count_explained_with_two_transfers_of_one_tx() {
+    let mut k = base();
+    let mut second = row(3, 2, "B3-102");
+    second["node"]["orderIndex"] = json!(1);
+    for side in [&mut k.ours, &mut k.stock] {
+        let at = side
+            .iter()
+            .position(|r| r["node"]["blockHash"] == json!("B3-102"))
+            .unwrap();
+        side.insert(at + 1, second.clone());
+    }
+    k.ours_counts.insert(3, 21);
+    k.na = 51;
+    k.stock_counts.insert(3, 23);
+    k.nb = 53;
+    for side in [&mut k.ours, &mut k.stock] {
+        for (i, r) in side.iter_mut().enumerate() {
+            r["cursor"] = json!(format!("edge-{i}"));
+        }
+    }
+    let (un, d, note) = run(k).await;
+    assert!(un.is_empty(), "{un:?} {d:?} {note}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == ORPHAN_TRANSFER_COUNT_PATH)
+        .expect("the class hit");
+    assert_eq!(hit.b.as_ref().unwrap()["orphanRows"], json!(2));
+    assert_eq!(hit.a.as_ref().unwrap()["chains"][0]["ours"], json!(21));
+    assert_eq!(hit.a.as_ref().unwrap()["chains"][0]["stock"], json!(23));
+    assert!(d
+        .iter()
+        .all(|e| e.path != TOTAL && e.path != COUNT_WALK_CAPPED_PATH));
+}
+
+/// The node's header-by-hash read of a stock-only block fails (HTTP 500): the block is not
+/// proven an orphan, so a diff.
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_failed_header_read() {
+    let mut k = base();
+    k.header_fail = Some(3);
+    refused(&run(k).await, "header read failed: HTTP 500");
 }
 
 /// Stock's list omits a canonical row its count still holds: its list does not cover its
