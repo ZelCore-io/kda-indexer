@@ -614,15 +614,23 @@ impl Ctx {
     }
 }
 
-/// The stock-gap proof of one row of ours on `/txs/tx` or `/txs/txs`, on the node's reads:
-/// `hd` the canonical header at the row's chain and height (on the cut's branch), `out` the
-/// request key's output in that block's payload (recomputed up to its payloadHash), or why it
-/// is not there. Ours' blockHash must be the canonical one, the key must be in its payload
-/// outputs, and ours' `result` must be the output's (`data` on success, `error` on failure).
+/// The stock-gap proof of one row of ours on `/txs/tx` or `/txs/txs` (a `TxDetail`), on the
+/// node's reads: `hd` the canonical header at the row's chain and height (on the cut's
+/// branch), `p` the node's `/poll` entry, `tx` the request key's tx in that block's payload
+/// (its outputs recomputed up to the header's payloadHash). Ours' blockHash must be the
+/// canonical one, and then every field of ours' row is proven on the node exactly as a
+/// `/v1/txs` row only ours lists is ([`super::orphan_rows::txdetail_row_proof`]): events
+/// (order and contents), gas, logs, continuation, txid, metadata, result and success from the
+/// payload output and `/poll`; code, data, nonce, sender, gasLimit, gasPrice, ttl,
+/// creationTime, signers and sigs from the signed command; blockHash, height, chain and
+/// blockTime from the canonical header. A field outside that set refuses; the continuation
+/// fields (`pactId`, `step`, `rollback`, `proof`, `initialCode`, `previousSteps`) are not
+/// derivable from the block's own payload, so a continuation refuses (stays a diff).
 pub(crate) fn tx_gap_row_proof(
     r: &Value,
+    p: &Value,
     hd: &Value,
-    out: Result<&Value, String>,
+    tx: &kdx_decode::DecodedTx,
 ) -> Result<(), String> {
     let rk = r.get("requestKey").and_then(Value::as_str).unwrap_or("");
     let ours = r.get("blockHash").and_then(Value::as_str);
@@ -631,19 +639,7 @@ pub(crate) fn tx_gap_row_proof(
             "ours' block of {rk} is not the canonical one at its height"
         ));
     }
-    let out = out?;
-    let want = match out.pointer("/result/status").and_then(Value::as_str) {
-        Some("success") => out.pointer("/result/data"),
-        Some("failure") => out.pointer("/result/error"),
-        _ => None,
-    }
-    .ok_or_else(|| format!("the node's payload output of {rk} has no result status"))?;
-    match r.get("result") {
-        Some(x) if crate::diff::json_exact_eq(x, want) => Ok(()),
-        _ => Err(format!(
-            "ours' result of {rk} is not the node's payload output"
-        )),
-    }
+    super::orphan_rows::txdetail_row_proof(r, p, hd, tx).map(|_| ())
 }
 
 impl Ctx {
@@ -657,9 +653,8 @@ impl Ctx {
     ///   number exactly ours' surplus; of the two, one is in ours' block and the other is in a
     ///   block that is not the canonical one at its height on the cut's branch (a block the
     ///   node does not know is not canonical either), at or above ours' surplus rows' heights;
-    /// - ours' row of every such key, and every surplus row of ours, is proven on the node as
-    ///   `cwd-recent-orphan-block` proves one: `/poll` in ours' block at ours' height, result
-    ///   and continuation, the canonical header, blockTime its creationTime.
+    /// - ours' row of every such key, and every surplus row of ours, is proven whole on the
+    ///   node ([`Ctx::recent_row_whole`]).
     pub(crate) async fn recent_orphan_short(
         &self,
         tb: &crate::target::Target,
@@ -759,7 +754,7 @@ impl Ctx {
                 Ok(_) => return refuse(rk, format!("stock's copy block {theirs} is canonical")),
                 Err(why) => return refuse(rk, why),
             }
-            if let Err(why) = self.recent_row_proof(rk, ra, ra, &mut st).await {
+            if let Err(why) = self.recent_row_whole(rk, ra, &mut st).await {
                 return refuse(rk, why);
             }
             done.push(
@@ -769,7 +764,7 @@ impl Ctx {
         }
         for r in tail {
             let rk = s(r, "requestKey").unwrap_or_default();
-            if let Err(why) = self.recent_row_proof(&rk, r, r, &mut st).await {
+            if let Err(why) = self.recent_row_whole(&rk, r, &mut st).await {
                 return refuse(&rk, why);
             }
         }
@@ -792,10 +787,53 @@ impl Ctx {
         })
     }
 
+    /// The node's `/poll` entry of `rk` (chain `c`, height `h`) through the orphan classes'
+    /// run cap; `Err` when the cap is reached, the read fails or the node does not know it.
+    async fn orph_poll(&self, c: u8, h: u64, rk: &str, st: &mut Reads) -> Result<Value, String> {
+        if !self.take_orph_read() {
+            return Err("the orphan classes' run cap is reached".into());
+        }
+        self.h7_poll(c, rk, st)
+            .await
+            .map_err(|e| {
+                format!(
+                    "{}/poll of {rk} at chain {c} height {h}: {e}",
+                    super::orphan_rows::NODE_READ
+                )
+            })?
+            .ok_or_else(|| format!("the node's /poll does not know {rk} on chain {c}"))
+    }
+
+    /// A `/txs/recent` row of ours (a `TxSummary`) proven whole on the node: the block, height
+    /// and blockTime of [`Ctx::recent_row_proof`], then every field against the node's `/poll`
+    /// entry, the canonical header and the signed command in that block's payload
+    /// ([`super::orphan_rows::summary_row_proof`]: result, which must be present, code, sender,
+    /// creationTime, continuation, blockTime; any field it does not cover refuses).
+    async fn recent_row_whole(&self, rk: &str, ra: &Value, st: &mut Reads) -> Result<(), String> {
+        self.recent_row_proof(rk, ra, ra, st).await?;
+        let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+            return Err("ours' row has no chain or height".into());
+        };
+        if ra.get("result").is_none() {
+            return Err(format!("ours' row {rk} has no result"));
+        }
+        let p = self.orph_poll(c, h, rk, st).await?;
+        let hd = self.orph_canonical(c, h, st).await?;
+        let ours = ra.get("blockHash").and_then(Value::as_str);
+        if ours.is_none() || hd.get("hash").and_then(Value::as_str) != ours {
+            return Err(format!(
+                "ours' block of {rk} is not canonical at chain {c} height {h}"
+            ));
+        }
+        let tx = self.node_payload_tx(c, &hd, rk, st).await?;
+        super::orphan_rows::summary_row_proof(ra, &p, Some(&hd), None, &tx)
+    }
+
     /// chainweb-data answers `/txs/tx` 404 or `/txs/txs` an empty list where ours lists rows
     /// (seen live 2026-12-04/05: blocks it never ingested, per host). A stock gap only when
-    /// every row of ours (at most [`TX_GAP_MAX_ROWS`]) passes [`tx_gap_row_proof`] on one
-    /// cut: else `None`, and the 404 or empty answer stays a difference.
+    /// every row of ours (at most [`TX_GAP_MAX_ROWS`]) is proven whole by
+    /// [`tx_gap_row_proof`] on one cut: else `None`, and the 404 or empty answer stays a
+    /// difference.
     pub(crate) async fn tx_stock_gap(&self, va: &Value) -> Option<DiffEntry> {
         let rows: Vec<&Value> = match va {
             Value::Array(x) => x.iter().collect(),
@@ -828,16 +866,24 @@ impl Ctx {
                     return None;
                 }
             };
-            let tx = if hd.get("hash") == r.get("blockHash") {
-                self.node_payload_tx(c, &hd, &rk, &mut st).await
-            } else {
-                Err(String::new())
+            if hd.get("hash").is_none() || hd.get("hash") != r.get("blockHash") {
+                refuse(format!(
+                    "ours' block of {rk} is not the canonical one at its height"
+                ));
+                return None;
+            }
+            let p = match self.orph_poll(c, h, &rk, &mut st).await {
+                Ok(p) => p,
+                Err(why) => {
+                    refuse(why);
+                    return None;
+                }
             };
-            let out = match &tx {
-                Ok(t) => super::orphan_rows::payload_output(t, &rk),
-                Err(e) => Err(e.clone()),
+            let proof = match self.node_payload_tx(c, &hd, &rk, &mut st).await {
+                Ok(tx) => tx_gap_row_proof(r, &p, &hd, &tx),
+                Err(e) => Err(e),
             };
-            if let Err(why) = tx_gap_row_proof(r, &hd, out) {
+            if let Err(why) = proof {
                 refuse(why);
                 return None;
             }

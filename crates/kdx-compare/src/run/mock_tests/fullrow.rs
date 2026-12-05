@@ -770,3 +770,108 @@ async fn search_cont_history_keeps_ours_whole_when_stock_is_not_full() {
     .await;
     assert_eq!(class, "diff", "{ids:?} {paths:?}");
 }
+
+// --- cwd-tx-gap-node (PR #128 round 1): chainweb-data 404 on /txs/tx, [] on /txs/txs ---
+
+/// One compare of `path`: ours (`kda_indexer_compat`) answers 200 `ours`, chainweb-data
+/// answers `sb` with `stock`, the node is `node`. The class and the allowlist ids.
+async fn tx_gap_compare(
+    node: NodeMock,
+    path: &str,
+    ours: Value,
+    (sb, stock): (u16, Value),
+) -> (String, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let side = |status: u16, body: Value| {
+        Router::new().fallback(move || {
+            let body = body.clone();
+            async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+            }
+        })
+    };
+    let (nu, au, bu) = (
+        node_server(node).await,
+        serve(side(200, ours)).await,
+        serve(side(sb, stock)).await,
+    );
+    let cfg = super::e2b::rest_cfg(&nu, &au, &bu, dir.path(), "chainweb_data");
+    let ctx = Ctx::new(cfg).await.unwrap();
+    let (class, ids, _) = compare(&ctx, path).await;
+    (class, ids)
+}
+
+/// H1 and M2: the rule's wiring end to end on both routes. Ours' row proven whole on the
+/// node leaves as `cwd-tx-gap-node`; a row with any wrong field (events, gas, sender, code,
+/// creationTime, logs, txid, metadata, result, an extra field ...) is a diff. RED with
+/// `tx_gap_row_proof` back to the result-only check (the wrong fields), or with
+/// `tx_gap.is_some()` dropped from `status_explained` (the controls).
+#[tokio::test]
+async fn tx_gap_proves_ours_row_whole_on_both_routes() {
+    let (node, t) = v1_node();
+    let tx = format!("/txs/tx?requestkey={}", t.rk);
+    let txs = format!("/txs/txs?requestkey={}", t.rk);
+    let gap = vec!["cwd-tx-gap-node".to_string()];
+    let (class, ids) =
+        tx_gap_compare(node.clone(), &tx, t.v1_row(), (404, json!("not found"))).await;
+    assert_eq!(
+        (class.as_str(), &ids),
+        ("allowlisted", &gap),
+        "/txs/tx control"
+    );
+    let (class, ids) =
+        tx_gap_compare(node.clone(), &txs, json!([t.v1_row()]), (200, json!([]))).await;
+    assert_eq!(
+        (class.as_str(), &ids),
+        ("allowlisted", &gap),
+        "/txs/txs control"
+    );
+    let mut bad = Vec::new();
+    for (what, row) in wrong_fields(&t) {
+        let (class, ids) = tx_gap_compare(node.clone(), &tx, row.clone(), (404, json!("x"))).await;
+        if class != "diff" {
+            bad.push(format!("/txs/tx {what}: {class} {ids:?}"));
+        }
+        let (class, ids) = tx_gap_compare(node.clone(), &txs, json!([row]), (200, json!([]))).await;
+        if class != "diff" {
+            bad.push(format!("/txs/txs {what}: {class} {ids:?}"));
+        }
+    }
+    // Ours' copy in a block that is not the canonical one: a diff.
+    let mut orphan = t.v1_row();
+    orphan["blockHash"] = json!("O");
+    let (class, ids) = tx_gap_compare(node.clone(), &tx, orphan, (404, json!("x"))).await;
+    if class != "diff" {
+        bad.push(format!("orphan block: {class} {ids:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// M2: only a 404 or an empty list from chainweb-data is a stock gap. Stock listing another
+/// row, or failing, never takes the rule. RED with the stock-404/empty gate dropped.
+#[tokio::test]
+async fn tx_gap_needs_stock_404_or_empty() {
+    let (node, t) = v1_node();
+    let txs = format!("/txs/txs?requestkey={}", t.rk);
+    let tx = format!("/txs/tx?requestkey={}", t.rk);
+    let mut other = t.v1_row();
+    other["gas"] = json!(6);
+    let (class, ids) = tx_gap_compare(
+        node.clone(),
+        &txs,
+        json!([t.v1_row()]),
+        (200, json!([other])),
+    )
+    .await;
+    assert_eq!(class, "diff", "stock lists a different row: {ids:?}");
+    let (class, ids) = tx_gap_compare(node.clone(), &tx, t.v1_row(), (200, other)).await;
+    assert_eq!(class, "diff", "stock answers a different row: {ids:?}");
+    let (class, ids) = tx_gap_compare(node, &tx, t.v1_row(), (500, json!("boom"))).await;
+    assert!(
+        !ids.contains(&"cwd-tx-gap-node".to_string()),
+        "{class} {ids:?}"
+    );
+}

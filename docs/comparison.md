@@ -592,16 +592,24 @@ wrong. Each entry names the function and the read in `node_read`:
     number exactly the shortfall, each with one copy in ours' block and the other in a block
     not canonical at its height on the cut's branch (an unknown block counts as not
     canonical), at or above ours' surplus heights; and ours' row of each such key and each
-    surplus row of ours pass the `cwd-recent-orphan-block` node proof, all on one cut. The
-    proven surplus rows are then added to stock's list; their fields beyond blockHash,
-    height, blockTime, result and continuation are not compared. Anything else, or no node,
-    stays a diff.
+    surplus row of ours is proven whole on the node, all on one cut: the
+    `cwd-recent-orphan-block` block proof, then every field against the node's `/poll`
+    entry, the canonical header and the signed command in that block's payload (the
+    node-row `TxSummary` proof: result, which must be present, code, sender, creationTime,
+    continuation, blockTime; a field the proof does not cover refuses). Only then are the
+    surplus rows added to stock's list. Anything else, or no node, stays a diff.
   - `cwd-tx-gap-node`: chainweb-data 404 on `/txs/tx`, or an empty `/txs/txs`, where ours
     lists rows (seen live 2026-12-04/05: blocks a host never ingested). A stock gap only when,
     for every row of ours (at most 10), the canonical block at its chain and height on the
-    cut's branch is ours' `blockHash`, that block's payload (outputs recomputed up to its
-    payloadHash) holds an output for the request key, and ours' `result` is that output's
-    (`data` on success, `error` on failure). Any failed read or mismatch keeps the
+    cut's branch is ours' `blockHash` and ours' whole row is proven on the node as a
+    `/v1/txs` row only ours lists is (the node-row `TxDetail` proof): events (order and
+    contents), gas, logs, continuation, txid, metadata, success and result against the
+    `/poll` entry and the block payload's output (outputs recomputed up to its payloadHash);
+    code, data, nonce, sender, gasLimit, gasPrice, ttl, creationTime, signers and sigs
+    against the signed command; blockHash, height, chain and blockTime against the canonical
+    header. A field outside that set refuses. The continuation fields (`pactId`, `step`,
+    `rollback`, `proof`, `initialCode`, `previousSteps`) cannot be derived from the block's
+    own payload, so a continuation stays a difference. Any failed read or mismatch keeps the
     difference; the per-key `cwd-hole-*-au4cjml8` entries still apply.
   - Not settled yet: a capped GraphQL `transfers.totalCount` higher on stock (the count walk
     capped). Seen live 2026-12-05 as stock rows of orphaned blocks (chain 1 of one account

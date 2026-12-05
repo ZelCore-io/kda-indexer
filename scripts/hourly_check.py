@@ -605,6 +605,10 @@ def stock_recheck_unconfirmed(first, again, roles):
     differed = {o["pair"] for o in old if outcome_class(o) == "unexplained"}
     if not differed or any(roles.get(p) != "stock" for p in differed):
         return False
+    # A re-check that comes back `cursor-unreadable` counts like a stock failure here, so a
+    # first-run difference can end INCONCLUSIVE rather than FAIL. Unchanged from before
+    # `cursor-unreadable` existed (it was `oracle-fault`, a stock failure, then too): stock
+    # still could not answer, so the re-check confirms nothing either way.
     for pair in differed:
         now = [outcome_class(o) for o in new if o["pair"] == pair]
         if not now or any(c != "stock-unavailable" and o.get("class") not in CURSOR
@@ -1048,12 +1052,12 @@ def canonical_hash(cfg, ch, height, upper):
     """The node's canonical block hash of chain `ch` at `height` on the branch that ends at
     `upper` (a cut hash): `header/branch` returns only that branch's ancestors, never an orphan
     sibling (a plain `header?minheight` range lists both). None when the node has no block
-    there on that branch."""
+    there on that branch, or when an item does not name its height."""
     h = post_json("%s/chainweb/0.0/%s/chain/%s/header/branch?minheight=%d&maxheight=%d"
                   % (cfg["node_url"], cfg["network"], ch, height, height),
                   {"lower": [], "upper": [upper]},
                   accept="application/json;blockheader-encoding=object")
-    hashes = [x.get("hash") for x in h.get("items") or [] if x.get("height", height) == height]
+    hashes = [x.get("hash") for x in h.get("items") or [] if x.get("height") == height]
     return hashes[0] if len(hashes) == 1 else None
 
 
@@ -1091,8 +1095,14 @@ def chain_follow(cfg):
                         row["resampled"] = True
                         if f.get("hash") and f.get("height") is not None and f["height"] >= ours_h:
                             row["hash_ok"] = canonical_hash(cfg, ch, ours_h, f["hash"]) == ours_hash
-                elif ours_hash and n["height"] > ours_h and n.get("hash"):
-                    row["hash_ok"] = canonical_hash(cfg, ch, ours_h, n["hash"]) == ours_hash
+                elif ours_hash and n["height"] > ours_h:
+                    if not n.get("hash"):
+                        # The branch is judged from the cut's hash: without one there is no
+                        # check, so it fails loudly rather than leaving hash_ok unset.
+                        row["hash_ok"] = False
+                        res["errors"].append("cut %s has no hash at height %s" % (ch, n["height"]))
+                    else:
+                        row["hash_ok"] = canonical_hash(cfg, ch, ours_h, n["hash"]) == ours_hash
             except Exception as ex:  # noqa: BLE001
                 res["errors"].append("header %s@%s: %s" % (ch, ours_h, ex))
         res["chains"][ch] = row

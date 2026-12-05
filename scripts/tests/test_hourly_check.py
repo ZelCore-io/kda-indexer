@@ -734,6 +734,20 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertIs(res["chains"]["11"]["hash_ok"], False)
         self.assertEqual(posts[0][1]["upper"], ["CUT"])
 
+    def test_lag_path_cut_without_hash_is_an_error(self):
+        # Ours behind by one, the cut entry has no hash: no branch to judge, so it fails.
+        res, posts = self.run_follow([{"height": 101}], "OURS_HASH")
+        self.assertIs(res["chains"]["11"]["hash_ok"], False)
+        self.assertEqual(posts, [])
+        self.assertTrue(any("no hash" in e for e in res["errors"]), res["errors"])
+
+    def test_canonical_hash_needs_the_items_height(self):
+        def post(url, body, accept="application/json", timeout=20):
+            return {"items": [{"hash": "NO_HEIGHT"}]}
+
+        with mock.patch.object(H, "post_json", post):
+            self.assertIsNone(H.canonical_hash(self.CFG, "11", 100, "CUT"))
+
 
 class CursorUnreadableClassTest(unittest.TestCase):
     def test_not_compared_not_stock(self):

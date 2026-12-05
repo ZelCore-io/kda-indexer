@@ -2274,10 +2274,11 @@ async fn ccp_recent_cut_moved_mid_proof_refuses() {
 
 const ID_S: &str = "cwd-recent-orphan-short";
 
-/// Ours' ten rows at chain 1, heights RH down to RH-9, each in block `O<i>`; stock lists the
-/// first eight. Stock's /txs/txs lists k0 and k1 twice: in ours' block and in orphan `X<i>`
-/// at the same height. The node: /poll puts each key in ours' block, the branch's block at
-/// each height is ours' unless `canon_override` names another.
+/// Ours' ten rows at chain 1, heights RH down to RH-9, each a tx the node serves whole
+/// ([`super::fullrow::NodeTx`]: `/poll`, the canonical header and a payload that verifies);
+/// stock lists the first eight. Stock's /txs/txs lists k0 and k1 twice: in ours' block and in
+/// orphan `X<i>` at the same height. The branch's block at each height is ours' unless
+/// `canon_override` names another.
 fn short_case(canon_override: &[(u64, &str)]) -> (NodeMock, Value, Value, Value) {
     let mut node = NodeMock {
         tip: RH + 50,
@@ -2286,32 +2287,19 @@ fn short_case(canon_override: &[(u64, &str)]) -> (NodeMock, Value, Value, Value)
     let mut ours = Vec::new();
     let mut txs = Vec::new();
     for i in 0..10u64 {
-        let rk = format!("k{i}");
-        let (h, b) = (RH - i, format!("O{i}"));
-        let mut r = rrow(&rk, &b, T_REST);
-        r["height"] = json!(h);
-        node.polls.insert(
-            rk.clone(),
-            (
-                1,
-                json!({"reqKey": rk, "metaData": {"blockHash": b, "blockHeight": h},
-                    "result": {"status": "success"}, "continuation": null}),
-            ),
-        );
-        let canon = canon_override
-            .iter()
-            .find(|(x, _)| *x == i)
-            .map_or(b.clone(), |(_, c)| (*c).to_string());
-        node.branch.insert(
-            (1, h),
-            json!({"chainId": 1, "height": h, "hash": canon, "creationTime": T_US}),
-        );
-        txs.push(json!({"requestKey": rk, "chain": 1, "height": h, "blockHash": b}));
+        let t = super::fullrow::NodeTx::exec(1, RH - i, &format!("(coin.details \"k{i}\")"));
+        t.install(&mut node);
+        if let Some((_, c)) = canon_override.iter().find(|(x, _)| *x == i) {
+            node.canon.insert((1, t.height), (*c).to_string());
+            node.branch.get_mut(&(1, t.height)).unwrap()["hash"] = json!(c);
+        }
+        txs.push(json!({"requestKey": t.rk, "chain": 1, "height": t.height,
+            "blockHash": t.block}));
         if i < 2 {
-            txs.push(json!({"requestKey": rk, "chain": 1, "height": h,
+            txs.push(json!({"requestKey": t.rk, "chain": 1, "height": t.height,
                 "blockHash": format!("X{i}")}));
         }
-        ours.push(r);
+        ours.push(t.search_row());
     }
     let stock = Value::Array(ours[..8].to_vec());
     (node, Value::Array(ours), stock, Value::Array(txs))
@@ -2398,42 +2386,38 @@ async fn orph_s_no_node_is_refused() {
     assert_eq!(class, "diff");
 }
 
-// --- cwd-tx-gap-node: the per-row proof ---
-
-fn gap_row() -> Value {
-    json!({"requestKey": "rk1", "chain": 0, "height": 100, "blockHash": "CANON", "result": "ok"})
-}
-
-#[test]
-fn tx_gap_row_proven_on_canonical_block_and_payload() {
-    let hd = json!({"hash": "CANON", "height": 100});
-    let out = json!({"result": {"status": "success", "data": "ok"}});
-    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).is_ok());
-    // A failure's error is the result.
-    let mut r = gap_row();
-    r["result"] = json!({"message": "m"});
-    let out = json!({"result": {"status": "failure", "error": {"message": "m"}}});
-    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&r, &hd, Ok(&out)).is_ok());
-    // Result differing from the output's: refused.
-    let out = json!({"result": {"status": "success", "data": "other"}});
-    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).is_err());
-}
-
-#[test]
-fn tx_gap_key_not_in_payload_is_refused() {
-    let hd = json!({"hash": "CANON", "height": 100});
-    let e = crate::run::orphan_blocks::tx_gap_row_proof(
-        &gap_row(),
-        &hd,
-        Err("the node's payload output is not rk1's".into()),
-    );
-    assert!(e.is_err());
-}
-
-#[test]
-fn tx_gap_block_not_canonical_is_refused() {
-    let hd = json!({"hash": "OTHER", "height": 100});
-    let out = json!({"result": {"status": "success", "data": "ok"}});
-    let e = crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).unwrap_err();
-    assert!(e.contains("not the canonical"), "{e}");
+/// M1 (round 1): ours' surplus rows go into stock's list, so only the node can catch a wrong
+/// field there; a duplicated key's row is checked on the node even where stock's copy agrees.
+/// A wrong sender, code or creationTime, or a missing result, is a diff. RED (allowlisted)
+/// with `recent_row_whole` back to the block-only `recent_row_proof`.
+#[tokio::test]
+async fn orph_s_wrong_field_of_ours_is_a_diff() {
+    let mut bad = Vec::new();
+    for (i, k, v) in [
+        (9usize, "sender", Some(json!("k:other"))),
+        (8, "code", Some(json!("(coin.details \"zz\")"))),
+        (9, "creationTime", Some(json!("2026-12-03T08:00:00Z"))),
+        (8, "result", None),
+        (0, "sender", Some(json!("k:other"))),
+        (1, "code", Some(json!("(coin.details \"zz\")"))),
+    ] {
+        let (node, ours, stock, txs) = short_case(&[]);
+        let (mut ours, mut stock) = (ours, stock);
+        for side in [&mut ours, &mut stock] {
+            let Some(r) = side.as_array_mut().and_then(|x| x.get_mut(i)) else {
+                continue;
+            };
+            match &v {
+                Some(v) => r[k] = v.clone(),
+                None => {
+                    r.as_object_mut().unwrap().remove(k);
+                }
+            }
+        }
+        let (class, ids) = short_compare(node, ours, stock, txs).await;
+        if class != "diff" {
+            bad.push(format!("row {i} {k}: {class} {ids:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
