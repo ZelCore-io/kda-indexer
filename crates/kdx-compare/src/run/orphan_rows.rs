@@ -844,6 +844,39 @@ pub(crate) fn v1tx_row_proof(
     namespace: &str,
 ) -> Result<(), String> {
     let rk = s(r, "requestKey").ok_or("ours' row has no request key")?;
+    let evs = txdetail_row_proof(r, p, hd, tx)?;
+    // On the page: the account's transfer of the namespace (or coin).
+    let names = [format!("{namespace}.TRANSFER"), "coin.TRANSFER".to_string()];
+    let on_page = !account.is_empty()
+        && evs.as_array().is_some_and(|a| {
+            a.iter().any(|e| {
+                names.iter().any(|n| s(e, "name") == Some(n.as_str()))
+                    && e.get("params")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ps| ps.iter().take(2).any(|x| x.as_str() == Some(account)))
+            })
+        });
+    if !on_page {
+        return Err(format!(
+            "no {namespace}.TRANSFER or coin.TRANSFER of {rk} names {account} as sender or receiver"
+        ));
+    }
+    Ok(())
+}
+
+/// A `TxDetail` row of ours (`/txs/tx`, `/txs/txs`, `/v1/txs`: kdx-api `compat/schemas.rs`)
+/// proven whole on the node, every key of [`V1TX_FIELDS`] present and no other: the checks of
+/// [`v1tx_row_proof`] without its page selection. `Ok` gives the payload output's events as
+/// ours' row lists them. No field of a `TxDetail` is left unproven: the continuation fields
+/// (`pactId`, `step`, `rollback`, `proof`, `initialCode`, `previousSteps`) are not derivable
+/// from the block's own payload, so they must be null and a continuation refuses.
+pub(crate) fn txdetail_row_proof(
+    r: &Value,
+    p: &Value,
+    hd: &Value,
+    tx: &DecodedTx,
+) -> Result<Value, String> {
+    let rk = s(r, "requestKey").ok_or("ours' row has no request key")?;
     let m = r.as_object().ok_or("ours' row is not an object")?;
     if let Some(k) = m.keys().find(|k| !V1TX_FIELDS.contains(&k.as_str())) {
         return Err(format!("a field {k} the proof does not cover"));
@@ -1007,23 +1040,7 @@ pub(crate) fn v1tx_row_proof(
     if !eq("sigs", &Value::Array(tx.sigs.clone())) {
         return not("sigs", "the payload tx's");
     }
-    // On the page: the account's transfer of the namespace (or coin).
-    let names = [format!("{namespace}.TRANSFER"), "coin.TRANSFER".to_string()];
-    let on_page = !account.is_empty()
-        && evs.as_array().is_some_and(|a| {
-            a.iter().any(|e| {
-                names.iter().any(|n| s(e, "name") == Some(n.as_str()))
-                    && e.get("params")
-                        .and_then(Value::as_array)
-                        .is_some_and(|ps| ps.iter().take(2).any(|x| x.as_str() == Some(account)))
-            })
-        });
-    if !on_page {
-        return Err(format!(
-            "no {namespace}.TRANSFER or coin.TRANSFER of {rk} names {account} as sender or receiver"
-        ));
-    }
-    Ok(())
+    Ok(evs)
 }
 
 /// The block half of [`v1tx_orphan_pair`]: the identity (`requestKey`, `chain`, `height`)

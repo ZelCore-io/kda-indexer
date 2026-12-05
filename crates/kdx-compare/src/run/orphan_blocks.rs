@@ -76,6 +76,14 @@ use crate::graphql_window::{block_fields, root_args, root_selection, text, var_d
 pub(crate) const ORPHAN_PAGE_SHIFT_PATH: &str = "/~graphql-orphan-page-shift";
 /// Visible hit of `/txs/recent` rows whose stock block is an orphan.
 pub(crate) const RECENT_ORPHAN_BLOCK_PATH: &str = "/~cwd-recent-orphan-block";
+/// Visible hit of a short chainweb-data `/txs/recent` explained by its orphan duplicate copies
+/// (allowlist `cwd-recent-orphan-short`).
+pub(crate) const RECENT_ORPHAN_SHORT_PATH: &str = "/~cwd-recent-orphan-short";
+/// Visible hit of a chainweb-data 404 or empty `/txs/tx`, `/txs/txs` whose rows of ours the
+/// node proves (allowlist `cwd-tx-gap-node`).
+pub(crate) const TX_GAP_NODE_PATH: &str = "/~cwd-tx-gap-node";
+/// Most of ours' rows proven for one stock `/txs/tx` or `/txs/txs` gap.
+const TX_GAP_MAX_ROWS: usize = 10;
 /// Proof steps the two classes may start in one run: one per canonical-header lookup (up to
 /// four node reads: the cut, the branch, a re-read cut and the branch again; none when the
 /// compare already holds the answer) and one per `/poll`. The node reads themselves are bounded
@@ -603,5 +611,293 @@ impl Ctx {
             return Err("ours' blockTime is not the canonical header's creationTime".into());
         }
         Ok(Some(ta) != tb)
+    }
+}
+
+/// The stock-gap proof of one row of ours on `/txs/tx` or `/txs/txs` (a `TxDetail`), on the
+/// node's reads: `hd` the canonical header at the row's chain and height (on the cut's
+/// branch), `p` the node's `/poll` entry, `tx` the request key's tx in that block's payload
+/// (its outputs recomputed up to the header's payloadHash). Ours' blockHash must be the
+/// canonical one, and then every field of ours' row is proven on the node exactly as a
+/// `/v1/txs` row only ours lists is ([`super::orphan_rows::txdetail_row_proof`]): events
+/// (order and contents), gas, logs, continuation, txid, metadata, result and success from the
+/// payload output and `/poll`; code, data, nonce, sender, gasLimit, gasPrice, ttl,
+/// creationTime, signers and sigs from the signed command; blockHash, height, chain and
+/// blockTime from the canonical header. A field outside that set refuses; the continuation
+/// fields (`pactId`, `step`, `rollback`, `proof`, `initialCode`, `previousSteps`) are not
+/// derivable from the block's own payload, so a continuation refuses (stays a diff).
+pub(crate) fn tx_gap_row_proof(
+    r: &Value,
+    p: &Value,
+    hd: &Value,
+    tx: &kdx_decode::DecodedTx,
+) -> Result<(), String> {
+    let rk = r.get("requestKey").and_then(Value::as_str).unwrap_or("");
+    let ours = r.get("blockHash").and_then(Value::as_str);
+    if ours.is_none() || hd.get("hash").and_then(Value::as_str) != ours {
+        return Err(format!(
+            "ours' block of {rk} is not the canonical one at its height"
+        ));
+    }
+    super::orphan_rows::txdetail_row_proof(r, p, hd, tx).map(|_| ())
+}
+
+impl Ctx {
+    /// chainweb-data `/txs/recent` shorter than ours (seen live 2026-12-05: 8 rows against
+    /// 10): its `limit` slots went to orphan copies of txs already on its page, which it then
+    /// lists once. Accepted (ours' proven surplus rows put in stock's list, the visible hit
+    /// returned) only
+    /// when every one of these holds, else `None` with the answers untouched:
+    /// - stock's rows are, by request key, ours' first rows (ours lists each key once);
+    /// - stock's `/txs/txs` for each of its keys lists one row, or two; the keys with two
+    ///   number exactly ours' surplus; of the two, one is in ours' block and the other is in a
+    ///   block that is not the canonical one at its height on the cut's branch (a block the
+    ///   node does not know is not canonical either), at or above ours' surplus rows' heights;
+    /// - ours' row of every such key, and every surplus row of ours, is proven whole on the
+    ///   node ([`Ctx::recent_row_whole`]).
+    pub(crate) async fn recent_orphan_short(
+        &self,
+        tb: &crate::target::Target,
+        va: &Value,
+        vb: &mut Value,
+    ) -> Option<DiffEntry> {
+        let (Value::Array(xa), Value::Array(xb)) = (va, &*vb) else {
+            return None;
+        };
+        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        let short = xa.len().checked_sub(xb.len()).filter(|n| *n > 0)?;
+        if xa.len() > RECENT_MAX_ROWS {
+            return None;
+        }
+        let ka: Vec<String> = xa
+            .iter()
+            .map(|r| s(r, "requestKey"))
+            .collect::<Option<_>>()?;
+        let kb: Vec<String> = xb
+            .iter()
+            .map(|r| s(r, "requestKey"))
+            .collect::<Option<_>>()?;
+        let distinct =
+            |k: &[String]| k.iter().collect::<std::collections::HashSet<_>>().len() == k.len();
+        if !distinct(&ka) || !distinct(&kb) {
+            return None;
+        }
+        let mut head: Vec<&String> = ka[..xb.len()].iter().collect();
+        let mut kb_sorted: Vec<&String> = kb.iter().collect();
+        head.sort();
+        kb_sorted.sort();
+        if head != kb_sorted {
+            return None;
+        }
+        let tail = &xa[xb.len()..];
+        let tail_top = tail.iter().filter_map(row_height).max()?;
+        let refuse = |rk: &str, why: String| {
+            super::orphan_rows::log_refusal("cwd-recent-orphan-short", "recent", rk, &why);
+            None
+        };
+        // Stock's own listing of each key: the duplicates.
+        let mut dups: Vec<(usize, Value)> = Vec::new();
+        for (i, rk) in ka[..xb.len()].iter().enumerate() {
+            self.count_request("recent", &tb.name, 1);
+            let page = tb.get(&format!("/txs/txs?requestkey={rk}")).await.ok()?;
+            let Some(Value::Array(rows)) = page.json() else {
+                return refuse(rk, "stock's /txs/txs does not read".into());
+            };
+            if page.status != 200 {
+                return refuse(rk, format!("stock's /txs/txs answered {}", page.status));
+            }
+            match rows.len() {
+                1 => {}
+                2 => {
+                    let ours = s(&xa[i], "blockHash")?;
+                    let (mine, other): (Vec<Value>, Vec<Value>) = rows
+                        .into_iter()
+                        .partition(|r| s(r, "blockHash").as_deref() == Some(ours.as_str()));
+                    if mine.len() != 1 || other.len() != 1 {
+                        return refuse(
+                            rk,
+                            "stock's two copies are not ours' block plus one".into(),
+                        );
+                    }
+                    dups.push((i, other.into_iter().next().expect("one")));
+                }
+                n => return refuse(rk, format!("stock's /txs/txs lists {n} rows")),
+            }
+        }
+        if dups.len() != short {
+            return refuse(
+                "-",
+                format!(
+                    "stock's {} duplicate keys do not explain its {short} missing rows",
+                    dups.len()
+                ),
+            );
+        }
+        let mut st = Reads::default();
+        let cut0 = st.cut_rereads();
+        let mut done = Vec::new();
+        for (i, copy) in &dups {
+            let ra = &xa[*i];
+            let rk = &ka[*i];
+            let (Some(c), Some(h)) = (row_chain(copy), row_height(copy)) else {
+                return refuse(rk, "stock's copy has no chain or height".into());
+            };
+            if row_chain(ra) != Some(c) || h < tail_top {
+                return refuse(
+                    rk,
+                    "stock's copy is on another chain or below ours' surplus".into(),
+                );
+            }
+            let theirs = s(copy, "blockHash").unwrap_or_default();
+            match self.orph_canonical(c, h, &mut st).await {
+                Ok(hd) if hd.get("hash").and_then(Value::as_str) != Some(theirs.as_str()) => {}
+                Ok(_) => return refuse(rk, format!("stock's copy block {theirs} is canonical")),
+                Err(why) => return refuse(rk, why),
+            }
+            if let Err(why) = self.recent_row_whole(rk, ra, &mut st).await {
+                return refuse(rk, why);
+            }
+            done.push(
+                json!({"requestKey": rk, "orphan": theirs, "orphanHeight": h,
+                "ours": s(ra, "blockHash")}),
+            );
+        }
+        for r in tail {
+            let rk = s(r, "requestKey").unwrap_or_default();
+            if let Err(why) = self.recent_row_whole(&rk, r, &mut st).await {
+                return refuse(&rk, why);
+            }
+        }
+        if st.cut_rereads() != cut0 {
+            return refuse("-", "the node's cut moved during the proof".into());
+        }
+        let surplus: Vec<Value> = tail
+            .iter()
+            .filter_map(|r| r.get("requestKey").cloned())
+            .collect();
+        let tail = tail.to_vec();
+        if let Value::Array(xb) = vb {
+            xb.extend(tail);
+        }
+        Some(DiffEntry {
+            path: RECENT_ORPHAN_SHORT_PATH.into(),
+            kind: DiffKind::Changed,
+            a: Some(json!({"short": short, "duplicates": done, "oursProven": surplus})),
+            b: None,
+        })
+    }
+
+    /// The node's `/poll` entry of `rk` (chain `c`, height `h`) through the orphan classes'
+    /// run cap; `Err` when the cap is reached, the read fails or the node does not know it.
+    async fn orph_poll(&self, c: u8, h: u64, rk: &str, st: &mut Reads) -> Result<Value, String> {
+        if !self.take_orph_read() {
+            return Err("the orphan classes' run cap is reached".into());
+        }
+        self.h7_poll(c, rk, st)
+            .await
+            .map_err(|e| {
+                format!(
+                    "{}/poll of {rk} at chain {c} height {h}: {e}",
+                    super::orphan_rows::NODE_READ
+                )
+            })?
+            .ok_or_else(|| format!("the node's /poll does not know {rk} on chain {c}"))
+    }
+
+    /// A `/txs/recent` row of ours (a `TxSummary`) proven whole on the node: the block, height
+    /// and blockTime of [`Ctx::recent_row_proof`], then every field against the node's `/poll`
+    /// entry, the canonical header and the signed command in that block's payload
+    /// ([`super::orphan_rows::summary_row_proof`]: result, which must be present, code, sender,
+    /// creationTime, continuation, blockTime; any field it does not cover refuses).
+    async fn recent_row_whole(&self, rk: &str, ra: &Value, st: &mut Reads) -> Result<(), String> {
+        self.recent_row_proof(rk, ra, ra, st).await?;
+        let (Some(c), Some(h)) = (row_chain(ra), row_height(ra)) else {
+            return Err("ours' row has no chain or height".into());
+        };
+        if ra.get("result").is_none() {
+            return Err(format!("ours' row {rk} has no result"));
+        }
+        let p = self.orph_poll(c, h, rk, st).await?;
+        let hd = self.orph_canonical(c, h, st).await?;
+        let ours = ra.get("blockHash").and_then(Value::as_str);
+        if ours.is_none() || hd.get("hash").and_then(Value::as_str) != ours {
+            return Err(format!(
+                "ours' block of {rk} is not canonical at chain {c} height {h}"
+            ));
+        }
+        let tx = self.node_payload_tx(c, &hd, rk, st).await?;
+        super::orphan_rows::summary_row_proof(ra, &p, Some(&hd), None, &tx)
+    }
+
+    /// chainweb-data answers `/txs/tx` 404 or `/txs/txs` an empty list where ours lists rows
+    /// (seen live 2026-12-04/05: blocks it never ingested, per host). A stock gap only when
+    /// every row of ours (at most [`TX_GAP_MAX_ROWS`]) is proven whole by
+    /// [`tx_gap_row_proof`] on one cut: else `None`, and the 404 or empty answer stays a
+    /// difference.
+    pub(crate) async fn tx_stock_gap(&self, va: &Value) -> Option<DiffEntry> {
+        let rows: Vec<&Value> = match va {
+            Value::Array(x) => x.iter().collect(),
+            Value::Object(_) => vec![va],
+            _ => return None,
+        };
+        if rows.is_empty() || rows.len() > TX_GAP_MAX_ROWS {
+            return None;
+        }
+        let mut st = Reads::default();
+        let cut0 = st.cut_rereads();
+        let mut done = Vec::new();
+        for r in rows {
+            let rk = r
+                .get("requestKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let refuse = |why: String| {
+                super::orphan_rows::log_refusal("cwd-tx-gap-node", "tx", &rk, &why);
+            };
+            let (Some(c), Some(h)) = (row_chain(r), row_height(r)) else {
+                refuse("ours' row has no chain or height".into());
+                return None;
+            };
+            let hd = match self.orph_canonical(c, h, &mut st).await {
+                Ok(hd) => hd,
+                Err(why) => {
+                    refuse(why);
+                    return None;
+                }
+            };
+            if hd.get("hash").is_none() || hd.get("hash") != r.get("blockHash") {
+                refuse(format!(
+                    "ours' block of {rk} is not the canonical one at its height"
+                ));
+                return None;
+            }
+            let p = match self.orph_poll(c, h, &rk, &mut st).await {
+                Ok(p) => p,
+                Err(why) => {
+                    refuse(why);
+                    return None;
+                }
+            };
+            let proof = match self.node_payload_tx(c, &hd, &rk, &mut st).await {
+                Ok(tx) => tx_gap_row_proof(r, &p, &hd, &tx),
+                Err(e) => Err(e),
+            };
+            if let Err(why) = proof {
+                refuse(why);
+                return None;
+            }
+            done.push(json!({"requestKey": rk, "chain": c, "height": h,
+                "blockHash": r.get("blockHash")}));
+        }
+        if st.cut_rereads() != cut0 {
+            return None;
+        }
+        Some(DiffEntry {
+            path: TX_GAP_NODE_PATH.into(),
+            kind: DiffKind::Extra,
+            a: Some(Value::Array(done)),
+            b: None,
+        })
     }
 }
