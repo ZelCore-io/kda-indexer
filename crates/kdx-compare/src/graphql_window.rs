@@ -5335,6 +5335,23 @@ impl Ctx {
                 }
             }
         }
+        // Past the cap, stock's `transfers` count above ours may still be its rows of
+        // orphaned blocks, settled per chain on the node (live only).
+        let walked = match walked {
+            Err((true, why)) if root == "transfers" && nb > na && record_height == u64::MAX => {
+                match self
+                    .orphan_transfer_count(ta, tb, op, vars, (na, nb), max, st)
+                    .await
+                {
+                    Ok(hit) => Ok(vec![hit]),
+                    Err(w) => Err((
+                        true,
+                        format!("{why}; orphan transfer count not settled: {w}"),
+                    )),
+                }
+            }
+            w => w,
+        };
         let why = match walked {
             Ok(hits) => {
                 d.remove(i);

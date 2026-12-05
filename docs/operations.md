@@ -930,6 +930,18 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      In referee mode (stored records) stock's walked rows above the record's height are not
      set aside, so they refuse ("the oracle lists a row ours does not"): safe, but on an
      active account the class rarely settles a stored record.
+   - **`graphql-orphan-transfer-count`** (`/~graphql-orphan-transfer-count`,
+     `orphan_transfer_count` in `crates/kdx-compare/src/run/orphan_counts.rs`). Stock's
+     `transfers(accountName)` `totalCount` holds its rows of orphaned blocks; ours drops them.
+     Run only live, after the count walk is capped, on the same operations as the
+     self-transfer class. Both counts are read per chain and must sum to the record's; each
+     chain that differs (stock above, at most 5,000) is walked on both sides within the
+     class's run budget of 20,000 rows and its cap of 200 stock reads a run (count reads and
+     pages together, about three and a half minutes of the oracle); neither list may repeat a
+     row, and stock's must cover its count; the stock rows outside ours' blocks must be exactly
+     stock's count less ours', and each of their blocks known to the node by hash at the height
+     stock gives and not the node's canonical header there on the cut's branch. Details in
+     [comparison.md](comparison.md).
 
    - **`graphql-balance-node-exact`** (`/~graphql-balance-node-exact`, PROPOSED;
      `balance_candidates` in `crates/kdx-compare/src/graphql_norm.rs`, `gql_balance_exact` in

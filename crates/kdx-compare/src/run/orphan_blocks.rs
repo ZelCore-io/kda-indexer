@@ -179,7 +179,7 @@ pub(crate) fn shift_request(
 
 impl Ctx {
     /// Takes one read from the two classes' run cap; false once it is spent.
-    fn take_orph_read(&self) -> bool {
+    pub(super) fn take_orph_read(&self) -> bool {
         self.orph_reads
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
@@ -190,7 +190,12 @@ impl Ctx {
     }
 
     /// The node's canonical header at `(c, h)` on the current cut's branch, within the caps.
-    async fn orph_canonical(&self, c: u8, h: u64, st: &mut Reads) -> Result<Value, String> {
+    pub(super) async fn orph_canonical(
+        &self,
+        c: u8,
+        h: u64,
+        st: &mut Reads,
+    ) -> Result<Value, String> {
         if !self.take_orph_read() {
             return Err("the orphan classes' run cap is reached".into());
         }
