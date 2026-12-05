@@ -798,6 +798,9 @@ pub struct Ctx {
     /// Node reads the stock orphan-block classes may still start this run
     /// ([`orphan_blocks::ORPHAN_CLASS_RUN_READS`]).
     orph_reads: std::sync::atomic::AtomicUsize,
+    /// Rows the orphan transfer count class may still read this run
+    /// ([`orphan_counts::ORPHAN_COUNT_RUN_ROWS`]).
+    pub(crate) orphan_count_rows: std::sync::atomic::AtomicUsize,
     /// REST replica differences the node referee may still check this run
     /// ([`replica_referee::REST_REFEREE_RUN_CHECKS`]).
     pub(crate) rest_referee_checks: std::sync::atomic::AtomicUsize,
@@ -884,6 +887,9 @@ impl Ctx {
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
+            orphan_count_rows: std::sync::atomic::AtomicUsize::new(
+                orphan_counts::ORPHAN_COUNT_RUN_ROWS,
+            ),
             rest_referee_checks: std::sync::atomic::AtomicUsize::new(
                 replica_referee::REST_REFEREE_RUN_CHECKS,
             ),
@@ -4768,6 +4774,7 @@ mod node_rows;
 mod offset_shift;
 pub(crate) use offset_shift::block_time_is;
 mod orphan_blocks;
+pub(crate) mod orphan_counts;
 pub(crate) mod orphan_rows;
 pub(crate) mod replica_referee;
 

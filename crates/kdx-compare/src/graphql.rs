@@ -1386,6 +1386,34 @@ pub(crate) fn self_transfer_account(
         .ok_or_else(|| "the root passes no accountName string".into())
 }
 
+/// The `chainId` and `fungibleName` strings a `transfers(accountName: ...)` operation passes
+/// (each `None` when not passed or null), for the orphan transfer count class's per-chain
+/// reads. `Err` when [`self_transfer_account`] refuses the operation, or a passed argument is
+/// not a string.
+pub(crate) fn transfer_filter_args(
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let account = self_transfer_account(op, vars)?;
+    let f = only_root_field(op).ok_or("the operation's root is not one field")?;
+    let arg = |n: &str| -> Result<Option<String>, String> {
+        let Some(v) = f.get_argument(n) else {
+            return Ok(None);
+        };
+        let text = v.node.to_string();
+        let null = match text.strip_prefix('$') {
+            Some(x) => vars.get(x).is_none_or(Value::is_null),
+            None => text == "null",
+        };
+        match string_arg(&f, n, vars) {
+            Some(s) => Ok(Some(s)),
+            None if null => Ok(None),
+            None => Err(format!("the root's {n} is not a string")),
+        }
+    };
+    Ok((account, arg("chainId")?, arg("fungibleName")?))
+}
+
 /// Both sides refused a malformed hash argument ([`malformed_hash_roots`]): ours answered a 2xx
 /// whose `data` is null or null at every key, with errors all coded `BAD_USER_INPUT`, and the
 /// oracle gave no data with at least one error. Ours answering any data, any other error

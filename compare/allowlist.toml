@@ -76,6 +76,17 @@ ruling = "Added 2026-12-03 after the record was adjudicated by hand against stoc
 owner_note = "PROPOSED: the next sampled run decides. Proof is ours' whole list plus stock's walked list and the identity; nothing about ours is accepted that its own rows do not show."
 
 [[entry]]
+id = "graphql-orphan-transfer-count"
+route = "other"
+json_path_glob = "/~graphql-orphan-transfer-count"
+condition = "any"
+request_contains = "graphql:"
+reason = "Stock keeps the transfer rows of orphaned blocks and counts them in transfers(accountName) totalCount; ours drops them. Seen 2026-12-05: one account's count per chain differed on three chains, and on the chain walked by hand every one of stock's extra rows was in a block the node's canonical header at that height does not name. Run by the count walk only, live only, after it is capped (the record's one raw difference is the root totalCount, stock's above ours'), on an operation whose only root is transfers with a string accountName and no argument but chainId, fungibleName, first and after. Both sides' counts are read per chain and must sum to the record's counts; every chain whose counts differ must have stock's above ours' and at most 5,000; the class's run budget (20,000 rows, a count read counting one) must cover the walks. On each such chain ours lists exactly its count, both counts hold on every page, every stock row in a block ours lists is one of ours' rows there, and the stock rows in blocks ours does not list are exactly stock's count less ours'. Each such block (at most 50 a compare) is not the node's canonical header at its own chain and height on the branch of the node's cut (one cut for the proof; the orphan classes' run cap and the compare's node read cap apply). A canonical stock-only block, a count gap not equal to the orphan rows, a larger chain, a spent budget, ours above stock on any chain, or a failed read stays unexplained as count walk capped."
+status = "PROPOSED"
+ruling = "Added 2026-12-05 after a capped transfers count was adjudicated by hand per chain on the node."
+owner_note = "PROPOSED: the next sampled run decides. Proof is the per-chain counts, both walked lists of each differing chain and the node's canonical header for every stock-only block; nothing about ours is accepted beyond its own count equal to its own rows."
+
+[[entry]]
 id = "graphql-unknown-block-hash"
 route = "other"
 json_path_glob = "/~graphql-unknown-block-hash"

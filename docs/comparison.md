@@ -611,10 +611,34 @@ wrong. Each entry names the function and the read in `node_read`:
     `rollback`, `proof`, `initialCode`, `previousSteps`) cannot be derived from the block's
     own payload, so a continuation stays a difference. Any failed read or mismatch keeps the
     difference; the per-key `cwd-hole-*-au4cjml8` entries still apply.
-  - Not settled yet: a capped GraphQL `transfers.totalCount` higher on stock (the count walk
-    capped). Seen live 2026-12-05 as stock rows of orphaned blocks (chain 1 of one account
-    walked by hand: stock's 7 extra rows all in non-canonical blocks), but no rule proves it
-    per chain on the node yet, so it stays a difference.
+  - `graphql-orphan-transfer-count`: a GraphQL `transfers(accountName)` `totalCount` higher
+    on stock where the count walk is capped (seen live 2026-12-05: chain 1 of one account
+    walked by hand, stock's 7 extra rows all in non-canonical blocks). Run by the count walk
+    only, live only, once it is capped, on a record whose one raw difference is the root
+    `totalCount` with stock's above ours', and an operation whose only root is `transfers`
+    with a string `accountName` and no argument but `chainId`, `fungibleName`, `first` and
+    `after` (`run/orphan_counts.rs`). What is checked, exactly:
+    - both sides' counts per chain (the requested chain, or every chain of the graph), with
+      the record's account and `fungibleName`; they must sum to the record's two counts;
+    - every chain whose counts differ has stock's count above ours' (ours above on any chain
+      refuses) and at most 5,000 (a larger chain is "too large to walk");
+    - the class's run budget, 20,000 rows a run (both sides; a per-chain count read counts
+      one; the oracle answers about one read a second, so about 200 of its reads), covers the
+      walks of every differing chain, taken before they start ("budget exhausted" otherwise);
+    - on each such chain ours lists exactly its count and both counts hold on every page;
+      every stock row in a block ours lists is one of ours' rows there (by block and request
+      key, as often as ours lists it); the stock rows in blocks ours does not list are exactly
+      stock's count less ours' on that chain, so stock's count less ours' is exactly the
+      number of those rows;
+    - each such block (at most 50 a compare) is not the node's canonical header at its own
+      chain and height, on the branch of the node's cut (one cut for the proof, started over
+      once; each lookup takes a step of the orphan classes' run cap and counts against the
+      compare's node read cap). Stock's own word on canonicity is not used.
+    Stock's list may omit rows ours lists while its count holds them (seen the same day: a
+    whole canonical block); that does not enter the count proof and is shown in the hit as
+    `stockOmits`. Anything else (a canonical stock-only block, a gap the orphan rows do not
+    match, a large chain, a spent budget, a failed read) stays the count walk's capped
+    difference, with the class's reason in the note. Ours above stock is never this class.
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
   ours lists once (block roots only: `blocksFromHeight`, `blocksFromDepth`,
