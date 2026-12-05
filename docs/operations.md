@@ -1146,10 +1146,14 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    hash differs from the cut's may be a tip fork the node has not settled yet (two blocks at
    that height, the cut on the one that loses), so it is judged again once the node's chain
    is past our height: the cut is re-read every `fork_settle_poll_s` (10 s) until a child
-   has landed, and the branch from it down to our height is the one the node built on. The
+   has landed, and the branch from it down to our height is the one the node built on. It
+   also settles, with no branch read, when the node's tip at our height switches to ours'
+   hash (the node took ours' side of the fork). The
    hour fails with "hash differs from the node's canonical branch ... after the node's next
    block" when ours' hash is off that branch, and with "... did not move past it within
-   N s" when no child lands within `fork_settle_s` (150 s, one budget for all chains).
+   N s" when no child lands within `fork_settle_s` (150 s, one budget for all chains). The
+   budget is wall-clock: the cut reads count as well as the waits, and each read's timeout is
+   cut to what is left, so the wait ends within about 151 s.
    From `/metrics`: halted chains, 5xx since the last
    run, the balance drain (`kdx_balance_dirty_rows` and its change), and the request log's
    dropped lines. Restarts from the unit (`NRestarts`, `MainPID`).

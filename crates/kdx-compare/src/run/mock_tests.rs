@@ -24,6 +24,7 @@ mod fullrow;
 mod g;
 mod h;
 mod h2;
+mod keysetref;
 mod node_gql;
 mod noderows;
 mod orph;
@@ -40,8 +41,8 @@ pub(super) struct NodeMock {
     pub tip: u64,
     pub canon: HashMap<(u8, u64), String>,
     pub poll: HashMap<String, (u8, String)>,
-    /// `/local` answers by (chain, account): the `result.data` of a `details` read. Each
-    /// call logs `local <chain> <code> <account>`.
+    /// `/local` answers by (chain, account): the `result.data` of a `details` read (or, by
+    /// keyset name, of a `describe-keyset` read). Each call logs `local <chain> <code> <account>`.
     pub local: HashMap<(u8, String), Value>,
     /// `/local` answers by (chain, module) for a read whose code names the module, ahead of
     /// `local`; `null` answers "No value found in table <module>_ledger".
@@ -311,7 +312,12 @@ async fn node_server(n: NodeMock) -> String {
                     let cmd: Value =
                         serde_json::from_str(body["cmd"].as_str().unwrap_or("{}")).unwrap_or_default();
                     let code = cmd.pointer("/payload/exec/code").and_then(Value::as_str).unwrap_or("");
-                    let acct = cmd.pointer("/payload/exec/data/a").and_then(Value::as_str).unwrap_or("");
+                    // `a`: a `details` account; `k`: a `describe-keyset` name.
+                    let acct = cmd
+                        .pointer("/payload/exec/data/a")
+                        .or_else(|| cmd.pointer("/payload/exec/data/k"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     n.calls.lock().unwrap().push(format!("local {c} {code} {acct}"));
                     let tip = {
                         let mut t = n.local_tips.lock().unwrap();
