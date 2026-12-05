@@ -109,6 +109,11 @@ DEFAULTS = {
     "deadline_minutes": 50,
     "recheck_delay_s": 30,
     "ready_max_lag": 20,
+    # Follow check: how long a lag-0 tip whose hash is not the cut's waits for the node's next
+    # block on that chain (a tip fork settles when a child lands; blocks are ~30 s apart),
+    # re-reading the cut every `fork_settle_poll_s`.
+    "fork_settle_s": 150,
+    "fork_settle_poll_s": 10,
     "max_5xx_share": 0.005,
     "min_5xx": 2,
     "min_compared_share": 0.6,
@@ -1061,14 +1066,38 @@ def canonical_hash(cfg, ch, height, upper):
     return hashes[0] if len(hashes) == 1 else None
 
 
+def settled_cut(cfg, ch, height, ours_hash, wait):
+    """The node's cut entry for chain `ch` once its tip fork at `height` is settled: re-read
+    the cut until the chain is past `height` (a child landed, so the branch below it is the one
+    the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
+    the follow check's one waiting budget (`fork_settle_s`), shared by every chain.
+    Returns (entry, settled); on time-out the last entry read, unsettled."""
+    f = {}
+    while True:
+        cut = get_json("%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"]))
+        f = {str(k): v for k, v in (cut.get("hashes") or {}).items()}.get(ch) or {}
+        fh = f.get("height")
+        if fh is not None and f.get("hash") and (fh > height or (fh == height and f["hash"] == ours_hash)):
+            return f, True
+        if wait["left"] <= 0:
+            return f, False
+        step = max(1.0, min(cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]), wait["left"]))
+        time.sleep(step)
+        wait["left"] -= step
+
+
 def chain_follow(cfg):
     """Ours (native /status) against the node's cut, per chain: lag and hash at our height.
 
     The hash is judged on the node's canonical branch (`header/branch` with upper = the cut's
     hash), never a plain header range, which also lists orphan siblings. A tip at lag 0 whose
-    hash differs from the cut's is re-judged once on a fresh cut sample (a fork sibling may
-    have won since the first sample): `hash_ok` is False only when ours' hash is still off the
-    canonical branch of the new cut; `resampled` records that the re-sample ran."""
+    hash differs from the cut's may be a tip fork the node has not settled (two blocks at the
+    tip, the cut on the one that loses), so it is re-judged on a later cut once the node's
+    chain is past our height ([`settled_cut`]): the branch from that descendant down to our
+    height is the one the node's next block built on. `hash_ok` is False when ours' hash is
+    off that branch, or when the node's chain does not move past our height within
+    `fork_settle_s` (`unsettled`: nothing proves ours); `resampled` records that the re-sample
+    ran."""
     res = {"chains": {}, "errors": []}
     try:
         st = get_json(cfg["native_url"] + "/status")
@@ -1077,7 +1106,7 @@ def chain_follow(cfg):
         res["errors"].append("status/cut: %s" % ex)
         return res
     node = {str(c): v for c, v in (cut.get("hashes") or {}).items()}
-    fresh = None
+    wait = {"left": cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"])}
     for c in st.get("chains") or []:
         ch = str(c.get("chain"))
         n = node.get(ch) or {}
@@ -1089,11 +1118,13 @@ def chain_follow(cfg):
                 if ours_hash and n["height"] == ours_h:
                     row["hash_ok"] = ours_hash == n.get("hash")
                     if not row["hash_ok"]:
-                        if fresh is None:
-                            fresh = get_json("%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"]))
-                        f = {str(k): v for k, v in (fresh.get("hashes") or {}).items()}.get(ch) or {}
+                        f, settled = settled_cut(cfg, ch, ours_h, ours_hash, wait)
                         row["resampled"] = True
-                        if f.get("hash") and f.get("height") is not None and f["height"] >= ours_h:
+                        if not settled:
+                            row["unsettled"] = True
+                        elif f["height"] == ours_h:
+                            row["hash_ok"] = True  # the node's tip is now ours
+                        else:
                             row["hash_ok"] = canonical_hash(cfg, ch, ours_h, f["hash"]) == ours_hash
                 elif ours_hash and n["height"] > ours_h:
                     if not n.get("hash"):
@@ -1159,8 +1190,12 @@ def failures(rep, cfg, c):
         if r.get("lag") is not None and r["lag"] > lim:
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
-            why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s%s"
-                        % (ch, r["ours"], " after a cut re-sample" if r.get("resampled") else "")))
+            if r.get("unsettled"):
+                why.append(("hash", "chain %s hash differs from the node's tip at height %s, and the node's "
+                            "chain did not move past it within %ss" % (ch, r["ours"], cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"]))))
+            else:
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s%s"
+                            % (ch, r["ours"], " after the node's next block" if r.get("resampled") else "")))
         if r.get("halted"):
             why.append(("halted", "chain %s halted" % ch))
     if rep["follow"]["errors"]:
