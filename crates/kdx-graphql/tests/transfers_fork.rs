@@ -13,7 +13,7 @@ use std::time::Duration;
 use kdx_api::{Api, ApiSettings, Store, TipWatch};
 use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
-use kdx_graphql::txlist::test_hooks::{key_steps, set_nft_narrowing, tx_loads};
+use kdx_graphql::txlist::test_hooks::{key_steps, set_nft_bulk, set_nft_narrowing, tx_loads};
 use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
 use kdx_hot::HotDict;
 use kdx_segment::{Manifest, RangeKind, RangeWriter, WriteOpts};
@@ -47,6 +47,17 @@ const SINK: &str = "k:sink";
 /// Posting keys an `isNFT` page of Erin's may read (her list holds 2,400 keys).
 const MAX_KEY_STEPS: u64 = 100;
 const ACCOUNTS: [&str; 5] = [ALICE, BOB, CAROL, DAVE, NOBODY];
+/// An account whose coin txs alternate with other accounts' ledger transfers on chain 2
+/// (Gil's to Hal), [`FRED_ALT`] pairs per block over the second frozen range and a few in
+/// the hot tail, with three NFT transfers of its own: an intersection that seeks costs a
+/// seek per alternation.
+const FRED: &str = "k:fred";
+const GIL: &str = "k:gil";
+const HAL: &str = "k:hal";
+/// Fred's coin tx and Gil's ledger transfer pairs per chain-2 block.
+const FRED_ALT: u32 = 16;
+/// Fred's chain-2 blocks in the second frozen range (`EVENTS_FORK + 2 ..`).
+const FRED_FROZEN_BLOCKS: u32 = 18;
 
 /// The trusted ledgers: the two defaults and a configured one.
 const V1: &str = "marmalade.ledger";
@@ -250,6 +261,35 @@ fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
             .collect();
         (c, h, txs)
     };
+    // Fred's alternation: chain 2, a coin tx of his then a ledger transfer of Gil's,
+    // FRED_ALT times per block; frozen from f + 2 to f + 19, hot from f + 20 on.
+    let fred = |h: u32, pairs: u32, own: Option<Tx>| {
+        let mut txs: Vec<Tx> = (0..pairs)
+            .flat_map(|i| {
+                [
+                    tx(FRED, vec![coin(FRED, SINK, 0.1)]),
+                    tx(GIL, vec![nft(V2, &format!("t:g{h}-{i}"), GIL, HAL)]),
+                ]
+            })
+            .collect();
+        if let Some(t) = own {
+            txs.insert(txs.len() / 2, t);
+        }
+        (2, h, txs)
+    };
+    v.push(fred(
+        f + 1,
+        2,
+        Some(tx(FRED, vec![nft(CUSTOM, "t:f3", FRED, GIL)])),
+    ));
+    for h in f + 2..f + 2 + FRED_FROZEN_BLOCKS {
+        let own = (h == f + 10).then(|| tx(FRED, vec![nft(V2, "t:f1", GIL, FRED)]));
+        v.push(fred(h, FRED_ALT, own));
+    }
+    for h in f + 20..f + 23 {
+        let own = (h == f + 21).then(|| tx(GIL, vec![nft(V1, "t:f2", FRED, HAL)]));
+        v.push(fred(h, 3, own));
+    }
     v.push(erin(1, f + 1));
     v.push(erin(1, f + 3));
     for i in 1..=4 {
@@ -382,9 +422,14 @@ fn edges(c: &Value) -> &Vec<Value> {
 /// Every page shape of `account` (`extra` added): first/last pages, each chain filter, and
 /// a page resumed both ways from every edge. Compares `a` with `b` and returns the count of
 /// pages compared.
-async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: bool) -> usize {
+async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: Toggle) -> usize {
     let mut n = 0;
-    for chain in ["", ", chainId: \"0\"", ", chainId: \"1\""] {
+    for chain in [
+        "",
+        ", chainId: \"0\"",
+        ", chainId: \"1\"",
+        ", chainId: \"2\"",
+    ] {
         for p in [
             "first: 1",
             "first: 2",
@@ -416,14 +461,20 @@ async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: bool) -> us
     n
 }
 
-/// `args` on `a`, then on `b` (with narrowing off when `toggle`).
-async fn both(a: &Fx, b: &Fx, args: &str, toggle: bool) -> (Value, Value) {
+/// A `test-hooks` switch turned off for the second store of a comparison (None: both
+/// with the defaults).
+type Toggle = Option<fn(bool)>;
+
+/// `args` on `a`, then on `b` (with the `toggle` switch off).
+async fn both(a: &Fx, b: &Fx, args: &str, toggle: Toggle) -> (Value, Value) {
     let (x, _) = page(a, args, true).await;
-    if toggle {
-        set_nft_narrowing(false);
+    if let Some(t) = toggle {
+        t(false);
     }
     let (y, _) = page(b, args, true).await;
-    set_nft_narrowing(true);
+    if let Some(t) = toggle {
+        t(true);
+    }
     (x, y)
 }
 
@@ -453,8 +504,8 @@ async fn nft_pages_narrowed_answer_as_unnarrowed() {
     for frozen in [true, false] {
         let fx = fixture_at(Some("mainnet01"), frozen);
         let mut n = 0;
-        for acct in ACCOUNTS.iter().chain([&ERIN]) {
-            n += compare(&fx, &fx, acct, ", isNFT: true", true).await;
+        for acct in ACCOUNTS.iter().chain([&ERIN, &FRED]) {
+            n += compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_narrowing)).await;
         }
         assert!(n > 250, "the fixture gives rows to resume from: {n}");
     }
@@ -502,7 +553,7 @@ async fn transfer_walks_from_the_events_fork_answer_as_before() {
     let mut n = 0;
     for acct in ACCOUNTS {
         for extra in ["", ", isNFT: true"] {
-            n += compare(&new, &old, acct, extra, false).await;
+            n += compare(&new, &old, acct, extra, None).await;
         }
     }
     assert!(n > 400, "the fixture gives rows to resume from: {n}");
@@ -785,4 +836,78 @@ async fn posting_seek_from_a_key_without_a_stored_tx() {
         probed += 1;
     }
     assert!(probed >= 5, "frozen chain-1-only heights probed: {probed}");
+}
+
+/// The bulk intersection of the frozen ranges answers as the intersection that seeks
+/// through them: the same edges, cursors, page info and `totalCount`, for every account
+/// and page shape (each chain filter, resumed both ways from every edge), on the frozen
+/// fixture (two ranges and a hot tail, with the default chunk and one of 3 probes) and hot
+/// only.
+#[tokio::test]
+async fn nft_bulk_intersection_answers_as_the_seeks() {
+    let _g = lock().await;
+    // A chunk of 3 probes: the bulk walk resumes inside each range's window.
+    for (frozen, chunk) in [(true, 4096), (true, 3), (false, 4096)] {
+        let fx = fixture_at(Some("mainnet01"), frozen);
+        kdx_api::store::set_and_chunk(chunk);
+        let mut n = 0;
+        for acct in ACCOUNTS.iter().chain([&ERIN, &FRED]) {
+            n += compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_bulk)).await;
+        }
+        kdx_api::store::set_and_chunk(4096);
+        assert!(n > 400, "the fixture gives rows to resume from: {n}");
+    }
+    // Fred's rows: his three NFT transfers, one per frozen range and one hot.
+    let fx = fixture_at(Some("mainnet01"), true);
+    let (c, _) = page(
+        &fx,
+        &format!("accountName: \"{FRED}\", isNFT: true, first: 100"),
+        true,
+    )
+    .await;
+    let f = i64::from(EVENTS_FORK);
+    assert_eq!(
+        rows(&c),
+        vec![
+            (f + 21, FRED.to_owned(), HAL.to_owned()),
+            (f + 10, GIL.to_owned(), FRED.to_owned()),
+            (f + 1, FRED.to_owned(), GIL.to_owned()),
+        ],
+        "{c}"
+    );
+}
+
+/// An account whose txs alternate with other accounts' ledger transfers: its `isNFT` pages
+/// read a bounded number of posting keys through the frozen ranges (each range is
+/// intersected in bulk), newest and oldest first, each chain filter. The intersection that
+/// seeks through them reads a key or a seek per alternation.
+#[tokio::test]
+async fn nft_pages_of_an_alternating_history_read_a_bounded_number_of_keys() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let alternations = u64::from(FRED_ALT * FRED_FROZEN_BLOCKS);
+    for chain in ["", ", chainId: \"2\"", ", chainId: \"0\""] {
+        for p in ["first: 10", "last: 10", "first: 1", "last: 1"] {
+            let args = format!("accountName: \"{FRED}\", isNFT: true{chain}, {p}");
+            let steps = key_steps();
+            let (c, loads) = page(&fx, &args, false).await;
+            let steps = key_steps() - steps;
+            assert!(loads <= MAX_LOADS, "{args}: loaded {loads}");
+            assert!(steps <= MAX_KEY_STEPS, "{args}: read {steps} posting keys");
+            set_nft_bulk(false);
+            let old = key_steps();
+            let (d, _) = page(&fx, &args, false).await;
+            let old = key_steps() - old;
+            set_nft_bulk(true);
+            assert_eq!(c, d, "{args}");
+            // The pages that walk the whole frozen part (all three rows, or none on
+            // chain 0) cost the seeking plan a step per alternation.
+            if !p.ends_with(": 1") || chain.contains('0') {
+                assert!(
+                    old >= alternations,
+                    "{args}: the seeking plan read {old} keys"
+                );
+            }
+        }
+    }
 }

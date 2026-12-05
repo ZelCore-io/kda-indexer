@@ -932,19 +932,28 @@ fn oldest_keys<'v>(
     let walk: KeyIter<'v> = match src {
         // An account's NFT transfers: the same narrowed source as the newest-first walk
         // (the account's keys that a trusted ledger's `TRANSFER` postings also hold),
-        // intersected oldest first with seeks, so the txs without one are neither read
-        // one by one nor loaded.
+        // intersected oldest first (the frozen ranges in bulk, the hot part with seeks), so
+        // the txs without one are neither read one by one nor loaded.
         Src::AndAny((fa, ea), others) => {
+            // The frozen ranges in bulk, then the hot part from its floor with seeks.
+            let (frozen, hot_from): (KeyIter<'v>, TxKey) = if bulk() {
+                (
+                    view.frozen_and_any_oldest_from((*fa, *ea), others.clone(), start, until)?,
+                    start.max(TxKey::new(view.hot_floor(), 0, 0)),
+                )
+            } else {
+                (Box::new(std::iter::empty()), start)
+            };
             let mut any = Vec::with_capacity(others.len());
             for (fb, eb) in others {
-                any.push(PostWalk::asc(view, *fb, *eb, start)?);
+                any.push(PostWalk::asc(view, *fb, *eb, hot_from)?);
             }
-            Box::new(Intersect::with_until(
-                PostWalk::asc(view, *fa, *ea, start)?,
+            Box::new(fuse_err(frozen.chain(Intersect::with_until(
+                PostWalk::asc(view, *fa, *ea, hot_from)?,
                 Union::new(any, Order::Asc),
                 Order::Asc,
                 until,
-            ))
+            ))))
         }
         Src::Post(fam, entity) => view.postings_oldest(*fam, *entity, min_h.unwrap_or(0))?,
         _ => return Ok(None),
@@ -1022,16 +1031,31 @@ fn keys<'v>(
                 chain: None,
                 before: b.upto.map(through_tx),
             };
+            // The hot part from its floor with seeks, then the frozen ranges in bulk.
+            let (hq, frozen): (PostingQuery, KeyIter<'v>) = if bulk() {
+                (
+                    PostingQuery {
+                        min_height: Some(min_h.unwrap_or(0).max(view.hot_floor())),
+                        ..q
+                    },
+                    view.frozen_and_any((*fa, *ea), others.clone(), q, b.until)?,
+                )
+            } else {
+                (q, Box::new(std::iter::empty()))
+            };
             let mut any = Vec::with_capacity(others.len());
             for (fb, eb) in others {
-                any.push(PostWalk::desc(view, *fb, *eb, q)?);
+                any.push(PostWalk::desc(view, *fb, *eb, hq)?);
             }
             Box::new(
-                Intersect::with_until(
-                    PostWalk::desc(view, *fa, *ea, q)?,
-                    Union::new(any, Order::Desc),
-                    Order::Desc,
-                    b.until,
+                fuse_err(
+                    Intersect::with_until(
+                        PostWalk::desc(view, *fa, *ea, hq)?,
+                        Union::new(any, Order::Desc),
+                        Order::Desc,
+                        b.until,
+                    )
+                    .chain(frozen),
                 )
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
                 .map(|r| r.map(|k| (k, None))),
@@ -1099,6 +1123,32 @@ fn keys<'v>(
     } else {
         walk
     })
+}
+
+/// `it` up to and including its first error: a walk of two parts ends at an error of
+/// the first instead of going on to the second.
+fn fuse_err<'v>(
+    it: impl Iterator<Item = ApiResult<TxKey>> + 'v,
+) -> impl Iterator<Item = ApiResult<TxKey>> + 'v {
+    let mut failed = false;
+    it.map_while(move |r| {
+        if failed {
+            return None;
+        }
+        failed = r.is_err();
+        Some(r)
+    })
+}
+
+/// Whether the narrowed NFT plan intersects the frozen ranges in bulk
+/// ([`View::frozen_and_any`]); always, but for the `test-hooks` switch that compares it
+/// with the plan that seeks through them.
+fn bulk() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if !test_hooks::BULK.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    true
 }
 
 /// Input keys the intersection walk reads between two looks at the clock.
@@ -2421,6 +2471,7 @@ pub mod test_hooks {
     pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
     pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
     pub(super) static KEY_STEPS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BULK: AtomicBool = AtomicBool::new(true);
 
     /// Txs loaded (decoded for their rows) so far in this process.
     pub fn tx_loads() -> u64 {
@@ -2436,6 +2487,12 @@ pub mod test_hooks {
     /// Whether `transfers(accountName, isNFT: true)` reads the narrowed plan (the default).
     pub fn set_nft_narrowing(on: bool) {
         NARROWING.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the narrowed plan intersects the frozen ranges in bulk (the default); off,
+    /// it seeks through them like the hot part (the plan before the bulk intersection).
+    pub fn set_nft_bulk(on: bool) {
+        BULK.store(on, Ordering::Relaxed);
     }
 }
 

@@ -483,6 +483,20 @@ impl Postings {
         max_rel: Option<u32>,
         memo: Option<(&ListMemo, u32)>,
     ) -> Result<Option<PostingIter>> {
+        match self.list_ref_memo(entity, memo)? {
+            Some(l) => Ok(Some(l.iter_le(max_rel, self.first_txnum)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The list of `entity` for in-place reads ([`ListRef`]): a Delta or Elias-Fano list
+    /// decoded (through the memo), a Roaring list's parsed header. `Ok(None)` when the
+    /// entity has no list; `Err` when the list does not decode.
+    pub fn list_ref_memo(
+        &self,
+        entity: u64,
+        memo: Option<(&ListMemo, u32)>,
+    ) -> Result<Option<ListRef>> {
         let Some(i) = self.find(entity) else {
             return Ok(None);
         };
@@ -497,7 +511,7 @@ impl Postings {
                 Some((m, _)) => m.decoded(key, || Ok(decode_counted(b)?.into()))?,
                 None => decode_counted(b)?.into(),
             };
-            return Ok(Some(vec_list(v, max_rel, self.first_txnum)));
+            return Ok(Some(ListRef::Vec(v)));
         }
         let a = self.offsets.select(i).context("offset")?;
         let end = self.offsets.select(i + 1).context("offset")?;
@@ -513,7 +527,148 @@ impl Postings {
             Some((m, _)) => m.view(key, parse)?,
             None => parse()?,
         };
-        Ok(Some(roaring_list(view, max_rel, self.first_txnum)?))
+        Ok(Some(ListRef::Roaring(view)))
+    }
+}
+
+/// One stored list of a range, read in place: a decoded (Delta or Elias-Fano) list, or a
+/// Roaring list's parsed header over the mapped bytes. Values are relative TxNums. Cheap to
+/// clone (shared).
+#[derive(Clone)]
+pub enum ListRef {
+    Vec(Arc<[u32]>),
+    Roaring(Arc<RoaringView>),
+}
+
+impl ListRef {
+    /// Entries in the list.
+    pub fn len(&self) -> u64 {
+        match self {
+            ListRef::Vec(v) => v.len() as u64,
+            ListRef::Roaring(r) => r.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether the list holds `x`: a binary search of a decoded list; in a Roaring list a
+    /// binary search of the container keys, then of the array or the runs in place, or one
+    /// bitmap word. Nothing is decoded.
+    pub fn contains(&self, x: u32) -> bool {
+        match self {
+            ListRef::Vec(v) => v.binary_search(&x).is_ok(),
+            ListRef::Roaring(r) => r.contains(x),
+        }
+    }
+
+    /// The entries `<= max` (None = all), newest first, as TxNums `base + value`.
+    pub fn iter_le(&self, max: Option<u32>, base: u64) -> Result<PostingIter> {
+        match self {
+            ListRef::Vec(v) => Ok(vec_list(Arc::clone(v), max, base)),
+            ListRef::Roaring(r) => roaring_list(Arc::clone(r), max, base),
+        }
+    }
+
+    /// The relative values in `[lo, hi]`, in walk order (newest first when `desc`).
+    fn walk(&self, lo: u32, hi: u32, desc: bool) -> Result<Box<dyn Iterator<Item = u32>>> {
+        let it = self.iter_le(Some(hi), 0)?;
+        // Values are relative (base 0), so they fit a u32.
+        Ok(if desc {
+            Box::new(it.map(|v| v as u32).take_while(move |&v| v >= lo))
+        } else {
+            Box::new(it.oldest_from(Some(lo)).map(|v| v as u32))
+        })
+    }
+}
+
+/// Bulk intersection of one range's lists: the values in `[lo, hi]` that `a` holds and at
+/// least one of `bs` holds, appended to `out` in walk order (newest first when `desc`),
+/// each once. The side with fewer entries drives (`a`, or the union of `bs` merged in walk
+/// order) and each of its values is probed in the other side in place ([`ListRef::contains`]),
+/// so the work is the shorter side's entries in the window, however often the two lists
+/// alternate. At most `max_steps` driving values are read: the result is
+/// `(steps, resume)`, `resume` the window's new `hi` (newest first) or `lo` (oldest first)
+/// when the walk stopped there, `None` when the window is done.
+pub fn and_any(
+    a: &ListRef,
+    bs: &[ListRef],
+    lo: u32,
+    hi: u32,
+    desc: bool,
+    max_steps: usize,
+    out: &mut Vec<u32>,
+) -> Result<(usize, Option<u32>)> {
+    if lo > hi || bs.is_empty() || max_steps == 0 {
+        return Ok((0, None));
+    }
+    let b_len: u64 = bs.iter().map(ListRef::len).sum();
+    let a_drives = a.len() <= b_len;
+    let mut drive: Box<dyn Iterator<Item = u32>> = if a_drives {
+        a.walk(lo, hi, desc)?
+    } else {
+        let walks = bs
+            .iter()
+            .map(|b| b.walk(lo, hi, desc))
+            .collect::<Result<Vec<_>>>()?;
+        Box::new(MergeU32::new(walks, desc))
+    };
+    let mut steps = 0usize;
+    while steps < max_steps {
+        let Some(v) = drive.next() else {
+            return Ok((steps, None));
+        };
+        steps += 1;
+        let hit = if a_drives {
+            bs.iter().any(|b| b.contains(v))
+        } else {
+            a.contains(v)
+        };
+        if hit {
+            out.push(v);
+        }
+        // The window left after `v`; none when `v` was its last value.
+        if desc && v == lo || !desc && v == hi {
+            return Ok((steps, None));
+        }
+        if steps == max_steps {
+            return Ok((steps, Some(if desc { v - 1 } else { v + 1 })));
+        }
+    }
+    Ok((steps, Some(if desc { hi } else { lo })))
+}
+
+/// Several strictly monotonic walks of one direction merged, each value once.
+struct MergeU32 {
+    heads: Vec<(Option<u32>, Box<dyn Iterator<Item = u32>>)>,
+    desc: bool,
+}
+
+impl MergeU32 {
+    fn new(walks: Vec<Box<dyn Iterator<Item = u32>>>, desc: bool) -> Self {
+        let heads = walks.into_iter().map(|mut w| (w.next(), w)).collect();
+        MergeU32 { heads, desc }
+    }
+}
+
+impl Iterator for MergeU32 {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        let desc = self.desc;
+        let top = self.heads.iter().filter_map(|(h, _)| *h).reduce(|x, y| {
+            if desc {
+                x.max(y)
+            } else {
+                x.min(y)
+            }
+        })?;
+        for (h, w) in &mut self.heads {
+            if *h == Some(top) {
+                *h = w.next();
+            }
+        }
+        Some(top)
     }
 }
 
@@ -634,6 +789,43 @@ impl RoaringView {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether the list holds `x`, read in place.
+    pub fn contains(&self, x: u32) -> bool {
+        let (key, low) = ((x >> 16) as u16, (x & 0xFFFF) as u16);
+        let Ok(i) = self.keys.binary_search(&key) else {
+            return false;
+        };
+        let off = self.offs[i];
+        if self.run[i] {
+            // Runs are sorted by start: the last run starting at or below `low`.
+            let runs = usize::from(self.u16_at(off));
+            let (mut a, mut b) = (0usize, runs);
+            while a < b {
+                let mid = a + (b - a) / 2;
+                if self.u16_at(off + 2 + 4 * mid) <= low {
+                    a = mid + 1;
+                } else {
+                    b = mid;
+                }
+            }
+            return a > 0 && u32::from(low) <= self.run_end(off, a - 1);
+        }
+        let card = self.cards[i] as usize;
+        if card as u32 <= ARRAY_LIMIT {
+            let (mut a, mut b) = (0usize, card);
+            while a < b {
+                let mid = a + (b - a) / 2;
+                match self.u16_at(off + 2 * mid).cmp(&low) {
+                    std::cmp::Ordering::Less => a = mid + 1,
+                    std::cmp::Ordering::Greater => b = mid,
+                    std::cmp::Ordering::Equal => return true,
+                }
+            }
+            return false;
+        }
+        self.word_at(off, usize::from(low >> 6)) & (1u64 << (low & 63)) != 0
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1617,6 +1809,192 @@ mod list_tests {
                 assert_eq!(it.len(), want.len(), "len {len} max {max:?}");
                 assert_eq!(it.collect::<Vec<_>>(), want, "len {len} max {max:?}");
             }
+        }
+    }
+
+    /// A [`ListRef`] of `vals` (sorted) in the encoding `encode_list` picks for a range of
+    /// `range_txs` txs.
+    fn list_ref_of(vals: &[u32], range_txs: u64) -> ListRef {
+        let mut b = Vec::new();
+        encode_list(vals, range_txs, &mut b).unwrap();
+        if b[0] == ENC_ROARING {
+            let backing: Backing = Arc::new(b.clone());
+            ListRef::Roaring(Arc::new(RoaringView::parse(backing, 1, b.len()).unwrap()))
+        } else {
+            ListRef::Vec(decode_list(&b).unwrap().into())
+        }
+    }
+
+    /// `contains` on a Roaring list equals membership, for array, bitmap, run and full
+    /// containers, at every value, its neighbours and container edges, and absent keys.
+    #[test]
+    fn roaring_contains_every_container_kind() {
+        for runs in [false, true] {
+            let (b, vals) = roaring_fixture(runs, true);
+            let backing: Backing = Arc::new(b.clone());
+            let l = ListRef::Roaring(Arc::new(RoaringView::parse(backing, 1, b.len()).unwrap()));
+            let set: std::collections::HashSet<u32> = vals.iter().copied().collect();
+            let mut probes: Vec<u32> = vals
+                .iter()
+                .step_by(7)
+                .flat_map(|&v| [v, v + 1, v.saturating_sub(1)])
+                .collect();
+            probes.extend((0..45u32).flat_map(|k| [k << 16, (k << 16) | 0xFFFF, (k << 16) + 1]));
+            probes.extend([u32::MAX, 0]);
+            for x in probes {
+                assert_eq!(l.contains(x), set.contains(&x), "runs {runs}: {x}");
+            }
+            assert_eq!(l.len(), vals.len() as u64);
+        }
+    }
+
+    /// The bulk intersection equals the set intersection of `a` with the union of `bs`,
+    /// for each encoding on either side, in both directions, over whole and cut windows,
+    /// resumed chunk by chunk; and it reads at most the shorter side's entries, however
+    /// often the lists alternate.
+    #[test]
+    fn and_any_matches_the_set_intersection() {
+        let range_txs = 400_000u64;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut gen = |n: usize, span: u32| -> Vec<u32> {
+            let mut v: Vec<u32> = (0..n).map(|_| (next() % u64::from(span)) as u32).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        // A dense account list (Roaring), a mid list (Elias-Fano), short lists (Delta),
+        // an interleaved pair that alternates on every value, and an empty list.
+        let dense: Vec<u32> = (0..300_000u32).filter(|v| v % 3 != 0).collect();
+        let evens: Vec<u32> = (0..20_000u32).map(|i| i * 2).collect();
+        let odds: Vec<u32> = (0..20_000u32).map(|i| i * 2 + 1).collect();
+        let lists: Vec<Vec<u32>> = vec![
+            dense,
+            gen(5_000, 300_000),
+            gen(12, 300_000),
+            gen(9_000, 70_000),
+            evens.clone(),
+            odds,
+            evens.iter().step_by(5).copied().collect(),
+            Vec::new(),
+        ];
+        let refs: Vec<ListRef> = lists.iter().map(|v| list_ref_of(v, range_txs)).collect();
+        assert!(matches!(refs[0], ListRef::Roaring(_)));
+        let windows = [
+            (0u32, u32::MAX),
+            (0, 299_999),
+            (17, 65_536),
+            (65_535, 131_073),
+            (5, 5),
+            (9, 3),
+        ];
+        for ai in 0..lists.len() {
+            for bset in [
+                vec![1usize],
+                vec![2, 3],
+                vec![4],
+                vec![5, 6],
+                vec![0],
+                vec![7],
+                vec![1, 0, 2],
+            ] {
+                let bs: Vec<ListRef> = bset.iter().map(|&i| refs[i].clone()).collect();
+                let b_len: u64 = bs.iter().map(ListRef::len).sum();
+                let union: std::collections::BTreeSet<u32> = bset
+                    .iter()
+                    .flat_map(|&i| lists[i].iter().copied())
+                    .collect();
+                for &(lo, hi) in &windows {
+                    let mut want: Vec<u32> = lists[ai]
+                        .iter()
+                        .copied()
+                        .filter(|v| (lo..=hi).contains(v) && union.contains(v))
+                        .collect();
+                    for desc in [true, false] {
+                        if desc {
+                            want.reverse();
+                        }
+                        for chunk in [usize::MAX, 1000, 1] {
+                            let (mut l, mut h) = (lo, hi);
+                            let (mut got, mut steps) = (Vec::new(), 0usize);
+                            loop {
+                                let (n, resume) =
+                                    and_any(&refs[ai], &bs, l, h, desc, chunk, &mut got).unwrap();
+                                assert!(n <= chunk);
+                                steps += n;
+                                match resume {
+                                    Some(x) if desc => h = x,
+                                    Some(x) => l = x,
+                                    None => break,
+                                }
+                            }
+                            let case = format!(
+                                "a {ai} bs {bset:?} [{lo}, {hi}] desc {desc} chunk {chunk}"
+                            );
+                            assert_eq!(got, want, "{case}");
+                            assert!(
+                                steps as u64 <= refs[ai].len().min(b_len),
+                                "{case}: {steps} steps"
+                            );
+                        }
+                        if desc {
+                            want.reverse();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release timings of the bulk intersection on lists shaped like a large account's
+    /// (`cargo test --release -p kdx-segment --lib -- --ignored --nocapture and_any_timing`):
+    /// 80 ranges of 4.6M txs, an account list of 600k entries per range (Roaring) against
+    /// ledger lists of a few hundred (Delta / Elias-Fano), and of 100k (a hundred times
+    /// denser). Beside it, the per-alternation seeks of the old walk inside the lists only
+    /// (a re-entry of the account list at each ledger entry), a lower bound of its cost.
+    #[test]
+    #[ignore]
+    fn and_any_timing() {
+        let range_txs = 4_600_000u64;
+        let a_vals: Vec<u32> = (0..600_000u32).map(|i| i * 7 + (i % 5)).collect();
+        let a = list_ref_of(&a_vals, range_txs);
+        for (name, n_b) in [("sparse ledgers", 400u32), ("dense ledgers", 100_000)] {
+            let step = 4_500_000 / n_b;
+            // Never on an account value (residue 6 mod 7 is never hit): an empty answer,
+            // the whole range walked.
+            let b1: Vec<u32> = (0..n_b / 2).map(|i| i * 2 * step / 7 * 7 + 6).collect();
+            let b2: Vec<u32> = (0..n_b / 2)
+                .map(|i| (i * 2 + 1) * step / 7 * 7 + 6)
+                .collect();
+            let bs = [list_ref_of(&b1, range_txs), list_ref_of(&b2, range_txs)];
+            let t = std::time::Instant::now();
+            let mut out = Vec::new();
+            let mut steps = 0;
+            for _ in 0..80 {
+                let (n, _) = and_any(&a, &bs, 0, u32::MAX, true, usize::MAX, &mut out).unwrap();
+                steps += n;
+            }
+            let bulk = t.elapsed();
+            assert!(out.is_empty());
+            let t = std::time::Instant::now();
+            let mut hits = 0u64;
+            for _ in 0..80 {
+                for b in [&b1, &b2] {
+                    for &v in b.iter().rev() {
+                        // One re-entry of the account list per alternation, as a seek.
+                        hits += a.iter_le(Some(v), 0).unwrap().take(1).count() as u64;
+                    }
+                }
+            }
+            let seeks = t.elapsed();
+            println!(
+                "{name}: 80 ranges, bulk {bulk:?} ({steps} probes), seeks inside the lists {seeks:?} ({hits} re-entries)"
+            );
         }
     }
 }

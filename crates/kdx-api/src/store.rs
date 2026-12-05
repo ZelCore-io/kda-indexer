@@ -903,22 +903,7 @@ impl View {
             if self.seg_frontier == 0 || self.seg_frontier <= min_h {
                 Box::new(std::iter::empty())
             } else {
-                let max_txnum = match upper {
-                    Some(u) if u.height() < self.seg_frontier => {
-                        // `txnum_of` reads only a key's (height, chain, position). A bound
-                        // between two tx keys (above the tx at its position, such as a page
-                        // cursor + 1) keeps that tx; a tx's own key stops below it.
-                        let at = TxKey::new(u.height(), u.chain(), u.pos());
-                        match seg.txnum_of(at) {
-                            Some(t) if at == u => t.checked_sub(1),
-                            Some(t) => Some(t),
-                            // Not a stored key: bound by its height, the key filter below is
-                            // exact.
-                            None => seg.last_txnum_below_height(u.height().saturating_add(1)),
-                        }
-                    }
-                    _ => seg.last_txnum_below_height(self.seg_frontier),
-                };
+                let max_txnum = self.frozen_max_txnum(upper);
                 match max_txnum {
                     None => Box::new(std::iter::empty()),
                     Some(m) => Box::new(
@@ -939,6 +924,195 @@ impl View {
         });
 
         Ok(with_deadline(hot.chain(frozen), self.deadline))
+    }
+
+    /// The largest frozen TxNum below the exclusive key bound `upper` (None = the whole
+    /// frozen part), for a newest-first walk of the frozen ranges.
+    fn frozen_max_txnum(&self, upper: Option<TxKey>) -> Option<u64> {
+        let seg = &self.seg;
+        match upper {
+            Some(u) if u.height() < self.seg_frontier => {
+                // `txnum_of` reads only a key's (height, chain, position). A bound
+                // between two tx keys (above the tx at its position, such as a page
+                // cursor + 1) keeps that tx; a tx's own key stops below it.
+                let at = TxKey::new(u.height(), u.chain(), u.pos());
+                match seg.txnum_of(at) {
+                    Some(t) if at == u => t.checked_sub(1),
+                    Some(t) => Some(t),
+                    // Not a stored key: bound by its height, the key filter below is
+                    // exact.
+                    None => seg.last_txnum_below_height(u.height().saturating_add(1)),
+                }
+            }
+            _ => seg.last_txnum_below_height(self.seg_frontier),
+        }
+    }
+
+    /// The **frozen** keys that `a`'s postings and at least one of `bs`'s hold, newest
+    /// first, with `q`'s filters: the frozen part of [`View::postings`] of `a` intersected
+    /// with the union of the frozen parts of `bs`'s, the same keys in the same order. Each
+    /// range is intersected in bulk ([`Segments::and_any_chunk`]): the shorter side's
+    /// entries are probed in the other list in place, so the cost is the shorter side's
+    /// entries in the walked ranges, not a seek per alternation of the two lists. The
+    /// clock is read every 4,096 probes ([`set_and_chunk`]) (against the view's deadline, or `until`
+    /// when sooner) and every key given. The hot part is the caller's (keys at
+    /// [`View::hot_floor`] and above).
+    pub fn frozen_and_any(
+        &self,
+        a: (Family, u64),
+        bs: Vec<(Family, u64)>,
+        q: PostingQuery,
+        until: Option<Instant>,
+    ) -> ApiResult<KeyIter<'_>> {
+        let mut upper: Option<TxKey> = q.before;
+        if let Some(mh) = q.max_height {
+            if let Some(h1) = mh.checked_add(1) {
+                let k = TxKey::new(h1, 0, 0);
+                upper = Some(upper.map_or(k, |u| u.min(k)));
+            }
+        }
+        let min_h = q.min_height.unwrap_or(0);
+        let chain = q.chain;
+        if self.seg_frontier == 0 || self.seg_frontier <= min_h {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let Some(max_t) = self.frozen_max_txnum(upper) else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let seg = &self.seg;
+        // TxNums grow with height: every TxNum below `min_t` is below `min_h`.
+        let min_t = seg.last_txnum_below_height(min_h).map_or(0, |t| t + 1);
+        let mut ri = seg.ranges.len();
+        let windows = std::iter::from_fn(move || {
+            while ri > 0 {
+                ri -= 1;
+                let info = &seg.ranges[ri].info;
+                let end = info.first_txnum + info.tx_count;
+                if info.first_txnum > max_t || info.tx_count == 0 {
+                    continue;
+                }
+                if end <= min_t {
+                    ri = 0;
+                    return None;
+                }
+                let rel = |t: u64| u32::try_from(t - info.first_txnum).unwrap_or(u32::MAX);
+                let hi = rel(max_t.min(end - 1));
+                let lo = rel(min_t.max(info.first_txnum));
+                return Some((ri, lo, hi));
+            }
+            None
+        });
+        let frozen = self
+            .and_any_walk(a, bs, windows, true, until)
+            .take_while(move |r| r.as_ref().map_or(true, |k| k.height() >= min_h));
+        Ok(Box::new(with_deadline(frozen, self.deadline).filter(
+            move |r| {
+                r.as_ref().map_or(true, |k| {
+                    chain.is_none_or(|c| k.chain() == c) && upper.is_none_or(|u| *k < u)
+                })
+            },
+        )))
+    }
+
+    /// [`View::frozen_and_any`] **oldest first** from `from` (inclusive): the frozen part
+    /// of [`View::postings_oldest_from`] of `a` intersected with the union of `bs`'s, the
+    /// same keys in the same order.
+    pub fn frozen_and_any_oldest_from(
+        &self,
+        a: (Family, u64),
+        bs: Vec<(Family, u64)>,
+        from: TxKey,
+        until: Option<Instant>,
+    ) -> ApiResult<KeyIter<'_>> {
+        let min_height = from.height();
+        if self.seg_frontier == 0 || self.seg_frontier <= min_height {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let frontier = self.seg_frontier;
+        let seg = &self.seg;
+        let first = seg
+            .txnum_of(TxKey::new(from.height(), from.chain(), from.pos()))
+            .or_else(|| seg.last_txnum_below_height(min_height).map(|t| t + 1))
+            .unwrap_or(0);
+        let mut ri = 0usize;
+        let windows = std::iter::from_fn(move || {
+            while ri < seg.ranges.len() {
+                let i = ri;
+                ri += 1;
+                let info = &seg.ranges[i].info;
+                let end = info.first_txnum + info.tx_count;
+                if end <= first || info.tx_count == 0 {
+                    continue;
+                }
+                let rel = |t: u64| u32::try_from(t - info.first_txnum).unwrap_or(u32::MAX);
+                return Some((i, rel(first.max(info.first_txnum)), rel(end - 1)));
+            }
+            None
+        });
+        let frozen = self
+            .and_any_walk(a, bs, windows, false, until)
+            .take_while(move |r| r.as_ref().map_or(true, |k| k.height() < frontier));
+        Ok(Box::new(
+            with_deadline(frozen, self.deadline)
+                .filter(move |r| r.as_ref().map_or(true, |k| *k >= from)),
+        ))
+    }
+
+    /// The keys of [`Segments::and_any_chunk`] over `windows` (`(range, lo, hi)` in walk
+    /// order), lazily: a window is intersected 4,096 probes ([`set_and_chunk`]) at a time, and the
+    /// clock (the view's deadline, or `until` when sooner) is read before each chunk, so a window with no match cannot run past the
+    /// deadline inside one `next()`. The first error ends it.
+    fn and_any_walk<'v>(
+        &'v self,
+        a: (Family, u64),
+        bs: Vec<(Family, u64)>,
+        mut windows: impl Iterator<Item = (usize, u32, u32)> + 'v,
+        desc: bool,
+        until: Option<Instant>,
+    ) -> impl Iterator<Item = ApiResult<TxKey>> + 'v {
+        let seg = &self.seg;
+        let memo = &self.memo;
+        let deadline = until.map_or(self.deadline, |u| u.min(self.deadline));
+        let mut win: Option<(usize, u32, u32)> = None;
+        let mut buf = std::collections::VecDeque::new();
+        let mut done = false;
+        std::iter::from_fn(move || -> Option<ApiResult<TxKey>> {
+            loop {
+                if let Some(t) = buf.pop_front() {
+                    return Some(match seg.txkey(t) {
+                        Some(k) => Ok(k),
+                        None => {
+                            done = true;
+                            buf.clear();
+                            Err(anyhow::anyhow!("posting TxNum without a key").into())
+                        }
+                    });
+                }
+                if done {
+                    return None;
+                }
+                let Some((r, lo, hi)) = win.take().or_else(|| windows.next()) else {
+                    done = true;
+                    return None;
+                };
+                if Instant::now() >= deadline {
+                    done = true;
+                    return Some(Err(ApiError::Deadline));
+                }
+                let mut out = Vec::new();
+                let chunk = AND_CHUNK.load(Ordering::Relaxed);
+                match seg.and_any_chunk(r, a, &bs, (lo, hi), desc, chunk, memo, &mut out) {
+                    Ok((_, resume)) => {
+                        win = resume.map(|x| if desc { (r, lo, x) } else { (r, x, hi) });
+                    }
+                    Err(e) => {
+                        done = true;
+                        return Some(Err(e.into()));
+                    }
+                }
+                buf.extend(out);
+            }
+        })
     }
 
     /// The `(f, entity)` postings at `min_height` or above, **oldest first** (frozen, then
@@ -1061,6 +1235,16 @@ impl View {
 
 /// Hot posting keys [`View::postings_oldest`] reads per cursor scan.
 const HOT_CHUNK: usize = 256;
+
+/// Values of the shorter list [`View::frozen_and_any`] probes between two looks at the
+/// clock (4,096). Tests lower it ([`set_and_chunk`]) so that short lists cross chunks.
+static AND_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4096);
+
+/// Test seam: the chunk of [`View::frozen_and_any`] (at least 1).
+#[doc(hidden)]
+pub fn set_and_chunk(n: usize) {
+    AND_CHUNK.store(n.max(1), Ordering::Relaxed);
+}
 
 /// `it` with the request deadline checked every [`CHECK_EVERY`] items; the first error (a
 /// passed deadline or the walk's own) ends it.
