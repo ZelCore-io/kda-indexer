@@ -11,12 +11,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kdx_api::store::test_hooks::{and_probes, reset_and_chunk, set_and_chunk};
+use kdx_api::store::test_hooks::{and_probes, reset_and_chunk, set_and_chunk, tx_rows};
 use kdx_api::{Api, ApiSettings, Store, TipWatch};
 use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
 use kdx_graphql::txlist::test_hooks::{
-    key_steps, nft_skips, set_nft_bulk, set_nft_narrowing, set_nft_precheck, tx_loads,
+    key_steps, nft_skips, set_nft_bulk, set_nft_narrowing, set_nft_precheck, set_nft_read_ahead,
+    tx_loads,
 };
 use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
 use kdx_hot::HotDict;
@@ -88,6 +89,7 @@ fn reset_hooks() {
     set_nft_narrowing(true);
     set_nft_bulk(true);
     set_nft_precheck(true);
+    set_nft_read_ahead(true);
     reset_and_chunk();
 }
 
@@ -1183,4 +1185,95 @@ async fn nft_pages_of_a_busy_account_load_only_its_own_transfers() {
     for acct in [JON, KIM] {
         compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_precheck)).await;
     }
+}
+
+/// The narrowed NFT page walks read their candidates' records ahead in batches (frozen
+/// fixture): a page of Ivy's, whose keys are all her marketplace txs (four per chain-5
+/// block, a few to a compressed row), decompresses each tx row once per batch rather than
+/// once per key, and answers as the walk that reads each record when it reaches its key:
+/// the same edges, cursors, page info and `totalCount` for every page shape, resumed both
+/// ways from every edge (the read-ahead's batches hold both of Ivy's rows, newest and
+/// oldest first). Other accounts' NFT pages answer the same too.
+#[tokio::test]
+async fn nft_pages_read_their_candidates_ahead_in_batches() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let frozen = u64::from(IVY_TXS * (FROZEN[2] - EVENTS_FORK - 2));
+    for p in ["first: 10", "last: 10"] {
+        for chain in ["", ", chainId: \"5\""] {
+            let args = format!("accountName: \"{IVY}\", isNFT: true{chain}, {p}");
+            let rows = tx_rows();
+            let (c, _) = page(&fx, &args, false).await;
+            let on = tx_rows() - rows;
+            set_nft_read_ahead(false);
+            let rows = tx_rows();
+            let (d, _) = page(&fx, &args, false).await;
+            let off = tx_rows() - rows;
+            set_nft_read_ahead(true);
+            assert_eq!(c, d, "{args}");
+            assert_eq!(edges(&c).len(), 2, "{args}");
+            // At least one row per frozen key one by one; a few keys to a row in batches.
+            eprintln!("{args}: tx rows read ahead {on}, one by one {off}");
+            assert!(off >= frozen, "{args}: one by one {off}");
+            assert!(
+                on > 0 && on * 3 <= off,
+                "{args}: {on} rows read ahead, {off} without"
+            );
+        }
+    }
+    let n = compare(&fx, &fx, IVY, ", isNFT: true", Some(set_nft_read_ahead)).await;
+    assert!(n > 20, "{n} pages");
+    for acct in [JON, KIM, FRED, ALICE, BOB, ERIN] {
+        compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_read_ahead)).await;
+    }
+}
+
+/// The store view's read-ahead of tx records (frozen fixture): in order, each `Some` the
+/// record `View::tx` reads, the hot and missing keys `None`, each compressed row read once
+/// for a run of keys in it; and nothing read once the deadline has passed.
+#[tokio::test]
+async fn tx_read_ahead_answers_as_the_reads_and_stops_at_the_deadline() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let view = fx
+        .store
+        .view(std::time::Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    let (ivy, _) = lists(&view, IVY);
+    let mut keys: Vec<TxKey> = view
+        .postings(ivy.0, ivy.1, kdx_api::PostingQuery::default())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // A key that is no stored tx, between two of hers.
+    keys.insert(5, TxKey::new(EVENTS_FORK + 10, 5, 999));
+    let hot = keys.iter().filter(|k| k.height() >= FROZEN[2]).count();
+    assert!(hot > 0 && hot < keys.len());
+    let rows = tx_rows();
+    let ahead = view.txs_ahead(&keys, std::time::Instant::now() + Duration::from_secs(60));
+    let read = tx_rows() - rows;
+    assert_eq!(ahead.len(), keys.len());
+    for (k, r) in keys.iter().zip(&ahead) {
+        if k.height() >= FROZEN[2] || k.pos() == 999 {
+            assert!(r.is_none(), "{k:?}");
+        } else {
+            assert_eq!(r.as_ref(), Some(&view.tx(*k).unwrap().unwrap()), "{k:?}");
+        }
+    }
+    let frozen = (keys.len() - hot - 1) as u64;
+    assert!(
+        read > 0 && read * 3 <= frozen,
+        "{read} rows for {frozen} records"
+    );
+    // Oldest first as well (the last/before walk's order).
+    let mut asc = keys.clone();
+    asc.reverse();
+    let mut back = view.txs_ahead(&asc, std::time::Instant::now() + Duration::from_secs(60));
+    back.reverse();
+    assert_eq!(back, ahead);
+    // A passed deadline reads no row and gives no record.
+    let rows = tx_rows();
+    let none = view.txs_ahead(&keys, std::time::Instant::now());
+    assert_eq!(tx_rows() - rows, 0);
+    assert!(none.iter().all(Option::is_none));
 }

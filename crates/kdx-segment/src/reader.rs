@@ -672,6 +672,57 @@ impl Segments {
         self.manifest.entry_of_height(h).map(|i| &*self.ranges[i])
     }
 
+    /// The tx records of `keys`, in order, read ahead of a walk that decodes them one by
+    /// one: the records of one compressed row (consecutive keys of one range) decompress it
+    /// once. `None` for a key outside the frozen ranges or not stored, a record that fails
+    /// to read or decode (the walk's own read gives its error), and every key from the one
+    /// where `stop` (asked before each row) answers true. Returns the rows decompressed.
+    pub fn txs_ahead(
+        &self,
+        keys: &[TxKey],
+        mut stop: impl FnMut() -> bool,
+    ) -> (Vec<Option<TxRecord>>, u64) {
+        let mut out: Vec<Option<TxRecord>> = Vec::with_capacity(keys.len());
+        out.resize_with(keys.len(), || None);
+        let mut rows = 0;
+        let mut stopped = false;
+        let mut run: Option<(usize, Vec<usize>, Vec<u64>)> = None;
+        let mut flush = |run: &mut Option<(usize, Vec<usize>, Vec<u64>)>,
+                         out: &mut Vec<Option<TxRecord>>,
+                         stopped: &mut bool| {
+            let Some((i, at, rels)) = run.take() else {
+                return;
+            };
+            if *stopped {
+                return;
+            }
+            let (recs, n) = self.ranges[i].txs.records_ahead(&rels, || {
+                *stopped = *stopped || stop();
+                *stopped
+            });
+            rows += n;
+            for (j, r) in at.into_iter().zip(recs) {
+                out[j] = r.and_then(|r| r.ok()).and_then(|b| decode_tx(&b).ok());
+            }
+        };
+        for (j, k) in keys.iter().enumerate() {
+            let Some(i) = self.manifest.entry_of_height(k.height()) else {
+                continue;
+            };
+            let Some(rel) = self.ranges[i].rel_of(*k) else {
+                continue;
+            };
+            if run.as_ref().is_some_and(|(x, _, _)| *x != i) {
+                flush(&mut run, &mut out, &mut stopped);
+            }
+            let e = run.get_or_insert_with(|| (i, Vec::new(), Vec::new()));
+            e.1.push(j);
+            e.2.push(rel);
+        }
+        flush(&mut run, &mut out, &mut stopped);
+        (out, rows)
+    }
+
     pub fn tx(&self, txnum: u64) -> Result<Option<TxRecord>> {
         match self.range_of_txnum(txnum) {
             Some(r) => Ok(Some(r.tx_rel(txnum - r.info.first_txnum)?)),
@@ -688,6 +739,20 @@ impl Segments {
     /// grouped per range. Keys outside the frozen ranges are skipped. Returns the bytes
     /// advised.
     pub fn prefetch(&self, keys: impl IntoIterator<Item = TxKey>) -> Result<u64> {
+        self.prefetch_with(keys, true)
+    }
+
+    /// [`Self::prefetch`] of the tx records alone (a walk that reads each record before it
+    /// knows whether it needs the block).
+    pub fn prefetch_txs(&self, keys: impl IntoIterator<Item = TxKey>) -> Result<u64> {
+        self.prefetch_with(keys, false)
+    }
+
+    fn prefetch_with(
+        &self,
+        keys: impl IntoIterator<Item = TxKey>,
+        with_blocks: bool,
+    ) -> Result<u64> {
         let mut per: std::collections::BTreeMap<usize, (Vec<u64>, Vec<u64>)> =
             std::collections::BTreeMap::new();
         for k in keys {
@@ -698,6 +763,9 @@ impl Segments {
             let e = per.entry(i).or_default();
             if let Some(rel) = r.rel_of(k) {
                 e.0.push(rel);
+            }
+            if !with_blocks {
+                continue;
             }
             if let Some(b) = r.slot(k.chain(), k.height()).and_then(|s| r.block_index(s)) {
                 e.1.push(b);
