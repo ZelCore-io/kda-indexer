@@ -1320,6 +1320,65 @@ mod list_tests {
 
     /// `segments check --deep`: the lazy Roaring walk of a written file equals the full
     /// decode; a full decode that disagrees with the file is reported.
+    /// The posting seek on a stored list, for every encoding (delta, Elias-Fano and a Roaring
+    /// list across several containers): `list_le(e, Some(k))` gives the entries `<= k`
+    /// newest first, `oldest_from(Some(k))` the entries `>= k` oldest first, at the first
+    /// and the last entry, between entries (absent keys), below the first and past the last.
+    #[test]
+    fn seek_both_ways_on_every_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.pst");
+        let range_txs = 300_000u64;
+        let base = 1_000u64;
+        let lists: [(u64, Vec<u32>, u8); 3] = [
+            (2, vec![4, 9, 30, 31, 77], ENC_DELTA),
+            (5, (0..400u32).map(|i| 10 + i * 13).collect(), ENC_EF),
+            (
+                9,
+                (0..250_000u32).filter(|v| v % 5 == 1).collect(),
+                ENC_ROARING,
+            ),
+        ];
+        let mut w = PostingsWriter::create(&path, Family::Acct, range_txs).unwrap();
+        for (e, vals, _) in &lists {
+            w.push(*e, vals).unwrap();
+        }
+        w.finish().unwrap();
+        let p = Postings::open(&path, base).unwrap();
+        for (i, (e, vals, enc)) in lists.iter().enumerate() {
+            assert_eq!(p.list_bytes(i).unwrap()[0], *enc, "entity {e}");
+            let (first, last) = (vals[0], *vals.last().unwrap());
+            let mut ks = vec![0, first, first + 1, last - 1, last, last + 1, u32::MAX];
+            ks.extend(
+                vals.iter()
+                    .step_by(97)
+                    .flat_map(|&v| [v, v + 1, v.saturating_sub(1)]),
+            );
+            ks.extend([65_535, 65_536, 65_537, 131_071, 131_072]);
+            for k in ks {
+                let le: Vec<u64> = p.list_le(*e, Some(k)).unwrap().unwrap().take(3).collect();
+                let want: Vec<u64> = vals
+                    .iter()
+                    .rev()
+                    .filter(|&&v| v <= k)
+                    .take(3)
+                    .map(|&v| base + u64::from(v))
+                    .collect();
+                assert_eq!(le, want, "entity {e}: <= {k}");
+                let ge: Vec<u64> = p.list(*e).unwrap().oldest_from(Some(k)).take(3).collect();
+                let want: Vec<u64> = vals
+                    .iter()
+                    .filter(|&&v| v >= k)
+                    .take(3)
+                    .map(|&v| base + u64::from(v))
+                    .collect();
+                assert_eq!(ge, want, "entity {e}: >= {k}");
+            }
+        }
+        // An entity without a list has nothing to seek.
+        assert!(p.list_le(3, Some(10)).unwrap().is_none());
+    }
+
     #[test]
     fn lazy_walk_matches_written_lists() {
         let tmp = tempfile::tempdir().unwrap();

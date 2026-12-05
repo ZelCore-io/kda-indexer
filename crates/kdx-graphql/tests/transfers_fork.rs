@@ -11,12 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kdx_api::{Api, ApiSettings, Store, TipWatch};
+use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
-use kdx_graphql::txlist::test_hooks::{set_nft_narrowing, tx_loads};
+use kdx_graphql::txlist::test_hooks::{key_steps, set_nft_narrowing, tx_loads};
 use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
 use kdx_hot::HotDict;
+use kdx_segment::{Manifest, RangeKind, RangeWriter, WriteOpts};
 use kdx_types::blake2b_256;
 use kdx_types::hash::b64url_encode;
+use kdx_types::{Dict, DictKind, TxKey};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -34,6 +37,15 @@ const BOB: &str = "k:bob";
 const CAROL: &str = "k:carol";
 const DAVE: &str = "k:dave";
 const NOBODY: &str = "k:nobody";
+/// An account with a long coin history and no NFT, in a few big blocks between and after
+/// the ledger transfers (not in [`ACCOUNTS`]: its pages are checked for their cost).
+const ERIN: &str = "k:erin";
+/// Erin's coin txs per block.
+const ERIN_TXS: u32 = 400;
+/// The receiver of Erin's coin.
+const SINK: &str = "k:sink";
+/// Posting keys an `isNFT` page of Erin's may read (her list holds 2,400 keys).
+const MAX_KEY_STEPS: u64 = 100;
 const ACCOUNTS: [&str; 5] = [ALICE, BOB, CAROL, DAVE, NOBODY];
 
 /// The trusted ledgers: the two defaults and a configured one.
@@ -230,17 +242,43 @@ fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
         f + 5 + DAVE_COIN,
         vec![tx(CAROL, vec![nft(V2, "t:1", BOB, CAROL)])],
     ));
+    // Erin's coin txs: two blocks between the ledger transfers (one in each frozen range of
+    // the frozen fixture), four after the last one (hot).
+    let erin = |c: u8, h: u32| {
+        let txs = (0..ERIN_TXS)
+            .map(|_| tx(ERIN, vec![coin(ERIN, SINK, 0.1)]))
+            .collect();
+        (c, h, txs)
+    };
+    v.push(erin(1, f + 1));
+    v.push(erin(1, f + 3));
+    for i in 1..=4 {
+        v.push(erin(0, f + 5 + DAVE_COIN + i));
+    }
     v
 }
+
+/// The frozen fixture's step ranges: `[FROZEN[0], FROZEN[1])` and `[FROZEN[1], FROZEN[2])`;
+/// heights from `FROZEN[2]` on stay hot. The ranges split the NFT heights, Erin's blocks
+/// and Dave's coin run.
+const FROZEN: [u32; 3] = [EVENTS_FORK - PRE, EVENTS_FORK + 2, EVENTS_FORK + 20];
 
 struct Fx {
     _dir: tempfile::TempDir,
     schema: KdxSchema,
+    store: Arc<Store>,
 }
 
 /// A hot-only store of [`blocks`] on `network` (None: no network meta, so no fork heights
 /// are known and the walks read every key, the old path).
 fn fixture(network: Option<&str>) -> Fx {
+    fixture_at(network, false)
+}
+
+/// [`fixture`], with the heights below `FROZEN[2]` in two frozen step ranges when `frozen`
+/// (as the freezer writes them), so that the walks and their seeks cross range and
+/// frontier boundaries.
+fn fixture_at(network: Option<&str>, frozen: bool) -> Fx {
     let d = tempfile::tempdir().unwrap();
     let g = kdx_hot::Geometry {
         max_gb: 1,
@@ -253,8 +291,41 @@ fn fixture(network: Option<&str>) -> Fx {
         t.set_meta(kdx_hot::env::meta::NETWORK, n.as_bytes())
             .unwrap();
     }
-    for (c, h, txs) in blocks() {
-        let b = block(c, h, &txs);
+    let mut all = blocks();
+    all.sort_by_key(|(c, h, _)| (*h, *c));
+    let hot_from = if frozen { FROZEN[2] } else { 0 };
+    if frozen {
+        let segdir = d.path().join("segments");
+        let mut m = Manifest::new("mainnet01");
+        let mut first_txnum = 0;
+        for (start, end) in [(FROZEN[0], FROZEN[1]), (FROZEN[1], FROZEN[2])] {
+            let mut w = RangeWriter::create(
+                &segdir,
+                &d.path().join(format!("etl-{start}")),
+                "mainnet01",
+                RangeKind::Step,
+                start,
+                end,
+                first_txnum,
+                WriteOpts::new(1, 0),
+            )
+            .unwrap();
+            for (c, h, txs) in all.iter().filter(|b| (start..end).contains(&b.1)) {
+                let b = block(*c, *h, txs);
+                let ib =
+                    index_block(&b, &VerifyReport::default(), &mut dict).expect("block indexes");
+                w.push(&ib).unwrap();
+            }
+            let entry = w.finish().unwrap();
+            first_txnum = entry.end_txnum();
+            m.push(entry).unwrap();
+        }
+        m.commit(&segdir).unwrap();
+        t.set_frozen_frontier(FROZEN[2]).unwrap();
+        t.set_next_txnum(first_txnum).unwrap();
+    }
+    for (c, h, txs) in all.iter().filter(|b| b.1 >= hot_from) {
+        let b = block(*c, *h, txs);
         let ib = index_block(&b, &VerifyReport::default(), &mut dict).expect("block indexes");
         kdx_hot::tail::apply(&mut t, &ib, &mut dict).unwrap();
     }
@@ -276,10 +347,11 @@ fn fixture(network: Option<&str>) -> Fx {
         max_event_lists: 64,
         heavy_waiting_per_client: 32,
     };
-    let st = Api::new(store, settings, TipWatch::default()).state();
+    let st = Api::new(store.clone(), settings, TipWatch::default()).state();
     Fx {
         _dir: d,
         schema: build_schema(st, GraphqlSettings::default(), None),
+        store,
     }
 }
 
@@ -330,6 +402,7 @@ async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: bool) -> us
                 for more in [
                     format!("after: \"{c}\", first: 2"),
                     format!("before: \"{c}\", last: 2"),
+                    format!("before: \"{c}\", last: 100"),
                     format!("after: \"{c}\", first: 100"),
                 ] {
                     let args = format!("accountName: \"{account}\"{extra}{chain}, {more}");
@@ -375,12 +448,17 @@ fn rows(c: &Value) -> Vec<(i64, String, String)> {
 #[tokio::test]
 async fn nft_pages_narrowed_answer_as_unnarrowed() {
     let _g = lock().await;
-    let fx = fixture(Some("mainnet01"));
-    let mut n = 0;
-    for acct in ACCOUNTS {
-        n += compare(&fx, &fx, acct, ", isNFT: true", true).await;
+    // Hot only, and with the history split over two frozen ranges and the hot tail: the
+    // seeks of both walk orders cross range and frontier boundaries.
+    for frozen in [true, false] {
+        let fx = fixture_at(Some("mainnet01"), frozen);
+        let mut n = 0;
+        for acct in ACCOUNTS.iter().chain([&ERIN]) {
+            n += compare(&fx, &fx, acct, ", isNFT: true", true).await;
+        }
+        assert!(n > 250, "the fixture gives rows to resume from: {n}");
     }
-    assert!(n > 200, "the fixture gives rows to resume from: {n}");
+    let fx = fixture(Some("mainnet01"));
     // The rows are the fixture's, from all three trusted ledgers and none from the
     // untrusted one; the tx with two ledgers' transfers is listed once with both rows.
     let (c, _) = page(
@@ -504,5 +582,152 @@ async fn total_count_walks_from_the_events_fork() {
                 "{args}, no narrowing, no floor: loaded {old_loads} txs"
             );
         }
+    }
+}
+
+/// The pages of an account with a long history and no NFT read a bounded number of posting
+/// keys and load no tx, newest first and oldest first (`first`, `last`, `after`, `before`,
+/// each chain filter), hot and frozen: the intersection with the ledger `TRANSFER` postings
+/// seeks past the runs of the account's keys. The plan without the narrowing loads each of
+/// the account's txs.
+#[tokio::test]
+async fn nft_pages_of_a_long_history_read_a_bounded_number_of_keys() {
+    let _g = lock().await;
+    for frozen in [true, false] {
+        let fx = fixture_at(Some("mainnet01"), frozen);
+        let (c, _) = page(
+            &fx,
+            &format!("accountName: \"{ALICE}\", isNFT: true, first: 100"),
+            false,
+        )
+        .await;
+        let cursors: Vec<String> = edges(&c)
+            .iter()
+            .map(|e| e["cursor"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(cursors.len(), 5, "{c}");
+        let mut shapes = vec!["first: 10".to_owned(), "last: 10".to_owned()];
+        for cur in [&cursors[0], &cursors[2], &cursors[4]] {
+            shapes.push(format!("after: \"{cur}\", first: 10"));
+            shapes.push(format!("before: \"{cur}\", last: 10"));
+        }
+        for chain in ["", ", chainId: \"0\"", ", chainId: \"1\""] {
+            for p in &shapes {
+                let args = format!("accountName: \"{ERIN}\", isNFT: true{chain}, {p}");
+                let steps = key_steps();
+                let (c, loads) = page(&fx, &args, false).await;
+                let steps = key_steps() - steps;
+                assert!(edges(&c).is_empty(), "{args}: {c}");
+                assert!(
+                    loads <= MAX_LOADS,
+                    "{args} (frozen {frozen}): loaded {loads}"
+                );
+                assert!(
+                    steps <= MAX_KEY_STEPS,
+                    "{args} (frozen {frozen}): read {steps} posting keys"
+                );
+            }
+        }
+        // The old plan loads each of Erin's txs.
+        set_nft_narrowing(false);
+        for p in ["first: 10", "last: 10"] {
+            let args = format!("accountName: \"{ERIN}\", isNFT: true, {p}");
+            let (_, loads) = page(&fx, &args, false).await;
+            assert!(loads >= u64::from(6 * ERIN_TXS), "{args}: loaded {loads}");
+        }
+        set_nft_narrowing(true);
+    }
+}
+
+/// The posting seeks of the store view, on the frozen fixture: for each list (long and
+/// short, account and event), from every key, the keys just around it (absent keys), the
+/// first and last keys, past both ends and the range and frontier boundaries,
+/// `postings_at_or_below` gives the keys `<= k` newest first and `postings_oldest_from` the
+/// keys `>= k` oldest first, as the full walk filtered.
+#[tokio::test]
+async fn posting_seeks_from_every_kind_of_key() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let view = fx
+        .store
+        .view(std::time::Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    let d = view.dict();
+    let mut lists: Vec<(Family, u64)> = [ALICE, BOB, DAVE, ERIN]
+        .iter()
+        .map(|a| {
+            (
+                Family::Acct,
+                u64::from(d.find(DictKind::Account, a).unwrap()),
+            )
+        })
+        .collect();
+    for l in [V1, V2, CUSTOM] {
+        let id = d
+            .find(DictKind::EventName, &format!("{l}.TRANSFER"))
+            .unwrap();
+        lists.push((Family::Evt, u64::from(id)));
+    }
+    let q = kdx_api::PostingQuery::default();
+    for (fam, e) in lists {
+        let full: Vec<TxKey> = view
+            .postings(fam, e, q)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!full.is_empty(), "{fam:?} {e}");
+        let mut probes = vec![TxKey(0), TxKey(u64::MAX), full[0], full[full.len() - 1]];
+        for h in FROZEN {
+            for h in [h - 1, h, h + 1] {
+                probes.extend([TxKey::new(h, 0, 0), TxKey::new(h, 255, u16::MAX)]);
+            }
+        }
+        for k in &full {
+            probes.extend([*k, TxKey(k.0 - 1), TxKey(k.0 + 1), TxKey(k.0 + (1 << 8))]);
+        }
+        for (i, k) in probes.into_iter().enumerate() {
+            // A few keys from every probe; the whole walk from some.
+            let take = if i % 97 == 0 { usize::MAX } else { 3 };
+            let le: Vec<TxKey> = view
+                .postings_at_or_below(fam, e, q, k)
+                .unwrap()
+                .take(take)
+                .map(Result::unwrap)
+                .collect();
+            let want: Vec<TxKey> = full
+                .iter()
+                .copied()
+                .filter(|x| *x <= k)
+                .take(take)
+                .collect();
+            assert_eq!(le, want, "{fam:?} {e}: <= {k:?}");
+            let ge: Vec<TxKey> = view
+                .postings_oldest_from(fam, e, k)
+                .unwrap()
+                .take(take)
+                .map(Result::unwrap)
+                .collect();
+            let want: Vec<TxKey> = full
+                .iter()
+                .rev()
+                .copied()
+                .filter(|x| *x >= k)
+                .take(take)
+                .collect();
+            assert_eq!(ge, want, "{fam:?} {e}: >= {k:?}");
+        }
+        // A seek above the query's own `before` keeps that bound.
+        let mid = full[full.len() / 2];
+        let bounded = kdx_api::PostingQuery {
+            before: Some(mid),
+            ..q
+        };
+        let le: Vec<TxKey> = view
+            .postings_at_or_below(fam, e, bounded, full[0])
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let want: Vec<TxKey> = full.iter().copied().filter(|x| *x < mid).collect();
+        assert_eq!(le, want, "{fam:?} {e}: before {mid:?}");
     }
 }

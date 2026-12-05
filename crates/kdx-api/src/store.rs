@@ -951,14 +951,56 @@ impl View {
         entity: u64,
         min_height: u32,
     ) -> ApiResult<KeyIter<'_>> {
+        self.postings_oldest_from(f, entity, TxKey::new(min_height, 0, 0))
+    }
+
+    /// The posting seek, descending: the `(f, entity)` postings of `q` at or below `at`,
+    /// newest first. [`View::postings`] with `before` lowered to just above `at` (an
+    /// existing `before` below it is kept), so both halves start at the seek point: the hot
+    /// table with one B-tree seek, the frozen ranges with a TxNum lookup and a per-list
+    /// seek (a Roaring list enters its container, through the request's list memo). No key
+    /// above `at` is read.
+    pub fn postings_at_or_below(
+        &self,
+        f: Family,
+        entity: u64,
+        q: PostingQuery,
+        at: TxKey,
+    ) -> ApiResult<KeyIter<'_>> {
+        let bound = TxKey(at.0.saturating_add(1));
+        let q = PostingQuery {
+            before: Some(q.before.map_or(bound, |b| b.min(bound))),
+            ..q
+        };
+        self.postings(f, entity, q)
+    }
+
+    /// The posting seek, ascending: the `(f, entity)` postings at or above `from`, **oldest
+    /// first**, read as [`View::postings_oldest`] reads them. The frozen part starts at the
+    /// TxNum of `from` (its tx when stored, else the first TxNum of its height), the hot
+    /// part at `from`'s posting key; no key below `from` is kept, and only the keys of
+    /// `from`'s own height below it can be read.
+    pub fn postings_oldest_from(
+        &self,
+        f: Family,
+        entity: u64,
+        from: TxKey,
+    ) -> ApiResult<KeyIter<'_>> {
+        let min_height = from.height();
         let floor = self.hot_floor();
         let seg = &self.seg;
         let frozen: KeyIter<'_> = if self.seg_frontier == 0 || self.seg_frontier <= min_height {
             Box::new(std::iter::empty())
         } else {
             let frontier = self.seg_frontier;
+            // `txnum_of` reads only a key's (height, chain, position): a key inside a stored
+            // tx starts at that tx, and the filter below drops it when it is below `from`.
+            let first = seg
+                .txnum_of(TxKey::new(from.height(), from.chain(), from.pos()))
+                .or_else(|| seg.last_txnum_below_height(min_height).map(|t| t + 1))
+                .unwrap_or(0);
             Box::new(
-                seg.postings_oldest_memo(f, entity, min_height, Some(&self.memo))
+                seg.postings_oldest_from_txnum_memo(f, entity, first, Some(&self.memo))
                     .map(move |r| -> ApiResult<TxKey> {
                         let t = r?;
                         Ok(seg.txkey(t).context("posting TxNum without a key")?)
@@ -967,14 +1009,13 @@ impl View {
             )
         };
         // The deadline is checked on every key read, before any filter: the segment
-        // walk seeks to `min_height`, and this filter only guards that seek.
+        // walk seeks to `from`, and this filter only guards that seek.
         let frozen = with_deadline(frozen, self.deadline)
-            .filter(move |r| r.as_ref().map_or(true, |k| k.height() >= min_height));
+            .filter(move |r| r.as_ref().map_or(true, |k| *k >= from));
 
-        // Hot part: keys at `max(hot_floor, min_height)` and above, ascending.
+        // Hot part: keys at `max(from, hot_floor)` and above, ascending.
         let p9 = posting_key(f as u8, entity, TxKey::new(0, 0, 0))[..9].to_vec();
-        let mut from =
-            posting_key(f as u8, entity, TxKey::new(floor.max(min_height), 0, 0)).to_vec();
+        let mut from = posting_key(f as u8, entity, from.max(TxKey::new(floor, 0, 0))).to_vec();
         let mut buf = std::collections::VecDeque::new();
         let mut done = false;
         let hot = std::iter::from_fn(move || -> Option<ApiResult<TxKey>> {
