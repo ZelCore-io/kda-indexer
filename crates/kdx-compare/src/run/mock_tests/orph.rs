@@ -2269,3 +2269,171 @@ async fn ccp_recent_cut_moved_mid_proof_refuses() {
         assert_eq!(class, want, "tip {tip}: {paths:?}");
     }
 }
+
+// --- cwd-recent-orphan-short: stock's /txs/recent short by its orphan duplicate copies ---
+
+const ID_S: &str = "cwd-recent-orphan-short";
+
+/// Ours' ten rows at chain 1, heights RH down to RH-9, each in block `O<i>`; stock lists the
+/// first eight. Stock's /txs/txs lists k0 and k1 twice: in ours' block and in orphan `X<i>`
+/// at the same height. The node: /poll puts each key in ours' block, the branch's block at
+/// each height is ours' unless `canon_override` names another.
+fn short_case(canon_override: &[(u64, &str)]) -> (NodeMock, Value, Value, Value) {
+    let mut node = NodeMock {
+        tip: RH + 50,
+        ..NodeMock::default()
+    };
+    let mut ours = Vec::new();
+    let mut txs = Vec::new();
+    for i in 0..10u64 {
+        let rk = format!("k{i}");
+        let (h, b) = (RH - i, format!("O{i}"));
+        let mut r = rrow(&rk, &b, T_REST);
+        r["height"] = json!(h);
+        node.polls.insert(
+            rk.clone(),
+            (
+                1,
+                json!({"reqKey": rk, "metaData": {"blockHash": b, "blockHeight": h},
+                    "result": {"status": "success"}, "continuation": null}),
+            ),
+        );
+        let canon = canon_override
+            .iter()
+            .find(|(x, _)| *x == i)
+            .map_or(b.clone(), |(_, c)| (*c).to_string());
+        node.branch.insert(
+            (1, h),
+            json!({"chainId": 1, "height": h, "hash": canon, "creationTime": T_US}),
+        );
+        txs.push(json!({"requestKey": rk, "chain": 1, "height": h, "blockHash": b}));
+        if i < 2 {
+            txs.push(json!({"requestKey": rk, "chain": 1, "height": h,
+                "blockHash": format!("X{i}")}));
+        }
+        ours.push(r);
+    }
+    let stock = Value::Array(ours[..8].to_vec());
+    (node, Value::Array(ours), stock, Value::Array(txs))
+}
+
+async fn short_compare(
+    node: NodeMock,
+    ours: Value,
+    stock: Value,
+    txs: Value,
+) -> (String, Vec<String>) {
+    let out = tempfile::tempdir().unwrap();
+    let a = SideMock {
+        recent: ours,
+        ..SideMock::default()
+    };
+    let b = SideMock {
+        recent: stock,
+        txs,
+        ..SideMock::default()
+    };
+    let (ctx, _calls) = setup(node, a, b, out.path()).await;
+    let (class, ids, _paths) = compare(&ctx, "/txs/recent").await;
+    (class, ids)
+}
+
+/// The live shape: two orphan duplicates explain two missing rows; ours proven.
+#[tokio::test]
+async fn orph_s_short_recent_explained_by_orphan_duplicates() {
+    let (node, ours, stock, txs) = short_case(&[]);
+    let (class, ids) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "allowlisted");
+    assert_eq!(ids, vec![ID_S.to_string()]);
+}
+
+/// Ours' block of a duplicated key is not the canonical one (a third block is): a diff.
+#[tokio::test]
+async fn orph_s_ours_not_canonical_is_refused() {
+    let (node, ours, stock, txs) = short_case(&[(1, "Z1")]);
+    let (class, ids) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "diff", "{ids:?}");
+}
+
+/// Stock's other copy is the canonical block: a diff.
+#[tokio::test]
+async fn orph_s_stock_copy_canonical_is_refused() {
+    let (node, ours, stock, txs) = short_case(&[(1, "X1")]);
+    let (class, ids) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "diff", "{ids:?}");
+}
+
+/// A surplus row of ours not canonical either: a diff.
+#[tokio::test]
+async fn orph_s_surplus_not_canonical_is_refused() {
+    let (node, ours, stock, txs) = short_case(&[(9, "Z9")]);
+    let (class, _) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "diff");
+}
+
+/// Only one duplicate for a shortfall of two: a diff.
+#[tokio::test]
+async fn orph_s_shortfall_not_explained_by_duplicates_is_refused() {
+    let (node, ours, stock, txs) = short_case(&[]);
+    let txs = Value::Array(
+        txs.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["blockHash"] != "X1")
+            .cloned()
+            .collect(),
+    );
+    let (class, _) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "diff");
+}
+
+/// No node to read: a diff.
+#[tokio::test]
+async fn orph_s_no_node_is_refused() {
+    let (mut node, ours, stock, txs) = short_case(&[]);
+    node.polls.clear();
+    node.branch.clear();
+    node.poll_fail = true;
+    let (class, _) = short_compare(node, ours, stock, txs).await;
+    assert_eq!(class, "diff");
+}
+
+// --- cwd-tx-gap-node: the per-row proof ---
+
+fn gap_row() -> Value {
+    json!({"requestKey": "rk1", "chain": 0, "height": 100, "blockHash": "CANON", "result": "ok"})
+}
+
+#[test]
+fn tx_gap_row_proven_on_canonical_block_and_payload() {
+    let hd = json!({"hash": "CANON", "height": 100});
+    let out = json!({"result": {"status": "success", "data": "ok"}});
+    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).is_ok());
+    // A failure's error is the result.
+    let mut r = gap_row();
+    r["result"] = json!({"message": "m"});
+    let out = json!({"result": {"status": "failure", "error": {"message": "m"}}});
+    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&r, &hd, Ok(&out)).is_ok());
+    // Result differing from the output's: refused.
+    let out = json!({"result": {"status": "success", "data": "other"}});
+    assert!(crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).is_err());
+}
+
+#[test]
+fn tx_gap_key_not_in_payload_is_refused() {
+    let hd = json!({"hash": "CANON", "height": 100});
+    let e = crate::run::orphan_blocks::tx_gap_row_proof(
+        &gap_row(),
+        &hd,
+        Err("the node's payload output is not rk1's".into()),
+    );
+    assert!(e.is_err());
+}
+
+#[test]
+fn tx_gap_block_not_canonical_is_refused() {
+    let hd = json!({"hash": "OTHER", "height": 100});
+    let out = json!({"result": {"status": "success", "data": "ok"}});
+    let e = crate::run::orphan_blocks::tx_gap_row_proof(&gap_row(), &hd, Ok(&out)).unwrap_err();
+    assert!(e.contains("not the canonical"), "{e}");
+}

@@ -1231,6 +1231,20 @@ impl Ctx {
             && pa.pages[0].json().is_some_and(|v| v.is_array())
             && has_our_cursor(&req.path_and_query)
         {
+            // Exactly 500 "Invalid next token" is chainweb-data saying it cannot read our
+            // cursor format: structural, not an outage. Class `cursor-unreadable` (not
+            // compared; never stock-unavailable, never equal). Any other 5xx or 400 text
+            // stays `oracle-fault`.
+            let class = if sb == 500 && is_exact_invalid_next_token(&pb.pages[0].body) {
+                CURSOR_UNREADABLE
+            } else {
+                "oracle-fault"
+            };
+            let reason = if class == CURSOR_UNREADABLE {
+                "not compared: chainweb-data cannot read ours' next cursor (500 \"Invalid next token\")".to_string()
+            } else {
+                format!("chainweb-data {sb} on a next cursor in our format")
+            };
             let rec = self.record(
                 req,
                 ta,
@@ -1239,14 +1253,14 @@ impl Ctx {
                 Some(sb),
                 String::from_utf8_lossy(&pb.pages[0].body).into_owned(),
                 Vec::new(),
-                "oracle-fault",
+                class,
                 &[],
                 String::new(),
-                Some(format!("chainweb-data {sb} on a next cursor in our format")),
+                Some(reason),
             );
             return Outcome {
                 allowlist_ids: Vec::new(),
-                class: "oracle-fault".into(),
+                class: class.into(),
                 record: Some(rec),
             };
         }
@@ -1552,6 +1566,18 @@ impl Ctx {
             && sb == 200
         {
             recent_orphan_hit = self.recent_orphan_blocks(&va, &mut vb).await;
+        }
+        // chainweb-data's /txs/recent shorter than ours, its missing slots spent on orphan
+        // copies of txs already on its page (seen live 2026-12-05, 8 rows against 10): ours'
+        // tail leaves only when stock's /txs/txs and the node prove it (allowlist
+        // `cwd-recent-orphan-short`, `orphan_blocks::recent_orphan_short`).
+        let mut recent_short_hit: Option<DiffEntry> = None;
+        if req.route == RouteKind::Recent
+            && tb.kind == crate::config::TargetKind::ChainwebData
+            && sa == 200
+            && sb == 200
+        {
+            recent_short_hit = self.recent_orphan_short(tb, &va, &mut vb).await;
         }
         // chainweb-data's transfers table misses some rows whose TRANSFER event it does hold
         // (seen live on chain 0 around heights 1.59M-1.69M). Rows only A lists, when B lists
@@ -1860,7 +1886,21 @@ impl Ctx {
         // Genesis txs: compat serves them on /txs/tx and /txs/txs as chainweb-data does (the
         // genesis-txs gap), so a status difference there is a diff like any other.
         // The status difference is part of the explained orphan case.
-        let status_explained = orphan_tx.is_some();
+        // chainweb-data 404 on /txs/tx, or an empty /txs/txs, where ours lists rows: a stock
+        // gap only when the node proves every row of ours (allowlist `cwd-tx-gap-node`).
+        let stock_empty =
+            sb == 404 || (sb == 200 && matches!(&vb, Value::Array(x) if x.is_empty()));
+        let tx_gap = if orphan_tx.is_none()
+            && matches!(req.route, RouteKind::Tx | RouteKind::Txs)
+            && tb.kind == crate::config::TargetKind::ChainwebData
+            && sa == 200
+            && stock_empty
+        {
+            self.tx_stock_gap(&va).await
+        } else {
+            None
+        };
+        let status_explained = orphan_tx.is_some() || tx_gap.is_some();
         // kda-txs writes decimals as JSON doubles (seen live: kdswap-gas-payer event amounts
         // whose exact decimal has more digits than an f64 holds); compare at f64 precision
         // (only here: the row rules above read heights and chains as integers).
@@ -1894,7 +1934,9 @@ impl Ctx {
         } else {
             SearchRows::default()
         };
-        let (mut d, skew) = if let Some(rows) = orphan_tx {
+        let (mut d, skew) = if let Some(hit) = tx_gap {
+            (vec![hit], false)
+        } else if let Some(rows) = orphan_tx {
             (
                 vec![DiffEntry {
                     path: "/orphans".into(),
@@ -2029,6 +2071,7 @@ impl Ctx {
         d.extend(composed);
         d.extend(shift_hit);
         d.extend(recent_orphan_hit);
+        d.extend(recent_short_hit);
         if !ev_gap.is_empty() {
             let first: Vec<Value> = ev_gap
                 .iter()
@@ -4559,6 +4602,23 @@ fn json_has_data(body: &[u8]) -> bool {
         Ok(Value::Object(o)) => !o.is_empty(),
         _ => false,
     }
+}
+
+/// Class of a replay with ours' `next` cursor that chainweb-data answers 500 with exactly
+/// "Invalid next token": not compared, and not a stock failure (the hourly check's
+/// `not-compared`, outside the stock-unavailable count).
+pub(crate) const CURSOR_UNREADABLE: &str = "cursor-unreadable";
+
+/// True when a chainweb-data body is exactly its cursor-rejection text, "Invalid next token"
+/// (surrounding whitespace and one pair of JSON string quotes ignored; case kept).
+fn is_exact_invalid_next_token(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(body);
+    let t = t.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(t);
+    t == "Invalid next token"
 }
 
 /// True when a chainweb-data body carries its cursor-rejection message, "Invalid next token"

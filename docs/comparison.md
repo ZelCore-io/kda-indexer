@@ -441,7 +441,15 @@ its doc.
   any other 400 and every other 4xx stay a compare), on
   `/txs/account/{account}`, `/txs/events` or `/txs/search` with a `next` cursor in our
   format, which it cannot read): class `oracle-fault`, counted with
-  stock's errors and as `stock-unavailable` in the hourly check (not compared, never equal). A stock answer with
+  stock's errors and as `stock-unavailable` in the hourly check (not compared, never equal).
+  The one exception: a chainweb-data 500 whose body is exactly "Invalid next token" (one pair
+  of JSON quotes and surrounding whitespace ignored) on such a request is class
+  `cursor-unreadable`, a structural cursor incompatibility (seen every hour on `/txs/events`,
+  25-100 an hour on 2026-12-04), not an outage: not compared, not counted with stock's errors,
+  and `not-compared` in the hourly check. The coverage floors count compared items only, so
+  they do not change; the hour's `stock-unavailable` count drops by these items and
+  `not-compared` rises by the same number. Any other 500 text, a 400, or a request without our
+  cursor keeps the rules above. A stock answer with
   any data beside the error is compared as usual. Only where ours answered well: on GraphQL
   a 2xx with a `data` object holding every requested root (by alias or name) non-null and
   no `errors`, on `/txs/account`, `/txs/events` and `/txs/search` a 2xx JSON list, and for
@@ -577,6 +585,28 @@ wrong. Each entry names the function and the read in `node_read`:
     `/txs/events` orphan copies (a changed `blockHash` and `blockTime` at one height, or a
     duplicate at another) are `oracle-orphan-rows`', which proves ours' event row against
     the canonical block's payload.
+  - `cwd-recent-orphan-short`: stock's `/txs/recent` shorter than ours (seen live
+    2026-12-05: 8 rows against 10) because its limit slots went to orphan copies of txs
+    already on its page. Accepted only when stock's rows are, by request key, ours' first
+    rows; stock's own `/txs/txs` lists each of them once or twice and the keys listed twice
+    number exactly the shortfall, each with one copy in ours' block and the other in a block
+    not canonical at its height on the cut's branch (an unknown block counts as not
+    canonical), at or above ours' surplus heights; and ours' row of each such key and each
+    surplus row of ours pass the `cwd-recent-orphan-block` node proof, all on one cut. The
+    proven surplus rows are then added to stock's list; their fields beyond blockHash,
+    height, blockTime, result and continuation are not compared. Anything else, or no node,
+    stays a diff.
+  - `cwd-tx-gap-node`: chainweb-data 404 on `/txs/tx`, or an empty `/txs/txs`, where ours
+    lists rows (seen live 2026-12-04/05: blocks a host never ingested). A stock gap only when,
+    for every row of ours (at most 10), the canonical block at its chain and height on the
+    cut's branch is ours' `blockHash`, that block's payload (outputs recomputed up to its
+    payloadHash) holds an output for the request key, and ours' `result` is that output's
+    (`data` on success, `error` on failure). Any failed read or mismatch keeps the
+    difference; the per-key `cwd-hole-*-au4cjml8` entries still apply.
+  - Not settled yet: a capped GraphQL `transfers.totalCount` higher on stock (the count walk
+    capped). Seen live 2026-12-05 as stock rows of orphaned blocks (chain 1 of one account
+    walked by hand: stock's 7 extra rows all in non-canonical blocks), but no rule proves it
+    per chain on the node yet, so it stays a difference.
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
   ours lists once (block roots only: `blocksFromHeight`, `blocksFromDepth`,

@@ -682,3 +682,61 @@ class EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChainFollowResampleTest(unittest.TestCase):
+    """The follow check judges a lag-0 tip hash on a re-sampled cut's canonical branch."""
+
+    CFG = {"native_url": "http://ours", "node_url": "http://node", "network": "mainnet01"}
+
+    def run_follow(self, cuts, branch_hash):
+        cuts = list(cuts)
+        posts = []
+
+        def get(url, accept="application/json", timeout=20):
+            if url.endswith("/status"):
+                return {"chains": [{"chain": 11, "height": 100, "hash": "OURS_HASH"}]}
+            if url.endswith("/cut"):
+                return {"hashes": {"11": cuts.pop(0)}}
+            raise AssertionError(url)
+
+        def post(url, body, accept="application/json", timeout=20):
+            posts.append((url, body))
+            return {"items": [{"height": 100, "hash": branch_hash}] if branch_hash else []}
+
+        with mock.patch.object(H, "get_json", get), mock.patch.object(H, "post_json", post):
+            return H.chain_follow(self.CFG), posts
+
+    def test_resample_to_canonical_passes(self):
+        res, posts = self.run_follow(
+            [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "NEW_CUT"}], "OURS_HASH")
+        row = res["chains"]["11"]
+        self.assertTrue(row["hash_ok"])
+        self.assertTrue(row["resampled"])
+        self.assertEqual(posts[0][1], {"lower": [], "upper": ["NEW_CUT"]})
+        self.assertIn("header/branch?minheight=100&maxheight=100", posts[0][0])
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
+
+    def test_still_off_branch_fails(self):
+        res, _ = self.run_follow(
+            [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "NEW_CUT"}], "SIBLING")
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], False)
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        why = [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
+        self.assertEqual(len(why), 1)
+        self.assertIn("after a cut re-sample", why[0][1])
+
+    def test_lag_path_uses_branch_not_range(self):
+        # Ours behind by one: the orphan sibling at our height must not pass.
+        res, posts = self.run_follow([{"height": 101, "hash": "CUT"}], "CANON")
+        self.assertIs(res["chains"]["11"]["hash_ok"], False)
+        self.assertEqual(posts[0][1]["upper"], ["CUT"])
+
+
+class CursorUnreadableClassTest(unittest.TestCase):
+    def test_not_compared_not_stock(self):
+        self.assertEqual(H.outcome_class({"class": "cursor-unreadable"}), "not-compared")
+        self.assertEqual(H.outcome_class({"class": "oracle-fault"}), "stock-unavailable")
+        self.assertNotIn("not-compared", H.COMPARED)

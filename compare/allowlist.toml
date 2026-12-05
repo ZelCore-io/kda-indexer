@@ -1120,6 +1120,26 @@ ruling = "Added after the 2026-12-03 hourly-replay review (hour 09, checked by h
 owner_note = "PROPOSED: one live case, h7457665 (chain 2 orphan ljIba6Gp beside the canonical block, chain 19 shifted to page 2); ours' 20 blocks all canonical on the node's branch from the current cut."
 
 [[entry]]
+id = "cwd-recent-orphan-short"
+route = "recent"
+json_path_glob = "/~cwd-recent-orphan-short"
+condition = "any"
+reason = "chainweb-data's /txs/recent can come back short: its limit slots go to orphan copies of txs already on its page, which it then lists once (seen live 2026-12-05: 8 rows against ours' 10, two keys at chain 2 held in the canonical block and in an orphan the node answers 404 for). Ours' surplus rows are put in chainweb-data's list (so the count compares equal) only when: chainweb-data's rows are, by request key, ours' first rows; its /txs/txs lists each of those keys once or twice, and the keys listed twice number exactly ours' surplus, one copy in ours' block and the other in a block that is not the canonical one at its height on the branch of the node's current cut (at or above the surplus rows' heights); ours' row of each such key and every surplus row are proven on the node as cwd-recent-orphan-block proves one (/poll block and height, result, continuation, the canonical header, blockTime its creationTime), all on one cut. Any failed or spent read, a third copy, a key missing from /txs/txs or a count the duplicates do not explain keeps the short list a difference. The surplus rows' other fields (sender, code, creationTime) are not compared."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-05 overnight review (hour 01, checked by hand on the node's header/branch and /poll)."
+owner_note = "PROPOSED: one live case, chain 2 h7463150, two request keys; ours = node canonical, stock's other copies in a block the node no longer keeps."
+
+[[entry]]
+id = "cwd-tx-gap-node"
+route = "*"
+json_path_glob = "/~cwd-tx-gap-node"
+condition = "any"
+reason = "chainweb-data answers /txs/tx 404 or /txs/txs an empty list for txs of blocks it never ingested (seen live 2026-12-04/05: request keys at chain 0 heights 7285835, 7285841 and 7305982; on one host it answered 404 for every tx of those blocks, gaps differ per host). Settled as a stock gap only when, for every row ours returns (at most 10), the node's canonical block at the row's chain and height on the branch of its current cut is ours' blockHash, that block's payload (outputs recomputed up to its payloadHash) holds an output for the request key, and ours' result equals that output's (data on success, error on failure), all on one cut. A failed or spent read, a non-canonical block, a key not in the payload or a different result keeps the 404 or empty answer a difference. The per-key entries cwd-hole-tx-au4cjml8 and cwd-hole-txs-au4cjml8 still apply."
+status = "PROPOSED"
+ruling = "Added after the 2026-12-05 overnight review (hours 00 and 04 on two hosts; three keys checked by hand on header/branch and the payload outputs)."
+owner_note = "PROPOSED: replaces adding one per-key entry for each chainweb-data hole."
+
+[[entry]]
 id = "cwd-recent-orphan-block"
 route = "recent"
 json_path_glob = "/~cwd-recent-orphan-block"

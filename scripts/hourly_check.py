@@ -192,8 +192,14 @@ NODE_CHECK_DIFF = {"node-diff"}
 # config error.
 GOLDEN_DIFF = {"golden-diff", "shape-diff"}
 NODE_CHECK_NOT_COMPARED = {"node-unreachable", "node-unprovable"}
+# kda-compare's `cursor-unreadable`: a request replayed with ours' `next=` cursor that
+# chainweb-data answers 500 with exactly "Invalid next token" (it cannot read our cursor
+# format). Structural, not an outage: not compared, and not stock-unavailable either. The
+# coverage floors count compared items only, so they do not move; the stock-unavailable count
+# drops and not-compared rises by the same number.
+CURSOR = {"cursor-unreadable"}
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
-                "golden-shed"} | NODE_CHECK_NOT_COMPARED
+                "golden-shed"} | NODE_CHECK_NOT_COMPARED | CURSOR
 CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
@@ -601,7 +607,8 @@ def stock_recheck_unconfirmed(first, again, roles):
         return False
     for pair in differed:
         now = [outcome_class(o) for o in new if o["pair"] == pair]
-        if not now or any(c != "stock-unavailable" for c in now):
+        if not now or any(c != "stock-unavailable" and o.get("class") not in CURSOR
+                          for c, o in zip(now, [o for o in new if o["pair"] == pair])):
             return False
     return True
 
@@ -1029,8 +1036,35 @@ def metrics_facts(samples):
     return f
 
 
+def post_json(url, body, accept="application/json", timeout=20):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"User-Agent": UA, "Accept": accept,
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def canonical_hash(cfg, ch, height, upper):
+    """The node's canonical block hash of chain `ch` at `height` on the branch that ends at
+    `upper` (a cut hash): `header/branch` returns only that branch's ancestors, never an orphan
+    sibling (a plain `header?minheight` range lists both). None when the node has no block
+    there on that branch."""
+    h = post_json("%s/chainweb/0.0/%s/chain/%s/header/branch?minheight=%d&maxheight=%d"
+                  % (cfg["node_url"], cfg["network"], ch, height, height),
+                  {"lower": [], "upper": [upper]},
+                  accept="application/json;blockheader-encoding=object")
+    hashes = [x.get("hash") for x in h.get("items") or [] if x.get("height", height) == height]
+    return hashes[0] if len(hashes) == 1 else None
+
+
 def chain_follow(cfg):
-    """Ours (native /status) against the node's cut, per chain: lag and hash at our height."""
+    """Ours (native /status) against the node's cut, per chain: lag and hash at our height.
+
+    The hash is judged on the node's canonical branch (`header/branch` with upper = the cut's
+    hash), never a plain header range, which also lists orphan siblings. A tip at lag 0 whose
+    hash differs from the cut's is re-judged once on a fresh cut sample (a fork sibling may
+    have won since the first sample): `hash_ok` is False only when ours' hash is still off the
+    canonical branch of the new cut; `resampled` records that the re-sample ran."""
     res = {"chains": {}, "errors": []}
     try:
         st = get_json(cfg["native_url"] + "/status")
@@ -1039,6 +1073,7 @@ def chain_follow(cfg):
         res["errors"].append("status/cut: %s" % ex)
         return res
     node = {str(c): v for c, v in (cut.get("hashes") or {}).items()}
+    fresh = None
     for c in st.get("chains") or []:
         ch = str(c.get("chain"))
         n = node.get(ch) or {}
@@ -1046,16 +1081,20 @@ def chain_follow(cfg):
         row = {"ours": ours_h, "node": n.get("height"), "halted": bool(c.get("halted"))}
         if ours_h is not None and n.get("height") is not None:
             row["lag"] = n["height"] - ours_h
-            if ours_hash and n["height"] == ours_h:
-                row["hash_ok"] = ours_hash == n.get("hash")
-            elif ours_hash and n["height"] > ours_h:
-                try:
-                    h = get_json("%s/chainweb/0.0/%s/chain/%s/header?minheight=%d&maxheight=%d"
-                                 % (cfg["node_url"], cfg["network"], ch, ours_h, ours_h),
-                                 accept="application/json;blockheader-encoding=object")
-                    row["hash_ok"] = ours_hash in {x.get("hash") for x in h.get("items") or []}
-                except Exception as ex:  # noqa: BLE001
-                    res["errors"].append("header %s@%s: %s" % (ch, ours_h, ex))
+            try:
+                if ours_hash and n["height"] == ours_h:
+                    row["hash_ok"] = ours_hash == n.get("hash")
+                    if not row["hash_ok"]:
+                        if fresh is None:
+                            fresh = get_json("%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"]))
+                        f = {str(k): v for k, v in (fresh.get("hashes") or {}).items()}.get(ch) or {}
+                        row["resampled"] = True
+                        if f.get("hash") and f.get("height") is not None and f["height"] >= ours_h:
+                            row["hash_ok"] = canonical_hash(cfg, ch, ours_h, f["hash"]) == ours_hash
+                elif ours_hash and n["height"] > ours_h and n.get("hash"):
+                    row["hash_ok"] = canonical_hash(cfg, ch, ours_h, n["hash"]) == ours_hash
+            except Exception as ex:  # noqa: BLE001
+                res["errors"].append("header %s@%s: %s" % (ch, ours_h, ex))
         res["chains"][ch] = row
     return res
 
@@ -1110,7 +1149,8 @@ def failures(rep, cfg, c):
         if r.get("lag") is not None and r["lag"] > lim:
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
-            why.append(("hash", "chain %s hash differs from the node at height %s" % (ch, r["ours"])))
+            why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s%s"
+                        % (ch, r["ours"], " after a cut re-sample" if r.get("resampled") else "")))
         if r.get("halted"):
             why.append(("halted", "chain %s halted" % ch))
     if rep["follow"]["errors"]:

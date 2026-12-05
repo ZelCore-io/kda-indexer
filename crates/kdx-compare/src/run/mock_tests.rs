@@ -102,6 +102,8 @@ pub(super) struct SideMock {
     pub coins: String,
     /// `/txs/events` answer (any query).
     pub events: Value,
+    /// `/txs/txs?requestkey=` answers: the rows of `txs` whose requestKey is the query's.
+    pub txs: Value,
 }
 
 async fn serve(app: Router) -> String {
@@ -371,6 +373,25 @@ async fn side_server(s: SideMock) -> String {
         .route(
             "/txs/events",
             get(|State(s): State<SideMock>| async move { Json(s.events.clone()) }),
+        )
+        .route(
+            "/txs/txs",
+            get(
+                |State(s): State<SideMock>, Query(q): Query<HashMap<String, String>>| async move {
+                    let rk = q.get("requestkey").cloned().unwrap_or_default();
+                    let rows: Vec<Value> = s
+                        .txs
+                        .as_array()
+                        .map(|x| {
+                            x.iter()
+                                .filter(|r| r["requestKey"].as_str() == Some(rk.as_str()))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Json(rows)
+                },
+            ),
         )
         .with_state(s);
     serve(app).await
@@ -11137,4 +11158,45 @@ async fn oracle_missing_blocks_filtered_query_is_not_covered() {
     )
     .await;
     assert!(has(&d, count) && !has(&d, MISSING_BLOCKS_PATH), "{d:?}");
+}
+
+/// Ours' `next` cursor replayed to chainweb-data `/txs/events`, answered 500 with exactly
+/// "Invalid next token" (seen hourly on 2026-12-04): `cursor-unreadable` (not compared, not
+/// stock-unavailable). Any other 500 text, a 400 with that text, or no cursor of ours keeps
+/// the earlier classes.
+#[tokio::test]
+async fn events_cursor_unreadable_only_on_exact_500_text_with_our_cursor() {
+    let ours_rows = r#"[{"blockHash":"rW7X","chain":2,"height":7453371,"idx":0,"requestKey":"3efs","name":"TRANSFER","module":"coin","params":[],"moduleHash":"m"}]"#;
+    let run = rest_compare_class;
+    let cur = "/txs/events?search=coin&limit=100&next=AQBxursCABAAAACtbtcs";
+    assert!(super::has_our_cursor(cur));
+    assert_eq!(
+        run(cur, (200, ours_rows), (500, "Invalid next token")).await,
+        super::CURSOR_UNREADABLE
+    );
+    assert_eq!(
+        run(cur, (200, ours_rows), (500, "\"Invalid next token\"\n")).await,
+        super::CURSOR_UNREADABLE
+    );
+    // Not the exact text, or not a 500: still the stock fault.
+    for (sb, body) in [
+        (500, "Something went wrong"),
+        (500, "Invalid next token: abc"),
+        (400, "Invalid next token"),
+        (502, "Invalid next token"),
+    ] {
+        assert_eq!(
+            run(cur, (200, ours_rows), (sb, body)).await,
+            "oracle-fault",
+            "{sb} {body}"
+        );
+    }
+    // No cursor of ours: a normal compare.
+    let c = run(
+        "/txs/events?search=coin&limit=100",
+        (200, ours_rows),
+        (500, "Invalid next token"),
+    )
+    .await;
+    assert!(c != super::CURSOR_UNREADABLE && c != "oracle-fault", "{c}");
 }

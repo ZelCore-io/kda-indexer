@@ -758,7 +758,7 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `timing` (c) | a tip race, a balance row read while the drain had it stale, or a difference the re-check clears: the item is `equal` or `allowlisted`, and every pair that differed now compares `equal` or `allowlisted` (a differing pair that fails, lags or is not compared on the re-check keeps it unexplained) | no |
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened. Listed in the examples (marked `stock-unconfirmed`) with its signature | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
-   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle; a GraphQL node check whose node read failed, `node-unreachable`, or that the node cannot prove, `node-unprovable`) | no |
+   | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle; a GraphQL node check whose node read failed, `node-unreachable`, or that the node cannot prove, `node-unprovable`; a replay of ours' `next=` cursor that chainweb-data answers 500 with exactly "Invalid next token", `cursor-unreadable`) | no |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
 
@@ -1120,7 +1120,13 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    request's answer now, not the bytes that were served: what moved with the tip in between is
    what the timing class and the re-check absorb.
 4. **Follow the chain.** Our tip per chain (native `/status`) against the node's cut: the lag,
-   and the node's block hash at our height. From `/metrics`: halted chains, 5xx since the last
+   and the node's canonical block hash at our height, read on the cut's branch
+   (`POST header/branch` with `upper` = the cut's hash for the chain; the plain
+   `header?minheight` range also lists orphan siblings and is not used). A tip at lag 0 whose
+   hash differs from the cut's is judged once more on a fresh cut sample (a fork sibling may
+   have won since the first): the hour fails with "hash differs from the node's canonical
+   branch ... after a cut re-sample" only when ours' hash is still off the new cut's branch.
+   From `/metrics`: halted chains, 5xx since the last
    run, the balance drain (`kdx_balance_dirty_rows` and its change), and the request log's
    dropped lines. Restarts from the unit (`NRestarts`, `MainPID`).
 
