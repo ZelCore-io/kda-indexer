@@ -77,6 +77,17 @@ pub fn feed_block(chain: u8, height: u64, fork: u8) -> Arc<FeedBlock> {
 }
 
 impl Fixture {
+    /// Intern `name` of `kind` in the store's dictionary (persisted), returning its id.
+    pub fn intern(&self, kind: kdx_types::DictKind, name: &str) -> u32 {
+        use kdx_types::DictMut;
+        let mut w = self.hot.rw().unwrap();
+        let mut dict = HotDict::load(&w).unwrap();
+        let id = dict.intern(kind, name);
+        dict.persist(&mut w).unwrap();
+        w.commit().unwrap();
+        id
+    }
+
     /// Store block `(chain, height)` of fork `fork` (no txs) as the new tip of `chain`.
     pub fn apply(&self, chain: u8, height: u64, fork: u8) {
         let mut w = self.hot.rw().unwrap();

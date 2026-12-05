@@ -727,6 +727,10 @@ impl NftCheck {
     /// trusted ledger's `TRANSFER`. An event whose dict names do not resolve or a candidate
     /// whose params do not decode keeps the full load (and its error); a missing record
     /// gives no row either way.
+    ///
+    /// A corrupt record whose non-ledger event params do not decode (one the full load would
+    /// have failed on) is now skipped, as those params are never read here. That happens
+    /// only on a corrupt store.
     fn screen(&self, view: &View, k: TxKey, rec: Option<TxRecord>) -> ApiResult<Option<TxRecord>> {
         let rec = match rec {
             Some(r) => r,
@@ -3444,5 +3448,164 @@ mod xchain_store_tests {
         assert_eq!(decoded.get(), 0);
         assert_eq!(lookup(&v, 4, &budget, &decoded).unwrap(), None);
         assert_eq!(budget.left(), 0);
+    }
+}
+
+#[cfg(test)]
+mod nft_screen_tests {
+    use kdx_types::record::EventRec;
+    use kdx_types::MemDict;
+    use serde_json::json;
+
+    use super::*;
+    use crate::testutil::{self, Fixture};
+
+    const ACCOUNT: &str = "k:acct";
+
+    /// A store whose dictionary holds a trusted ledger's `TRANSFER` (module, name, hash) and
+    /// a lookalike event outside the allowlist, and a check for [`ACCOUNT`] on the first.
+    struct Rig {
+        f: Fixture,
+        check: NftCheck,
+        ledger: EventRec,
+        other: EventRec,
+    }
+
+    fn rig() -> Rig {
+        let f = testutil::store();
+        let hash = f.intern(DictKind::ModuleHash, "hash-a");
+        let mk = |module: &str, name: &str| EventRec {
+            module: f.intern(DictKind::Module, module),
+            name: f.intern(DictKind::EventName, name),
+            module_hash: hash,
+            params: Vec::new(),
+        };
+        let ledger = mk("marmalade.ledger", "marmalade.ledger.TRANSFER");
+        let other = mk("free.other", "free.other.TRANSFER");
+        let check = NftCheck {
+            account: ACCOUNT.to_owned(),
+            names: vec![ledger.name],
+        };
+        Rig {
+            f,
+            check,
+            ledger,
+            other,
+        }
+    }
+
+    fn params(v: &Value) -> Vec<u8> {
+        kdx_types::value::to_vec(v, &MemDict::default())
+    }
+
+    fn with(e: &EventRec, p: Vec<u8>) -> EventRec {
+        EventRec {
+            params: p,
+            ..e.clone()
+        }
+    }
+
+    fn rec(events: Vec<EventRec>) -> TxRecord {
+        TxRecord {
+            key: TxKey::new(10, 0, 1),
+            status_ok: true,
+            events,
+            ..TxRecord::default()
+        }
+    }
+
+    /// Whether the pre-check keeps `r` (hands it back for the full load).
+    fn kept(r: &Rig, rec: TxRecord) -> bool {
+        let v =
+            r.f.st
+                .store
+                .view(Instant::now() + std::time::Duration::from_secs(60))
+                .unwrap();
+        r.check
+            .screen(&v, rec.key, Some(rec.clone()))
+            .unwrap()
+            .map(|got| assert_eq!(got, rec))
+            .is_some()
+    }
+
+    fn transfer(from: &str, to: &str) -> Vec<u8> {
+        params(&json!(["t:1", from, to, 1.0]))
+    }
+
+    /// The predicate both ways: the account as `from` or as `to` of a 4-parameter trusted
+    /// ledger `TRANSFER` keeps the tx; another account's transfer, a 3-parameter one, a
+    /// lookalike outside the allowlist, a non-array parameter list and a tx without events
+    /// skip it.
+    #[test]
+    fn the_predicate_keeps_the_account_and_skips_the_rest() {
+        let r = rig();
+        let ev = |p| rec(vec![with(&r.ledger, p)]);
+        assert!(kept(&r, ev(transfer(ACCOUNT, "k:x"))));
+        assert!(kept(&r, ev(transfer("k:x", ACCOUNT))));
+        assert!(!kept(&r, ev(transfer("k:x", "k:y"))));
+        assert!(!kept(&r, ev(params(&json!(["t:1", ACCOUNT, "k:x"])))));
+        assert!(!kept(&r, ev(params(&json!({"from": ACCOUNT})))));
+        assert!(!kept(
+            &r,
+            rec(vec![with(&r.other, transfer(ACCOUNT, "k:x"))])
+        ));
+        assert!(!kept(&r, rec(Vec::new())));
+        // One matching event among others keeps the tx.
+        let both = rec(vec![
+            with(&r.other, transfer(ACCOUNT, "k:x")),
+            with(&r.ledger, transfer("k:x", ACCOUNT)),
+        ]);
+        assert!(kept(&r, both));
+    }
+
+    /// A record that keeps its raw output or an `extra` map is not rendered from its typed
+    /// events, so it falls back to the full load even when no event could give a row.
+    #[test]
+    fn raw_output_or_extra_fall_back_to_the_full_load() {
+        let r = rig();
+        let mut raw = rec(vec![with(&r.ledger, transfer("k:x", "k:y"))]);
+        assert!(!kept(&r, raw.clone()));
+        raw.raw_output = Some(vec![0x80]);
+        assert!(kept(&r, raw));
+        let mut extra = rec(Vec::new());
+        extra.extra = Some(vec![0x80]);
+        assert!(kept(&r, extra));
+    }
+
+    /// A trusted-ledger `TRANSFER` whose params do not decode falls back to the full load
+    /// (which reports what it reports), while the same bytes on an event outside the
+    /// allowlist are never read.
+    #[test]
+    fn undecodable_candidate_params_fall_back_to_the_full_load() {
+        let r = rig();
+        let bad = vec![0xc1];
+        assert!(kept(&r, rec(vec![with(&r.ledger, bad.clone())])));
+        assert!(!kept(&r, rec(vec![with(&r.other, bad)])));
+    }
+
+    /// An event whose module, name or module-hash id is not in the dictionary falls back to
+    /// the full load, whatever its params.
+    #[test]
+    fn unresolved_dict_names_fall_back_to_the_full_load() {
+        let r = rig();
+        let p = transfer("k:x", "k:y");
+        let ok = with(&r.other, p);
+        assert!(!kept(&r, rec(vec![ok.clone()])));
+        for broken in [
+            EventRec {
+                module: 9_999,
+                ..ok.clone()
+            },
+            EventRec {
+                name: 9_999,
+                ..ok.clone()
+            },
+            EventRec {
+                module_hash: 9_999,
+                ..ok
+            },
+        ] {
+            assert!(kept(&r, rec(vec![broken])));
+        }
     }
 }
