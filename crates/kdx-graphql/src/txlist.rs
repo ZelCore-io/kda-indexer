@@ -41,7 +41,7 @@ use std::time::Instant;
 
 use async_graphql::Context;
 use kdx_api::compat::shapes::{self, Ev};
-use kdx_api::store::PactStep;
+use kdx_api::store::{KeyIter, PactStep};
 use kdx_api::{ApiError, ApiResult, Cursor, PostingQuery, View};
 use kdx_decode::index::xfer_entity;
 use kdx_decode::Family;
@@ -918,14 +918,9 @@ fn oldest_keys<'v>(
     caps: &'v Caps,
     from: Option<TxKey>,
     cb_first: bool,
+    until: Option<Instant>,
 ) -> ApiResult<Option<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>> {
-    // An account's NFT transfers read the whole account list oldest first, as before it
-    // was narrowed: the rows filter drops the txs without one.
-    let (fam, entity) = match *src {
-        Src::Post(fam, entity) | Src::AndAny((fam, entity), _) => (fam, entity),
-        _ => return Ok(None),
-    };
-    if cb_first {
+    if cb_first || !matches!(src, Src::Post(..) | Src::AndAny(..)) {
         return Ok(None);
     }
     let b = Bounds {
@@ -933,8 +928,28 @@ fn oldest_keys<'v>(
         ..Bounds::default()
     };
     let (min_h, max_h, keep) = key_rule(f, caps, b);
-    let walk = view
-        .postings_oldest(fam, entity, min_h.unwrap_or(0))?
+    let start = TxKey::new(min_h.unwrap_or(0), 0, 0).max(from.unwrap_or_default());
+    let walk: KeyIter<'v> = match src {
+        // An account's NFT transfers: the same narrowed source as the newest-first walk
+        // (the account's keys that a trusted ledger's `TRANSFER` postings also hold),
+        // intersected oldest first with seeks, so the txs without one are neither read
+        // one by one nor loaded.
+        Src::AndAny((fa, ea), others) => {
+            let mut any = Vec::with_capacity(others.len());
+            for (fb, eb) in others {
+                any.push(PostWalk::asc(view, *fb, *eb, start)?);
+            }
+            Box::new(Intersect::with_until(
+                PostWalk::asc(view, *fa, *ea, start)?,
+                Union::new(any, Order::Asc),
+                Order::Asc,
+                until,
+            ))
+        }
+        Src::Post(fam, entity) => view.postings_oldest(*fam, *entity, min_h.unwrap_or(0))?,
+        _ => return Ok(None),
+    };
+    let walk = walk
         // Ascending: past `max_h` no key can be kept.
         .take_while(move |r| {
             r.as_ref()
@@ -977,16 +992,20 @@ fn keys<'v>(
             )
         }
         Src::And((fa, ea), (fb, eb)) => {
+            // No chain in the walks' own filters: a list's keys of other chains would be
+            // stepped inside one `next()`, past the seeks. `keep` drops them after the
+            // intersection, before any is loaded.
             let q = PostingQuery {
                 min_height: min_h,
                 max_height: max_h,
-                chain: f.chain,
+                chain: None,
                 before: b.upto.map(through_tx),
             };
             Box::new(
-                IntersectDesc::with_until(
-                    view.postings(*fa, *ea, q)?,
-                    view.postings(*fb, *eb, q)?,
+                Intersect::with_until(
+                    PostWalk::desc(view, *fa, *ea, q)?,
+                    PostWalk::desc(view, *fb, *eb, q)?,
+                    Order::Desc,
                     b.until,
                 )
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
@@ -994,20 +1013,24 @@ fn keys<'v>(
             )
         }
         Src::AndAny((fa, ea), others) => {
+            // No chain in the walks' own filters: a list's keys of other chains would be
+            // stepped inside one `next()`, past the seeks. `keep` drops them after the
+            // intersection, before any is loaded.
             let q = PostingQuery {
                 min_height: min_h,
                 max_height: max_h,
-                chain: f.chain,
+                chain: None,
                 before: b.upto.map(through_tx),
             };
             let mut any = Vec::with_capacity(others.len());
             for (fb, eb) in others {
-                any.push(view.postings(*fb, *eb, q)?);
+                any.push(PostWalk::desc(view, *fb, *eb, q)?);
             }
             Box::new(
-                IntersectDesc::with_until(
-                    view.postings(*fa, *ea, q)?,
-                    UnionDesc::new(any),
+                Intersect::with_until(
+                    PostWalk::desc(view, *fa, *ea, q)?,
+                    Union::new(any, Order::Desc),
+                    Order::Desc,
                     b.until,
                 )
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
@@ -1081,36 +1104,154 @@ fn keys<'v>(
 /// Input keys the intersection walk reads between two looks at the clock.
 const INTERSECT_CHECK: usize = 1024;
 
-/// The keys two newest-first (strictly descending) key streams share, newest first. The
-/// first error ends it. With `until`, the walk reads the clock every [`INTERSECT_CHECK`]
-/// input keys and ends with [`ApiError::Deadline`] once it has passed: a long `xfer` list
-/// with few sends is skipped inside one `next()`, so the caller's per-output-key checks
-/// cannot bound it.
-struct IntersectDesc<A, B> {
+/// Keys a side of an intersection steps through before it seeks: a key a few entries on is
+/// cheaper to step to than to seek, a far one is one seek.
+const GALLOP: usize = 8;
+
+/// Walk order of a key stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// Newest first (descending).
+    Desc,
+    /// Oldest first (ascending).
+    Asc,
+}
+
+impl Order {
+    /// Whether the walk reaches `a` before `b`.
+    fn before(self, a: TxKey, b: TxKey) -> bool {
+        match self {
+            Order::Desc => a > b,
+            Order::Asc => a < b,
+        }
+    }
+}
+
+/// A strictly monotonic key stream in one [`Order`] that can skip ahead.
+trait SeekKeys: Iterator<Item = ApiResult<TxKey>> {
+    /// Moves the stream so that its next key is the first one at `k` or after it in the
+    /// walk order (`<= k` newest first, `>= k` oldest first); the keys between are not read.
+    /// Called only with a `k` after every key the stream gave. `Ok(false)` when the stream
+    /// cannot seek: the caller steps through it.
+    fn seek(&mut self, k: TxKey) -> ApiResult<bool>;
+}
+
+/// One posting list read through the view, seekable: a seek reopens the walk at the key
+/// ([`View::postings_at_or_below`] newest first, [`View::postings_oldest_from`] oldest
+/// first), so the keys between are never read.
+struct PostWalk<'v> {
+    view: &'v View,
+    fam: Family,
+    entity: u64,
+    q: PostingQuery,
+    order: Order,
+    it: KeyIter<'v>,
+}
+
+impl<'v> PostWalk<'v> {
+    /// Newest first, with `q`'s filters.
+    fn desc(view: &'v View, fam: Family, entity: u64, q: PostingQuery) -> ApiResult<Self> {
+        Ok(PostWalk {
+            it: view.postings(fam, entity, q)?,
+            view,
+            fam,
+            entity,
+            q,
+            order: Order::Desc,
+        })
+    }
+
+    /// Oldest first, from `from` (inclusive).
+    fn asc(view: &'v View, fam: Family, entity: u64, from: TxKey) -> ApiResult<Self> {
+        Ok(PostWalk {
+            it: view.postings_oldest_from(fam, entity, from)?,
+            view,
+            fam,
+            entity,
+            q: PostingQuery::default(),
+            order: Order::Asc,
+        })
+    }
+}
+
+impl Iterator for PostWalk<'_> {
+    type Item = ApiResult<TxKey>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(feature = "test-hooks")]
+        test_hooks::KEY_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.it.next()
+    }
+}
+
+impl SeekKeys for PostWalk<'_> {
+    fn seek(&mut self, k: TxKey) -> ApiResult<bool> {
+        #[cfg(feature = "test-hooks")]
+        test_hooks::KEY_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.it = match self.order {
+            Order::Desc => self
+                .view
+                .postings_at_or_below(self.fam, self.entity, self.q, k)?,
+            Order::Asc => self.view.postings_oldest_from(self.fam, self.entity, k)?,
+        };
+        Ok(true)
+    }
+}
+
+/// A stream without a seek: an intersection steps through it.
+#[cfg(test)]
+struct Stepped<I>(I);
+
+#[cfg(test)]
+impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for Stepped<I> {
+    type Item = ApiResult<TxKey>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+}
+
+#[cfg(test)]
+impl<I: Iterator<Item = ApiResult<TxKey>>> SeekKeys for Stepped<I> {
+    fn seek(&mut self, _: TxKey) -> ApiResult<bool> {
+        Ok(false)
+    }
+}
+
+/// The keys two key streams of one [`Order`] share, in that order. The first error ends it.
+/// The side that is behind moves to the other side's key: it steps up to [`GALLOP`] keys,
+/// then seeks, so the walk reads about the keys around the matches and the seeks between
+/// them, not every key of the longer list. With `until`, the walk reads the clock every
+/// [`INTERSECT_CHECK`] steps and ends with [`ApiError::Deadline`] once it has passed: a long
+/// list that cannot seek is stepped inside one `next()`, so the caller's per-output-key
+/// checks cannot bound it.
+struct Intersect<A, B> {
     a: A,
     b: B,
+    order: Order,
     done: bool,
     until: Option<Instant>,
     steps: usize,
 }
 
-/// Keys in any of several newest-first walks, newest first, each once. An error passes
-/// through and ends the walk.
-struct UnionDesc<I> {
+/// Keys in any of several streams of one [`Order`], in that order, each once. An error
+/// passes through and ends the walk. A seek moves every walk whose head is behind the key.
+struct Union<I> {
     heads: Vec<(Option<TxKey>, I)>,
+    order: Order,
     done: bool,
 }
 
-impl<I: Iterator<Item = ApiResult<TxKey>>> UnionDesc<I> {
-    fn new(walks: Vec<I>) -> Self {
-        UnionDesc {
+impl<I: Iterator<Item = ApiResult<TxKey>>> Union<I> {
+    fn new(walks: Vec<I>, order: Order) -> Self {
+        Union {
             heads: walks.into_iter().map(|w| (None, w)).collect(),
+            order,
             done: false,
         }
     }
 }
 
-impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for UnionDesc<I> {
+impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for Union<I> {
     type Item = ApiResult<TxKey>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1130,7 +1271,7 @@ impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for UnionDesc<I> {
                 }
             }
             if let Some(k) = *head {
-                top = Some(top.map_or(k, |t| t.max(k)));
+                top = Some(top.map_or(k, |t| if self.order.before(k, t) { k } else { t }));
             }
         }
         let Some(top) = top else {
@@ -1146,15 +1287,40 @@ impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for UnionDesc<I> {
     }
 }
 
-impl<A, B> IntersectDesc<A, B> {
+impl<I: SeekKeys> SeekKeys for Union<I> {
+    fn seek(&mut self, k: TxKey) -> ApiResult<bool> {
+        if self.done {
+            return Ok(true);
+        }
+        let mut all = true;
+        for (head, walk) in &mut self.heads {
+            // A head at `k` or after it is already the walk's next key.
+            if head.is_some_and(|h| !self.order.before(h, k)) {
+                continue;
+            }
+            *head = None;
+            match walk.seek(k) {
+                Ok(s) => all &= s,
+                Err(e) => {
+                    self.done = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(all)
+    }
+}
+
+impl<A, B> Intersect<A, B> {
     #[cfg(test)]
     fn new(a: A, b: B) -> Self {
-        Self::with_until(a, b, None)
+        Self::with_until(a, b, Order::Desc, None)
     }
-    fn with_until(a: A, b: B, until: Option<Instant>) -> Self {
-        IntersectDesc {
+    fn with_until(a: A, b: B, order: Order, until: Option<Instant>) -> Self {
+        Intersect {
             a,
             b,
+            order,
             done: false,
             until,
             steps: 0,
@@ -1162,18 +1328,20 @@ impl<A, B> IntersectDesc<A, B> {
     }
 }
 
-impl<A, B> Iterator for IntersectDesc<A, B>
-where
-    A: Iterator<Item = ApiResult<TxKey>>,
-    B: Iterator<Item = ApiResult<TxKey>>,
-{
+impl<A: SeekKeys, B: SeekKeys> Iterator for Intersect<A, B> {
     type Item = ApiResult<TxKey>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
         }
-        let r = intersect_next(&mut self.a, &mut self.b, self.until, &mut self.steps);
+        let r = intersect_next(
+            &mut self.a,
+            &mut self.b,
+            self.order,
+            self.until,
+            &mut self.steps,
+        );
         if !matches!(r, Some(Ok(_))) {
             self.done = true;
         }
@@ -1181,10 +1349,12 @@ where
     }
 }
 
-/// The next key both streams hold (descending), an error, or `None` when one is exhausted.
+/// The next key both streams hold (in `order`), an error, or `None` when one is exhausted.
+/// Each step of either side counts towards the clock check; a seek is one step.
 fn intersect_next(
-    a: &mut impl Iterator<Item = ApiResult<TxKey>>,
-    b: &mut impl Iterator<Item = ApiResult<TxKey>>,
+    a: &mut impl SeekKeys,
+    b: &mut impl SeekKeys,
+    order: Order,
     until: Option<Instant>,
     steps: &mut usize,
 ) -> Option<ApiResult<TxKey>> {
@@ -1204,18 +1374,52 @@ fn intersect_next(
         Err(e) => return Some(Err(e)),
     };
     loop {
-        // Descending: the larger key cannot be in the other stream any more.
-        let (it, cur): (&mut dyn Iterator<Item = ApiResult<TxKey>>, &mut TxKey) = match x.cmp(&y) {
-            std::cmp::Ordering::Equal => return Some(Ok(x)),
-            std::cmp::Ordering::Greater => (a, &mut x),
-            std::cmp::Ordering::Less => (b, &mut y),
+        if x == y {
+            return Some(Ok(x));
+        }
+        // The side the walk reaches first cannot hold the other's key before it: it moves
+        // to that key (the other side's key is never passed over).
+        let a_behind = order.before(x, y);
+        let r = if a_behind {
+            advance(a, y, order, &mut tick)
+        } else {
+            advance(b, x, order, &mut tick)
         };
+        let k = match r? {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        if a_behind {
+            x = k;
+        } else {
+            y = k;
+        }
+    }
+}
+
+/// The first key of `s` at `to` or after it in `order`: up to [`GALLOP`] steps, then a seek
+/// to `to` (a stream that cannot seek is stepped on). `tick` is read before each step and
+/// ends the walk with [`ApiError::Deadline`] when it says so.
+fn advance(
+    s: &mut impl SeekKeys,
+    to: TxKey,
+    order: Order,
+    tick: &mut impl FnMut() -> bool,
+) -> Option<ApiResult<TxKey>> {
+    let mut n = 0usize;
+    loop {
         if tick() {
             return Some(Err(ApiError::Deadline));
         }
-        match it.next()? {
-            Ok(k) => *cur = k,
-            Err(e) => return Some(Err(e)),
+        if n == GALLOP {
+            if let Err(e) = s.seek(to) {
+                return Some(Err(e));
+            }
+        }
+        n += 1;
+        match s.next()? {
+            Ok(k) if order.before(k, to) => {}
+            r => return Some(r),
         }
     }
 }
@@ -1351,7 +1555,9 @@ fn run_page_desc(
             // A plain posting list reads from the cursor (or its oldest row) towards the
             // newest end and stops at the page: `last: N` costs N rows plus the rows the
             // filters drop, however far the newest row is (gql.transfers:1000551).
-            if let Some(asc) = oldest_keys(view, &src, filter, &caps, cur.map(|c| c.key), cb_first)?
+            let from = cur.map(|c| c.key);
+            if let Some(asc) =
+                oldest_keys(view, &src, filter, &caps, from, cb_first, Some(deadline))?
             {
                 'a: for (i, kr) in asc.enumerate() {
                     past(deadline, i)?;
@@ -2214,10 +2420,17 @@ pub mod test_hooks {
 
     pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
     pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
+    pub(super) static KEY_STEPS: AtomicU64 = AtomicU64::new(0);
 
     /// Txs loaded (decoded for their rows) so far in this process.
     pub fn tx_loads() -> u64 {
         LOADS.load(Ordering::Relaxed)
+    }
+
+    /// Posting keys the seekable intersection walks have read so far in this process: each
+    /// key one of their posting lists gave, and each seek.
+    pub fn key_steps() -> u64 {
+        KEY_STEPS.load(Ordering::Relaxed)
     }
 
     /// Whether `transfers(accountName, isNFT: true)` reads the narrowed plan (the default).
@@ -2393,7 +2606,7 @@ mod intersect_tests {
     }
 
     fn run(a: Vec<ApiResult<TxKey>>, b: Vec<ApiResult<TxKey>>) -> Vec<Result<u64, String>> {
-        IntersectDesc::new(a.into_iter(), b.into_iter())
+        Intersect::new(Stepped(a.into_iter()), Stepped(b.into_iter()))
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect()
     }
@@ -2430,9 +2643,9 @@ mod intersect_tests {
             p.set(p.get() + 1);
             Ok(TxKey(k + 10))
         });
-        let sndr = keys(&[5]).into_iter();
+        let sndr = Stepped(keys(&[5]).into_iter());
         let t0 = Instant::now();
-        let mut it = IntersectDesc::with_until(sndr, xfer, Some(Instant::now()));
+        let mut it = Intersect::with_until(sndr, Stepped(xfer), Order::Desc, Some(Instant::now()));
         assert!(matches!(it.next(), Some(Err(ApiError::Deadline))));
         assert!(it.next().is_none());
         assert!(
@@ -2443,14 +2656,142 @@ mod intersect_tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(1));
         // With no deadline the same walk is exact.
         let a = (0..1_000u64).rev().map(|k| Ok(TxKey(k + 10)));
-        let got: Vec<_> = IntersectDesc::with_until(keys(&[500, 5]).into_iter(), a, None)
+        let got: Vec<_> = Intersect::new(Stepped(keys(&[500, 5]).into_iter()), Stepped(a))
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect();
         assert_eq!(got, vec![Ok(500)]);
     }
 
+    /// A key list in memory in one walk order, with a seek; `touched` counts the keys it
+    /// gave and its seeks.
+    struct Seekable {
+        v: Vec<TxKey>,
+        i: usize,
+        order: Order,
+        touched: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl Seekable {
+        fn new(keys: impl IntoIterator<Item = u64>, order: Order) -> Self {
+            let mut v: Vec<TxKey> = keys.into_iter().map(TxKey).collect();
+            v.sort_unstable();
+            if order == Order::Desc {
+                v.reverse();
+            }
+            Seekable {
+                v,
+                i: 0,
+                order,
+                touched: Default::default(),
+            }
+        }
+    }
+
+    impl Iterator for Seekable {
+        type Item = ApiResult<TxKey>;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.touched.set(self.touched.get() + 1);
+            let k = *self.v.get(self.i)?;
+            self.i += 1;
+            Some(Ok(k))
+        }
+    }
+
+    impl SeekKeys for Seekable {
+        fn seek(&mut self, k: TxKey) -> ApiResult<bool> {
+            self.touched.set(self.touched.get() + 1);
+            let order = self.order;
+            self.i = self.i.max(self.v.partition_point(|x| order.before(*x, k)));
+            Ok(true)
+        }
+    }
+
+    /// The leapfrog gives exactly the shared keys, in either order, with or without a
+    /// union on the right, for lists of every overlap shape (empty, disjoint, nested,
+    /// interleaved, matches at the first and the last key).
+    #[test]
+    fn leapfrog_matches_the_set_intersection() {
+        let shapes: Vec<(Vec<u64>, Vec<Vec<u64>>)> = vec![
+            ((0..200).collect(), vec![vec![0, 199], vec![]]),
+            ((0..200).collect(), vec![vec![]]),
+            (
+                (0..200).step_by(3).collect(),
+                vec![(0..200).step_by(5).collect()],
+            ),
+            (vec![1, 2, 3], vec![(100..300).collect(), vec![2]]),
+            ((50..60).collect(), vec![(0..1000).collect()]),
+            (vec![], vec![(0..10).collect()]),
+            (
+                (0..1000).step_by(7).collect(),
+                vec![
+                    (0..1000).step_by(11).collect(),
+                    (0..1000).step_by(13).collect(),
+                ],
+            ),
+        ];
+        for (a, bs) in shapes {
+            let any: std::collections::BTreeSet<u64> = bs.iter().flatten().copied().collect();
+            let asc: Vec<u64> = a.iter().copied().filter(|k| any.contains(k)).collect();
+            for order in [Order::Desc, Order::Asc] {
+                let mut want = asc.clone();
+                if order == Order::Desc {
+                    want.reverse();
+                }
+                let u = Union::new(
+                    bs.iter().map(|b| Seekable::new(b.clone(), order)).collect(),
+                    order,
+                );
+                let got: Vec<u64> =
+                    Intersect::with_until(Seekable::new(a.clone(), order), u, order, None)
+                        .map(|r| r.unwrap().0)
+                        .collect();
+                assert_eq!(got, want, "{order:?} {a:?} {bs:?}");
+            }
+        }
+    }
+
+    /// An account list of a million keys against a list of three: the leapfrog touches a few
+    /// keys per match (steps up to [`GALLOP`], then one seek), in either order, however long
+    /// the account list is.
+    #[test]
+    fn leapfrog_touches_a_bounded_number_of_keys() {
+        for order in [Order::Desc, Order::Asc] {
+            let a = Seekable::new(0..1_000_000, order);
+            let b = Seekable::new([3, 500_000, 999_990], order);
+            let (ta, tb) = (a.touched.clone(), b.touched.clone());
+            let mut got: Vec<u64> = Intersect::with_until(a, b, order, None)
+                .map(|r| r.unwrap().0)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, vec![3, 500_000, 999_990], "{order:?}");
+            let touched = ta.get() + tb.get();
+            assert!(touched <= 60, "{order:?}: touched {touched} keys");
+            // Without the seek the walk steps through the whole account list.
+            let a = Stepped(Seekable::new(0..1_000_000, order));
+            let b = Seekable::new([3, 500_000, 999_990], order);
+            let n = Intersect::with_until(a, b, order, None).count();
+            assert_eq!(n, 3);
+        }
+    }
+
+    /// A seek through a union reaches its long walk: a union of a million keys (and an
+    /// empty walk) against three keys touches a few keys per match, in either order.
+    #[test]
+    fn leapfrog_seeks_through_a_union() {
+        for order in [Order::Desc, Order::Asc] {
+            let a = Seekable::new([3, 500_000, 999_990], order);
+            let long = Seekable::new(0..1_000_000, order);
+            let ta = (a.touched.clone(), long.touched.clone());
+            let u = Union::new(vec![long, Seekable::new([], order)], order);
+            let n = Intersect::with_until(a, u, order, None).count();
+            assert_eq!(n, 3, "{order:?}");
+            let touched = ta.0.get() + ta.1.get();
+            assert!(touched <= 60, "{order:?}: touched {touched} keys");
+        }
+    }
+
     fn union(walks: Vec<Vec<ApiResult<TxKey>>>) -> Vec<Result<u64, String>> {
-        UnionDesc::new(walks.into_iter().map(Vec::into_iter).collect())
+        Union::new(walks.into_iter().map(Vec::into_iter).collect(), Order::Desc)
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect()
     }
@@ -2485,11 +2826,14 @@ mod intersect_tests {
     /// walk, each once.
     #[test]
     fn intersection_with_a_union() {
-        let any = UnionDesc::new(vec![
-            keys(&[9, 6, 3]).into_iter(),
-            keys(&[9, 5, 3]).into_iter(),
-        ]);
-        let got: Vec<_> = IntersectDesc::new(keys(&[9, 8, 5, 3, 2]).into_iter(), any)
+        let any = Union::new(
+            vec![
+                Stepped(keys(&[9, 6, 3]).into_iter()),
+                Stepped(keys(&[9, 5, 3]).into_iter()),
+            ],
+            Order::Desc,
+        );
+        let got: Vec<_> = Intersect::new(Stepped(keys(&[9, 8, 5, 3, 2]).into_iter()), any)
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect();
         assert_eq!(got, vec![Ok(9), Ok(5), Ok(3)]);
