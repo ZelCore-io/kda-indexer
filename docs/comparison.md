@@ -570,8 +570,9 @@ wrong. Each entry names the function and the read in `node_read`:
     pushes a canonical block of another chain to its next page. Accepted only when ours'
     blocks are exactly the node's canonical set for the requested chains at that height,
     every stock row ours lacks is off the branch, and every field of a block stock's page
-    lacks is proven by the node's header (a shifted block selecting `transactions`,
-    `coinbase` or other nested data is refused). The blocks both sides list still compare
+    lacks is proven by the node's header or, for a block selecting `transactions`,
+    `coinbase` or other data the header cannot prove, compared with stock's own copy of that
+    block, read live for that one chain. The blocks both sides list still compare
     on every field
     ([operations.md](operations.md#hourly-validation));
   - `cwd-recent-orphan-block`: on `/txs/recent`, stock's copy of a tx in another block is

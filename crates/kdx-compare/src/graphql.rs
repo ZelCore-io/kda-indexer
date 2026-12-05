@@ -2559,7 +2559,14 @@ impl Ctx {
         let root_scoped = crate::graphql_scope::root_scoped(&op.roots, vars);
         // Stock's orphan rows shifting a one-height `blocksFromHeight` page, proven on the
         // node first (allowlist `graphql-orphan-page-shift`): the row rules then see no copies.
-        let orphan_shift = self.gql_orphan_page_shift(op, vars, a, b, st).await;
+        // Live, a shifted row the node's header cannot prove is read from stock (B) alone.
+        let shift_tb = match &h6 {
+            H6::Live(tb) => Some(*tb),
+            H6::Stored(_) => None,
+        };
+        let orphan_shift = self
+            .gql_orphan_page_shift(shift_tb, op, vars, a, b, st)
+            .await;
         let mut row_hits = self.gql_row_rules(ta, vars, a, b).await;
         // The oracle's copies of a chain row ours lists once.
         let (chain_dupes, cap_note) = self.gql_oracle_chain_dupes(ta, a, b).await;

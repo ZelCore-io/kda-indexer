@@ -726,7 +726,78 @@ class ChainFollowResampleTest(unittest.TestCase):
         rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
         why = [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
         self.assertEqual(len(why), 1)
-        self.assertIn("after a cut re-sample", why[0][1])
+        self.assertIn("after the node's next block", why[0][1])
+
+    def run_follow_slept(self, cuts, branch_hash, cfg=None):
+        sleeps = []
+        with mock.patch.object(H.time, "sleep", sleeps.append):
+            if cfg:
+                with mock.patch.object(self, "CFG", dict(self.CFG, **cfg)):
+                    res, posts = self.run_follow(cuts, branch_hash)
+            else:
+                res, posts = self.run_follow(cuts, branch_hash)
+        return res, posts, sleeps
+
+    def test_tip_fork_waits_for_the_child_and_passes(self):
+        # The live shape: the cut sits on the orphan sibling at our height on both early
+        # samples; the node's next block builds on ours, so ours is canonical.
+        cuts = [{"height": 100, "hash": "SIBLING"}] * 3 + [{"height": 101, "hash": "CHILD"}]
+        res, posts, sleeps = self.run_follow_slept(cuts, "OURS_HASH")
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], True)
+        self.assertNotIn("unsettled", row)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(posts[0][1], {"lower": [], "upper": ["CHILD"]})
+        self.assertIn("header/branch?minheight=100&maxheight=100", posts[0][0])
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
+
+    def test_tip_fork_child_on_the_sibling_fails(self):
+        # A real divergence: the node's next block builds on the sibling, not on ours.
+        cuts = [{"height": 100, "hash": "SIBLING"}] * 2 + [{"height": 101, "hash": "CHILD"}]
+        res, posts, _ = self.run_follow_slept(cuts, "SIBLING")
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], False)
+        self.assertEqual(posts[0][1]["upper"], ["CHILD"])
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        why = [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
+        self.assertEqual(len(why), 1)
+        self.assertIn("canonical branch at height 100", why[0][1])
+
+    def test_tip_fork_that_never_settles_fails(self):
+        # No child within the budget: nothing proves ours, so it fails (no branch read at the
+        # sibling's own tip, which would only name the sibling).
+        cuts = [{"height": 100, "hash": "SIBLING"}] * 20
+        res, posts, sleeps = self.run_follow_slept(
+            cuts, "OURS_HASH", {"fork_settle_s": 30, "fork_settle_poll_s": 10})
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], False)
+        self.assertIs(row["unsettled"], True)
+        self.assertEqual(posts, [])
+        self.assertEqual(sleeps, [10, 10, 10])
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        why = [w for w in H.failures(rep, {"ready_max_lag": 5, "fork_settle_s": 30}, {}) if w[0] == "hash"]
+        self.assertEqual(len(why), 1)
+        self.assertIn("did not move past it within 30s", why[0][1])
+
+    def test_tip_switched_to_ours_passes_without_a_branch_read(self):
+        res, posts, sleeps = self.run_follow_slept(
+            [{"height": 100, "hash": "SIBLING"}, {"height": 100, "hash": "OURS_HASH"}], "X")
+        self.assertIs(res["chains"]["11"]["hash_ok"], True)
+        self.assertEqual((posts, sleeps), ([], []))
+
+    def test_settle_budget_is_shared_by_every_chain(self):
+        wait = {"left": 20}
+        cuts = {"n": 0}
+
+        def get(url, accept="application/json", timeout=20):
+            cuts["n"] += 1
+            return {"hashes": {"1": {"height": 5, "hash": "S"}, "2": {"height": 5, "hash": "S"}}}
+
+        with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", lambda s: None):
+            self.assertEqual(H.settled_cut(dict(self.CFG, fork_settle_poll_s=10), "1", 5, "O", wait)[1], False)
+            self.assertEqual(H.settled_cut(dict(self.CFG, fork_settle_poll_s=10), "2", 5, "O", wait)[1], False)
+        self.assertEqual(cuts["n"], 4)  # 3 reads on chain 1, then 1 on chain 2: budget spent
 
     def test_lag_path_uses_branch_not_range(self):
         # Ours behind by one: the orphan sibling at our height must not pass.

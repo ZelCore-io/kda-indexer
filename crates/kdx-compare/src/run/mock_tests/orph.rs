@@ -252,7 +252,8 @@ async fn orph_a_node_read_error_is_refused() {
 }
 
 /// A shifted row selecting a nested list the node's header does not prove (`transactions`)
-/// is refused: no stock copy is on the page to compare it with.
+/// is refused when stock's answer for that one chain is not exactly that block (this stock
+/// fake answers every read with its whole page).
 #[tokio::test]
 async fn orph_a_shifted_row_with_nested_fields_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -2420,4 +2421,262 @@ async fn orph_s_wrong_field_of_ours_is_a_diff() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// --- The 2026-12-05 live shape: a stock page cap row whose block selects non-header fields ---
+
+/// The live document: literal one-height arguments, no `pageInfo`, and fields the node's
+/// header cannot prove (`transactions`, `minerAccount`).
+const LIVE_DOC: &str = "query QOS { blocksFromHeight(startHeight: 6457665, endHeight: 6457665) \
+     { edges { node { chainId height hash canonical creationTime transactions { totalCount } \
+     minerAccount { accountName } } } } }";
+
+fn live_blk(c: u8, hash: &str, canonical: bool, txs: u64) -> Value {
+    json!({"node": {"chainId": c, "height": H, "hash": hash, "canonical": canonical,
+        "creationTime": T_OURS, "transactions": {"totalCount": txs},
+        "minerAccount": {"accountName": format!("k:miner{c}")}}})
+}
+
+fn bare(edges: Vec<Value>) -> Value {
+    json!({"data": {"blocksFromHeight": {"edges": edges}}})
+}
+
+/// Ours: the 20 canonical blocks, by chain.
+fn live_ours() -> Value {
+    bare(
+        (0..20)
+            .map(|c| live_blk(c, &canon_hash(c), true, 2))
+            .collect(),
+    )
+}
+
+/// Stock: 20 rows (its page cap) in no order, an orphan on chain 6 beside its canonical
+/// block, and no row for chain 3.
+fn live_stock() -> Value {
+    let mut e: Vec<Value> = (0..20u8)
+        .filter(|c| *c != 3)
+        .rev()
+        .map(|c| live_blk(c, &canon_hash(c), true, 2))
+        .collect();
+    e.insert(11, live_blk(6, "ORPH6", false, 1));
+    bare(e)
+}
+
+/// A context whose stock answers a `chainIds` read with `copy(chain)` and anything else with
+/// its live page; every stock request body is kept.
+async fn live_ctx(
+    node: NodeMock,
+    copy: fn(u8) -> Value,
+    dir: &std::path::Path,
+) -> (Ctx, Arc<Mutex<Vec<Value>>>) {
+    let nu = node_server(node).await;
+    let a = live_ours();
+    let au = ours_fn_server(move |_| a.clone()).await;
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let s2 = seen.clone();
+    let bu = ours_fn_server(move |req: &Value| {
+        s2.lock().unwrap().push(req.clone());
+        let q = req["query"].as_str().unwrap_or_default();
+        match q.find("chainIds: [\"") {
+            Some(i) => {
+                let c: u8 = q[i + 12..].split('"').next().unwrap().parse().unwrap();
+                copy(c)
+            }
+            None => live_stock(),
+        }
+    })
+    .await;
+    let ops = dir.join("ops");
+    std::fs::create_dir_all(&ops).unwrap();
+    std::fs::write(
+        ops.join("QOS.graphql"),
+        format!("# kdx: oracle\n{LIVE_DOC}\n"),
+    )
+    .unwrap();
+    let cfg = c3_cfg(&nu, &au, &bu, dir, &ops, "");
+    (Ctx::new(cfg).await.unwrap(), seen)
+}
+
+fn copy_ok(c: u8) -> Value {
+    bare(vec![live_blk(c, &canon_hash(c), true, 2)])
+}
+
+/// The live shape is explained: stock's orphan leaves (the node's canonical block at chain 6
+/// is ours), chain 3 is ours' node-proven block compared with stock's own copy read for that
+/// one chain, and the rows compare as a set (stock's order does not matter).
+#[tokio::test]
+async fn orph_b_live_page_cap_shape_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, seen) = live_ctx(shift_node(), copy_ok, dir.path()).await;
+    let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+    assert!(un.is_empty(), "unexplained: {un:?} in {d:?}");
+    let hit = d.iter().find(|e| has_hit(std::slice::from_ref(e))).unwrap();
+    assert_eq!(
+        hit.a.as_ref().unwrap()["readFromStock"],
+        json!([[3, H, "C3"]])
+    );
+    assert_eq!(hit.a.as_ref().unwrap()["shifted"], json!([]));
+    assert_eq!(hit.b.as_ref().unwrap()["orphans"], json!([[6, H, "ORPH6"]]));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0]["query"]
+        .as_str()
+        .unwrap()
+        .contains("blocksFromHeight(startHeight: 6457665, endHeight: 6457665, chainIds: [\"3\"])"));
+}
+
+/// Negative: stock's own copy of chain 3 differs from ours in a field the header cannot
+/// prove: the copy joins the compare, so the field stays a difference.
+#[tokio::test]
+async fn orph_b_stock_copy_field_mismatch_stays_a_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = live_ctx(
+        shift_node(),
+        |c| bare(vec![live_blk(c, &canon_hash(c), true, 5)]),
+        dir.path(),
+    )
+    .await;
+    let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+    assert!(has_hit(&d), "{d:?}");
+    assert!(
+        un.iter().any(|p| p.ends_with("/transactions/totalCount")),
+        "unexplained: {un:?}"
+    );
+}
+
+/// Negative: stock's copy for chain 3 is another block (or several rows): refused.
+#[tokio::test]
+async fn orph_b_stock_copy_of_another_block_is_refused() {
+    for copy in [
+        (|c| bare(vec![live_blk(c, "OTHER3", true, 2)])) as fn(u8) -> Value,
+        |c| {
+            bare(vec![
+                live_blk(c, &canon_hash(c), true, 2),
+                live_blk(c, "X", false, 2),
+            ])
+        },
+        |_| bare(vec![]),
+        |_| json!({"errors": [{"message": "boom"}]}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = live_ctx(shift_node(), copy, dir.path()).await;
+        let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+        assert!(!has_hit(&d), "{d:?}");
+        assert!(!un.is_empty());
+    }
+}
+
+/// Negative: ours' chain 3 block is not the node's canonical one: refused, before any stock
+/// read.
+#[tokio::test]
+async fn orph_b_ours_off_branch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = shift_node();
+    node.branch.insert((3, H), header(3, "NODE3"));
+    let (ctx, seen) = live_ctx(node, copy_ok, dir.path()).await;
+    let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Negative: a header field of ours' shifted row differs from the node's header: refused even
+/// though stock's copy (the same value) would agree.
+#[tokio::test]
+async fn orph_b_shifted_row_header_field_differs_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = "2026-12-03T09:00:05.000Z";
+    let (ctx, _) = live_ctx(
+        shift_node(),
+        |c| {
+            let mut v = copy_ok(c);
+            v["data"]["blocksFromHeight"]["edges"][0]["node"]["creationTime"] =
+                json!("2026-12-03T09:00:05.000Z");
+            v
+        },
+        dir.path(),
+    )
+    .await;
+    let mut ours = live_ours();
+    ours["data"]["blocksFromHeight"]["edges"][3]["node"]["creationTime"] = json!(wrong);
+    let (d, un) = shift_rules(&ctx, json!({}), ours, live_stock()).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+/// Negative: stock lists a canonical block ours lacks (ours misses chain 3, stock has it and
+/// an orphan instead of chain 4): never explained.
+#[tokio::test]
+async fn orph_b_ours_missing_a_row_stock_has_stays_a_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = live_ctx(shift_node(), copy_ok, dir.path()).await;
+    let ours = bare(
+        (0..20)
+            .filter(|c| *c != 3)
+            .map(|c| live_blk(c, &canon_hash(c), true, 2))
+            .collect(),
+    );
+    let mut stock = live_ours();
+    stock["data"]["blocksFromHeight"]["edges"][4] = live_blk(6, "ORPH6", false, 1);
+    let (d, un) = shift_rules(&ctx, json!({}), ours, stock).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+}
+
+/// The referee (no live stock) cannot read stock's copy: refused, as before.
+#[tokio::test]
+async fn orph_b_referee_without_stock_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, seen) = live_ctx(shift_node(), copy_ok, dir.path()).await;
+    let op = ctx.gql.ops.iter().find(|o| o.stem == "QOS").unwrap();
+    let ta = &ctx.targets["a"];
+    let (mut a, mut b) = (answer(live_ours()), answer(live_stock()));
+    let (d, _) = ctx
+        .gql_rules(
+            ta,
+            H6::Stored(&[]),
+            op,
+            &serde_json::Map::new(),
+            &mut a,
+            &mut b,
+            u64::MAX,
+        )
+        .await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// The one-chain document: `chainIds` set (literal, variable or added), the rest kept.
+#[test]
+fn orph_b_one_chain_request() {
+    use super::super::orphan_blocks::one_chain_request;
+    let m = |v: Value| v.as_object().unwrap().clone();
+    let (q, v) = one_chain_request(LIVE_DOC, &serde_json::Map::new(), 3).unwrap();
+    assert!(
+        q.contains(
+            "blocksFromHeight(startHeight: 6457665, endHeight: 6457665, chainIds: [\"3\"]) \
+         { edges"
+        ),
+        "{q}"
+    );
+    assert!(v.is_empty());
+    let doc =
+        "query Q($s: Int!, $c: [String!]) { blocksFromHeight(startHeight: $s, endHeight: $s, \
+               chainIds: $c, first: 20) { edges { node { hash } } } }";
+    let (q, v) = one_chain_request(doc, &m(json!({"s": 5, "c": ["1", "2"]})), 2).unwrap();
+    assert!(
+        q.contains("(startHeight: $s, endHeight: $s, chainIds: $c, first: 20)"),
+        "{q}"
+    );
+    assert_eq!(v, m(json!({"s": 5, "c": ["2"]})));
+    let lit = "{ blocksFromHeight(startHeight: 5, endHeight: 5, chainIds: [\"0\", \"1\"]) { edges { node { hash } } } }";
+    let (q, _) = one_chain_request(lit, &serde_json::Map::new(), 1).unwrap();
+    assert!(
+        q.contains("(startHeight: 5, endHeight: 5, chainIds: [\"1\"])"),
+        "{q}"
+    );
+    // The root named twice is refused.
+    let twice = "{ blocksFromHeight(startHeight: 5, endHeight: 5) { edges { node { hash } } } \
+                 x: blocksFromHeight(startHeight: 6, endHeight: 6) { edges { node { hash } } } }";
+    assert!(one_chain_request(twice, &serde_json::Map::new(), 1).is_none());
 }

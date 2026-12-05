@@ -31,16 +31,23 @@
 //!   ([`crate::graphql_window::block_fields`]: hash, height, chainId, creationTime, epoch,
 //!   parent, payloadHash, nonce, target, weight, difficulty, powHash, id, `__typename`; plus
 //!   `canonical: true`). A shifted row that selects anything the header cannot prove
-//!   (`transactions`, `coinbase`, `minerAccount`, `events`, `neighbors`, ...) refuses: no
-//!   stock copy is on the page to compare it with, and the harness does not fetch stock's next
-//!   page (a replayed document need not declare `$after`).
+//!   (`transactions`, `coinbase`, `minerAccount`, `events`, `neighbors`, ...) needs stock's
+//!   own copy of that block: in the live compare the harness asks stock the same document for
+//!   that one chain (`chainIds: ["<chain>"]`, the request's other arguments kept), and its
+//!   answer must be exactly one row, the same (chain, height, hash). That copy joins stock's
+//!   page and ours' row stays, so every field of it is compared as usual. Without a live
+//!   stock (`kda-compare referee`), a failed or other answer, or a field of ours that differs
+//!   from the header, it refuses. The harness never fetches stock's next page (a replayed
+//!   document need not declare `$after`).
 //!
 //! The node part of the proof is on one cut: when the cut is read again partway (a height
 //! above it), the headers read on the earlier cut are dropped and the proof starts over once;
 //! a second re-read refuses.
 //!
-//! Then stock's extra rows leave its page, ours' shifted rows leave ours, stock's rows take
-//! ours' order and stock's `hasNextPage` takes ours'. The rows both sides list stay in the
+//! Then stock's extra rows leave its page, ours' header-proven shifted rows leave ours, stock's
+//! copies read for the other shifted rows join its page, stock's rows take ours' order (so the
+//! page compares as a set keyed by (chain, height, hash): block order within one height is not
+//! a contract) and stock's `hasNextPage` takes ours'. The rows both sides list stay in the
 //! compare and every field of theirs, nested lists included, is compared as usual.
 //!
 //! **The block hash (`/txs/recent`).** chainweb-data can serve a recent tx in an orphaned
@@ -177,6 +184,105 @@ pub(crate) fn shift_request(
     (!chains.is_empty()).then_some((h, chains, first))
 }
 
+/// The fields of a block row the node's header can prove ([`block_fields`]); the rest left out.
+fn header_part(n: &Value) -> Value {
+    const HEADER: &[&str] = &[
+        "__typename",
+        "id",
+        "hash",
+        "height",
+        "chainId",
+        "nonce",
+        "payloadHash",
+        "target",
+        "weight",
+        "creationTime",
+        "epoch",
+        "difficulty",
+        "powHash",
+    ];
+    let m = n
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(f, _)| HEADER.contains(&f.as_str()))
+        .map(|(f, v)| (f.clone(), v.clone()))
+        .collect();
+    Value::Object(m)
+}
+
+/// The document and variables of a one-height `blocksFromHeight` request ([`shift_request`])
+/// asked for chain `c` alone: `chainIds` becomes `["c"]` (its variable's value, when it is
+/// one), every other argument and the selection kept. `None` when the root's argument list
+/// does not read or the root is named more than once.
+pub(crate) fn one_chain_request(
+    query: &str,
+    vars: &Map<String, Value>,
+    c: u8,
+) -> Option<(String, Map<String, Value>)> {
+    const ROOT: &str = "blocksFromHeight";
+    let args = root_args(query, ROOT)?;
+    if query.matches(ROOT).count() != 1 {
+        return None;
+    }
+    let at = query.find(ROOT)? + ROOT.len();
+    let open = at + query[at..].find(|ch: char| !ch.is_whitespace())?;
+    if !query[open..].starts_with('(') {
+        return None;
+    }
+    // The matching `)`, strings skipped.
+    let b = query.as_bytes();
+    let (mut i, mut depth, mut close) = (open, 0i32, None);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let close = close?;
+    let mut vars = vars.clone();
+    let mut out = Vec::new();
+    let mut named = false;
+    for (name, value) in args {
+        if name == "chainIds" {
+            named = true;
+            match value.strip_prefix('$') {
+                Some(var) => {
+                    vars.insert(var.to_string(), json!([c.to_string()]));
+                    out.push(format!("{name}: {value}"));
+                }
+                None => out.push(format!("{name}: [\"{c}\"]")),
+            }
+        } else {
+            out.push(format!("{name}: {value}"));
+        }
+    }
+    if !named {
+        out.push(format!("chainIds: [\"{c}\"]"));
+    }
+    let q = format!(
+        "{}({}){}",
+        &query[..open],
+        out.join(", "),
+        &query[close + 1..]
+    );
+    Some((q, vars))
+}
+
 impl Ctx {
     /// Takes one read from the two classes' run cap; false once it is spent.
     pub(super) fn take_orph_read(&self) -> bool {
@@ -213,6 +319,7 @@ impl Ctx {
     /// the shape does not apply or a proof fails.
     pub(crate) async fn gql_orphan_page_shift(
         &self,
+        tb: Option<&crate::target::Target>,
         op: &GqlOp,
         vars: &Map<String, Value>,
         a: &mut Answer,
@@ -231,11 +338,32 @@ impl Ctx {
         let graph = &self.graph;
         let (h, chains, first) = shift_request(&op.query, vars, |h| graph.chains_at(h).to_vec())?;
         let (na, nb) = (has_next(ca), has_next(cb));
-        match self
+        let proof = match self
             .shift_proof(&ea, &eb, (h, &chains, first), (na, nb), st)
             .await
         {
-            Ok((extras, shifted)) => {
+            Ok((extras, shifted, unproven)) => {
+                // Stock's own copy of each shifted block the header cannot prove.
+                let mut copies = Vec::new();
+                let mut why = None;
+                for k in &unproven {
+                    match self.shift_stock_copy(tb, op, vars, k).await {
+                        Ok(e) => copies.push(e),
+                        Err(w) => {
+                            why = Some(w);
+                            break;
+                        }
+                    }
+                }
+                match why {
+                    Some(w) => Err(w),
+                    None => Ok((extras, shifted, copies)),
+                }
+            }
+            Err(why) => Err(why),
+        };
+        match proof {
+            Ok((extras, shifted, copies)) => {
                 let key = |e: &Value| block_key(e).expect("checked");
                 let order: Vec<_> = ea
                     .iter()
@@ -246,6 +374,7 @@ impl Ctx {
                     .iter()
                     .filter(|e| !extras.contains(&key(e)))
                     .cloned()
+                    .chain(copies.iter().cloned())
                     .collect();
                 kept.sort_by_key(|e| order.iter().position(|k| *k == key(e)));
                 let ca = a.body.pointer_mut("/data/blocksFromHeight")?;
@@ -263,7 +392,10 @@ impl Ctx {
                 Some(DiffEntry {
                     path: ORPHAN_PAGE_SHIFT_PATH.into(),
                     kind: DiffKind::Changed,
-                    a: Some(json!({"height": h, "chains": chains.len(), "shifted": k(&shifted)})),
+                    a: Some(
+                        json!({"height": h, "chains": chains.len(), "shifted": k(&shifted),
+                        "readFromStock": k(&copies.iter().map(key).collect::<Vec<_>>())}),
+                    ),
                     b: Some(json!({"orphans": k(&extras), "hasNextPage": nb})),
                 })
             }
@@ -283,7 +415,14 @@ impl Ctx {
         (h, chains, first): (u64, &[u8], Option<u64>),
         (next_a, next_b): (Option<bool>, Option<bool>),
         st: &mut Reads,
-    ) -> Result<(Vec<(u8, u64, String)>, Vec<(u8, u64, String)>), String> {
+    ) -> Result<
+        (
+            Vec<(u8, u64, String)>,
+            Vec<(u8, u64, String)>,
+            Vec<(u8, u64, String)>,
+        ),
+        String,
+    > {
         if chains.len() > SHIFT_MAX_CHAINS {
             return Err(format!("{} chains, above the cap", chains.len()));
         }
@@ -361,7 +500,16 @@ impl Ctx {
                 .shift_node_proof(ea, &ours, &extras, &shifted, st)
                 .await;
             if st.cut_rereads() == before {
-                return r.map(|()| (extras, shifted));
+                // Ours' shifted rows the header proves leave ours; the others stay, for
+                // stock's own copy.
+                return r.map(|unproven| {
+                    let proven = shifted
+                        .iter()
+                        .filter(|k| !unproven.contains(k))
+                        .cloned()
+                        .collect();
+                    (extras, proven, unproven)
+                });
             }
             st.clear_canonical();
         }
@@ -369,7 +517,9 @@ impl Ctx {
     }
 
     /// The node part of [`Self::shift_proof`]: ours' blocks canonical, stock's extra rows
-    /// not, and every field of ours' shifted rows the canonical header's.
+    /// not, and every field of ours' shifted rows the canonical header's. Returns the shifted
+    /// rows that select a field the header cannot prove (none of the fields it proves differs:
+    /// they are checked apart first), for stock's own copy.
     async fn shift_node_proof(
         &self,
         ea: &[Value],
@@ -377,7 +527,7 @@ impl Ctx {
         extras: &[(u8, u64, String)],
         shifted: &[(u8, u64, String)],
         st: &mut Reads,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(u8, u64, String)>, String> {
         // Ours on the node: each block the canonical header at (chain, height).
         let mut canon: HashMap<(u8, u64), Value> = HashMap::new();
         for (c, hh, hash) in ours {
@@ -402,6 +552,7 @@ impl Ctx {
             }
         }
         // Every field a shifted row of ours selects, against the canonical header.
+        let mut unproven = Vec::new();
         for k in shifted {
             let e = ea
                 .iter()
@@ -413,19 +564,69 @@ impl Ctx {
                 m.remove("canonical");
             }
             let hd = &canon[&(k.0, k.1)];
-            if let Err(f) = block_fields(&n, hd, false) {
-                return Err(match f {
-                    crate::graphql_window::Field::Differs(f) => {
-                        format!("ours' shifted block on chain {} differs from the node's header at {f}", k.0)
-                    }
-                    crate::graphql_window::Field::Unchecked(f) => format!(
-                        "ours' shifted block on chain {} selects {f}, which the node's header does not prove",
+            match block_fields(&n, hd, false) {
+                Ok(()) => {}
+                Err(crate::graphql_window::Field::Differs(f)) => {
+                    return Err(format!(
+                        "ours' shifted block on chain {} differs from the node's header at {f}",
                         k.0
-                    ),
-                });
+                    ));
+                }
+                Err(crate::graphql_window::Field::Unchecked(_)) => {
+                    // The fields the header proves must still be its own: only those.
+                    let provable = header_part(&n);
+                    if let Err(f) = block_fields(&provable, hd, false) {
+                        return Err(format!(
+                            "ours' shifted block on chain {} differs from the node's header at {}",
+                            k.0,
+                            match f {
+                                crate::graphql_window::Field::Differs(f)
+                                | crate::graphql_window::Field::Unchecked(f) => f,
+                            }
+                        ));
+                    }
+                    unproven.push(k.clone());
+                }
             }
         }
-        Ok(())
+        Ok(unproven)
+    }
+
+    /// Stock's own copy of ours' shifted block `k`: the same document asked of stock (B) for
+    /// that one chain. Exactly one row, the same (chain, height, hash), or why not.
+    async fn shift_stock_copy(
+        &self,
+        tb: Option<&crate::target::Target>,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        k: &(u8, u64, String),
+    ) -> Result<Value, String> {
+        let tb = tb.ok_or_else(|| {
+            format!(
+                "ours' shifted block on chain {} selects a field the node's header does not \
+                 prove, and stock is not read here",
+                k.0
+            )
+        })?;
+        let (q, v) = one_chain_request(&op.query, vars, k.0)
+            .ok_or("the document cannot be asked for one chain")?;
+        let data = self
+            .gql_read_why(tb, &q, Value::Object(v))
+            .await
+            .map_err(|e| format!("stock's copy of chain {}: {}", k.0, e.text))?;
+        let edges = data
+            .pointer("/blocksFromHeight/edges")
+            .and_then(Value::as_array)
+            .ok_or("stock's copy has no blocksFromHeight edges")?;
+        match edges.as_slice() {
+            [e] if block_key(e).as_ref() == Some(k) => Ok(e.clone()),
+            _ => Err(format!(
+                "stock's copy of chain {} is not exactly the block {} ({} rows)",
+                k.0,
+                k.2,
+                edges.len()
+            )),
+        }
     }
 
     /// The block-hash class on `/txs/recent` rows (module docs): returns its visible hit when

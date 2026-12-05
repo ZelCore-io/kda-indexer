@@ -1043,13 +1043,21 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
       - Every field a block of ours that stock's page lacks (a shifted block) selects is
         proven by the node's canonical header (`block_fields`: hash, height, chainId,
         creationTime, epoch, parent, payloadHash, nonce, target, weight, difficulty, powHash,
-        id; `canonical` must be `true`). A shifted block that selects `transactions`,
-        `coinbase`, `minerAccount` or any other field the header cannot prove is refused: no
-        stock copy is on the page to compare it with, and the harness does not fetch stock's
-        next page (a replayed document need not declare `$after`).
+        id; `canonical` must be `true`). A shifted block that also selects `transactions`,
+        `coinbase`, `minerAccount` or any other field the header cannot prove (its header
+        fields still checked) needs stock's own copy: in the live compare the harness asks
+        stock the same document for that one chain (`chainIds: ["<chain>"]`, the other
+        arguments kept), and the answer must be exactly one row with the same chain, height
+        and hash. That copy joins stock's page, so every field of the block is compared. The
+        referee (no stock reads), a failed read or any other answer refuses. The harness does
+        not fetch stock's next page (a replayed document need not declare `$after`). Seen
+        2026-12-05 at h6949444: 20 stock rows (its page cap) in no order with an orphan on
+        chain 6, chain 3 missing, and a selection beyond the header.
 
-      Then stock's extra rows leave its page, ours' shifted blocks leave ours, stock's rows
-      take ours' order and its `hasNextPage` takes ours'. The blocks both sides list still
+      Then stock's extra rows leave its page, ours' header-proven shifted blocks leave ours,
+      stock's copies of the others join its page, stock's rows take ours' order (the page
+      compares as a set keyed by chain, height and hash: block order within one height is not
+      a contract) and its `hasNextPage` takes ours'. The blocks both sides list still
       compare on every field, nested lists included. Reads: one cut and one branch read per
       chain, within the compare's node read cap, the run's node budget and the two orphan
       classes' own run cap (2,000 proof steps a run, one per canonical lookup or `/poll`;
@@ -1135,9 +1143,13 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    and the node's canonical block hash at our height, read on the cut's branch
    (`POST header/branch` with `upper` = the cut's hash for the chain; the plain
    `header?minheight` range also lists orphan siblings and is not used). A tip at lag 0 whose
-   hash differs from the cut's is judged once more on a fresh cut sample (a fork sibling may
-   have won since the first): the hour fails with "hash differs from the node's canonical
-   branch ... after a cut re-sample" only when ours' hash is still off the new cut's branch.
+   hash differs from the cut's may be a tip fork the node has not settled yet (two blocks at
+   that height, the cut on the one that loses), so it is judged again once the node's chain
+   is past our height: the cut is re-read every `fork_settle_poll_s` (10 s) until a child
+   has landed, and the branch from it down to our height is the one the node built on. The
+   hour fails with "hash differs from the node's canonical branch ... after the node's next
+   block" when ours' hash is off that branch, and with "... did not move past it within
+   N s" when no child lands within `fork_settle_s` (150 s, one budget for all chains).
    From `/metrics`: halted chains, 5xx since the last
    run, the balance drain (`kdx_balance_dirty_rows` and its change), and the request log's
    dropped lines. Restarts from the unit (`NRestarts`, `MainPID`).
