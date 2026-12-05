@@ -606,6 +606,9 @@ enum Src {
     Post(Family, u64),
     /// Keys in both posting lists (a merge-intersection of two newest-first walks).
     And((Family, u64), (Family, u64)),
+    /// Keys in the first posting list and in any of the others (an intersection with a
+    /// union, newest first; the others are never empty).
+    AndAny((Family, u64), Vec<(Family, u64)>),
     /// The copies of a request key, only the one at `(chain, height)` when given.
     Rk(Hash32, Option<(u8, u32)>),
     Block(u8, u32),
@@ -639,7 +642,30 @@ fn plan(view: &View, spec: &ListSpec) -> ApiResult<(Src, Rows)> {
         };
         return Ok((resolve_sndr(view, &spec.source), rows));
     }
-    Ok((resolve(view, &spec.source)?, spec.rows.clone()))
+    let src = resolve(view, &spec.source)?;
+    Ok((nft_narrowed(view, src, &spec.rows), spec.rows.clone()))
+}
+
+/// An account's NFT transfers (`transfers(accountName, isNFT: true)`) read only the account's
+/// txs that also hold a ledger `TRANSFER` event: the account postings intersected with the
+/// event-name postings of each trusted ledger's `TRANSFER`. Every NFT row is such an event in
+/// a tx the account postings hold, so the keys that give rows, their order and their
+/// cursors are the same; the txs without one are skipped before any is loaded. A store
+/// without a ledger `TRANSFER` event answers empty at once.
+fn nft_narrowed(view: &View, src: Src, rows: &Rows) -> Src {
+    let (Rows::Transfers { nft: true, .. }, Src::Post(Family::Acct, a)) = (rows, &src) else {
+        return src;
+    };
+    let d = view.dict();
+    let evs: Vec<(Family, u64)> = kdx_hot::nft::ledgers()
+        .iter()
+        .filter_map(|l| d.find(DictKind::EventName, &format!("{l}.TRANSFER")))
+        .map(|id| (Family::Evt, u64::from(id)))
+        .collect();
+    if evs.is_empty() {
+        return Src::Empty;
+    }
+    Src::AndAny((Family::Acct, *a), evs)
 }
 
 /// The `sndr` source of a sender spec (the view is sender-ready).
@@ -887,8 +913,11 @@ fn oldest_keys<'v>(
     from: Option<TxKey>,
     cb_first: bool,
 ) -> ApiResult<Option<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>> {
-    let Src::Post(fam, entity) = *src else {
-        return Ok(None);
+    // An account's NFT transfers read the whole account list oldest first, as before it
+    // was narrowed: the rows filter drops the txs without one.
+    let (fam, entity) = match *src {
+        Src::Post(fam, entity) | Src::AndAny((fam, entity), _) => (fam, entity),
+        _ => return Ok(None),
     };
     if cb_first {
         return Ok(None);
@@ -952,6 +981,27 @@ fn keys<'v>(
                 IntersectDesc::with_until(
                     view.postings(*fa, *ea, q)?,
                     view.postings(*fb, *eb, q)?,
+                    b.until,
+                )
+                .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
+                .map(|r| r.map(|k| (k, None))),
+            )
+        }
+        Src::AndAny((fa, ea), others) => {
+            let q = PostingQuery {
+                min_height: min_h,
+                max_height: max_h,
+                chain: f.chain,
+                before: b.upto.map(through_tx),
+            };
+            let mut any = Vec::with_capacity(others.len());
+            for (fb, eb) in others {
+                any.push(view.postings(*fb, *eb, q)?);
+            }
+            Box::new(
+                IntersectDesc::with_until(
+                    view.postings(*fa, *ea, q)?,
+                    UnionDesc::new(any),
                     b.until,
                 )
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
@@ -1036,6 +1086,58 @@ struct IntersectDesc<A, B> {
     done: bool,
     until: Option<Instant>,
     steps: usize,
+}
+
+/// Keys in any of several newest-first walks, newest first, each once. An error passes
+/// through and ends the walk.
+struct UnionDesc<I> {
+    heads: Vec<(Option<TxKey>, I)>,
+    done: bool,
+}
+
+impl<I: Iterator<Item = ApiResult<TxKey>>> UnionDesc<I> {
+    fn new(walks: Vec<I>) -> Self {
+        UnionDesc {
+            heads: walks.into_iter().map(|w| (None, w)).collect(),
+            done: false,
+        }
+    }
+}
+
+impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for UnionDesc<I> {
+    type Item = ApiResult<TxKey>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut top: Option<TxKey> = None;
+        for (head, walk) in &mut self.heads {
+            if head.is_none() {
+                match walk.next() {
+                    Some(Ok(k)) => *head = Some(k),
+                    Some(Err(e)) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(k) = *head {
+                top = Some(top.map_or(k, |t| t.max(k)));
+            }
+        }
+        let Some(top) = top else {
+            self.done = true;
+            return None;
+        };
+        for (head, _) in &mut self.heads {
+            if *head == Some(top) {
+                *head = None;
+            }
+        }
+        Some(Ok(top))
+    }
 }
 
 impl<A, B> IntersectDesc<A, B> {
@@ -1172,6 +1274,26 @@ pub fn run_page(
     ))
 }
 
+/// `f` with its lowest height raised to the network's events fork when the rows are
+/// transfers. A transfer row (fungible or NFT) is a `TRANSFER` event of the tx output, and
+/// chainweb emits no events below that fork, so no tx there gives a row: the walk skips
+/// those keys before loading any, and answers the same rows, order and cursors. An account
+/// with a long pre-events history (a miner's coinbase txs, gas-only txs) no longer loads
+/// each of them for nothing (`last: 1` read them all before its first row). A network this
+/// build has no fork heights for keeps `f`.
+fn events_floor(view: &View, rows: &Rows, f: KeyFilter) -> KeyFilter {
+    if !matches!(rows, Rows::Transfers { .. }) {
+        return f;
+    }
+    let Some(forks) = kdx_decode::receivers::network_forks(&view.genesis.network) else {
+        return f;
+    };
+    KeyFilter {
+        min_h: opt_max(f.min_h, Some(forks.events)),
+        ..f
+    }
+}
+
 /// One page of `spec` in the newest-first walk.
 fn run_page_desc(
     view: &View,
@@ -1189,6 +1311,7 @@ fn run_page_desc(
     };
     let (src, rows) = plan(view, spec)?;
     let caps = Caps::of(view, &spec.filter)?;
+    let filter = events_floor(view, &rows, spec.filter);
     let mut blocks = Blocks::default();
     let mut walked: Vec<(String, Item)> = Vec::new();
     match page.dir {
@@ -1199,7 +1322,7 @@ fn run_page_desc(
                 until: Some(deadline),
                 cb_first,
             };
-            'k: for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+            'k: for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
                 past(deadline, i)?;
                 let (k, rec) = kr?;
                 let Some(d) = load(view, k, rec, &mut blocks)? else {
@@ -1222,8 +1345,7 @@ fn run_page_desc(
             // A plain posting list reads from the cursor (or its oldest row) towards the
             // newest end and stops at the page: `last: N` costs N rows plus the rows the
             // filters drop, however far the newest row is (gql.transfers:1000551).
-            if let Some(asc) =
-                oldest_keys(view, &src, spec.filter, &caps, cur.map(|c| c.key), cb_first)?
+            if let Some(asc) = oldest_keys(view, &src, filter, &caps, cur.map(|c| c.key), cb_first)?
             {
                 'a: for (i, kr) in asc.enumerate() {
                     past(deadline, i)?;
@@ -1252,7 +1374,7 @@ fn run_page_desc(
                 cb_first,
             };
             let mut ks = Vec::new();
-            for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+            for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
                 past(deadline, i)?;
                 let (k, _) = kr?;
                 if cur.is_some_and(|c| rank(k, cb_first) < c.key) {

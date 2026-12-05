@@ -283,7 +283,21 @@ List pages (`transactions`, `transfers`, `events` and the other lists) share the
 read slots (half the read threads). Each client key (an IPv4 address or an IPv6 /64, as the
 rate limiter keys it) holds at most one of them. Up to `api.heavy_waiting_per_client` (32 by default) more of its heavy reads wait behind
 that one. Past that, one is refused at once with `LIMIT`. One page scans for at most 1 s; a
-sparse or empty match then ends with `TIMEOUT`: narrow the filter. A connection nested in one
+sparse or empty match then ends with `TIMEOUT`: narrow the filter. The 1 s counts the keys
+the page walk reads and the txs it loads, not the rows it skips by key:
+- `transfers` (fungible and `isNFT: true`) walks start at the network's events fork
+  (mainnet01: height 1,138,000). Chainweb emits no events below it, so no transfer row
+  exists there, and an account's pre-events history (a miner's coinbase txs, for one) is
+  skipped unread, in both directions. `last: N` without a cursor reads from the fork up and
+  stops at the page. On a network this build has no fork heights for, the walks read every
+  key, as before.
+- `transfers(accountName, isNFT: true)` reads only the account's txs that also hold a
+  trusted ledger's `TRANSFER` event (an intersection of posting lists, keys only): an account
+  without NFT transfers answers empty without loading its txs. The work is still linear in
+  the two lists' keys from the newest down, so a very large account can still reach the 1 s.
+  Paging backward (`last`, `before`) on it keeps the account walk from the fork up.
+
+A connection nested in one
 block (`Block.transactions`, `Block.events`), and the root `transactions`, `events` and
 `transfers` with a `blockHash` (and no `requestKey`), are not heavy reads: each reads only that
 block, by key, on a plain read slot, so one request over many blocks gets every block's page. `minimumDepth` (it reads the chain tips) and, on `transfers`, a selected

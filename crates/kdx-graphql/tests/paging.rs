@@ -4518,3 +4518,185 @@ async fn holders_skip_rows_without_a_name_and_keep_filling() {
     assert_eq!(rows, want, "{v}");
     assert_eq!(v["balance"]["pageInfo"]["hasPreviousPage"], false, "{v}");
 }
+
+// ---------------------------------------------------------------------------------------
+// Transfer walks start at the events fork
+
+/// Mainnet01's events fork: chainweb emits no events below it.
+const EVENTS_FORK: u32 = 1_138_000;
+
+/// A hot-only store on `network` (None: no network meta, so no fork heights are known and
+/// the walks read every key, the old path). Chain 0 holds `pre` blocks of `per` NOTE-only
+/// txs just below the events fork (no transfer rows: the shape of a pre-events history),
+/// then transfer blocks from the fork on, on chains 0 and 1, NFT ones included. `deadline`
+/// is the request deadline: a lowered one stands for the 1 s page scan of a big history.
+fn events_fixture(network: Option<&str>, pre: u32, per: usize, deadline: Duration) -> Fx {
+    let d = tempfile::tempdir().unwrap();
+    let g = kdx_hot::Geometry {
+        max_gb: 1,
+        growth_mb: 64,
+    };
+    let hot = Arc::new(kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap());
+    let mut t = hot.rw().unwrap();
+    let mut dict = HotDict::load(&t).unwrap();
+    if let Some(n) = network {
+        t.set_meta(kdx_hot::env::meta::NETWORK, n.as_bytes())
+            .unwrap();
+    }
+    let notes = vec![Shape::Note; per];
+    let mut blocks: Vec<(u8, u32, &[Shape])> = (EVENTS_FORK - pre..EVENTS_FORK)
+        .map(|h| (0u8, h, notes.as_slice()))
+        .collect();
+    blocks.extend_from_slice(&[
+        (0, EVENTS_FORK, &[Shape::One, Shape::Many][..]),
+        (1, EVENTS_FORK, &[Shape::Nft][..]),
+        (0, EVENTS_FORK + 1, &[Shape::Note, Shape::Many][..]),
+        (1, EVENTS_FORK + 2, &[Shape::Many, Shape::Nft][..]),
+        (0, EVENTS_FORK + 3, &[Shape::One][..]),
+    ]);
+    for (c, h, shapes) in blocks {
+        let (b, _) = decoded(c, h, shapes);
+        let ib = index_block(&b, &VerifyReport::default(), &mut dict).expect("block indexes");
+        kdx_hot::tail::apply(&mut t, &ib, &mut dict).unwrap();
+    }
+    dict.persist(&mut t).unwrap();
+    t.commit().unwrap();
+    let store = Arc::new(Store::open(hot, d.path()).unwrap());
+    let settings = ApiSettings {
+        network: "mainnet01".into(),
+        deadline,
+        max_in_flight: 16,
+        max_body_bytes: 8 << 20,
+        v1txs_max_body_bytes: 8 << 20,
+        v1txs_deadline: std::time::Duration::from_secs(30),
+        rate_per_ip: 20,
+        rate_burst: 40,
+        trusted_proxies: Vec::new(),
+        read_threads: 2,
+        ready_max_lag: 10,
+        max_event_lists: 64,
+        heavy_waiting_per_client: 32,
+    };
+    let st = Api::new(store.clone(), settings, TipWatch::default()).state();
+    Fx {
+        _dir: d,
+        schema: build_schema(st, GraphqlSettings::default(), None),
+        store,
+        rks: HashMap::new(),
+    }
+}
+
+/// The transfers page of `args`, with cursors and page info.
+async fn transfers_page(s: &KdxSchema, args: &str) -> Value {
+    let q = format!(
+        "{{ transfers({args}) {{ edges {{ cursor node {{ {TRANSFER} chainId height }} }} \
+         pageInfo {{ hasNextPage hasPreviousPage startCursor endCursor }} }} }}"
+    );
+    run(s, &q).await
+}
+
+/// Same edges, order, cursors and page info with the events floor (mainnet01) as without
+/// it (no network meta), for every account kind and page shape, cursors included.
+#[tokio::test]
+async fn transfer_walks_from_the_events_fork_answer_as_before() {
+    let new = events_fixture(Some("mainnet01"), 30, 3, Duration::from_secs(5));
+    let old = events_fixture(None, 30, 3, Duration::from_secs(5));
+    let mut checked = 0;
+    for acct in [ALICE, BOB, CAROL, "k:nobody"] {
+        for nft in ["", ", isNFT: true"] {
+            for chain in ["", ", chainId: \"0\"", ", chainId: \"1\""] {
+                for page in [
+                    "first: 1",
+                    "first: 2",
+                    "last: 1",
+                    "last: 3",
+                    "last: 100",
+                    "first: 100",
+                ] {
+                    let args = format!("accountName: \"{acct}\"{nft}{chain}, {page}");
+                    let a = transfers_page(&new.schema, &args).await;
+                    let b = transfers_page(&old.schema, &args).await;
+                    assert_eq!(a, b, "{args}");
+                    // Resume from each edge both ways: the cursors walk the same rows.
+                    let edges = a["transfers"]["edges"].as_array().unwrap().clone();
+                    for e in &edges {
+                        let c = e["cursor"].as_str().unwrap();
+                        for more in [
+                            format!("after: \"{c}\", first: 2"),
+                            format!("before: \"{c}\", last: 2"),
+                        ] {
+                            let args = format!("accountName: \"{acct}\"{nft}{chain}, {more}");
+                            let a = transfers_page(&new.schema, &args).await;
+                            let b = transfers_page(&old.schema, &args).await;
+                            assert_eq!(a, b, "{args}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 100,
+        "the fixture gives rows to resume from: {checked}"
+    );
+    // The NFT rows are the fixture's: each `Shape::Nft` tx moves t:1 Alice to Bob, t:2 Bob
+    // to Alice and t:3 Alice to Carol, and two txs hold one (none for the nobody account).
+    for (acct, n) in [(ALICE, 6), (BOB, 4), (CAROL, 2), ("k:nobody", 0)] {
+        for page in ["first: 100", "last: 100"] {
+            let args = format!("accountName: \"{acct}\", isNFT: true, {page}");
+            let v = transfers_page(&new.schema, &args).await;
+            assert_eq!(
+                v["transfers"]["edges"].as_array().unwrap().len(),
+                n,
+                "{args}"
+            );
+        }
+    }
+    // `last` beyond the total lists every row, oldest edge being the fork's first row.
+    let all = transfers_page(&new.schema, &format!("accountName: \"{CAROL}\", last: 100")).await;
+    let edges = all["transfers"]["edges"].as_array().unwrap();
+    assert!(!edges.is_empty());
+    assert_eq!(edges[edges.len() - 1]["node"]["height"], json!(EVENTS_FORK));
+    assert_eq!(
+        all["transfers"]["pageInfo"]["hasPreviousPage"],
+        json!(false)
+    );
+}
+
+/// The request deadline of the big-history fixture: 40,000 pre-events txs take longer to load.
+const LOWERED: Duration = Duration::from_millis(150);
+
+/// `last: 1` (and an empty `isNFT` page) of an account whose oldest txs are a long
+/// pre-events history give no transfer row there: the walk starts at the fork instead of
+/// loading each of them, so it answers inside a lowered limit (`LOWERED`, standing for the
+/// 1 s page scan). Without the floor (no network meta) the same walk runs into that limit.
+#[tokio::test]
+async fn last_page_over_a_long_pre_events_history_skips_it() {
+    let fx = events_fixture(Some("mainnet01"), 100, 400, LOWERED);
+    for args in [
+        format!("accountName: \"{ALICE}\", last: 1"),
+        format!("accountName: \"{CAROL}\", last: 1, chainId: \"0\""),
+        format!("accountName: \"{CAROL}\", first: 10, isNFT: true, chainId: \"0\""),
+    ] {
+        let t = Instant::now();
+        let r = fx
+            .schema
+            .execute(format!(
+                "{{ transfers({args}) {{ edges {{ node {{ height }} }} }} }}"
+            ))
+            .await;
+        assert!(r.errors.is_empty(), "{args}: {:?}", r.errors);
+        assert!(t.elapsed() < LOWERED, "{args}: {:?}", t.elapsed());
+    }
+    let old = events_fixture(None, 100, 400, LOWERED);
+    let r = old
+        .schema
+        .execute(format!("{{ transfers(accountName: \"{ALICE}\", last: 1) {{ edges {{ node {{ height }} }} }} }}"))
+        .await;
+    assert!(
+        r.errors.iter().any(|e| e.message.contains("deadline")),
+        "the fixture is big enough to hit the scan limit without the floor: {:?}",
+        r.errors
+    );
+}
