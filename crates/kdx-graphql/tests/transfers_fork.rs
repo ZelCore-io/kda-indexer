@@ -15,7 +15,9 @@ use kdx_api::store::test_hooks::{and_probes, reset_and_chunk, set_and_chunk};
 use kdx_api::{Api, ApiSettings, Store, TipWatch};
 use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
-use kdx_graphql::txlist::test_hooks::{key_steps, set_nft_bulk, set_nft_narrowing, tx_loads};
+use kdx_graphql::txlist::test_hooks::{
+    key_steps, nft_skips, set_nft_bulk, set_nft_narrowing, set_nft_precheck, tx_loads,
+};
 use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
 use kdx_hot::HotDict;
 use kdx_segment::{Manifest, RangeKind, RangeWriter, WriteOpts};
@@ -61,6 +63,18 @@ const FRED_ALT: u32 = 16;
 /// Fred's chain-2 blocks in the second frozen range (`EVENTS_FORK + 2 ..`).
 const FRED_FROZEN_BLOCKS: u32 = 18;
 
+/// A busy account named in marketplace txs that move other accounts' NFTs: each of its
+/// chain-5 txs pays coin and emits a ledger transfer of Jon's to Kim, so the account's
+/// postings and the ledgers' `TRANSFER` postings share every one of them, but only two
+/// (one frozen, one hot) give it a row. The narrowed walk's keys are all its txs.
+const IVY: &str = "k:ivy";
+const JON: &str = "k:jon";
+const KIM: &str = "k:kim";
+/// Ivy's marketplace txs per chain-5 block.
+const IVY_TXS: u32 = 4;
+/// Ivy's chain-5 blocks: `EVENTS_FORK + 2 ..` (frozen up to `FROZEN[2]`, then hot).
+const IVY_BLOCKS: u32 = 21;
+
 /// The trusted ledgers: the two defaults and a configured one.
 const V1: &str = "marmalade.ledger";
 const V2: &str = "marmalade-v2.ledger";
@@ -73,6 +87,7 @@ static LOCK: Mutex<()> = Mutex::const_new(());
 fn reset_hooks() {
     set_nft_narrowing(true);
     set_nft_bulk(true);
+    set_nft_precheck(true);
     reset_and_chunk();
 }
 
@@ -318,6 +333,26 @@ fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
     for h in f + 20..f + 23 {
         let own = (h == f + 21).then(|| tx(GIL, vec![nft(V1, "t:f2", FRED, HAL)]));
         v.push(fred(h, 3, own));
+    }
+    for h in f + 2..f + 2 + IVY_BLOCKS {
+        let mut txs: Vec<Tx> = (0..IVY_TXS)
+            .map(|i| {
+                tx(
+                    IVY,
+                    vec![
+                        coin(IVY, SINK, 0.1),
+                        nft(V2, &format!("t:j{h}-{i}"), JON, KIM),
+                    ],
+                )
+            })
+            .collect();
+        if h == f + 12 {
+            txs.insert(4, tx(IVY, vec![nft(V1, "t:i1", JON, IVY)]));
+        }
+        if h == f + 21 {
+            txs.insert(3, tx(KIM, vec![nft(V2, "t:i2", IVY, KIM)]));
+        }
+        v.push((5, h, txs));
     }
     v.push(erin(1, f + 1));
     v.push(erin(1, f + 3));
@@ -1088,5 +1123,64 @@ async fn frozen_bulk_walks_keep_their_bound_and_deadline() {
             matches!(got[..], [Err(kdx_api::ApiError::Deadline)]),
             "desc {desc}: {got:?}"
         );
+    }
+}
+
+/// The live shape of an empty `isNFT` page: a busy account whose txs nearly all emit
+/// another account's ledger transfer. Every one of them is a key of the narrowed walk; the
+/// record pre-check skips those whose ledger transfers do not name the account, so a page
+/// loads only the txs that give it rows (the plan before the check loaded each key). The
+/// pages, cursors and counts are the ones the walk without the check gives.
+#[tokio::test]
+async fn nft_pages_of_a_busy_account_load_only_its_own_transfers() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let bystanders = u64::from(IVY_TXS * IVY_BLOCKS);
+    for chain in ["", ", chainId: \"5\"", ", chainId: \"0\""] {
+        for p in ["first: 10", "last: 10", "first: 1", "last: 1"] {
+            let args = format!("accountName: \"{IVY}\", isNFT: true{chain}, {p}");
+            let skips = nft_skips();
+            let (c, loads) = page(&fx, &args, false).await;
+            let skips = nft_skips() - skips;
+            assert!(loads <= 2, "{args}: loaded {loads}");
+            set_nft_precheck(false);
+            let (d, old) = page(&fx, &args, false).await;
+            set_nft_precheck(true);
+            assert_eq!(c, d, "{args}");
+            // A page that walks every key (both rows, none before) loaded each of
+            // Ivy's txs before the check; the check skipped them instead.
+            if !p.ends_with(": 1") && !chain.contains('0') {
+                assert!(
+                    old >= bystanders,
+                    "{args}: the plan without the check loaded {old}"
+                );
+                assert!(skips >= bystanders, "{args}: skipped {skips}");
+            }
+        }
+    }
+    let r = rows(
+        &page(
+            &fx,
+            &format!("accountName: \"{IVY}\", isNFT: true, first: 10"),
+            true,
+        )
+        .await
+        .0,
+    );
+    let f = i64::from(EVENTS_FORK);
+    assert_eq!(
+        r,
+        vec![
+            (f + 21, IVY.to_owned(), KIM.to_owned()),
+            (f + 12, JON.to_owned(), IVY.to_owned()),
+        ]
+    );
+    // Every page shape, resumed both ways from every edge, with `totalCount` (the count
+    // walk takes the check too): the same as without the check.
+    let n = compare(&fx, &fx, IVY, ", isNFT: true", Some(set_nft_precheck)).await;
+    assert!(n > 20, "{n} pages");
+    // Jon's and Kim's pages give the rows the check keeps (the ledger sides).
+    for acct in [JON, KIM] {
+        compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_precheck)).await;
     }
 }

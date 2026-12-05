@@ -674,6 +674,100 @@ fn nft_narrowed(view: &View, src: Src, rows: &Rows) -> Src {
     Src::AndAny((Family::Acct, *a), evs)
 }
 
+/// The record pre-check of an account's narrowed NFT walk ([`nft_narrowed`]): a key of the
+/// intersection is a tx where the account is named somewhere and a trusted ledger's
+/// `TRANSFER` is emitted, but most such txs move another account's NFT (a busy account that
+/// pays or receives coin in a marketplace's txs). Loading each one (its block, its `cmd`,
+/// its whole output) to find no row is the cost of an empty page; the pre-check reads the tx
+/// record alone and skips the tx when none of its events can give a row.
+struct NftCheck {
+    account: String,
+    /// The event-name ids of the trusted ledgers' `TRANSFER` (the plan's `evt` lists).
+    names: Vec<u32>,
+}
+
+impl NftCheck {
+    /// The pre-check of `src` and `rows`: an account's NFT transfers on the narrowed plan.
+    fn of(src: &Src, rows: &Rows) -> Option<NftCheck> {
+        #[cfg(feature = "test-hooks")]
+        if !test_hooks::PRECHECK.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (
+            Rows::Transfers {
+                nft: true,
+                account: Some(a),
+                ..
+            },
+            Src::AndAny((Family::Acct, _), evs),
+        ) = (rows, src)
+        else {
+            return None;
+        };
+        let names = evs
+            .iter()
+            .map(|(f, e)| {
+                (*f == Family::Evt)
+                    .then(|| u32::try_from(*e).ok())
+                    .flatten()
+            })
+            .collect::<Option<Vec<u32>>>()?;
+        Some(NftCheck {
+            account: a.clone(),
+            names,
+        })
+    }
+
+    /// The record of `k` when the tx may give a row (`load` then reads it from here, not
+    /// again), `None` when it gives none. A row is a 4-parameter trusted-ledger `TRANSFER`
+    /// event of the rendered output whose `from` or `to` is the account ([`nft_transfers`],
+    /// [`Rows::rows`]). The rendered events are the typed ones, in order, unless the record
+    /// keeps its raw output or an `extra` map (those keep the full load). A rendered event's
+    /// qualified name is its event-name dict string, so an event outside `names` is not a
+    /// trusted ledger's `TRANSFER`. An event whose dict names do not resolve or a candidate
+    /// whose params do not decode keeps the full load (and its error); a missing record
+    /// gives no row either way.
+    fn screen(&self, view: &View, k: TxKey, rec: Option<TxRecord>) -> ApiResult<Option<TxRecord>> {
+        let rec = match rec {
+            Some(r) => r,
+            None => match view.tx(k)? {
+                Some(r) => r,
+                None => return Ok(None),
+            },
+        };
+        if rec.raw_output.is_some() || rec.extra.is_some() {
+            return Ok(Some(rec));
+        }
+        let d = view.dict();
+        let may = rec.events.iter().any(|e| {
+            if d.name(DictKind::Module, e.module).is_none()
+                || d.name(DictKind::EventName, e.name).is_none()
+                || d.name(DictKind::ModuleHash, e.module_hash).is_none()
+            {
+                return true;
+            }
+            if !self.names.contains(&e.name) {
+                return false;
+            }
+            match kdx_types::value::from_slice(&e.params, &d) {
+                Ok(Value::Array(p)) => {
+                    p.len() == 4
+                        && [&p[1], &p[2]]
+                            .iter()
+                            .any(|s| s.as_str() == Some(self.account.as_str()))
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            }
+        });
+        #[cfg(feature = "test-hooks")]
+        if !may {
+            test_hooks::SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(may.then_some(rec))
+    }
+}
+
 /// The `sndr` source of a sender spec (the view is sender-ready).
 fn resolve_sndr(view: &View, s: &SourceSpec) -> Src {
     let d = view.dict();
@@ -1572,6 +1666,7 @@ fn run_page_desc(
     let (src, rows) = plan(view, spec)?;
     let caps = Caps::of(view, &spec.filter)?;
     let filter = events_floor(view, &rows, spec.filter);
+    let nft = NftCheck::of(&src, &rows);
     let mut blocks = Blocks::default();
     let mut walked: Vec<(String, Item)> = Vec::new();
     match page.dir {
@@ -1585,6 +1680,13 @@ fn run_page_desc(
             'k: for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
                 past(deadline, i)?;
                 let (k, rec) = kr?;
+                let rec = match &nft {
+                    Some(c) => match c.screen(view, k, rec)? {
+                        Some(r) => Some(r),
+                        None => continue,
+                    },
+                    None => rec,
+                };
                 let Some(d) = load(view, k, rec, &mut blocks)? else {
                     continue;
                 };
@@ -1612,7 +1714,14 @@ fn run_page_desc(
                 'a: for (i, kr) in asc.enumerate() {
                     past(deadline, i)?;
                     let k = kr?;
-                    let Some(d) = load(view, k, None, &mut blocks)? else {
+                    let rec = match &nft {
+                        Some(c) => match c.screen(view, k, None)? {
+                            Some(r) => Some(r),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    let Some(d) = load(view, k, rec, &mut blocks)? else {
                         continue;
                     };
                     for (sub, it) in rows.rows(&d) {
@@ -1789,6 +1898,7 @@ pub fn count(
     // The stored counts above read the request's own filter; the walk starts at the
     // events fork like the page walks (exact for the same reason: no row below it).
     let filter = events_floor(view, &rows, spec.filter);
+    let nft = NftCheck::of(&src, &rows);
     let mut blocks = Blocks::default();
     let mut n = 0u64;
     // The key walk reads the clock every `CHECK_EVERY` keys; a decoding walk also reads it
@@ -1809,6 +1919,13 @@ pub fn count(
                 if Instant::now() >= until {
                     return Err(ApiError::Deadline);
                 }
+                let rec = match &nft {
+                    Some(c) => match c.screen(view, k, rec)? {
+                        Some(r) => Some(r),
+                        None => continue,
+                    },
+                    None => rec,
+                };
                 if let Some(d) = load(view, k, rec, blocks)? {
                     m += rows.rows(&d).len() as u64;
                 }
@@ -2472,6 +2589,19 @@ pub mod test_hooks {
     pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
     pub(super) static KEY_STEPS: AtomicU64 = AtomicU64::new(0);
     pub(super) static BULK: AtomicBool = AtomicBool::new(true);
+    pub(super) static PRECHECK: AtomicBool = AtomicBool::new(true);
+    pub(super) static SKIPS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the narrowed NFT walk pre-checks each tx record before it loads the tx (the
+    /// default); off, it loads every key of the intersection (the plan before the check).
+    pub fn set_nft_precheck(on: bool) {
+        PRECHECK.store(on, Ordering::Relaxed);
+    }
+
+    /// Txs the NFT pre-check skipped (not loaded) so far in this process.
+    pub fn nft_skips() -> u64 {
+        SKIPS.load(Ordering::Relaxed)
+    }
 
     /// Txs loaded (decoded for their rows) so far in this process.
     pub fn tx_loads() -> u64 {
