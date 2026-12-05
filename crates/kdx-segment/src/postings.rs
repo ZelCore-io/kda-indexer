@@ -180,6 +180,18 @@ impl PostingsWriter {
         Ok(())
     }
 
+    /// Writes an already-encoded list as is (tests: a Delta list longer than the writer
+    /// would ever choose Delta for).
+    #[cfg(test)]
+    fn push_encoded(&mut self, entity: u64, bytes: &[u8], entries: u64) -> Result<()> {
+        self.f.write_all(bytes)?;
+        self.pos += bytes.len() as u64;
+        self.entities.push(entity);
+        self.offsets.push(self.pos);
+        self.entries += entries;
+        Ok(())
+    }
+
     /// Returns (entities, entries).
     pub fn finish(mut self) -> Result<(u64, u64)> {
         for e in &self.entities {
@@ -215,7 +227,9 @@ pub struct Postings {
 
 /// TxNums of one list, newest (largest) first. Delta and Elias-Fano lists are decoded whole
 /// and cut at the bound: both are short by construction (an Elias-Fano list holds at most
-/// `range_txs / 32` entries), and the Elias-Fano decode checks every stored length.
+/// `range_txs / 32` entries), and the Elias-Fano decode checks every stored length. The
+/// decoded list is shared (through the request's [`ListMemo`]), so a walk that re-seeks
+/// it pays a binary search, not a second decode.
 /// Roaring lists, the long ones, are walked lazily from the back, so a page of 10 from a list
 /// of a million entries touches about 10 of them.
 pub struct PostingIter {
@@ -225,7 +239,12 @@ pub struct PostingIter {
 }
 
 enum Inner {
-    Vec(Vec<u32>),
+    /// The decoded list and the window `[lo, hi)` still to walk.
+    Vec {
+        v: Arc<[u32]>,
+        lo: usize,
+        hi: usize,
+    },
     Roaring(RoaringIter),
 }
 
@@ -233,7 +252,13 @@ impl Iterator for PostingIter {
     type Item = u64;
     fn next(&mut self) -> Option<u64> {
         let v = match &mut self.inner {
-            Inner::Vec(v) => v.pop(),
+            Inner::Vec { v, lo, hi } => {
+                if *hi <= *lo {
+                    return None;
+                }
+                *hi -= 1;
+                Some(v[*hi])
+            }
             Inner::Roaring(it) => it.next(),
         }?;
         self.len = self.len.saturating_sub(1);
@@ -255,12 +280,12 @@ impl PostingIter {
     pub fn oldest_from(self, min: Option<u32>) -> Box<dyn Iterator<Item = u64>> {
         let base = self.base;
         match self.inner {
-            Inner::Vec(mut v) => {
-                if let Some(m) = min {
-                    let n = v.partition_point(|&x| x < m);
-                    v.drain(..n);
-                }
-                Box::new(v.into_iter().map(move |x| base + u64::from(x)))
+            Inner::Vec { v, lo, hi } => {
+                let lo = match min {
+                    Some(m) => lo + v[lo..hi].partition_point(|&x| x < m),
+                    None => lo,
+                };
+                Box::new((lo..hi).map(move |i| base + u64::from(v[i])))
             }
             Inner::Roaring(it) => {
                 let fwd = RoaringFwd::new(it.view, it.max, min.unwrap_or(0));
@@ -280,7 +305,9 @@ impl PostingIter {
     }
 }
 
-/// Decode the list in `b`, keeping values `<= max` (None = all).
+/// Decode the list in `b`, keeping values `<= max` (None = all): the read path of
+/// [`Postings::list_le_memo`] over loose bytes, for the encoding tests.
+#[cfg(test)]
 fn list_le(b: &[u8], max: Option<u32>, base: u64) -> Result<PostingIter> {
     let enc = *b.first().context("empty list")?;
     if enc == ENC_ROARING {
@@ -288,16 +315,34 @@ fn list_le(b: &[u8], max: Option<u32>, base: u64) -> Result<PostingIter> {
         let view = Arc::new(RoaringView::parse(backing, 1, b.len())?);
         return roaring_list(view, max, base);
     }
-    let mut v = decode_list(b)?;
-    if let Some(m) = max {
-        let n = v.partition_point(|&x| x <= m);
-        v.truncate(n);
-    }
-    Ok(PostingIter {
-        len: v.len(),
-        inner: Inner::Vec(v),
+    Ok(vec_list(decode_counted(b)?.into(), max, base))
+}
+
+/// A decoded (Delta or Elias-Fano) list cut at `max`: a binary search, no copy.
+fn vec_list(v: Arc<[u32]>, max: Option<u32>, base: u64) -> PostingIter {
+    let hi = max.map_or(v.len(), |m| v.partition_point(|&x| x <= m));
+    PostingIter {
+        len: hi,
+        inner: Inner::Vec { v, lo: 0, hi },
         base,
-    })
+    }
+}
+
+/// [`decode_list`] for the read path; tests count its calls and the entries decoded.
+fn decode_counted(b: &[u8]) -> Result<Vec<u32>> {
+    let v = decode_list(b)?;
+    #[cfg(test)]
+    DECODES.with(|d| {
+        let (n, e) = d.get();
+        d.set((n + 1, e + v.len() as u64));
+    });
+    Ok(v)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (lists decoded, entries decoded) by [`decode_counted`] on this thread.
+    static DECODES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 impl Postings {
@@ -442,16 +487,20 @@ impl Postings {
             return Ok(None);
         };
         let b = self.list_bytes(i)?;
-        if b.first() != Some(&ENC_ROARING) {
-            return Ok(Some(list_le(b, max_rel, self.first_txnum)?));
-        }
-        let a = self.offsets.select(i).context("offset")?;
-        let end = self.offsets.select(i + 1).context("offset")?;
         let key = MemoKey {
             range: memo.map_or(0, |m| m.1),
             family: self.family,
             entity,
         };
+        if b.first() != Some(&ENC_ROARING) {
+            let v = match memo {
+                Some((m, _)) => m.decoded(key, || Ok(decode_counted(b)?.into()))?,
+                None => decode_counted(b)?.into(),
+            };
+            return Ok(Some(vec_list(v, max_rel, self.first_txnum)));
+        }
+        let a = self.offsets.select(i).context("offset")?;
+        let end = self.offsets.select(i + 1).context("offset")?;
         let parse = || -> Result<Arc<RoaringView>> {
             let backing: Backing = self.map.clone();
             Ok(Arc::new(RoaringView::parse(
@@ -972,16 +1021,21 @@ pub struct MemoKey {
 /// Bytes one request may hold in a `ListMemo`.
 pub const MEMO_CAP: usize = 64 << 20;
 
-/// Per-request memo of parsed Roaring directories. Containers are walked in place, so
-/// there is nothing to decode and cache per container; what a re-seek repeats is the header
-/// parse (keys, cardinalities, offsets, prefix counts), and that is what is kept. Cheap to
-/// clone (shared). Entries past the cap are not kept; the walk then parses as without a memo.
+/// Per-request memo of parsed Roaring directories and decoded Delta / Elias-Fano lists.
+/// Roaring containers are walked in place, so there is nothing to decode and cache per
+/// container; what a re-seek repeats is the header parse (keys, cardinalities, offsets,
+/// prefix counts), and that is what is kept. A Delta or Elias-Fano list is decoded whole,
+/// so the decoded list is kept: a leapfrog walk re-seeks it once per few keys, and without
+/// the memo each seek would decode it again (quadratic in its length). Cheap to clone
+/// (shared). Both kinds share one byte cap per request; entries past the cap are not kept,
+/// and the walk then decodes as without a memo.
 #[derive(Clone, Default)]
 pub struct ListMemo(Arc<Mutex<MemoInner>>);
 
 #[derive(Default)]
 struct MemoInner {
     views: HashMap<MemoKey, Arc<RoaringView>>,
+    lists: HashMap<MemoKey, Arc<[u32]>>,
     bytes: usize,
     hits: u64,
     misses: u64,
@@ -1014,6 +1068,29 @@ impl ListMemo {
         if g.bytes + v.memo_size() <= MEMO_CAP {
             g.bytes += v.memo_size();
             g.views.insert(key, Arc::clone(&v));
+        }
+        Ok(v)
+    }
+
+    fn decoded(
+        &self,
+        key: MemoKey,
+        decode: impl FnOnce() -> Result<Arc<[u32]>>,
+    ) -> Result<Arc<[u32]>> {
+        {
+            let mut g = self.lock();
+            if let Some(v) = g.lists.get(&key).map(Arc::clone) {
+                g.hits += 1;
+                return Ok(v);
+            }
+        }
+        let v = decode()?;
+        let size = std::mem::size_of_val(&*v);
+        let mut g = self.lock();
+        g.misses += 1;
+        if g.bytes + size <= MEMO_CAP {
+            g.bytes += size;
+            g.lists.insert(key, Arc::clone(&v));
         }
         Ok(v)
     }
@@ -1316,6 +1393,161 @@ mod list_tests {
             vals.len()
         );
         assert!(page < full);
+    }
+
+    /// The posting seek on a stored list, for every encoding (delta, Elias-Fano and a Roaring
+    /// list across several containers): `list_le(e, Some(k))` gives the entries `<= k`
+    /// newest first, `oldest_from(Some(k))` the entries `>= k` oldest first, at the first
+    /// and the last entry, between entries (absent keys), below the first and past the last.
+    #[test]
+    fn seek_both_ways_on_every_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.pst");
+        let range_txs = 300_000u64;
+        let base = 1_000u64;
+        let lists: [(u64, Vec<u32>, u8); 3] = [
+            (2, vec![4, 9, 30, 31, 77], ENC_DELTA),
+            (5, (0..400u32).map(|i| 10 + i * 13).collect(), ENC_EF),
+            (
+                9,
+                (0..250_000u32).filter(|v| v % 5 == 1).collect(),
+                ENC_ROARING,
+            ),
+        ];
+        let mut w = PostingsWriter::create(&path, Family::Acct, range_txs).unwrap();
+        for (e, vals, _) in &lists {
+            w.push(*e, vals).unwrap();
+        }
+        w.finish().unwrap();
+        let p = Postings::open(&path, base).unwrap();
+        for (i, (e, vals, enc)) in lists.iter().enumerate() {
+            assert_eq!(p.list_bytes(i).unwrap()[0], *enc, "entity {e}");
+            let (first, last) = (vals[0], *vals.last().unwrap());
+            let mut ks = vec![0, first, first + 1, last - 1, last, last + 1, u32::MAX];
+            ks.extend(
+                vals.iter()
+                    .step_by(97)
+                    .flat_map(|&v| [v, v + 1, v.saturating_sub(1)]),
+            );
+            ks.extend([65_535, 65_536, 65_537, 131_071, 131_072]);
+            for k in ks {
+                let le: Vec<u64> = p.list_le(*e, Some(k)).unwrap().unwrap().take(3).collect();
+                let want: Vec<u64> = vals
+                    .iter()
+                    .rev()
+                    .filter(|&&v| v <= k)
+                    .take(3)
+                    .map(|&v| base + u64::from(v))
+                    .collect();
+                assert_eq!(le, want, "entity {e}: <= {k}");
+                let ge: Vec<u64> = p.list(*e).unwrap().oldest_from(Some(k)).take(3).collect();
+                let want: Vec<u64> = vals
+                    .iter()
+                    .filter(|&&v| v >= k)
+                    .take(3)
+                    .map(|&v| base + u64::from(v))
+                    .collect();
+                assert_eq!(ge, want, "entity {e}: >= {k}");
+            }
+        }
+        // An entity without a list has nothing to seek.
+        assert!(p.list_le(3, Some(10)).unwrap().is_none());
+    }
+
+    /// The cost of a leapfrog walk over a long decoded list: the walk re-seeks the list
+    /// every 9 keys (as `advance` does against a sparse partner), newest first through
+    /// `list_le_memo` and oldest first through `oldest_from`, on an Elias-Fano list and a
+    /// Delta list of over 30k entries. With the request's memo each list is decoded once
+    /// per walk, like the linear walk, and the walk reads the same entries; before the
+    /// memo kept decoded lists, each seek decoded the whole list again (quadratic).
+    #[test]
+    fn leapfrog_seeks_decode_each_list_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.pst");
+        let range_txs = 1_000_000u64;
+        let n = (range_txs / 32) as u32;
+        let ef: Vec<u32> = (0..n).map(|i| 3 + i * 31).collect();
+        let delta: Vec<u32> = (0..30_000u32).map(|i| 5 + i * 29).collect();
+        let mut raw = vec![ENC_DELTA];
+        put_u64(&mut raw, delta.len() as u64);
+        let mut prev = 0;
+        for &v in &delta {
+            put_u64(&mut raw, u64::from(v - prev));
+            prev = v;
+        }
+        let mut w = PostingsWriter::create(&path, Family::Acct, range_txs).unwrap();
+        w.push(4, &ef).unwrap();
+        w.push_encoded(7, &raw, delta.len() as u64).unwrap();
+        w.finish().unwrap();
+        let p = Postings::open(&path, 0).unwrap();
+        let decodes = || DECODES.with(|d| d.get());
+        for (e, vals, enc) in [(4u64, &ef, ENC_EF), (7, &delta, ENC_DELTA)] {
+            assert_eq!(p.list_bytes(p.find(e).unwrap()).unwrap()[0], enc);
+            let want: Vec<u64> = vals.iter().map(|&v| u64::from(v)).collect();
+
+            // Linear walks: one decode each way.
+            let (t, d0) = (std::time::Instant::now(), decodes());
+            let memo = ListMemo::new();
+            let mut down: Vec<u64> = p
+                .list_le_memo(e, None, Some((&memo, 0)))
+                .unwrap()
+                .unwrap()
+                .collect();
+            down.reverse();
+            let up: Vec<u64> = p
+                .list_le_memo(e, None, Some((&memo, 1)))
+                .unwrap()
+                .unwrap()
+                .oldest_from(None)
+                .collect();
+            let linear = (t.elapsed(), decodes().0 - d0.0, decodes().1 - d0.1);
+            assert_eq!((&down, &up), (&want, &want), "entity {e}: linear");
+
+            // Leapfrog walks: 8 steps, then a seek just past the last key read.
+            let (t, d0) = (std::time::Instant::now(), decodes());
+            let memo = ListMemo::new();
+            let (mut down, mut at) = (Vec::new(), None);
+            loop {
+                let it = p.list_le_memo(e, at, Some((&memo, 0))).unwrap().unwrap();
+                let before = down.len();
+                down.extend(it.take(8));
+                if down.len() == before {
+                    break;
+                }
+                match down.last().map(|&k| k as u32) {
+                    Some(0) => break,
+                    Some(k) => at = Some(k - 1),
+                    None => break,
+                }
+            }
+            down.reverse();
+            let (mut up, mut from) = (Vec::new(), 0u32);
+            loop {
+                let it = p.list_le_memo(e, None, Some((&memo, 1))).unwrap().unwrap();
+                let before = up.len();
+                up.extend(it.oldest_from(Some(from)).take(8));
+                if up.len() == before {
+                    break;
+                }
+                from = *up.last().unwrap() as u32 + 1;
+            }
+            let leap = (t.elapsed(), decodes().0 - d0.0, decodes().1 - d0.1);
+            assert_eq!((&down, &up), (&want, &want), "entity {e}: leapfrog");
+            eprintln!(
+                "entity {e} enc {enc} len {}: linear {:?} ({} decodes, {} entries), leapfrog {:?} ({} decodes, {} entries)",
+                vals.len(), linear.0, linear.1, linear.2, leap.0, leap.1, leap.2
+            );
+            // Each list decoded at most once per walk (two walks: down, up), and no more
+            // entries decoded than a small constant times the linear walks.
+            assert_eq!(linear.1, 2, "entity {e}");
+            assert!(leap.1 <= 2, "entity {e}: {} decodes for 2 walks", leap.1);
+            assert!(
+                leap.2 <= 2 * linear.2,
+                "entity {e}: {} entries vs {}",
+                leap.2,
+                linear.2
+            );
+        }
     }
 
     /// `segments check --deep`: the lazy Roaring walk of a written file equals the full

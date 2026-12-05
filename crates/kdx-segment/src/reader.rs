@@ -582,10 +582,25 @@ impl Segments {
         let first = self
             .last_txnum_below_height(min_height)
             .map_or(0, |t| t + 1);
+        self.postings_oldest_from_txnum_memo(f, entity, first, memo)
+    }
+
+    /// TxNums of `(f, entity)` at or above `first`, **oldest first** across ranges: the
+    /// ascending seek ("first entry >= `first`"). Ranges that end at or below `first` are
+    /// skipped without opening their lists, the range holding `first` is entered at it (a
+    /// Roaring list seeks its container, a decoded list is cut), and each list is walked
+    /// lazily. The descending seek ("first entry <= `max`") is [`Self::postings_from_memo`].
+    pub fn postings_oldest_from_txnum_memo<'a>(
+        &'a self,
+        f: Family,
+        entity: u64,
+        first: u64,
+        memo: Option<&'a ListMemo>,
+    ) -> impl Iterator<Item = Result<u64>> + 'a {
         self.ranges
             .iter()
             .enumerate()
-            .filter(move |(_, r)| r.info.end > min_height)
+            .filter(move |(_, r)| r.info.first_txnum.saturating_add(r.info.tx_count) > first)
             .flat_map(move |(ri, r)| {
                 let min_rel = first
                     .checked_sub(r.info.first_txnum)
