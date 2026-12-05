@@ -731,3 +731,58 @@ async fn posting_seeks_from_every_kind_of_key() {
         assert_eq!(le, want, "{fam:?} {e}: before {mid:?}");
     }
 }
+
+/// The ascending posting seek from a key that is not a stored tx, on the frozen fixture:
+/// Dave's coin txs at odd offsets make blocks on chain 1 alone at their heights, so the
+/// probe `(h, 0, 0)` has no chain-0 slot at `h` and the frozen part starts from the first
+/// TxNum of `h` (the fallback after the TxNum lookup). That first TxNum is the chain-1
+/// coinbase `(h, 1, 0)`, which is in the `coin.COINBASE` event list: the seek must return
+/// it first, then the rest of the list, oldest first.
+#[tokio::test]
+async fn posting_seek_from_a_key_without_a_stored_tx() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let view = fx
+        .store
+        .view(std::time::Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    let cb = view
+        .dict()
+        .find(DictKind::EventName, "coin.COINBASE")
+        .unwrap();
+    let cb = u64::from(cb);
+    let full: Vec<TxKey> = view
+        .postings_oldest_from(Family::Evt, cb, TxKey(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut probed = 0;
+    for i in (1..DAVE_COIN).step_by(2) {
+        let h = EVENTS_FORK + 5 + i;
+        if h >= FROZEN[2] {
+            break;
+        }
+        let first = TxKey::new(h, 1, 0);
+        assert!(full.contains(&first), "coinbase at {h}");
+        assert!(
+            !full.contains(&TxKey::new(h, 0, 0)),
+            "no chain-0 block at {h}"
+        );
+        let got: Vec<TxKey> = view
+            .postings_oldest_from(Family::Evt, cb, TxKey::new(h, 0, 0))
+            .unwrap()
+            .take(2)
+            .map(Result::unwrap)
+            .collect();
+        let want: Vec<TxKey> = full
+            .iter()
+            .copied()
+            .filter(|k| *k >= first)
+            .take(2)
+            .collect();
+        assert_eq!(got, want, "from ({h}, 0, 0)");
+        assert_eq!(got[0], first, "from ({h}, 0, 0)");
+        probed += 1;
+    }
+    assert!(probed >= 5, "frozen chain-1-only heights probed: {probed}");
+}
