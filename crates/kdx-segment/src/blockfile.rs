@@ -360,6 +360,46 @@ impl BlockFile {
         Ok(bytes)
     }
 
+    /// Records `idx` (copies) in the order given, for a read-ahead: a run of records in one
+    /// compressed row decompresses it once (a sorted batch reads each row once). `stop` is
+    /// asked before each row is decompressed; once it answers true, that record and every
+    /// later one is `None` (not read). Returns the records and the rows decompressed.
+    pub fn records_ahead(
+        &self,
+        idx: &[u64],
+        mut stop: impl FnMut() -> bool,
+    ) -> (Vec<Option<Result<Vec<u8>>>>, u64) {
+        let br = u64::from(self.header.block_records);
+        let mut out = Vec::with_capacity(idx.len());
+        let mut row: Option<(u64, Result<Vec<u8>>)> = None;
+        let mut rows = 0;
+        for &i in idx {
+            if i >= self.header.records {
+                out.push(Some(Err(anyhow::anyhow!(
+                    "record {i} past {}",
+                    self.header.records
+                ))));
+                continue;
+            }
+            let r = i / br;
+            if row.as_ref().is_none_or(|(x, _)| *x != r) {
+                if stop() {
+                    out.resize_with(idx.len(), || None);
+                    break;
+                }
+                rows += 1;
+                row = Some((r, self.row(r as usize)));
+            }
+            let rec = match row.as_ref().map(|(_, b)| b) {
+                Some(Ok(b)) => row_record(b, (i % br) as usize).map(<[u8]>::to_vec),
+                Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+                None => unreachable!("the row was just read"),
+            };
+            out.push(Some(rec));
+        }
+        (out, rows)
+    }
+
     /// Record `i` (copy).
     pub fn record(&self, i: u64) -> Result<Vec<u8>> {
         if i >= self.header.records {

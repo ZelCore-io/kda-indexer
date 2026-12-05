@@ -510,11 +510,48 @@ impl View {
             .prefetch(keys.into_iter().filter(|k| self.frozen(k.height())))?)
     }
 
+    /// [`Self::prefetch`] of the frozen tx records alone, not their blocks.
+    pub fn prefetch_txs(&self, keys: impl IntoIterator<Item = TxKey>) -> ApiResult<u64> {
+        Ok(self
+            .seg
+            .prefetch_txs(keys.into_iter().filter(|k| self.frozen(k.height())))?)
+    }
+
+    /// The frozen tx records of `keys`, in order, read ahead of a walk that then decodes
+    /// them one by one: the records of one compressed row decompress it once. Best effort:
+    /// `None` for a hot or missing key, a record that fails to read (the walk's own
+    /// [`Self::tx`] then gives the answer and the error), and every key once `until` has
+    /// passed (looked at before each row). A `Some` is what [`Self::tx`] answers.
+    pub fn txs_ahead(&self, keys: &[TxKey], until: Instant) -> Vec<Option<TxRecord>> {
+        let frozen: Vec<TxKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| self.frozen(k.height()))
+            .collect();
+        let (recs, _rows) = self.seg.txs_ahead(&frozen, || Instant::now() >= until);
+        #[cfg(feature = "test-hooks")]
+        test_hooks::TX_ROWS.fetch_add(_rows, Ordering::Relaxed);
+        let mut recs = recs.into_iter();
+        keys.iter()
+            .map(|k| {
+                if self.frozen(k.height()) {
+                    recs.next().flatten()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub fn tx(&self, k: TxKey) -> ApiResult<Option<TxRecord>> {
         let h = k.height();
         if self.frozen(h) {
             return match self.seg.txnum_of(k) {
-                Some(t) => Ok(self.seg.tx(t)?),
+                Some(t) => {
+                    #[cfg(feature = "test-hooks")]
+                    test_hooks::TX_ROWS.fetch_add(1, Ordering::Relaxed);
+                    Ok(self.seg.tx(t)?)
+                }
                 None => Ok(None),
             };
         }
@@ -1254,14 +1291,22 @@ fn and_chunk() -> usize {
 }
 
 /// Test seams of the `test-hooks` feature (enabled only by tests, through kdx-graphql's
-/// `test-hooks`; never in a release build): the chunk of the bulk intersection and a count
-/// of its probes. Both are process-wide: a test using them holds its own lock.
+/// `test-hooks`; never in a release build): the chunk of the bulk intersection, a count
+/// of its probes and a count of the tx rows decompressed. All three are process-wide: a test
+/// using them holds its own lock.
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     pub(super) static AND_CHUNK: AtomicUsize = AtomicUsize::new(super::AND_CHUNK);
     pub(super) static AND_PROBES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TX_ROWS: AtomicU64 = AtomicU64::new(0);
+
+    /// Compressed tx rows the view's frozen tx reads have decompressed so far in this
+    /// process: one per [`super::View::tx`], one per row of a [`super::View::txs_ahead`].
+    pub fn tx_rows() -> u64 {
+        TX_ROWS.load(Ordering::Relaxed)
+    }
 
     /// Sets the values [`super::View::frozen_and_any`] probes between two looks at the
     /// clock (at least 1; the default is 4,096).

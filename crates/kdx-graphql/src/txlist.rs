@@ -772,6 +772,101 @@ impl NftCheck {
     }
 }
 
+/// The most keys the narrowed NFT page walks read ahead at once ([`Ahead`]), as the count
+/// walk ([`COUNT_PREFETCH`]).
+const NFT_READ_AHEAD: usize = COUNT_PREFETCH;
+/// The first read-ahead batch of a page walk: a page the first candidates fill reads few
+/// records it does not need.
+const NFT_READ_AHEAD_FIRST: usize = 8;
+
+/// The keys of a narrowed NFT page walk ([`NftCheck`]) with their frozen tx records read
+/// ahead in batches, so that the cold reads of a sparse page overlap (one advisory
+/// read-ahead of the batch's compressed rows) and the records sharing a compressed row
+/// decompress it once, instead of one cold read and one decompress per key.
+///
+/// It yields what the key walk yields, in its order (an error in its place): only the
+/// records change from `None` to the record [`View::tx`] reads, which [`NftCheck::screen`]
+/// would read itself. A record the batch did not read (hot, missing, unreadable, or past
+/// `until`) stays `None` and the walk reads it as before, with its error. The batch grows
+/// from [`NFT_READ_AHEAD_FIRST`] keys, doubling up to [`NFT_READ_AHEAD`]: at most twice
+/// the keys walked plus the first batch are read ahead, and a page the first candidates
+/// fill reads little more than before. `on: false` passes the keys through one by one.
+/// The key walk is fused: a batch that ended it is not polled again.
+struct Ahead<'v, I> {
+    view: &'v View,
+    it: std::iter::Fuse<I>,
+    buf: std::collections::VecDeque<ApiResult<(TxKey, Option<TxRecord>)>>,
+    size: usize,
+    on: bool,
+    until: Instant,
+}
+
+impl<'v, I: Iterator<Item = ApiResult<(TxKey, Option<TxRecord>)>>> Ahead<'v, I> {
+    fn new(view: &'v View, it: I, on: bool, until: Instant) -> Self {
+        #[cfg(feature = "test-hooks")]
+        let on = on && test_hooks::READ_AHEAD.load(Ordering::Relaxed);
+        Ahead {
+            view,
+            it: it.fuse(),
+            buf: std::collections::VecDeque::new(),
+            size: NFT_READ_AHEAD_FIRST,
+            on,
+            until,
+        }
+    }
+
+    /// The next batch of keys (one key when off), with the records read ahead.
+    fn fill(&mut self) {
+        let n = if self.on { self.size } else { 1 };
+        while self.buf.len() < n {
+            match self.it.next() {
+                None => break,
+                Some(r) => {
+                    let failed = r.is_err();
+                    self.buf.push_back(r);
+                    if failed {
+                        break;
+                    }
+                }
+            }
+        }
+        if !self.on {
+            return;
+        }
+        self.size = (self.size * 2).min(NFT_READ_AHEAD);
+        let want: Vec<TxKey> = self
+            .buf
+            .iter()
+            .filter_map(|r| match r {
+                Ok((k, None)) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        // Advisory: a failed read-ahead leaves the reads to the walk.
+        let _ = self.view.prefetch_txs(want.iter().copied());
+        let mut recs = self.view.txs_ahead(&want, self.until).into_iter();
+        for r in self.buf.iter_mut() {
+            if let Ok((_, rec @ None)) = r {
+                *rec = recs.next().flatten();
+            }
+        }
+    }
+}
+
+impl<I: Iterator<Item = ApiResult<(TxKey, Option<TxRecord>)>>> Iterator for Ahead<'_, I> {
+    type Item = ApiResult<(TxKey, Option<TxRecord>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.buf.is_empty() {
+            self.fill();
+        }
+        self.buf.pop_front()
+    }
+}
+
 /// The `sndr` source of a sender spec (the view is sender-ready).
 fn resolve_sndr(view: &View, s: &SourceSpec) -> Src {
     let d = view.dict();
@@ -1681,7 +1776,8 @@ fn run_page_desc(
                 until: Some(deadline),
                 cb_first,
             };
-            'k: for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
+            let ks = keys(view, &src, filter, &caps, b)?;
+            'k: for (i, kr) in Ahead::new(view, ks, nft.is_some(), deadline).enumerate() {
                 past(deadline, i)?;
                 let (k, rec) = kr?;
                 let rec = match &nft {
@@ -1715,11 +1811,12 @@ fn run_page_desc(
             if let Some(asc) =
                 oldest_keys(view, &src, filter, &caps, from, cb_first, Some(deadline))?
             {
-                'a: for (i, kr) in asc.enumerate() {
+                let asc = asc.map(|kr| kr.map(|k| (k, None)));
+                'a: for (i, kr) in Ahead::new(view, asc, nft.is_some(), deadline).enumerate() {
                     past(deadline, i)?;
-                    let k = kr?;
+                    let (k, rec) = kr?;
                     let rec = match &nft {
-                        Some(c) => match c.screen(view, k, None)? {
+                        Some(c) => match c.screen(view, k, rec)? {
                             Some(r) => Some(r),
                             None => continue,
                         },
@@ -2595,6 +2692,13 @@ pub mod test_hooks {
     pub(super) static BULK: AtomicBool = AtomicBool::new(true);
     pub(super) static PRECHECK: AtomicBool = AtomicBool::new(true);
     pub(super) static SKIPS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static READ_AHEAD: AtomicBool = AtomicBool::new(true);
+
+    /// Whether the narrowed NFT page walks read their candidates' records ahead in batches
+    /// (the default); off, each record is read when the walk reaches its key.
+    pub fn set_nft_read_ahead(on: bool) {
+        READ_AHEAD.store(on, Ordering::Relaxed);
+    }
 
     /// Whether the narrowed NFT walk pre-checks each tx record before it loads the tx (the
     /// default); off, it loads every key of the intersection (the plan before the check).
