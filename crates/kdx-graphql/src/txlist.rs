@@ -198,6 +198,8 @@ pub fn load(
     rec: Option<TxRecord>,
     blocks: &mut Blocks,
 ) -> ApiResult<Option<Arc<TxData>>> {
+    #[cfg(feature = "test-hooks")]
+    test_hooks::LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let rec = match rec {
         Some(r) => r,
         None => match view.tx(k)? {
@@ -606,6 +608,9 @@ enum Src {
     Post(Family, u64),
     /// Keys in both posting lists (a merge-intersection of two newest-first walks).
     And((Family, u64), (Family, u64)),
+    /// Keys in the first posting list and in any of the others (an intersection with a
+    /// union, newest first; the others are never empty).
+    AndAny((Family, u64), Vec<(Family, u64)>),
     /// The copies of a request key, only the one at `(chain, height)` when given.
     Rk(Hash32, Option<(u8, u32)>),
     Block(u8, u32),
@@ -639,7 +644,34 @@ fn plan(view: &View, spec: &ListSpec) -> ApiResult<(Src, Rows)> {
         };
         return Ok((resolve_sndr(view, &spec.source), rows));
     }
-    Ok((resolve(view, &spec.source)?, spec.rows.clone()))
+    let src = resolve(view, &spec.source)?;
+    Ok((nft_narrowed(view, src, &spec.rows), spec.rows.clone()))
+}
+
+/// An account's NFT transfers (`transfers(accountName, isNFT: true)`) read only the account's
+/// txs that also hold a ledger `TRANSFER` event: the account postings intersected with the
+/// event-name postings of each trusted ledger's `TRANSFER`. Every NFT row is such an event in
+/// a tx the account postings hold, so the keys that give rows, their order and their
+/// cursors are the same; the txs without one are skipped before any is loaded. A store
+/// without a ledger `TRANSFER` event answers empty at once.
+fn nft_narrowed(view: &View, src: Src, rows: &Rows) -> Src {
+    let (Rows::Transfers { nft: true, .. }, Src::Post(Family::Acct, a)) = (rows, &src) else {
+        return src;
+    };
+    #[cfg(feature = "test-hooks")]
+    if !test_hooks::NARROWING.load(std::sync::atomic::Ordering::Relaxed) {
+        return src;
+    }
+    let d = view.dict();
+    let evs: Vec<(Family, u64)> = kdx_hot::nft::ledgers()
+        .iter()
+        .filter_map(|l| d.find(DictKind::EventName, &format!("{l}.TRANSFER")))
+        .map(|id| (Family::Evt, u64::from(id)))
+        .collect();
+    if evs.is_empty() {
+        return Src::Empty;
+    }
+    Src::AndAny((Family::Acct, *a), evs)
 }
 
 /// The `sndr` source of a sender spec (the view is sender-ready).
@@ -887,8 +919,11 @@ fn oldest_keys<'v>(
     from: Option<TxKey>,
     cb_first: bool,
 ) -> ApiResult<Option<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>> {
-    let Src::Post(fam, entity) = *src else {
-        return Ok(None);
+    // An account's NFT transfers read the whole account list oldest first, as before it
+    // was narrowed: the rows filter drops the txs without one.
+    let (fam, entity) = match *src {
+        Src::Post(fam, entity) | Src::AndAny((fam, entity), _) => (fam, entity),
+        _ => return Ok(None),
     };
     if cb_first {
         return Ok(None);
@@ -952,6 +987,27 @@ fn keys<'v>(
                 IntersectDesc::with_until(
                     view.postings(*fa, *ea, q)?,
                     view.postings(*fb, *eb, q)?,
+                    b.until,
+                )
+                .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
+                .map(|r| r.map(|k| (k, None))),
+            )
+        }
+        Src::AndAny((fa, ea), others) => {
+            let q = PostingQuery {
+                min_height: min_h,
+                max_height: max_h,
+                chain: f.chain,
+                before: b.upto.map(through_tx),
+            };
+            let mut any = Vec::with_capacity(others.len());
+            for (fb, eb) in others {
+                any.push(view.postings(*fb, *eb, q)?);
+            }
+            Box::new(
+                IntersectDesc::with_until(
+                    view.postings(*fa, *ea, q)?,
+                    UnionDesc::new(any),
                     b.until,
                 )
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
@@ -1036,6 +1092,58 @@ struct IntersectDesc<A, B> {
     done: bool,
     until: Option<Instant>,
     steps: usize,
+}
+
+/// Keys in any of several newest-first walks, newest first, each once. An error passes
+/// through and ends the walk.
+struct UnionDesc<I> {
+    heads: Vec<(Option<TxKey>, I)>,
+    done: bool,
+}
+
+impl<I: Iterator<Item = ApiResult<TxKey>>> UnionDesc<I> {
+    fn new(walks: Vec<I>) -> Self {
+        UnionDesc {
+            heads: walks.into_iter().map(|w| (None, w)).collect(),
+            done: false,
+        }
+    }
+}
+
+impl<I: Iterator<Item = ApiResult<TxKey>>> Iterator for UnionDesc<I> {
+    type Item = ApiResult<TxKey>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut top: Option<TxKey> = None;
+        for (head, walk) in &mut self.heads {
+            if head.is_none() {
+                match walk.next() {
+                    Some(Ok(k)) => *head = Some(k),
+                    Some(Err(e)) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(k) = *head {
+                top = Some(top.map_or(k, |t| t.max(k)));
+            }
+        }
+        let Some(top) = top else {
+            self.done = true;
+            return None;
+        };
+        for (head, _) in &mut self.heads {
+            if *head == Some(top) {
+                *head = None;
+            }
+        }
+        Some(Ok(top))
+    }
 }
 
 impl<A, B> IntersectDesc<A, B> {
@@ -1172,6 +1280,26 @@ pub fn run_page(
     ))
 }
 
+/// `f` with its lowest height raised to the network's events fork when the rows are
+/// transfers. A transfer row (fungible or NFT) is a `TRANSFER` event of the tx output, and
+/// chainweb emits no events below that fork, so no tx there gives a row: the walk skips
+/// those keys before loading any, and answers the same rows, order and cursors. An account
+/// with a long pre-events history (a miner's coinbase txs, gas-only txs) no longer loads
+/// each of them for nothing (`last: 1` read them all before its first row). A network this
+/// build has no fork heights for keeps `f`.
+fn events_floor(view: &View, rows: &Rows, f: KeyFilter) -> KeyFilter {
+    if !matches!(rows, Rows::Transfers { .. }) {
+        return f;
+    }
+    let Some(forks) = kdx_decode::receivers::network_forks(&view.genesis.network) else {
+        return f;
+    };
+    KeyFilter {
+        min_h: opt_max(f.min_h, Some(forks.events)),
+        ..f
+    }
+}
+
 /// One page of `spec` in the newest-first walk.
 fn run_page_desc(
     view: &View,
@@ -1189,6 +1317,7 @@ fn run_page_desc(
     };
     let (src, rows) = plan(view, spec)?;
     let caps = Caps::of(view, &spec.filter)?;
+    let filter = events_floor(view, &rows, spec.filter);
     let mut blocks = Blocks::default();
     let mut walked: Vec<(String, Item)> = Vec::new();
     match page.dir {
@@ -1199,7 +1328,7 @@ fn run_page_desc(
                 until: Some(deadline),
                 cb_first,
             };
-            'k: for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+            'k: for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
                 past(deadline, i)?;
                 let (k, rec) = kr?;
                 let Some(d) = load(view, k, rec, &mut blocks)? else {
@@ -1222,8 +1351,7 @@ fn run_page_desc(
             // A plain posting list reads from the cursor (or its oldest row) towards the
             // newest end and stops at the page: `last: N` costs N rows plus the rows the
             // filters drop, however far the newest row is (gql.transfers:1000551).
-            if let Some(asc) =
-                oldest_keys(view, &src, spec.filter, &caps, cur.map(|c| c.key), cb_first)?
+            if let Some(asc) = oldest_keys(view, &src, filter, &caps, cur.map(|c| c.key), cb_first)?
             {
                 'a: for (i, kr) in asc.enumerate() {
                     past(deadline, i)?;
@@ -1252,7 +1380,7 @@ fn run_page_desc(
                 cb_first,
             };
             let mut ks = Vec::new();
-            for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+            for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
                 past(deadline, i)?;
                 let (k, _) = kr?;
                 if cur.is_some_and(|c| rank(k, cb_first) < c.key) {
@@ -1402,6 +1530,9 @@ pub fn count(
     }
     let until = count_until(until, Instant::now(), window);
     let caps = Caps::of(view, &spec.filter)?;
+    // The stored counts above read the request's own filter; the walk starts at the
+    // events fork like the page walks (exact for the same reason: no row below it).
+    let filter = events_floor(view, &rows, spec.filter);
     let mut blocks = Blocks::default();
     let mut n = 0u64;
     // The key walk reads the clock every `CHECK_EVERY` keys; a decoding walk also reads it
@@ -1428,7 +1559,7 @@ pub fn count(
             }
             Ok(m)
         };
-    for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+    for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
         if i % every == every - 1 && Instant::now() >= until {
             return Err(ApiError::Deadline);
         }
@@ -2073,6 +2204,28 @@ pub fn name_arg<'a>(name: &str, s: &'a str) -> async_graphql::Result<&'a str> {
     Ok(s)
 }
 
+/// Test seams of the `test-hooks` feature (enabled for this crate's own tests only, never in
+/// a release build): a count of the txs [`load`] reads, and a switch that turns the
+/// `isNFT` narrowing off so a test can compare both plans on one store. Both are
+/// process-wide: a test using them holds its own lock.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
+
+    /// Txs loaded (decoded for their rows) so far in this process.
+    pub fn tx_loads() -> u64 {
+        LOADS.load(Ordering::Relaxed)
+    }
+
+    /// Whether `transfers(accountName, isNFT: true)` reads the narrowed plan (the default).
+    pub fn set_nft_narrowing(on: bool) {
+        NARROWING.store(on, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2294,6 +2447,52 @@ mod intersect_tests {
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect();
         assert_eq!(got, vec![Ok(500)]);
+    }
+
+    fn union(walks: Vec<Vec<ApiResult<TxKey>>>) -> Vec<Result<u64, String>> {
+        UnionDesc::new(walks.into_iter().map(Vec::into_iter).collect())
+            .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    /// The union of newest-first walks is newest first with each key once, however many
+    /// walks hold it (a tx with `TRANSFER` events of two or three trusted ledgers); empty
+    /// walks are skipped, and an error ends the walk.
+    #[test]
+    fn union_of_descending_streams() {
+        let ok = |v: &[u64]| v.iter().map(|&k| Ok(k)).collect::<Vec<_>>();
+        assert_eq!(union(vec![]), ok(&[]));
+        assert_eq!(union(vec![keys(&[]), keys(&[])]), ok(&[]));
+        assert_eq!(union(vec![keys(&[9, 4, 1])]), ok(&[9, 4, 1]));
+        assert_eq!(
+            union(vec![keys(&[9, 7, 3]), keys(&[]), keys(&[8, 7, 2])]),
+            ok(&[9, 8, 7, 3, 2])
+        );
+        assert_eq!(
+            union(vec![keys(&[6, 5]), keys(&[6, 4]), keys(&[6, 5, 4])]),
+            ok(&[6, 5, 4])
+        );
+        let mut b = keys(&[8]);
+        b.push(Err(ApiError::Deadline));
+        b.extend(keys(&[1]));
+        let r = union(vec![keys(&[9, 7, 5]), b]);
+        assert_eq!(&r[..2], &ok(&[9, 8])[..]);
+        assert!(r[2].is_err());
+        assert_eq!(r.len(), 3);
+    }
+
+    /// Intersected with an account list, the union keeps the account's keys held by any
+    /// walk, each once.
+    #[test]
+    fn intersection_with_a_union() {
+        let any = UnionDesc::new(vec![
+            keys(&[9, 6, 3]).into_iter(),
+            keys(&[9, 5, 3]).into_iter(),
+        ]);
+        let got: Vec<_> = IntersectDesc::new(keys(&[9, 8, 5, 3, 2]).into_iter(), any)
+            .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
+            .collect();
+        assert_eq!(got, vec![Ok(9), Ok(5), Ok(3)]);
     }
 }
 
