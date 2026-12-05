@@ -24,14 +24,25 @@ fn canon_rows(c: u8, n: u64) -> Vec<Value> {
         .collect()
 }
 
+/// How a side's walk pages of chain 3 misbehave (the class's own reads, not its count reads).
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// Every page is empty and says a next page, with a new cursor each time.
+    Empty,
+    /// Every page is the first one and gives the same cursor.
+    Repeat,
+}
+
 /// A GraphQL side: the record's walk (no `c` variable) lists `rows` and counts `total`; the
-/// class's per-chain reads list the chain's rows and count them, or `counts`' value (on the
-/// walk's pages, `moved`'s count on its chain).
+/// class's per-chain reads list the chain's rows (an edge's `kdxChain` puts it on another
+/// chain's list than its own `chainId`) and count them, or `counts`' value (on the walk's
+/// pages, `moved`'s count on its chain); `fault` on chain 3's walk pages.
 fn side(
     rows: Vec<Value>,
     total: u64,
     counts: HashMap<u8, u64>,
     moved: Option<(u8, u64)>,
+    fault: Option<Fault>,
 ) -> impl Fn(&Value) -> Value + Clone + Send + Sync {
     move |req: &Value| {
         let v = &req["variables"];
@@ -45,7 +56,7 @@ fn side(
                 assert_eq!(v["a"], json!("k:alice"));
                 let l: Vec<Value> = rows
                     .iter()
-                    .filter(|r| r["node"]["chainId"] == json!(c))
+                    .filter(|r| r.get("kdxChain").unwrap_or(&r["node"]["chainId"]) == &json!(c))
                     .cloned()
                     .collect();
                 let n = counts
@@ -61,6 +72,22 @@ fn side(
             }
             None => (rows.clone(), total),
         };
+        if v["c"] == json!("3") && first > 1 {
+            match fault {
+                Some(Fault::Empty) => {
+                    return json!({"data": {"transfers": {"totalCount": count,
+                        "pageInfo": {"hasNextPage": true, "endCursor": (at + 1).to_string()},
+                        "edges": []}}});
+                }
+                Some(Fault::Repeat) => {
+                    let page: Vec<Value> = list.iter().take(first).cloned().collect();
+                    return json!({"data": {"transfers": {"totalCount": count,
+                        "pageInfo": {"hasNextPage": true, "endCursor": "0"},
+                        "edges": page}}});
+                }
+                None => {}
+            }
+        }
         let page: Vec<Value> = list.iter().skip(at).take(first).cloned().collect();
         let end = at + page.len();
         json!({"data": {"transfers": {"totalCount": count,
@@ -69,8 +96,9 @@ fn side(
     }
 }
 
-/// One record: ours and stock as `side`s, the node's canonical blocks, the class's run budget
-/// (`None`: the default) and the record's bound (`u64::MAX`: live).
+/// One record: ours and stock as `side`s, the node's canonical blocks and the headers it
+/// holds by hash, the class's run budget and stock read cap (`None`: the defaults), the
+/// record's bound (`u64::MAX`: live) and how many times the record is compared in one run.
 struct Case {
     ours: Vec<Value>,
     ours_counts: HashMap<u8, u64>,
@@ -79,11 +107,25 @@ struct Case {
     stock_counts: HashMap<u8, u64>,
     nb: u64,
     canon: HashMap<(u8, u64), String>,
+    headers: HashMap<(u8, u64), Vec<Value>>,
+    /// The node's branch answers nothing above this height (the cut read again).
+    branch_top: Option<u64>,
+    stock_fault: Option<Fault>,
     stock_moved: Option<(u8, u64)>,
     /// Call the class directly (not through the count walk); the note is its result.
     direct: bool,
     budget: Option<usize>,
+    stock_reads: Option<usize>,
     record_height: u64,
+    repeat: usize,
+}
+
+/// The node's header of block `hash` at (`c`, `h`), as its header-by-hash route answers it.
+fn head(c: u8, h: u64, hash: &str) -> ((u8, u64), Vec<Value>) {
+    (
+        (c, h),
+        vec![json!({"hash": hash, "height": h, "chainId": c})],
+    )
 }
 
 /// The explained shape: ours 30 rows on chain 0 and 20 on chain 3; stock the same plus two
@@ -106,10 +148,17 @@ fn base() -> Case {
         stock_counts: HashMap::new(),
         nb: 52,
         canon,
+        headers: [head(3, 105, "O3-105"), head(3, 110, "O3-110")]
+            .into_iter()
+            .collect(),
+        branch_top: None,
+        stock_fault: None,
         stock_moved: None,
         direct: false,
         budget: None,
+        stock_reads: None,
         record_height: u64::MAX,
+        repeat: 1,
     }
 }
 
@@ -120,11 +169,20 @@ async fn run(k: Case) -> (Vec<String>, Vec<DiffEntry>, String) {
     let node = NodeMock {
         tip: 1000,
         canon: k.canon,
+        headers: k.headers,
+        branch_top: k.branch_top,
         ..NodeMock::default()
     };
     let nu = node_server(node).await;
-    let au = ours_fn_server(side(k.ours, k.na, k.ours_counts, None)).await;
-    let bu = ours_fn_server(side(k.stock, k.nb, k.stock_counts, k.stock_moved)).await;
+    let au = ours_fn_server(side(k.ours, k.na, k.ours_counts, None, None)).await;
+    let bu = ours_fn_server(side(
+        k.stock,
+        k.nb,
+        k.stock_counts,
+        k.stock_moved,
+        k.stock_fault,
+    ))
+    .await;
     let ops = dir.path().join("ops");
     std::fs::create_dir_all(&ops).unwrap();
     let q = "query QH7($accountName: String, $first: Int, $after: String) { \
@@ -141,6 +199,10 @@ async fn run(k: Case) -> (Vec<String>, Vec<DiffEntry>, String) {
     if let Some(b) = k.budget {
         ctx.orphan_count_rows
             .store(b, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(r) = k.stock_reads {
+        ctx.orphan_count_stock_reads
+            .store(r, std::sync::atomic::Ordering::Relaxed);
     }
     let op = ctx.gql.ops.iter().find(|o| o.stem == "QH7").unwrap();
     let (ta, tb) = (&ctx.targets["a"], &ctx.targets["b"]);
@@ -159,27 +221,31 @@ async fn run(k: Case) -> (Vec<String>, Vec<DiffEntry>, String) {
             .await;
         return (Vec::new(), Vec::new(), format!("{r:?}"));
     }
-    let mut d = vec![DiffEntry {
-        path: TOTAL.into(),
-        kind: DiffKind::Changed,
-        a: Some(json!(k.na)),
-        b: Some(json!(k.nb)),
-    }];
-    let mut note = None;
-    let mut st = Reads::default();
-    ctx.gql_count_walk(
-        ta,
-        tb,
-        op,
-        &vars,
-        &mut d,
-        &mut note,
-        7_000_000,
-        k.record_height,
-        &mut st,
-    )
-    .await;
-    (c3_unexplained(&ctx, &d), d, note.unwrap_or_default())
+    let mut last = None;
+    for _ in 0..k.repeat {
+        let mut d = vec![DiffEntry {
+            path: TOTAL.into(),
+            kind: DiffKind::Changed,
+            a: Some(json!(k.na)),
+            b: Some(json!(k.nb)),
+        }];
+        let mut note = None;
+        let mut st = Reads::default();
+        ctx.gql_count_walk(
+            ta,
+            tb,
+            op,
+            &vars,
+            &mut d,
+            &mut note,
+            7_000_000,
+            k.record_height,
+            &mut st,
+        )
+        .await;
+        last = Some((c3_unexplained(&ctx, &d), d, note.unwrap_or_default()));
+    }
+    last.expect("one record at least")
 }
 
 /// Stays a capped count difference, the class's reason holding `why`.
@@ -198,8 +264,7 @@ fn refused(r: &(Vec<String>, Vec<DiffEntry>, String), why: &str) {
 }
 
 /// Every stock-only row in a block the node does not hold canonical at its height, and
-/// stock's count less ours exactly those rows: explained, also when stock's list omits a
-/// canonical row its count holds.
+/// stock's count less ours exactly those rows: explained.
 #[tokio::test]
 async fn orphan_transfer_count_explained_when_every_extra_row_is_an_orphan() {
     let (un, d, note) = run(base()).await;
@@ -215,19 +280,161 @@ async fn orphan_transfer_count_explained_when_every_extra_row_is_an_orphan() {
     assert!(d
         .iter()
         .all(|e| e.path != TOTAL && e.path != COUNT_WALK_CAPPED_PATH));
+}
 
-    // Stock's list omits a canonical row its count still holds.
+/// Stock's list omits a canonical row its count still holds: its list does not cover its
+/// count, so nothing is explained (a diff).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_when_stock_omits_a_counted_row() {
     let mut k = base();
     k.stock
         .retain(|r| r["node"]["blockHash"] != json!("B3-102"));
     k.stock_counts.insert(3, 22);
-    let (un, d, note) = run(k).await;
-    assert!(un.is_empty(), "{un:?} {note}");
-    let hit = d
+    refused(
+        &run(k).await,
+        "stock counts 22 on chain 3 and its list leaves out 1 of ours' rows",
+    );
+}
+
+/// Review H1: ours lacks canonical row X (alone in its block); stock's paging skips X and
+/// lists its one orphan row twice, so the counts balance. A row listed twice refuses.
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_row_stock_lists_twice() {
+    let mut k = base();
+    k.ours.retain(|r| r["node"]["blockHash"] != json!("B3-107"));
+    k.na = 49;
+    k.stock = k.ours.clone();
+    k.stock.push(row(3, 5, "O3-105"));
+    k.stock.push(row(3, 5, "O3-105"));
+    k.stock_counts.insert(3, 21);
+    k.nb = 51;
+    refused(
+        &run(k).await,
+        "stock lists row (O3-105, rk3-0005, 0) on chain 3 twice",
+    );
+    // Ours listing a row twice refuses too.
+    let mut k = base();
+    k.ours.push(row(3, 2, "B3-102"));
+    k.ours_counts.insert(3, 21);
+    k.na = 51;
+    k.stock.push(row(3, 2, "B3-102"));
+    k.stock_counts.insert(3, 23);
+    k.nb = 53;
+    refused(
+        &run(k).await,
+        "ours lists row (B3-102, rk3-0002, 0) on chain 3 twice",
+    );
+}
+
+/// Review M1: ours lacks canonical row B3-107; stock lists it at height 108, where the node's
+/// canonical block is another. The node's own height of the block (107) is used, so a diff.
+/// A stock-only block the node does not know refuses too.
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_block_at_a_height_the_node_does_not_give() {
+    let mut k = base();
+    k.ours.retain(|r| r["node"]["blockHash"] != json!("B3-107"));
+    k.na = 49;
+    k.stock = k.ours.clone();
+    let mut x = row(3, 7, "B3-107");
+    x["node"]["height"] = json!(108);
+    k.stock.push(x);
+    k.nb = 50;
+    k.canon.insert((3, 108), "B3-108".into());
+    k.headers.extend([head(3, 107, "B3-107")]);
+    refused(
+        &run(k).await,
+        "stock's block B3-107 on chain 3 is at height 107 on the node, not 108",
+    );
+
+    let mut k = base();
+    k.headers.remove(&(3, 110));
+    refused(
+        &run(k).await,
+        "stock's block O3-110 on chain 3 is unknown to the node",
+    );
+}
+
+/// Stock lists more rows outside ours' blocks than its count is above ours' (review L1).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_more_orphan_rows_than_the_gap() {
+    let mut k = base();
+    k.stock.push(row(3, 12, "O3-112"));
+    k.stock_counts.insert(3, 22);
+    k.canon.insert((3, 112), "B3-112".into());
+    k.headers.extend([head(3, 112, "O3-112")]);
+    refused(
+        &run(k).await,
+        "stock counts 2 more than ours on chain 3 but lists 3 rows",
+    );
+}
+
+/// A row of another chain in chain 3's list (review L1).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_row_of_another_chain() {
+    let mut k = base();
+    let i = k
+        .stock
         .iter()
-        .find(|e| e.path == ORPHAN_TRANSFER_COUNT_PATH)
+        .position(|r| r["node"]["blockHash"] == json!("O3-110"))
         .unwrap();
-    assert_eq!(hit.b.as_ref().unwrap()["stockOmits"], json!(1));
+    k.stock[i]["node"]["chainId"] = json!("4");
+    k.stock[i]["kdxChain"] = json!("3");
+    refused(&run(k).await, "chain 3's list holds a row of chain 4");
+}
+
+/// The node's cut read again on both tries of the proof (review L1).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_when_the_cut_moves_twice() {
+    let mut k = base();
+    k.branch_top = Some(100);
+    refused(
+        &run(k).await,
+        "the node's cut moved during the proof, twice",
+    );
+}
+
+/// Stock lists far more rows than it counts on a chain: the walk stops past its cap
+/// (review L1).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_list_past_the_walk_cap() {
+    let mut k = base();
+    k.stock
+        .extend((0..5_200).map(|i| row(3, 1_000 + i, &format!("O3-{}", 2_000 + i))));
+    k.stock_counts.insert(3, 22);
+    refused(&run(k).await, "b lists more than 5100 rows on chain 3");
+}
+
+/// A side whose walk makes no progress: an empty page that says a next page, or a cursor
+/// given again (review L2).
+#[tokio::test]
+async fn orphan_transfer_count_refuses_a_walk_without_progress() {
+    let mut k = base();
+    k.stock_fault = Some(Fault::Empty);
+    refused(
+        &run(k).await,
+        "b answered an empty page with a next page on chain 3",
+    );
+    let mut k = base();
+    k.stock_fault = Some(Fault::Repeat);
+    refused(&run(k).await, "b gave cursor \"0\" twice on chain 3");
+}
+
+/// The class's stock read cap spent by an earlier record of the run stops later ones
+/// (review M2).
+#[tokio::test]
+async fn orphan_transfer_count_stock_read_cap_stops_further_records() {
+    // One record reads stock 21 times (20 chain counts, one page of chain 3).
+    let mut k = base();
+    k.stock_reads = Some(21);
+    let (un, _, note) = run(k).await;
+    assert!(un.is_empty(), "{note}");
+    let mut k = base();
+    k.stock_reads = Some(25);
+    k.repeat = 2;
+    refused(
+        &run(k).await,
+        "the class's stock read cap (200 a run) is reached",
+    );
 }
 
 /// A stock-only row whose block is the node's canonical one at its height: a diff.

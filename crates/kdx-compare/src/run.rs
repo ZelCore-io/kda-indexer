@@ -801,6 +801,9 @@ pub struct Ctx {
     /// Rows the orphan transfer count class may still read this run
     /// ([`orphan_counts::ORPHAN_COUNT_RUN_ROWS`]).
     pub(crate) orphan_count_rows: std::sync::atomic::AtomicUsize,
+    /// Stock reads the orphan transfer count class may still make this run
+    /// ([`orphan_counts::ORPHAN_COUNT_STOCK_READS`]).
+    pub(crate) orphan_count_stock_reads: std::sync::atomic::AtomicUsize,
     /// REST replica differences the node referee may still check this run
     /// ([`replica_referee::REST_REFEREE_RUN_CHECKS`]).
     pub(crate) rest_referee_checks: std::sync::atomic::AtomicUsize,
@@ -889,6 +892,9 @@ impl Ctx {
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
             orphan_count_rows: std::sync::atomic::AtomicUsize::new(
                 orphan_counts::ORPHAN_COUNT_RUN_ROWS,
+            ),
+            orphan_count_stock_reads: std::sync::atomic::AtomicUsize::new(
+                orphan_counts::ORPHAN_COUNT_STOCK_READS,
             ),
             rest_referee_checks: std::sync::atomic::AtomicUsize::new(
                 replica_referee::REST_REFEREE_RUN_CHECKS,

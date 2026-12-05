@@ -15,23 +15,31 @@
 //!   [`CHAIN_WALK_ROWS`] (a larger chain is not walked: "too large");
 //! - the rows those chains need fit what is left of the class's run budget
 //!   ([`ORPHAN_COUNT_RUN_ROWS`], taken before any walk; "budget exhausted" otherwise);
+//! - the class's stock read cap for the run ([`ORPHAN_COUNT_STOCK_READS`]) covers every stock
+//!   read it makes, count reads and walk pages alike ("stock read cap" otherwise);
 //! - on each such chain ours lists exactly its count, both counts stay the same on every page,
-//!   and every stock row in a block ours lists is one of ours' rows there (by block and
-//!   request key, as often as ours lists it);
+//!   no page of either side is empty with a next page, no cursor comes twice, and every stock
+//!   row in a block ours lists is one of ours' rows there (by block and request key, as often
+//!   as ours lists it);
+//! - no side lists one row twice (a row is its block hash, request key and `orderIndex`), and
+//!   stock's list leaves out none of ours' rows, so stock lists exactly its count: a list that
+//!   does not cover its own count is not used to explain that count (seen 2026-12-05: a whole
+//!   canonical block missing from stock's pages yet in its count);
 //! - the stock rows in blocks ours does not list number exactly stock's count less ours' on
 //!   that chain, so over all chains stock's count less ours' is exactly the number of such rows;
-//! - every such block, at most [`MAX_ORPHAN_BLOCKS`] a compare, is not the node's canonical
-//!   header at its own (chain, height) on the branch of the node's cut
+//! - every such block, at most [`MAX_ORPHAN_BLOCKS`] a compare, is known to the node by its
+//!   hash on that chain at the height stock gives it ([`Ctx::h7_block_height`]), and is not the
+//!   node's canonical header at that (chain, height) on the branch of the node's cut
 //!   ([`Ctx::canonical_reread`]; one cut for the whole proof, started over once when the cut is
-//!   read again, a second re-read refuses). Stock's own word on canonicity is not used.
+//!   read again, a second re-read refuses). Stock's word is used for neither the block's
+//!   height nor its canonicity: a block the node does not know, or knows at another height,
+//!   refuses.
 //!
-//! Stock's list may omit rows ours lists (seen 2026-12-05: a whole canonical block missing
-//! from stock's pages yet in its count); that does not change the count proof and is recorded
-//! in the hit. Every node read goes through the node client, the compare's node read cap and
-//! the run's node budget, and each canonical lookup takes one step of the orphan classes' run
-//! cap ([`super::orphan_blocks::ORPHAN_CLASS_RUN_READS`]). Each page read of ours or stock
-//! takes one read of the run's read budget, as the count walk's pages do. Anything else keeps
-//! the difference, with why in the record's note.
+//! Every node read goes through the node client, the compare's node read cap and the run's
+//! node budget, and each header-by-hash and canonical lookup takes one step of the orphan
+//! classes' run cap ([`super::orphan_blocks::ORPHAN_CLASS_RUN_READS`]). Each page read of ours
+//! or stock takes one read of the run's read budget, as the count walk's pages do. Anything
+//! else keeps the difference, with why in the record's note.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -45,11 +53,15 @@ use crate::graphql_window::{text, Reads, OURS_PAGE_CAP};
 pub(crate) const ORPHAN_TRANSFER_COUNT_PATH: &str = "/~graphql-orphan-transfer-count";
 /// The largest count, per side, of a chain the class walks (the live count walk's own cap).
 pub(crate) const CHAIN_WALK_ROWS: u64 = 5_000;
-/// Rows the class may read in one run, both sides together, each per-chain count read
-/// counting as one row: 20,000, four chains at the per-chain cap (about 200 page reads, the
-/// oracle paced at one read a second). Taken for a whole record
-/// before its walks start, and not given back.
+/// Rows the class may walk in one run, both sides together, each per-chain count read
+/// counting as one row: 20,000, four chains at the per-chain cap. Taken for a whole record
+/// before its walks start, and not given back. It bounds ours' reads; stock's are bounded by
+/// [`ORPHAN_COUNT_STOCK_READS`].
 pub(crate) const ORPHAN_COUNT_RUN_ROWS: usize = 20_000;
+/// Stock reads the class may make in one run, its count reads (one a chain) and walk pages
+/// together: 200, the class's worst case on stock in a run, about three and a half minutes of
+/// the oracle at one read a second. Each is taken as the read is made, and not given back.
+pub(crate) const ORPHAN_COUNT_STOCK_READS: usize = 200;
 /// Distinct stock blocks one compare referees on the node.
 pub(crate) const MAX_ORPHAN_BLOCKS: usize = 50;
 
@@ -65,28 +77,30 @@ fn split_doc(fungible: bool) -> String {
         "query KdxOrphanTransferCount($a: String!, $c: String!{fd}, $first: Int, $after: \
          String) {{ transfers(accountName: $a, chainId: $c{fa}, first: $first, after: $after) \
          {{ totalCount pageInfo {{ hasNextPage endCursor }} edges {{ cursor node {{ requestKey \
-         chainId height blockHash }} }} }} }}"
+         chainId height blockHash orderIndex }} }} }} }}"
     )
 }
 
-/// A walked row: (request key, block hash, height), its chain checked to be `c`.
-fn row_key(e: &Value, c: u8) -> Result<(String, String, u64), String> {
+/// A walked row: (request key, block hash, height, `orderIndex`), its chain checked to be
+/// `c`.
+fn row_key(e: &Value, c: u8) -> Result<(String, String, u64, String), String> {
     let n = e.get("node").unwrap_or(e);
     let s = |f: &str| n.get(f).and_then(text);
-    let (Some(rk), Some(bh), Some(h), Some(rc)) = (
+    let (Some(rk), Some(bh), Some(h), Some(rc), Some(oi)) = (
         s("requestKey"),
         s("blockHash"),
         s("height").and_then(|h| h.parse::<u64>().ok()),
         s("chainId"),
+        s("orderIndex"),
     ) else {
         return Err(format!(
-            "a row without requestKey, blockHash, height or chainId: {e}"
+            "a row without requestKey, blockHash, height, chainId or orderIndex: {e}"
         ));
     };
     if rc != c.to_string() {
         return Err(format!("chain {c}'s list holds a row of chain {rc}"));
     }
-    Ok((rk, bh, h))
+    Ok((rk, bh, h, oi))
 }
 
 impl Ctx {
@@ -103,15 +117,32 @@ impl Ctx {
     }
 
     /// One page of the class's list on `t`: (totalCount, edges, the next cursor when there
-    /// is a next page). One read of the run's read budget.
+    /// is a next page). One read of the run's read budget, and on stock (`stock`) one of the
+    /// class's stock read cap.
+    #[allow(clippy::too_many_arguments)]
     async fn split_page(
         &self,
         t: &Target,
+        stock: bool,
         doc: &str,
         vars: &Map<String, Value>,
         first: u64,
         after: Option<&str>,
     ) -> Result<(u64, Vec<Value>, Option<String>), String> {
+        if stock
+            && self
+                .orphan_count_stock_reads
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |n| n.checked_sub(1),
+                )
+                .is_err()
+        {
+            return Err(format!(
+                "the class's stock read cap ({ORPHAN_COUNT_STOCK_READS} a run) is reached"
+            ));
+        }
         if !self.gql.take_node_read() {
             return Err("the run's read cap is reached".into());
         }
@@ -153,11 +184,14 @@ impl Ctx {
         Ok((count, edges, next))
     }
 
-    /// The whole list of one chain on `t`, whose count is `n`: every page must count `n`, and
-    /// the walk stops past [`CHAIN_WALK_ROWS`] and a page.
+    /// The whole list of one chain on `t`, whose count is `n`: every page must count `n`, a
+    /// page with a next page must hold rows and give a cursor not given before, and the walk
+    /// stops past [`CHAIN_WALK_ROWS`] and a page.
+    #[allow(clippy::too_many_arguments)]
     async fn split_walk(
         &self,
         t: &Target,
+        stock: bool,
         doc: &str,
         vars: &Map<String, Value>,
         c: u8,
@@ -165,15 +199,27 @@ impl Ctx {
     ) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
         let mut after: Option<String> = None;
+        let mut seen: HashSet<String> = HashSet::new();
         loop {
             let (count, edges, next) = self
-                .split_page(t, doc, vars, OURS_PAGE_CAP, after.as_deref())
+                .split_page(t, stock, doc, vars, OURS_PAGE_CAP, after.as_deref())
                 .await?;
             if count != n {
                 return Err(format!(
                     "{}'s count on chain {c} moved from {n} to {count} during the walk",
                     t.name
                 ));
+            }
+            if edges.is_empty() && next.is_some() {
+                return Err(format!(
+                    "{} answered an empty page with a next page on chain {c}",
+                    t.name
+                ));
+            }
+            if let Some(x) = &next {
+                if !seen.insert(x.clone()) {
+                    return Err(format!("{} gave cursor {x:?} twice on chain {c}", t.name));
+                }
             }
             out.extend(edges);
             if out.len() as u64 > CHAIN_WALK_ROWS + OURS_PAGE_CAP {
@@ -235,8 +281,8 @@ impl Ctx {
         let (mut sa, mut sb) = (0u64, 0u64);
         let mut differ: Vec<(u8, u64, u64)> = Vec::new();
         for &c in &chains {
-            let (ca, _, _) = self.split_page(ta, &doc, &base(c), 1, None).await?;
-            let (cb, _, _) = self.split_page(tb, &doc, &base(c), 1, None).await?;
+            let (ca, _, _) = self.split_page(ta, false, &doc, &base(c), 1, None).await?;
+            let (cb, _, _) = self.split_page(tb, true, &doc, &base(c), 1, None).await?;
             sa += ca;
             sb += cb;
             if ca != cb {
@@ -267,27 +313,38 @@ impl Ctx {
         }
         // 2. The differing chains walked on both sides.
         let mut orphans: BTreeMap<(u8, u64, String), u64> = BTreeMap::new();
-        let mut omitted = 0u64;
         let mut per_chain = Vec::new();
         for &(c, ca, cb) in &differ {
-            let wa = self.split_walk(ta, &doc, &base(c), c, ca).await?;
+            let wa = self.split_walk(ta, false, &doc, &base(c), c, ca).await?;
             if wa.len() as u64 != ca {
                 return Err(format!(
                     "ours counts {ca} on chain {c} and lists {} rows",
                     wa.len()
                 ));
             }
-            let wb = self.split_walk(tb, &doc, &base(c), c, cb).await?;
+            let wb = self.split_walk(tb, true, &doc, &base(c), c, cb).await?;
             let mut ours: HashMap<(String, String), u64> = HashMap::new();
             let mut blocks: HashSet<String> = HashSet::new();
+            let mut ids: HashSet<(String, String, String)> = HashSet::new();
             for e in &wa {
-                let (rk, bh, _) = row_key(e, c).map_err(|w| format!("ours: {w}"))?;
+                let (rk, bh, _, oi) = row_key(e, c).map_err(|w| format!("ours: {w}"))?;
+                if !ids.insert((bh.clone(), rk.clone(), oi.clone())) {
+                    return Err(format!(
+                        "ours lists row ({bh}, {rk}, {oi}) on chain {c} twice"
+                    ));
+                }
                 blocks.insert(bh.clone());
                 *ours.entry((bh, rk)).or_insert(0) += 1;
             }
             let mut extra = 0u64;
+            ids.clear();
             for e in &wb {
-                let (rk, bh, h) = row_key(e, c).map_err(|w| format!("stock: {w}"))?;
+                let (rk, bh, h, oi) = row_key(e, c).map_err(|w| format!("stock: {w}"))?;
+                if !ids.insert((bh.clone(), rk.clone(), oi.clone())) {
+                    return Err(format!(
+                        "stock lists row ({bh}, {rk}, {oi}) on chain {c} twice"
+                    ));
+                }
                 if blocks.contains(&bh) {
                     match ours.get_mut(&(bh.clone(), rk.clone())) {
                         Some(k) if *k > 0 => *k -= 1,
@@ -311,9 +368,13 @@ impl Ctx {
                 ));
             }
             let left: u64 = ours.values().sum();
-            omitted += left;
+            if left > 0 {
+                return Err(format!(
+                    "stock counts {cb} on chain {c} and its list leaves out {left} of ours' rows"
+                ));
+            }
             per_chain.push(json!({"chain": c, "ours": ca, "stock": cb,
-                "stockListed": wb.len(), "orphanRows": extra, "stockOmits": left}));
+                "stockListed": wb.len(), "orphanRows": extra}));
         }
         if orphans.len() > MAX_ORPHAN_BLOCKS {
             return Err(format!(
@@ -321,7 +382,8 @@ impl Ctx {
                 orphans.len()
             ));
         }
-        // 3. Each stock-only block on the node: not canonical at its (chain, height), on one cut.
+        // 3. Each stock-only block on the node: known at its (chain, height) by its hash, and not
+        // canonical there, on one cut.
         let mut proven = false;
         for _ in 0..2 {
             let before = st.cut_rereads();
@@ -347,19 +409,37 @@ impl Ctx {
             a: Some(json!({"count": na, "chains": per_chain})),
             b: Some(
                 json!({"count": nb, "orphanRows": rows, "orphanBlocks": blocks,
-                "stockOmits": omitted, "nodeReads": st.node}),
+                "nodeReads": st.node}),
             ),
         })
     }
 
-    /// The node part of [`Self::orphan_transfer_count`]: no block of `orphans` is the
-    /// canonical header at its own (chain, height).
+    /// The node part of [`Self::orphan_transfer_count`]: every block of `orphans` is the
+    /// node's block of that hash on its chain at that height, and not the canonical header at
+    /// that (chain, height).
     async fn orphan_count_node(
         &self,
         orphans: &BTreeMap<(u8, u64, String), u64>,
         st: &mut Reads,
     ) -> Result<(), String> {
         for (c, h, bh) in orphans.keys() {
+            if !self.take_orph_read() {
+                return Err("the orphan classes' run cap is reached".into());
+            }
+            match self.h7_block_height(*c, bh, st).await {
+                Ok(Some(nh)) if nh == *h => {}
+                Ok(Some(nh)) => {
+                    return Err(format!(
+                        "stock's block {bh} on chain {c} is at height {nh} on the node, not {h}"
+                    ))
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "stock's block {bh} on chain {c} is unknown to the node"
+                    ))
+                }
+                Err(w) => return Err(format!("stock's block {bh} on chain {c}: {w}")),
+            }
             let hd = self.orph_canonical(*c, *h, st).await?;
             match hd.get("hash").and_then(Value::as_str) {
                 Some(x) if x == bh => {

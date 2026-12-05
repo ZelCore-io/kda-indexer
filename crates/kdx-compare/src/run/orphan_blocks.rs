@@ -179,7 +179,7 @@ pub(crate) fn shift_request(
 
 impl Ctx {
     /// Takes one read from the two classes' run cap; false once it is spent.
-    fn take_orph_read(&self) -> bool {
+    pub(super) fn take_orph_read(&self) -> bool {
         self.orph_reads
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,

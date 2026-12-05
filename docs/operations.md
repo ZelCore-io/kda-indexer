@@ -936,9 +936,12 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
      Run only live, after the count walk is capped, on the same operations as the
      self-transfer class. Both counts are read per chain and must sum to the record's; each
      chain that differs (stock above, at most 5,000) is walked on both sides within the
-     class's run budget of 20,000 rows; the stock rows outside ours' blocks must be exactly
-     stock's count less ours', and each of their blocks not the node's canonical header at its
-     height on the cut's branch. Details in [comparison.md](comparison.md).
+     class's run budget of 20,000 rows and its cap of 200 stock reads a run (count reads and
+     pages together, about three and a half minutes of the oracle); neither list may repeat a
+     row, and stock's must cover its count; the stock rows outside ours' blocks must be exactly
+     stock's count less ours', and each of their blocks known to the node by hash at the height
+     stock gives and not the node's canonical header there on the cut's branch. Details in
+     [comparison.md](comparison.md).
 
    - **`graphql-balance-node-exact`** (`/~graphql-balance-node-exact`, PROPOSED;
      `balance_candidates` in `crates/kdx-compare/src/graphql_norm.rs`, `gql_balance_exact` in

@@ -623,21 +623,33 @@ wrong. Each entry names the function and the read in `node_read`:
     - every chain whose counts differ has stock's count above ours' (ours above on any chain
       refuses) and at most 5,000 (a larger chain is "too large to walk");
     - the class's run budget, 20,000 rows a run (both sides; a per-chain count read counts
-      one; the oracle answers about one read a second, so about 200 of its reads), covers the
-      walks of every differing chain, taken before they start ("budget exhausted" otherwise);
-    - on each such chain ours lists exactly its count and both counts hold on every page;
-      every stock row in a block ours lists is one of ours' rows there (by block and request
-      key, as often as ours lists it); the stock rows in blocks ours does not list are exactly
-      stock's count less ours' on that chain, so stock's count less ours' is exactly the
-      number of those rows;
-    - each such block (at most 50 a compare) is not the node's canonical header at its own
-      chain and height, on the branch of the node's cut (one cut for the proof, started over
-      once; each lookup takes a step of the orphan classes' run cap and counts against the
-      compare's node read cap). Stock's own word on canonicity is not used.
-    Stock's list may omit rows ours lists while its count holds them (seen the same day: a
-    whole canonical block); that does not enter the count proof and is shown in the hit as
-    `stockOmits`. Anything else (a canonical stock-only block, a gap the orphan rows do not
-    match, a large chain, a spent budget, a failed read) stays the count walk's capped
+      one), covers the walks of every differing chain, taken before they start ("budget
+      exhausted" otherwise). Stock's reads have their own cap: 200 a run, count reads (one per
+      chain, so 20 for an account without `chainId`) and walk pages together, each taken as it
+      is made ("stock read cap" otherwise). At the oracle's pace of about one read a second
+      that is the class's worst case on stock in a run, about three and a half minutes;
+    - on each such chain ours lists exactly its count and both counts hold on every page; a
+      page that is empty but says a next page, or a cursor given twice, refuses; every stock
+      row in a block ours lists is one of ours' rows there (by block and request key, as
+      often as ours lists it);
+    - neither side lists one row twice (a row is its block hash, request key and
+      `orderIndex`), and stock's list leaves out none of ours' rows, so stock lists exactly
+      its count. Stock's list was seen to omit rows its count holds (2026-12-05: a whole
+      canonical block); a list that does not cover its own count does not explain it, and
+      refuses. Without this, stock skipping a row ours lacks and listing an orphan row twice
+      would balance the counts;
+    - the stock rows in blocks ours does not list are exactly stock's count less ours' on that
+      chain, so stock's count less ours' is exactly the number of those rows;
+    - each such block (at most 50 a compare) is known to the node by its hash on that chain
+      (the header-by-hash route), at the height stock gives it, and is not the node's
+      canonical header at that chain and height, on the branch of the node's cut (one cut for
+      the proof, started over once; each lookup takes a step of the orphan classes' run cap
+      and counts against the compare's node read cap). Stock's word is used for neither the
+      block's height nor its canonicity: a block the node does not know, or knows at another
+      height, refuses.
+    Anything else (a canonical stock-only block, a gap the orphan rows do not match, a row
+    listed twice, a stock list short of its count, a walk without progress, a large chain, a
+    spent budget or read cap, a failed read) stays the count walk's capped
     difference, with the class's reason in the note. Ours above stock is never this class.
   The corpus replay met them in `blocksFromHeight` ([graphql.md](graphql.md#blocks-and-network)),
   where `oracle_orphan_dupes` also drops stock's repeated block at one chain and height that
