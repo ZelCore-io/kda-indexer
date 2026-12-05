@@ -5,11 +5,13 @@
 //! events fork (chainweb emits none there), then transfers from the fork on. The pages are
 //! compared with the old plans (no fork floor: a store without network meta; no narrowing:
 //! the `test-hooks` switch), and the work is bounded with the `test-hooks` tx-load counter.
-//! The counter and the switch are process-wide, so each test here holds [`LOCK`].
+//! The counters and the switches are process-wide, so each test here holds [`LOCK`] (through
+//! [`lock`], which resets the switches when it is taken and when it is dropped).
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use kdx_api::store::test_hooks::{and_probes, reset_and_chunk, set_and_chunk};
 use kdx_api::{Api, ApiSettings, Store, TipWatch};
 use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
@@ -49,8 +51,8 @@ const MAX_KEY_STEPS: u64 = 100;
 const ACCOUNTS: [&str; 5] = [ALICE, BOB, CAROL, DAVE, NOBODY];
 /// An account whose coin txs alternate with other accounts' ledger transfers on chain 2
 /// (Gil's to Hal), [`FRED_ALT`] pairs per block over the second frozen range and a few in
-/// the hot tail, with three NFT transfers of its own: an intersection that seeks costs a
-/// seek per alternation.
+/// the hot tail, with five NFT transfers of its own (three at one frozen height, on chains
+/// 2, 3 and 4): an intersection that seeks costs a seek per alternation.
 const FRED: &str = "k:fred";
 const GIL: &str = "k:gil";
 const HAL: &str = "k:hal";
@@ -66,12 +68,30 @@ const CUSTOM: &str = "n_test.ledger";
 
 static LOCK: Mutex<()> = Mutex::const_new(());
 
-/// The test lock, with the trusted ledgers set and narrowing on.
-async fn lock() -> MutexGuard<'static, ()> {
+/// The `test-hooks` switches at their defaults: narrowing and the bulk intersection on,
+/// the bulk chunk 4,096.
+fn reset_hooks() {
+    set_nft_narrowing(true);
+    set_nft_bulk(true);
+    reset_and_chunk();
+}
+
+/// [`LOCK`] held; the switches are reset again when it is dropped, also when the test
+/// panics.
+struct Locked(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        reset_hooks();
+    }
+}
+
+/// The test lock, with the trusted ledgers set and the switches at their defaults.
+async fn lock() -> Locked {
     let g = LOCK.lock().await;
     kdx_hot::nft::set_ledgers(vec![V1.into(), V2.into(), CUSTOM.into()]);
-    set_nft_narrowing(true);
-    g
+    reset_hooks();
+    Locked(g)
 }
 
 fn ev(qual_module: &str, name: &str, params: Value) -> Value {
@@ -286,6 +306,15 @@ fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
         let own = (h == f + 10).then(|| tx(FRED, vec![nft(V2, "t:f1", GIL, FRED)]));
         v.push(fred(h, FRED_ALT, own));
     }
+    // Fred's NFTs on two more chains at f + 10, each the only user tx of its block: a
+    // cursor on the chain-3 one is the last tx of its chain at that height, so the resume
+    // bound past it is not a stored key and the chain-4 one must stay out of the next page.
+    v.push((3, f + 10, vec![tx(FRED, vec![nft(V2, "t:f4", FRED, GIL)])]));
+    v.push((
+        4,
+        f + 10,
+        vec![tx(GIL, vec![nft(CUSTOM, "t:f5", GIL, FRED)])],
+    ));
     for h in f + 20..f + 23 {
         let own = (h == f + 21).then(|| tx(GIL, vec![nft(V1, "t:f2", FRED, HAL)]));
         v.push(fred(h, 3, own));
@@ -420,8 +449,8 @@ fn edges(c: &Value) -> &Vec<Value> {
 }
 
 /// Every page shape of `account` (`extra` added): first/last pages, each chain filter, and
-/// a page resumed both ways from every edge. Compares `a` with `b` and returns the count of
-/// pages compared.
+/// a page resumed both ways from every edge (chain 2 only for [`FRED`], the only account
+/// with chain-2 history). Compares `a` with `b` and returns the count of pages compared.
 async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: Toggle) -> usize {
     let mut n = 0;
     for chain in [
@@ -430,6 +459,9 @@ async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: Toggle) -> 
         ", chainId: \"1\"",
         ", chainId: \"2\"",
     ] {
+        if chain.contains('2') && account != FRED {
+            continue;
+        }
         for p in [
             "first: 1",
             "first: 2",
@@ -646,6 +678,12 @@ async fn nft_pages_of_a_long_history_read_a_bounded_number_of_keys() {
     let _g = lock().await;
     for frozen in [true, false] {
         let fx = fixture_at(Some("mainnet01"), frozen);
+        // The bulk intersection of the frozen ranges probes the shorter side: here the
+        // ledgers' lists, as Erin's is longer.
+        let (erin, ledgers) = frozen_lens(&fx, ERIN);
+        if frozen {
+            assert!(erin > 2 * ledgers, "Erin {erin}, ledgers {ledgers}");
+        }
         let (c, _) = page(
             &fx,
             &format!("accountName: \"{ALICE}\", isNFT: true, first: 100"),
@@ -665,10 +703,14 @@ async fn nft_pages_of_a_long_history_read_a_bounded_number_of_keys() {
         for chain in ["", ", chainId: \"0\"", ", chainId: \"1\""] {
             for p in &shapes {
                 let args = format!("accountName: \"{ERIN}\", isNFT: true{chain}, {p}");
-                let steps = key_steps();
+                let (steps, probes) = (key_steps(), and_probes());
                 let (c, loads) = page(&fx, &args, false).await;
-                let steps = key_steps() - steps;
+                let (steps, probes) = (key_steps() - steps, and_probes() - probes);
                 assert!(edges(&c).is_empty(), "{args}: {c}");
+                assert!(
+                    probes <= erin.min(ledgers),
+                    "{args} (frozen {frozen}): probed {probes} values"
+                );
                 assert!(
                     loads <= MAX_LOADS,
                     "{args} (frozen {frozen}): loaded {loads}"
@@ -842,22 +884,29 @@ async fn posting_seek_from_a_key_without_a_stored_tx() {
 /// through them: the same edges, cursors, page info and `totalCount`, for every account
 /// and page shape (each chain filter, resumed both ways from every edge), on the frozen
 /// fixture (two ranges and a hot tail, with the default chunk and one of 3 probes) and hot
-/// only.
+/// only. The 3-probe chunk runs for the accounts whose windows cross chunks (Fred and
+/// Erin); the others' windows fit one chunk of 3 or have no list in the range.
 #[tokio::test]
 async fn nft_bulk_intersection_answers_as_the_seeks() {
     let _g = lock().await;
+    let all: Vec<&str> = ACCOUNTS.iter().copied().chain([ERIN, FRED]).collect();
     // A chunk of 3 probes: the bulk walk resumes inside each range's window.
-    for (frozen, chunk) in [(true, 4096), (true, 3), (false, 4096)] {
+    for (frozen, chunk, accts, min) in [
+        (true, 4096, &all[..], 400),
+        (true, 3, &[ERIN, FRED][..], 100),
+        (false, 4096, &all[..], 400),
+    ] {
         let fx = fixture_at(Some("mainnet01"), frozen);
-        kdx_api::store::set_and_chunk(chunk);
+        set_and_chunk(chunk);
         let mut n = 0;
-        for acct in ACCOUNTS.iter().chain([&ERIN, &FRED]) {
+        for acct in accts {
             n += compare(&fx, &fx, acct, ", isNFT: true", Some(set_nft_bulk)).await;
         }
-        kdx_api::store::set_and_chunk(4096);
-        assert!(n > 400, "the fixture gives rows to resume from: {n}");
+        reset_and_chunk();
+        assert!(n > min, "the fixture gives rows to resume from: {n}");
     }
-    // Fred's rows: his three NFT transfers, one per frozen range and one hot.
+    // Fred's rows: his five NFT transfers, one in the first frozen range, three at one
+    // height of the second (chains 4, 3 and 2) and one hot.
     let fx = fixture_at(Some("mainnet01"), true);
     let (c, _) = page(
         &fx,
@@ -871,10 +920,22 @@ async fn nft_bulk_intersection_answers_as_the_seeks() {
         vec![
             (f + 21, FRED.to_owned(), HAL.to_owned()),
             (f + 10, GIL.to_owned(), FRED.to_owned()),
+            (f + 10, FRED.to_owned(), GIL.to_owned()),
+            (f + 10, GIL.to_owned(), FRED.to_owned()),
             (f + 1, FRED.to_owned(), GIL.to_owned()),
         ],
         "{c}"
     );
+    // The page after the chain-3 row (the last tx of chain 3 at f + 10) resumes below it:
+    // the chain-2 row and the older one, not the chain-4 row above the cursor.
+    let cur = edges(&c)[2]["cursor"].as_str().unwrap().to_owned();
+    let (d, _) = page(
+        &fx,
+        &format!("accountName: \"{FRED}\", isNFT: true, after: \"{cur}\", first: 100"),
+        false,
+    )
+    .await;
+    assert_eq!(rows(&d), rows(&c)[3..].to_vec(), "{d}");
 }
 
 /// An account whose txs alternate with other accounts' ledger transfers: its `isNFT` pages
@@ -886,14 +947,20 @@ async fn nft_pages_of_an_alternating_history_read_a_bounded_number_of_keys() {
     let _g = lock().await;
     let fx = fixture_at(Some("mainnet01"), true);
     let alternations = u64::from(FRED_ALT * FRED_FROZEN_BLOCKS);
+    let (fred, ledgers) = frozen_lens(&fx, FRED);
     for chain in ["", ", chainId: \"2\"", ", chainId: \"0\""] {
         for p in ["first: 10", "last: 10", "first: 1", "last: 1"] {
             let args = format!("accountName: \"{FRED}\", isNFT: true{chain}, {p}");
-            let steps = key_steps();
+            let (steps, probes) = (key_steps(), and_probes());
             let (c, loads) = page(&fx, &args, false).await;
-            let steps = key_steps() - steps;
+            let (steps, probes) = (key_steps() - steps, and_probes() - probes);
             assert!(loads <= MAX_LOADS, "{args}: loaded {loads}");
             assert!(steps <= MAX_KEY_STEPS, "{args}: read {steps} posting keys");
+            // The frozen part: at most the shorter side's entries.
+            assert!(
+                probes <= fred.min(ledgers),
+                "{args}: probed {probes} values"
+            );
             set_nft_bulk(false);
             let old = key_steps();
             let (d, _) = page(&fx, &args, false).await;
@@ -909,5 +976,117 @@ async fn nft_pages_of_an_alternating_history_read_a_bounded_number_of_keys() {
                 );
             }
         }
+    }
+}
+
+/// The posting lists of `account` and of the trusted ledgers' `TRANSFER` events in `view`.
+fn lists(view: &kdx_api::store::View, account: &str) -> ((Family, u64), Vec<(Family, u64)>) {
+    let d = view.dict();
+    let a = (
+        Family::Acct,
+        u64::from(d.find(DictKind::Account, account).unwrap()),
+    );
+    let ledgers = [V1, V2, CUSTOM]
+        .iter()
+        .map(|l| {
+            let id = d
+                .find(DictKind::EventName, &format!("{l}.TRANSFER"))
+                .unwrap();
+            (Family::Evt, u64::from(id))
+        })
+        .collect();
+    (a, ledgers)
+}
+
+/// The entries below [`FROZEN`]`[2]` (the frozen part of the frozen fixture) of `account`'s
+/// posting list, and of the trusted ledgers' `TRANSFER` lists together.
+fn frozen_lens(fx: &Fx, account: &str) -> (u64, u64) {
+    let view = fx
+        .store
+        .view(std::time::Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    let (a, ledgers) = lists(&view, account);
+    let q = kdx_api::PostingQuery {
+        before: Some(TxKey::new(FROZEN[2], 0, 0)),
+        ..Default::default()
+    };
+    let len = |(f, e): (Family, u64)| view.postings(f, e, q).unwrap().count() as u64;
+    (len(a), ledgers.into_iter().map(len).sum())
+}
+
+/// The bulk walk of the frozen ranges on the store view (frozen fixture):
+/// - Lists that never meet (Erin's coin txs and the ledgers' transfers) emit no key, so
+///   only the walk's own clock bounds it: with a 1-probe chunk and a deadline already
+///   passed it ends with a deadline error, newest and oldest first, and nothing else.
+///   Without the deadline the same walk probes the ranges and finds no key.
+/// - Newest first below a bound that is not a stored key, just above the last tx of its
+///   chain at its height (a page cursor's resume bound), it keeps only the keys below the
+///   bound: Fred's match on a higher chain at that height is left out. The TxNum bound of
+///   such a key is its whole height, so the key filter is what keeps it exact.
+#[tokio::test]
+async fn frozen_bulk_walks_keep_their_bound_and_deadline() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    let view = fx
+        .store
+        .view(std::time::Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    let q = kdx_api::PostingQuery::default();
+    let (fred, ledgers) = lists(&view, FRED);
+    let all: Vec<TxKey> = view
+        .frozen_and_any(fred, ledgers.clone(), q, None)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let h = EVENTS_FORK + 10;
+    let at = |c: u8| {
+        all.iter()
+            .copied()
+            .find(|k| k.height() == h && k.chain() == c)
+    };
+    let (Some(c3), Some(_)) = (at(3), at(4)) else {
+        panic!("Fred's matches at {h} on chains 3 and 4: {all:?}");
+    };
+    // The resume bound of a cursor on the chain-3 tx (`through_tx`): not a stored key.
+    let upper = TxKey(c3.0 + (1 << 8));
+    let got: Vec<TxKey> = view
+        .frozen_and_any(
+            fred,
+            ledgers,
+            kdx_api::PostingQuery {
+                before: Some(upper),
+                ..q
+            },
+            None,
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let want: Vec<TxKey> = all.iter().copied().filter(|k| *k < upper).collect();
+    assert_eq!(got, want, "below {upper:?}");
+    assert_eq!(got.first(), Some(&c3), "below {upper:?}");
+
+    let (erin, ledgers) = lists(&view, ERIN);
+    set_and_chunk(1);
+    for desc in [true, false] {
+        let walk = |until| {
+            if desc {
+                view.frozen_and_any(erin, ledgers.clone(), q, until)
+            } else {
+                view.frozen_and_any_oldest_from(erin, ledgers.clone(), TxKey(0), until)
+            }
+            .unwrap()
+            .collect::<Vec<_>>()
+        };
+        let probes = and_probes();
+        let got = walk(None);
+        let probes = and_probes() - probes;
+        assert!(got.is_empty(), "desc {desc}: {got:?}");
+        assert!(probes > 100, "desc {desc}: probed {probes} values");
+        let got = walk(Some(std::time::Instant::now()));
+        assert!(
+            matches!(got[..], [Err(kdx_api::ApiError::Deadline)]),
+            "desc {desc}: {got:?}"
+        );
     }
 }

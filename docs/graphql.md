@@ -295,11 +295,12 @@ the page walk reads and the txs it loads, not the rows it skips by key:
   trusted ledger's `TRANSFER` event (an intersection of posting lists, keys only): an account
   without NFT transfers answers empty without loading its txs. In the frozen ranges the
   intersection is done in bulk, one range at a time: the shorter side (the account's list, or
-  the ledgers' lists merged) is walked and each of its entries is looked up in place in the
-  other list (a binary search in a short list; a container lookup and one array search or
+  the ledgers' lists together, merged into one walk only when they are the shorter side) is
+  walked and each of its entries is looked up in place in the other side (a binary search in a short list; a container lookup and one array search or
   bitmap word in a Roaring list), so a range costs about the shorter side's entries in it,
   however often the two lists alternate. An account with a long history and few ledger
-  transfers around it reads only the ledger entries. The clock is read every 4,096 entries.
+  transfers around it reads only the ledger entries. The clock is read every 4,096 entries of
+  the shorter side.
   The hot part (the newest blocks) is intersected with seeks: the list that is behind steps
   a few keys, then jumps to the other list's key with one B-tree seek. Paging backward
   (`last`, `before`) reads the same narrowed lists oldest first, from the cursor or the

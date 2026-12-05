@@ -954,7 +954,7 @@ impl View {
     /// range is intersected in bulk ([`Segments::and_any_chunk`]): the shorter side's
     /// entries are probed in the other list in place, so the cost is the shorter side's
     /// entries in the walked ranges, not a seek per alternation of the two lists. The
-    /// clock is read every 4,096 probes ([`set_and_chunk`]) (against the view's deadline, or `until`
+    /// clock is read every 4,096 probes (`AND_CHUNK`) (against the view's deadline, or `until`
     /// when sooner) and every key given. The hot part is the caller's (keys at
     /// [`View::hot_floor`] and above).
     pub fn frozen_and_any(
@@ -1059,7 +1059,7 @@ impl View {
     }
 
     /// The keys of [`Segments::and_any_chunk`] over `windows` (`(range, lo, hi)` in walk
-    /// order), lazily: a window is intersected 4,096 probes ([`set_and_chunk`]) at a time, and the
+    /// order), lazily: a window is intersected 4,096 probes (`AND_CHUNK`) at a time, and the
     /// clock (the view's deadline, or `until` when sooner) is read before each chunk, so a window with no match cannot run past the
     /// deadline inside one `next()`. The first error ends it.
     fn and_any_walk<'v>(
@@ -1100,9 +1100,10 @@ impl View {
                     return Some(Err(ApiError::Deadline));
                 }
                 let mut out = Vec::new();
-                let chunk = AND_CHUNK.load(Ordering::Relaxed);
-                match seg.and_any_chunk(r, a, &bs, (lo, hi), desc, chunk, memo, &mut out) {
-                    Ok((_, resume)) => {
+                match seg.and_any_chunk(r, a, &bs, (lo, hi), desc, and_chunk(), memo, &mut out) {
+                    Ok((_steps, resume)) => {
+                        #[cfg(feature = "test-hooks")]
+                        test_hooks::AND_PROBES.fetch_add(_steps as u64, Ordering::Relaxed);
                         win = resume.map(|x| if desc { (r, lo, x) } else { (r, x, hi) });
                     }
                     Err(e) => {
@@ -1237,13 +1238,47 @@ impl View {
 const HOT_CHUNK: usize = 256;
 
 /// Values of the shorter list [`View::frozen_and_any`] probes between two looks at the
-/// clock (4,096). Tests lower it ([`set_and_chunk`]) so that short lists cross chunks.
-static AND_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4096);
+/// clock. Tests lower it (`test_hooks::set_and_chunk`) so that short lists cross chunks.
+const AND_CHUNK: usize = 4096;
 
-/// Test seam: the chunk of [`View::frozen_and_any`] (at least 1).
-#[doc(hidden)]
-pub fn set_and_chunk(n: usize) {
-    AND_CHUNK.store(n.max(1), Ordering::Relaxed);
+/// The chunk of [`View::frozen_and_any`]: [`AND_CHUNK`], or the `test-hooks` setting.
+fn and_chunk() -> usize {
+    #[cfg(feature = "test-hooks")]
+    {
+        test_hooks::AND_CHUNK.load(Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        AND_CHUNK
+    }
+}
+
+/// Test seams of the `test-hooks` feature (enabled only by tests, through kdx-graphql's
+/// `test-hooks`; never in a release build): the chunk of the bulk intersection and a count
+/// of its probes. Both are process-wide: a test using them holds its own lock.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    pub(super) static AND_CHUNK: AtomicUsize = AtomicUsize::new(super::AND_CHUNK);
+    pub(super) static AND_PROBES: AtomicU64 = AtomicU64::new(0);
+
+    /// Sets the values [`super::View::frozen_and_any`] probes between two looks at the
+    /// clock (at least 1; the default is 4,096).
+    pub fn set_and_chunk(n: usize) {
+        AND_CHUNK.store(n.max(1), Ordering::Relaxed);
+    }
+
+    /// The default chunk.
+    pub fn reset_and_chunk() {
+        set_and_chunk(super::AND_CHUNK);
+    }
+
+    /// Values the bulk intersections have probed so far in this process (the driving
+    /// side's entries read).
+    pub fn and_probes() -> u64 {
+        AND_PROBES.load(Ordering::Relaxed)
+    }
 }
 
 /// `it` with the request deadline checked every [`CHECK_EVERY`] items; the first error (a
