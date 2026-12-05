@@ -29,6 +29,11 @@ tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 
+[features]
+# Test seams (`store::test_hooks`): the bulk intersection's chunk and a count of its
+# probes. Only tests turn it on (kdx-graphql's `test-hooks`, a dev-dependency feature).
+test-hooks = []
+
 [dev-dependencies]
 proptest.workspace = true
 regex = "1"

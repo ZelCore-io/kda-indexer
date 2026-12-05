@@ -15,7 +15,7 @@ use crate::filter::KeyFilters;
 use crate::keys::Keys;
 use crate::manifest::{Manifest, RangeEntry, RangeKind};
 use crate::phf::{Index, KeyIndex};
-use crate::postings::{ListMemo, PostingIter, Postings};
+use crate::postings::{and_any, ListMemo, ListRef, PostingIter, Postings};
 use crate::writer::{FileStat, RangeInfo, SLOT_WIDTH};
 
 /// Reads `kf.fil` into memory and checks it against `range.toml`: size and blake3 as listed,
@@ -619,6 +619,49 @@ impl Segments {
                 };
                 res
             })
+    }
+
+    /// The bulk intersection of one range ([`crate::postings::and_any`]): the TxNums of
+    /// range `ri` with relative value in `[lo, hi]` that `(a)` lists and at least one of
+    /// `bs` lists, appended to `out` in walk order (newest first when `desc`), reading at
+    /// most `max_steps` values of the shorter side. Lists are read through the request's
+    /// memo. Returns `(steps, resume)` as `and_any` does; a range without `a`'s list or
+    /// any of `bs`'s has nothing to give.
+    #[allow(clippy::too_many_arguments)]
+    pub fn and_any_chunk(
+        &self,
+        ri: usize,
+        a: (Family, u64),
+        bs: &[(Family, u64)],
+        (lo, hi): (u32, u32),
+        desc: bool,
+        max_steps: usize,
+        memo: &ListMemo,
+        out: &mut Vec<u64>,
+    ) -> Result<(usize, Option<u32>)> {
+        let r = &self.ranges[ri];
+        let list = |(f, e): (Family, u64)| -> Result<Option<ListRef>> {
+            match r.family(f) {
+                Some(p) => p
+                    .list_ref_memo(e, Some((memo, ri as u32)))
+                    .with_context(|| format!("postings of range {}..{}", r.info.start, r.info.end)),
+                None => Ok(None),
+            }
+        };
+        let Some(la) = list(a)? else {
+            return Ok((0, None));
+        };
+        let mut lb = Vec::with_capacity(bs.len());
+        for b in bs {
+            if let Some(l) = list(*b)? {
+                lb.push(l);
+            }
+        }
+        let mut rel = Vec::new();
+        let res = and_any(&la, &lb, lo, hi, desc, max_steps, &mut rel)?;
+        let base = r.info.first_txnum;
+        out.extend(rel.into_iter().map(|v| base + u64::from(v)));
+        Ok(res)
     }
 
     fn range_of_txnum(&self, t: u64) -> Option<&RangeReader> {

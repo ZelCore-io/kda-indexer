@@ -293,15 +293,21 @@ the page walk reads and the txs it loads, not the rows it skips by key:
   key, as before.
 - `transfers(accountName, isNFT: true)` reads only the account's txs that also hold a
   trusted ledger's `TRANSFER` event (an intersection of posting lists, keys only): an account
-  without NFT transfers answers empty without loading its txs. The intersection seeks: the
-  list that is behind steps a few keys, then jumps to the other list's key (one B-tree seek
-  in the hot table; a TxNum lookup in a frozen range, then a container seek in a Roaring
-  list or a binary search in a shorter list, which each request decodes once), so a page
-  reads about the keys around the matches, not every key between the
-  newest and the fork. Paging backward (`last`, `before`) reads the same narrowed lists
-  oldest first, from the cursor or the fork up. The cost still grows with how often the two
-  lists alternate: an account whose txs interleave with many other accounts' ledger
-  transfers (each of them a seek, none of them its own) can still reach the 1 s.
+  without NFT transfers answers empty without loading its txs. In the frozen ranges the
+  intersection is done in bulk, one range at a time: the shorter side (the account's list, or
+  the ledgers' lists together, merged into one walk only when they are the shorter side) is
+  walked and each of its entries is looked up in place in the other side (a binary search in a short list; a container lookup and one array search or
+  bitmap word in a Roaring list), so a range costs about the shorter side's entries in it,
+  however often the two lists alternate. An account with a long history and few ledger
+  transfers around it reads only the ledger entries. The clock is read every 4,096 entries of
+  the shorter side.
+  The hot part (the newest blocks) is intersected with seeks: the list that is behind steps
+  a few keys, then jumps to the other list's key with one B-tree seek. Paging backward
+  (`last`, `before`) reads the same narrowed lists oldest first, from the cursor or the
+  fork up. A page that finds few or no rows still walks the shorter side of every range
+  from the newest down to the fork (or from the fork up); only when both sides are long
+  in many ranges (an account and the ledgers both with millions of entries) can that reach
+  the 1 s.
 - A `transfers` `totalCount` that the stored counts cannot answer walks the same way: from
   the events fork, and for `isNFT: true` over the narrowed lists. The count is the same.
 

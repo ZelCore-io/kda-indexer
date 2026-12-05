@@ -26,9 +26,10 @@ tokio.workspace = true
 tracing.workspace = true
 
 [features]
-# Test seams (`txlist::test_hooks`): a tx-load counter and an `isNFT` narrowing switch.
+# Test seams (`txlist::test_hooks`): a tx-load counter, a posting-key counter and the
+# `isNFT` narrowing and bulk switches; with kdx-api's (the bulk chunk and probe count).
 # Only this crate's own tests turn it on (the dev-dependency on itself below).
-test-hooks = []
+test-hooks = ["kdx-api/test-hooks"]
 
 [dev-dependencies]
 kdx-graphql = { workspace = true, features = ["test-hooks"] }
