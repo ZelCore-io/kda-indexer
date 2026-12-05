@@ -1,0 +1,508 @@
+//! `transfers` walks start at the events fork, and `isNFT: true` reads only an account's
+//! txs that hold a trusted ledger's `TRANSFER` event.
+//!
+//! The fixture is fork-shaped: a long history of txs with no events just below mainnet01's
+//! events fork (chainweb emits none there), then transfers from the fork on. The pages are
+//! compared with the old plans (no fork floor: a store without network meta; no narrowing:
+//! the `test-hooks` switch), and the work is bounded with the `test-hooks` tx-load counter.
+//! The counter and the switch are process-wide, so each test here holds [`LOCK`].
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kdx_api::{Api, ApiSettings, Store, TipWatch};
+use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
+use kdx_graphql::txlist::test_hooks::{set_nft_narrowing, tx_loads};
+use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
+use kdx_hot::HotDict;
+use kdx_types::blake2b_256;
+use kdx_types::hash::b64url_encode;
+use serde_json::{json, Value};
+use tokio::sync::{Mutex, MutexGuard};
+
+/// Mainnet01's events fork: chainweb emits no events below it.
+const EVENTS_FORK: u32 = 1_138_000;
+/// Heights of the pre-events history on chain 0 (one tx each by Alice and by Dave).
+const PRE: u32 = 60;
+/// Dave's coin transfers after the fork (no NFT among them).
+const DAVE_COIN: u32 = 40;
+/// Txs a bounded page may load.
+const MAX_LOADS: u64 = 10;
+
+const ALICE: &str = "k:alice";
+const BOB: &str = "k:bob";
+const CAROL: &str = "k:carol";
+const DAVE: &str = "k:dave";
+const NOBODY: &str = "k:nobody";
+const ACCOUNTS: [&str; 5] = [ALICE, BOB, CAROL, DAVE, NOBODY];
+
+/// The trusted ledgers: the two defaults and a configured one.
+const V1: &str = "marmalade.ledger";
+const V2: &str = "marmalade-v2.ledger";
+const CUSTOM: &str = "n_test.ledger";
+
+static LOCK: Mutex<()> = Mutex::const_new(());
+
+/// The test lock, with the trusted ledgers set and narrowing on.
+async fn lock() -> MutexGuard<'static, ()> {
+    let g = LOCK.lock().await;
+    kdx_hot::nft::set_ledgers(vec![V1.into(), V2.into(), CUSTOM.into()]);
+    set_nft_narrowing(true);
+    g
+}
+
+fn ev(qual_module: &str, name: &str, params: Value) -> Value {
+    let (ns, module) = match qual_module.rsplit_once('.') {
+        Some((ns, m)) => (Some(ns), m),
+        None => (None, qual_module),
+    };
+    json!({"params": params, "name": name,
+           "module": {"namespace": ns, "name": module},
+           "moduleHash": b64url_encode(&[11; 32])})
+}
+
+fn coin(from: &str, to: &str, amount: f64) -> Value {
+    ev("coin", "TRANSFER", json!([from, to, amount]))
+}
+
+fn nft(ledger: &str, token: &str, from: &str, to: &str) -> Value {
+    ev(ledger, "TRANSFER", json!([token, from, to, 1.0]))
+}
+
+/// One user tx: its sender and its events.
+struct Tx {
+    sender: &'static str,
+    events: Vec<Value>,
+}
+
+fn tx(sender: &'static str, events: Vec<Value>) -> Tx {
+    Tx { sender, events }
+}
+
+fn hash_of(tag: u8, c: u8, h: u32) -> [u8; 32] {
+    let mut b = [tag; 32];
+    b[0] = 0x80 | c;
+    b[1] = h as u8;
+    b[2] = (h >> 8) as u8;
+    b
+}
+
+/// Block `(c, h)` with a coinbase and `txs` as its user txs.
+fn block(c: u8, h: u32, txs: &[Tx]) -> DecodedBlock {
+    let mut rows = Vec::new();
+    for (i, t) in txs.iter().enumerate() {
+        let cmd = json!({
+            "payload": {"exec": {"data": null, "code": format!("(tx {c} {h} {i})")}},
+            "meta": {"sender": t.sender, "chainId": c.to_string(),
+                     "creationTime": 1_700_000_000u64 + u64::from(h),
+                     "gasLimit": 1000, "gasPrice": 1e-8, "ttl": 600},
+            "signers": [{"pubKey": "key"}],
+            "nonce": format!("n-{c}-{h}-{i}"),
+            "networkId": "mainnet01",
+        })
+        .to_string();
+        let rk = blake2b_256(cmd.as_bytes()).to_b64url();
+        let body =
+            serde_json::to_vec(&json!({"hash": rk, "sigs": [{"sig": "ab"}], "cmd": cmd})).unwrap();
+        let out = serde_json::to_vec(&json!({"gas": 1,
+            "result": {"status": "success", "data": 1}, "reqKey": rk, "logs": null,
+            "events": t.events, "metaData": null, "continuation": null, "txId": null}))
+        .unwrap();
+        rows.push(json!([b64url_encode(&body), b64url_encode(&out)]));
+    }
+    // Below the fork the coinbase has no event either.
+    let cb_events = if h >= EVENTS_FORK {
+        vec![ev("coin", "COINBASE", json!(["k:miner", 2.5]))]
+    } else {
+        Vec::new()
+    };
+    let cb = serde_json::to_vec(
+        &json!({"gas": 0, "result": {"status": "success", "data": "ok"},
+        "reqKey": b64url_encode(&hash_of(0xCB, c, h)), "logs": null,
+        "events": cb_events, "metaData": null, "continuation": null, "txId": null}),
+    )
+    .unwrap();
+    let miner = br#"{"account":"k:miner","predicate":"keys-all","public-keys":["m"]}"#;
+    let payload_hash = b64url_encode(&hash_of(0xA4, c, h));
+    let header = json!({
+        "nonce": "1", "creationTime": 1_700_000_000_000_000u64 + u64::from(h) * 30_000_000,
+        "parent": b64url_encode(&hash_of(0xB0, c, h.saturating_sub(1))),
+        "adjacents": {"5": b64url_encode(&hash_of(0xAD, c, h))},
+        "target": b64url_encode(&[0xff; 32]), "payloadHash": payload_hash, "chainId": c,
+        "weight": b64url_encode(&[1; 32]), "height": h, "chainwebVersion": "mainnet01",
+        "epochStart": 1, "featureFlags": 0, "hash": b64url_encode(&hash_of(0xB0, c, h))
+    });
+    let payload = json!({
+        "transactions": rows, "minerData": b64url_encode(miner),
+        "transactionsHash": b64url_encode(&hash_of(0xA7, c, h)),
+        "outputsHash": b64url_encode(&hash_of(0xA8, c, h)),
+        "payloadHash": payload_hash, "coinbase": b64url_encode(&cb),
+    });
+    decode_block(&header, &payload).expect("block decodes")
+}
+
+/// The blocks, oldest first.
+fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
+    let f = EVENTS_FORK;
+    let mut v: Vec<(u8, u32, Vec<Tx>)> = Vec::new();
+    // The pre-events history: txs with no events, sent by Alice and Dave.
+    for h in f - PRE..f {
+        v.push((0, h, vec![tx(ALICE, vec![]), tx(DAVE, vec![])]));
+    }
+    for h in f - 3..f {
+        v.push((1, h, vec![tx(ALICE, vec![])]));
+    }
+    v.extend([
+        (
+            0,
+            f,
+            vec![
+                tx(
+                    ALICE,
+                    vec![nft(V2, "t:1", ALICE, BOB), coin(BOB, ALICE, 2.5)],
+                ),
+                tx(ALICE, vec![coin(ALICE, DAVE, 1.5)]),
+            ],
+        ),
+        // One tx moving tokens on two trusted ledgers: listed once, with both rows.
+        (
+            1,
+            f,
+            vec![tx(
+                ALICE,
+                vec![
+                    nft(V1, "t:4", ALICE, BOB),
+                    coin(ALICE, CAROL, 0.5),
+                    nft(CUSTOM, "t:5", BOB, ALICE),
+                ],
+            )],
+        ),
+        // Non-NFT `TRANSFER`s only: a fungible module's, and an untrusted ledger's with
+        // the NFT shape.
+        (
+            0,
+            f + 1,
+            vec![
+                tx(
+                    ALICE,
+                    vec![
+                        ev("kaddex.kdx", "TRANSFER", json!([ALICE, CAROL, 3.5])),
+                        nft("n_fake.ledger", "t:9", ALICE, CAROL),
+                    ],
+                ),
+                tx(BOB, vec![ev("coin", "NOTE", json!([CAROL]))]),
+            ],
+        ),
+        // Alice sends a ledger transfer between Bob and Carol (no row of hers), and a
+        // tx from Carol on the configured ledger.
+        (
+            1,
+            f + 2,
+            vec![
+                tx(ALICE, vec![nft(V1, "t:2", BOB, CAROL)]),
+                tx(CAROL, vec![nft(CUSTOM, "t:3", CAROL, ALICE)]),
+            ],
+        ),
+        (
+            0,
+            f + 3,
+            vec![
+                tx(
+                    BOB,
+                    vec![nft(V1, "t:6", BOB, CAROL), nft(CUSTOM, "t:7", CAROL, BOB)],
+                ),
+                tx(BOB, vec![coin(BOB, ALICE, 1.0)]),
+            ],
+        ),
+        (
+            1,
+            f + 4,
+            vec![tx(ALICE, vec![nft(V2, "t:8", CAROL, ALICE)])],
+        ),
+    ]);
+    // Dave's coin transfers: many txs, no NFT.
+    for i in 0..DAVE_COIN {
+        let c = (i % 2) as u8;
+        v.push((c, f + 5 + i, vec![tx(DAVE, vec![coin(DAVE, BOB, 0.1)])]));
+    }
+    v.push((
+        0,
+        f + 5 + DAVE_COIN,
+        vec![tx(CAROL, vec![nft(V2, "t:1", BOB, CAROL)])],
+    ));
+    v
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    schema: KdxSchema,
+}
+
+/// A hot-only store of [`blocks`] on `network` (None: no network meta, so no fork heights
+/// are known and the walks read every key, the old path).
+fn fixture(network: Option<&str>) -> Fx {
+    let d = tempfile::tempdir().unwrap();
+    let g = kdx_hot::Geometry {
+        max_gb: 1,
+        growth_mb: 64,
+    };
+    let hot = Arc::new(kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap());
+    let mut t = hot.rw().unwrap();
+    let mut dict = HotDict::load(&t).unwrap();
+    if let Some(n) = network {
+        t.set_meta(kdx_hot::env::meta::NETWORK, n.as_bytes())
+            .unwrap();
+    }
+    for (c, h, txs) in blocks() {
+        let b = block(c, h, &txs);
+        let ib = index_block(&b, &VerifyReport::default(), &mut dict).expect("block indexes");
+        kdx_hot::tail::apply(&mut t, &ib, &mut dict).unwrap();
+    }
+    dict.persist(&mut t).unwrap();
+    t.commit().unwrap();
+    let store = Arc::new(Store::open(hot, d.path()).unwrap());
+    let settings = ApiSettings {
+        network: "mainnet01".into(),
+        deadline: Duration::from_secs(10),
+        max_in_flight: 16,
+        max_body_bytes: 8 << 20,
+        v1txs_max_body_bytes: 8 << 20,
+        v1txs_deadline: Duration::from_secs(30),
+        rate_per_ip: 20,
+        rate_burst: 40,
+        trusted_proxies: Vec::new(),
+        read_threads: 2,
+        ready_max_lag: 10,
+        max_event_lists: 64,
+        heavy_waiting_per_client: 32,
+    };
+    let st = Api::new(store, settings, TipWatch::default()).state();
+    Fx {
+        _dir: d,
+        schema: build_schema(st, GraphqlSettings::default(), None),
+    }
+}
+
+const FIELDS: &str = "totalCount edges { cursor node { requestKey chainId height orderIndex \
+                      moduleName senderAccount receiverAccount amount } } \
+                      pageInfo { hasNextPage hasPreviousPage startCursor endCursor }";
+
+/// The transfers connection of `args` (`totalCount` included) and the txs it loaded.
+async fn page(fx: &Fx, args: &str, total: bool) -> (Value, u64) {
+    let fields = if total {
+        FIELDS.to_owned()
+    } else {
+        FIELDS.replacen("totalCount ", "", 1)
+    };
+    let q = format!("{{ transfers({args}) {{ {fields} }} }}");
+    let before = tx_loads();
+    let r = fx.schema.execute(q.as_str()).await;
+    let loads = tx_loads() - before;
+    assert!(r.errors.is_empty(), "{args}: {:?}", r.errors);
+    let v = serde_json::to_value(&r.data).unwrap();
+    (v["transfers"].clone(), loads)
+}
+
+fn edges(c: &Value) -> &Vec<Value> {
+    c["edges"].as_array().unwrap()
+}
+
+/// Every page shape of `account` (`extra` added): first/last pages, each chain filter, and
+/// a page resumed both ways from every edge. Compares `a` with `b` and returns the count of
+/// pages compared.
+async fn compare(a: &Fx, b: &Fx, account: &str, extra: &str, toggle: bool) -> usize {
+    let mut n = 0;
+    for chain in ["", ", chainId: \"0\"", ", chainId: \"1\""] {
+        for p in [
+            "first: 1",
+            "first: 2",
+            "first: 100",
+            "last: 1",
+            "last: 3",
+            "last: 100",
+        ] {
+            let args = format!("accountName: \"{account}\"{extra}{chain}, {p}");
+            let (x, y) = both(a, b, &args, toggle).await;
+            assert_eq!(x, y, "{args}");
+            n += 1;
+            for e in edges(&x) {
+                let c = e["cursor"].as_str().unwrap();
+                for more in [
+                    format!("after: \"{c}\", first: 2"),
+                    format!("before: \"{c}\", last: 2"),
+                    format!("after: \"{c}\", first: 100"),
+                ] {
+                    let args = format!("accountName: \"{account}\"{extra}{chain}, {more}");
+                    let (x, y) = both(a, b, &args, toggle).await;
+                    assert_eq!(x, y, "{args}");
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// `args` on `a`, then on `b` (with narrowing off when `toggle`).
+async fn both(a: &Fx, b: &Fx, args: &str, toggle: bool) -> (Value, Value) {
+    let (x, _) = page(a, args, true).await;
+    if toggle {
+        set_nft_narrowing(false);
+    }
+    let (y, _) = page(b, args, true).await;
+    set_nft_narrowing(true);
+    (x, y)
+}
+
+/// The rows of a connection as listed: `(height, sender, receiver)`.
+fn rows(c: &Value) -> Vec<(i64, String, String)> {
+    edges(c)
+        .iter()
+        .map(|e| {
+            let n = &e["node"];
+            (
+                n["height"].as_i64().unwrap(),
+                n["senderAccount"].as_str().unwrap_or("").to_owned(),
+                n["receiverAccount"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `isNFT: true` reads the same edges, cursors, page info and `totalCount` narrowed (only
+/// the account's txs with a trusted ledger's `TRANSFER`) as unnarrowed (every tx of the
+/// account), for every account and page shape, on one store.
+#[tokio::test]
+async fn nft_pages_narrowed_answer_as_unnarrowed() {
+    let _g = lock().await;
+    let fx = fixture(Some("mainnet01"));
+    let mut n = 0;
+    for acct in ACCOUNTS {
+        n += compare(&fx, &fx, acct, ", isNFT: true", true).await;
+    }
+    assert!(n > 200, "the fixture gives rows to resume from: {n}");
+    // The rows are the fixture's, from all three trusted ledgers and none from the
+    // untrusted one; the tx with two ledgers' transfers is listed once with both rows.
+    let (c, _) = page(
+        &fx,
+        &format!("accountName: \"{ALICE}\", isNFT: true, first: 100"),
+        true,
+    )
+    .await;
+    let f = i64::from(EVENTS_FORK);
+    assert_eq!(
+        rows(&c),
+        vec![
+            (f + 4, CAROL.to_owned(), ALICE.to_owned()),
+            (f + 2, CAROL.to_owned(), ALICE.to_owned()),
+            (f, BOB.to_owned(), ALICE.to_owned()),
+            (f, ALICE.to_owned(), BOB.to_owned()),
+            (f, ALICE.to_owned(), BOB.to_owned()),
+        ],
+        "{c}"
+    );
+    assert_eq!(c["totalCount"], json!(5), "{c}");
+    for (acct, want) in [(BOB, 7), (CAROL, 6), (DAVE, 0), (NOBODY, 0)] {
+        let (c, _) = page(
+            &fx,
+            &format!("accountName: \"{acct}\", isNFT: true, last: 100"),
+            true,
+        )
+        .await;
+        assert_eq!(edges(&c).len(), want, "{acct}: {c}");
+        assert_eq!(c["totalCount"], json!(want), "{acct}: {c}");
+    }
+}
+
+/// Same edges, order, cursors, page info and `totalCount` with the events floor (mainnet01)
+/// as without it (no network meta), for every account, fungible and NFT, every page shape.
+#[tokio::test]
+async fn transfer_walks_from_the_events_fork_answer_as_before() {
+    let _g = lock().await;
+    let new = fixture(Some("mainnet01"));
+    let old = fixture(None);
+    let mut n = 0;
+    for acct in ACCOUNTS {
+        for extra in ["", ", isNFT: true"] {
+            n += compare(&new, &old, acct, extra, false).await;
+        }
+    }
+    assert!(n > 400, "the fixture gives rows to resume from: {n}");
+    // `last` beyond the total lists every row, the oldest being the fork's first.
+    let (c, _) = page(&new, &format!("accountName: \"{ALICE}\", last: 100"), true).await;
+    let e = edges(&c);
+    assert_eq!(e[e.len() - 1]["node"]["height"], json!(EVENTS_FORK), "{c}");
+    assert_eq!(c["pageInfo"]["hasPreviousPage"], json!(false), "{c}");
+}
+
+/// The pages that read a long pre-events history before the floor and the narrowing load a
+/// few txs now: `last: 1` of an account whose oldest txs have no events, and `isNFT` of an
+/// account with many coin transfers and no NFT. The old plans load far more.
+#[tokio::test]
+async fn pages_over_a_pre_events_history_load_a_few_txs() {
+    let _g = lock().await;
+    let new = fixture(Some("mainnet01"));
+    let old = fixture(None);
+    for args in [
+        format!("accountName: \"{ALICE}\", last: 1"),
+        format!("accountName: \"{ALICE}\", last: 1, chainId: \"0\""),
+        format!("accountName: \"{DAVE}\", last: 1"),
+        format!("accountName: \"{DAVE}\", first: 10, isNFT: true"),
+        format!("accountName: \"{NOBODY}\", first: 10, isNFT: true"),
+        format!("accountName: \"{ALICE}\", first: 10, isNFT: true"),
+    ] {
+        let (_, loads) = page(&new, &args, false).await;
+        assert!(loads <= MAX_LOADS, "{args}: loaded {loads} txs");
+    }
+    // Without the floor `last: 1` loads Alice's whole pre-events history first.
+    let (_, loads) = page(&old, &format!("accountName: \"{ALICE}\", last: 1"), false).await;
+    assert!(loads >= u64::from(PRE), "no floor: loaded {loads} txs");
+    // Without the narrowing an NFT-less account's `isNFT` page loads each of its txs:
+    // from the fork on with the floor, its whole history without.
+    set_nft_narrowing(false);
+    let nft10 = format!("accountName: \"{DAVE}\", first: 10, isNFT: true");
+    let (_, loads) = page(&new, &nft10, false).await;
+    assert!(
+        loads >= u64::from(DAVE_COIN),
+        "no narrowing: loaded {loads} txs"
+    );
+    let (_, loads) = page(&old, &nft10, false).await;
+    assert!(
+        loads >= u64::from(DAVE_COIN + PRE),
+        "no narrowing, no floor: loaded {loads} txs"
+    );
+    set_nft_narrowing(true);
+}
+
+/// A `totalCount` the stored counts cannot answer walks from the fork too: an account's
+/// NFT count without the narrowing (the old plan) decodes only its txs from the fork on.
+/// Without the floor it decodes the pre-events history as well. The counts agree.
+#[tokio::test]
+async fn total_count_walks_from_the_events_fork() {
+    let _g = lock().await;
+    let new = fixture(Some("mainnet01"));
+    let old = fixture(None);
+    // Alice's txs from the fork on, plus the page's.
+    let bound = 2 * MAX_LOADS;
+    for args in [
+        format!("accountName: \"{ALICE}\", first: 1"),
+        format!("accountName: \"{ALICE}\", last: 1"),
+        format!("accountName: \"{ALICE}\", first: 1, isNFT: true"),
+    ] {
+        let (c, loads) = page(&new, &args, true).await;
+        assert!(loads <= bound, "{args}: loaded {loads} txs");
+        set_nft_narrowing(false);
+        let (d, loads) = page(&new, &args, true).await;
+        assert!(loads <= bound, "{args}, no narrowing: loaded {loads} txs");
+        let (e, old_loads) = page(&old, &args, true).await;
+        set_nft_narrowing(true);
+        assert_eq!(c, d, "{args}");
+        assert_eq!(c, e, "{args}");
+        if args.contains("isNFT") {
+            assert!(
+                old_loads >= u64::from(PRE),
+                "{args}, no narrowing, no floor: loaded {old_loads} txs"
+            );
+        }
+    }
+}

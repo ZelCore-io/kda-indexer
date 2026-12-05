@@ -25,7 +25,13 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[features]
+# Test seams (`txlist::test_hooks`): a tx-load counter and an `isNFT` narrowing switch.
+# Only this crate's own tests turn it on (the dev-dependency on itself below).
+test-hooks = []
+
 [dev-dependencies]
+kdx-graphql = { workspace = true, features = ["test-hooks"] }
 kdx-ingest.workspace = true
 kdx-segment.workspace = true
 libc.workspace = true

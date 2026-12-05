@@ -296,6 +296,8 @@ the page walk reads and the txs it loads, not the rows it skips by key:
   without NFT transfers answers empty without loading its txs. The work is still linear in
   the two lists' keys from the newest down, so a very large account can still reach the 1 s.
   Paging backward (`last`, `before`) on it keeps the account walk from the fork up.
+- A `transfers` `totalCount` that the stored counts cannot answer walks the same way: from
+  the events fork, and for `isNFT: true` over the narrowed lists. The count is the same.
 
 A connection nested in one
 block (`Block.transactions`, `Block.events`), and the root `transactions`, `events` and

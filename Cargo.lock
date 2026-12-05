@@ -1824,6 +1824,7 @@ dependencies = [
  "futures",
  "kdx-api",
  "kdx-decode",
+ "kdx-graphql",
  "kdx-hot",
  "kdx-ingest",
  "kdx-metrics",

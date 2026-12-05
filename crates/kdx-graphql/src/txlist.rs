@@ -198,6 +198,8 @@ pub fn load(
     rec: Option<TxRecord>,
     blocks: &mut Blocks,
 ) -> ApiResult<Option<Arc<TxData>>> {
+    #[cfg(feature = "test-hooks")]
+    test_hooks::LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let rec = match rec {
         Some(r) => r,
         None => match view.tx(k)? {
@@ -656,6 +658,10 @@ fn nft_narrowed(view: &View, src: Src, rows: &Rows) -> Src {
     let (Rows::Transfers { nft: true, .. }, Src::Post(Family::Acct, a)) = (rows, &src) else {
         return src;
     };
+    #[cfg(feature = "test-hooks")]
+    if !test_hooks::NARROWING.load(std::sync::atomic::Ordering::Relaxed) {
+        return src;
+    }
     let d = view.dict();
     let evs: Vec<(Family, u64)> = kdx_hot::nft::ledgers()
         .iter()
@@ -1524,6 +1530,9 @@ pub fn count(
     }
     let until = count_until(until, Instant::now(), window);
     let caps = Caps::of(view, &spec.filter)?;
+    // The stored counts above read the request's own filter; the walk starts at the
+    // events fork like the page walks (exact for the same reason: no row below it).
+    let filter = events_floor(view, &rows, spec.filter);
     let mut blocks = Blocks::default();
     let mut n = 0u64;
     // The key walk reads the clock every `CHECK_EVERY` keys; a decoding walk also reads it
@@ -1550,7 +1559,7 @@ pub fn count(
             }
             Ok(m)
         };
-    for (i, kr) in keys(view, &src, spec.filter, &caps, b)?.enumerate() {
+    for (i, kr) in keys(view, &src, filter, &caps, b)?.enumerate() {
         if i % every == every - 1 && Instant::now() >= until {
             return Err(ApiError::Deadline);
         }
@@ -2195,6 +2204,28 @@ pub fn name_arg<'a>(name: &str, s: &'a str) -> async_graphql::Result<&'a str> {
     Ok(s)
 }
 
+/// Test seams of the `test-hooks` feature (enabled for this crate's own tests only, never in
+/// a release build): a count of the txs [`load`] reads, and a switch that turns the
+/// `isNFT` narrowing off so a test can compare both plans on one store. Both are
+/// process-wide: a test using them holds its own lock.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
+
+    /// Txs loaded (decoded for their rows) so far in this process.
+    pub fn tx_loads() -> u64 {
+        LOADS.load(Ordering::Relaxed)
+    }
+
+    /// Whether `transfers(accountName, isNFT: true)` reads the narrowed plan (the default).
+    pub fn set_nft_narrowing(on: bool) {
+        NARROWING.store(on, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2416,6 +2447,52 @@ mod intersect_tests {
             .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
             .collect();
         assert_eq!(got, vec![Ok(500)]);
+    }
+
+    fn union(walks: Vec<Vec<ApiResult<TxKey>>>) -> Vec<Result<u64, String>> {
+        UnionDesc::new(walks.into_iter().map(Vec::into_iter).collect())
+            .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    /// The union of newest-first walks is newest first with each key once, however many
+    /// walks hold it (a tx with `TRANSFER` events of two or three trusted ledgers); empty
+    /// walks are skipped, and an error ends the walk.
+    #[test]
+    fn union_of_descending_streams() {
+        let ok = |v: &[u64]| v.iter().map(|&k| Ok(k)).collect::<Vec<_>>();
+        assert_eq!(union(vec![]), ok(&[]));
+        assert_eq!(union(vec![keys(&[]), keys(&[])]), ok(&[]));
+        assert_eq!(union(vec![keys(&[9, 4, 1])]), ok(&[9, 4, 1]));
+        assert_eq!(
+            union(vec![keys(&[9, 7, 3]), keys(&[]), keys(&[8, 7, 2])]),
+            ok(&[9, 8, 7, 3, 2])
+        );
+        assert_eq!(
+            union(vec![keys(&[6, 5]), keys(&[6, 4]), keys(&[6, 5, 4])]),
+            ok(&[6, 5, 4])
+        );
+        let mut b = keys(&[8]);
+        b.push(Err(ApiError::Deadline));
+        b.extend(keys(&[1]));
+        let r = union(vec![keys(&[9, 7, 5]), b]);
+        assert_eq!(&r[..2], &ok(&[9, 8])[..]);
+        assert!(r[2].is_err());
+        assert_eq!(r.len(), 3);
+    }
+
+    /// Intersected with an account list, the union keeps the account's keys held by any
+    /// walk, each once.
+    #[test]
+    fn intersection_with_a_union() {
+        let any = UnionDesc::new(vec![
+            keys(&[9, 6, 3]).into_iter(),
+            keys(&[9, 5, 3]).into_iter(),
+        ]);
+        let got: Vec<_> = IntersectDesc::new(keys(&[9, 8, 5, 3, 2]).into_iter(), any)
+            .map(|r| r.map(|k| k.0).map_err(|e| e.to_string()))
+            .collect();
+        assert_eq!(got, vec![Ok(9), Ok(5), Ok(3)]);
     }
 }
 
