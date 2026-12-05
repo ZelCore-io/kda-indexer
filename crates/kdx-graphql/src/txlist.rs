@@ -791,9 +791,10 @@ const NFT_READ_AHEAD_FIRST: usize = 8;
 /// from [`NFT_READ_AHEAD_FIRST`] keys, doubling up to [`NFT_READ_AHEAD`]: at most twice
 /// the keys walked plus the first batch are read ahead, and a page the first candidates
 /// fill reads little more than before. `on: false` passes the keys through one by one.
+/// The key walk is fused: a batch that ended it is not polled again.
 struct Ahead<'v, I> {
     view: &'v View,
-    it: I,
+    it: std::iter::Fuse<I>,
     buf: std::collections::VecDeque<ApiResult<(TxKey, Option<TxRecord>)>>,
     size: usize,
     on: bool,
@@ -806,7 +807,7 @@ impl<'v, I: Iterator<Item = ApiResult<(TxKey, Option<TxRecord>)>>> Ahead<'v, I> 
         let on = on && test_hooks::READ_AHEAD.load(Ordering::Relaxed);
         Ahead {
             view,
-            it,
+            it: it.fuse(),
             buf: std::collections::VecDeque::new(),
             size: NFT_READ_AHEAD_FIRST,
             on,

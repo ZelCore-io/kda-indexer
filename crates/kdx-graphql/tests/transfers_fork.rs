@@ -1277,3 +1277,48 @@ async fn tx_read_ahead_answers_as_the_reads_and_stops_at_the_deadline() {
     assert_eq!(tx_rows() - rows, 0);
     assert!(none.iter().all(Option::is_none));
 }
+
+/// The `isNFT` transfers page of `args` (no `totalCount`) on a request whose deadline is
+/// `deadline`: the messages of its errors, and its data.
+async fn page_by(fx: &Fx, args: &str, deadline: std::time::Instant) -> (Vec<String>, Value) {
+    let fields = FIELDS.replacen("totalCount ", "", 1);
+    let q = format!("{{ transfers({args}) {{ {fields} }} }}");
+    let req = async_graphql::Request::new(q).data(kdx_graphql::ReqCtx { deadline });
+    let r = fx.schema.execute(req).await;
+    let errs = r.errors.iter().map(|e| e.message.clone()).collect();
+    (
+        errs,
+        serde_json::to_value(&r.data).unwrap()["transfers"].clone(),
+    )
+}
+
+/// An error of the narrowed NFT key walk reaches the answer through the read-ahead, in its
+/// place (frozen fixture, a 1-probe chunk): on a request whose deadline has passed, the
+/// bulk intersection ends the walk with a deadline error, after the keys it gave before
+/// (Ivy's first page) or with none (the others, and her `last` page, which walks oldest
+/// first). The page is that error, read ahead or not, never the short page the keys before
+/// it make with `hasNextPage: false`. With time to spare the same pages answer.
+#[tokio::test]
+async fn nft_key_walk_errors_pass_through_the_read_ahead() {
+    let _g = lock().await;
+    let fx = fixture_at(Some("mainnet01"), true);
+    set_and_chunk(1);
+    for acct in [IVY, ERIN, FRED] {
+        for p in ["first: 5", "last: 5"] {
+            let args = format!("accountName: \"{acct}\", isNFT: true, {p}");
+            let later = std::time::Instant::now() + Duration::from_secs(60);
+            let (errs, ok) = page_by(&fx, &args, later).await;
+            assert!(errs.is_empty(), "{args}: {errs:?}");
+            for on in [true, false] {
+                set_nft_read_ahead(on);
+                let (errs, data) = page_by(&fx, &args, std::time::Instant::now()).await;
+                assert_eq!(errs, ["request deadline exceeded"], "{args}, ahead {on}");
+                assert!(data.is_null(), "{args}, ahead {on}: {data}");
+                let (errs, again) = page_by(&fx, &args, later).await;
+                assert!(errs.is_empty() && again == ok, "{args}, ahead {on}");
+            }
+            set_nft_read_ahead(true);
+        }
+    }
+    reset_and_chunk();
+}

@@ -1292,7 +1292,8 @@ fn and_chunk() -> usize {
 
 /// Test seams of the `test-hooks` feature (enabled only by tests, through kdx-graphql's
 /// `test-hooks`; never in a release build): the chunk of the bulk intersection, a count
-/// of its probes and a count of the tx rows decompressed. Both are process-wide: a test using them holds its own lock.
+/// of its probes and a count of the tx rows decompressed. All three are process-wide: a test
+/// using them holds its own lock.
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
