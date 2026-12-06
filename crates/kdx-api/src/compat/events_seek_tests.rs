@@ -1,7 +1,9 @@
-//! `/txs/events` with an account `param` seeks the account's postings (intersected with the
-//! name or module lists) instead of walking every event of the module, and a pattern `name`
-//! with `modulename` walks the lists of the event names it matches. Both answer the same
-//! rows, tokens and pages as the module walk; an unknown account answers empty at once.
+//! `/txs/events` with a pattern `name` and `modulename` walks the postings of the event names
+//! the pattern matches (the module's name list, with the LIKE the rows are filtered with)
+//! instead of the module's wildcard list. Both answer the same rows, tokens and pages. The
+//! `param` filter is the plain LIKE on the params text either way, so the fixture holds
+//! principals as whole values, inside a longer string, as an object key, and as prefixes of
+//! other principals.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +19,7 @@ use super::{Page, Paging, Params, SearchSettings};
 use crate::cursor::Cursor;
 use crate::store::{Store, View};
 
-/// Frozen ranges `[1, 4)` and `[4, 6)`, then hot heights 6..=8: the seek reads both parts.
+/// Frozen ranges `[1, 4)` and `[4, 6)`, then hot heights 6..=8: both parts are read.
 const FROZEN: [u32; 3] = [1, 4, 6];
 const TOP: u32 = 8;
 const CAP: usize = 64;
@@ -67,7 +69,20 @@ fn tx_events(chain: u8, height: u32, i: usize) -> Vec<Value> {
             ),
             ev("free.m", "EVT", json!([{"who": {"deep": [who]}}])),
         ],
-        2 => vec![ev("coin", "TRANSFER", json!([c, b, 2.0]))],
+        2 => {
+            let mut v = vec![ev("coin", "TRANSFER", json!([c, b, 2.0]))];
+            // Forms of a principal the account index does not hold as a posting.
+            if height.is_multiple_of(2) {
+                v.push(ev("free.m", "EVT2", json!([format!("pay {a}")])));
+            }
+            if height.is_multiple_of(3) {
+                v.push(ev("free.m", "EVT2", json!([{ a.clone(): 1 }])));
+            }
+            // A principal that is a prefix of another one.
+            v.push(ev("free.m", "EVT", json!(["r:ns.ks-2", "r:ns.ks"])));
+            v.push(ev("free.m", "EVT2", json!(["r:ns.ks-2"])));
+            v
+        }
         // `XZYIELD` is matched by the pattern `X_YIELD` (`_` is one character).
         3 if height.is_multiple_of(2) => vec![yield_ev("XZYIELD", &a, &b)],
         3 => vec![yield_ev("X_YIELD", &c, &b), yield_ev("X_YIELD", &a, &c)],
@@ -254,37 +269,59 @@ fn queries() -> Vec<Vec<(&'static str, String)>> {
             ("modulename", s("pact")),
             ("param", format!("%{a}%")),
         ],
-        vec![
-            ("name", s("YIELD")),
-            ("modulename", s("pact")),
-            ("param", a.clone()),
-        ],
-        vec![("modulename", s("pact")), ("param", a.clone())],
-        vec![
-            ("modulename", s("coin")),
-            ("name", s("TRANSFER")),
-            ("param", a.clone()),
-        ],
-        vec![("modulename", s("free.m")), ("param", a.clone())],
-        vec![("name", s("TRANSFER")), ("param", b.clone())],
+        vec![("modulename", s("pact")), ("name", s("X_YIELD"))],
+        vec![("modulename", s("pact")), ("name", s("X\\_YIELD"))],
+        vec![("modulename", s("pact")), ("name", s("X%D"))],
+        vec![("modulename", s("pact")), ("name", s("_RESUME"))],
+        vec![("modulename", s("pact")), ("name", s("%"))],
         vec![
             ("modulename", s("pact")),
             ("name", s("X%D")),
             ("param", c.clone()),
         ],
         vec![
-            ("modulename", s("coin")),
-            ("param", c.clone()),
-            ("search", s("TRANSFER")),
-        ],
-        vec![("modulename", s("pact")), ("name", s("X_YIELD"))],
-        vec![("modulename", s("pact")), ("name", s("X\\_YIELD"))],
-        vec![
             ("modulename", s("pact")),
             ("name", s("_RESUME")),
             ("param", b.clone()),
         ],
-        // Not one principal: the module walk either way.
+        vec![
+            ("modulename", s("coin")),
+            ("name", s("TRANS_ER")),
+            ("param", b.clone()),
+        ],
+        vec![
+            ("modulename", s("coin")),
+            ("param", c.clone()),
+            ("search", s("TRANSFER")),
+        ],
+        // Plain names and no name: unchanged paths.
+        vec![("modulename", s("pact")), ("param", a.clone())],
+        vec![
+            ("modulename", s("coin")),
+            ("name", s("TRANSFER")),
+            ("param", a.clone()),
+        ],
+        vec![("name", s("TRANSFER")), ("param", b.clone())],
+        // A principal as a memo, an object key and a value (`free.m`), and prefix principals.
+        vec![("modulename", s("free.m")), ("param", a.clone())],
+        vec![("modulename", s("free.m")), ("param", format!("pay {a}"))],
+        vec![
+            ("modulename", s("free.m")),
+            ("name", s("EVT_")),
+            ("param", a.clone()),
+        ],
+        vec![
+            ("modulename", s("free.m")),
+            ("name", s("EV_")),
+            ("param", s("r:ns.ks")),
+        ],
+        vec![
+            ("modulename", s("free.m")),
+            ("name", s("EV_")),
+            ("param", s("r:ns.ks-2")),
+        ],
+        vec![("modulename", s("free.m")), ("name", s("EV_2"))],
+        // Not one principal.
         vec![("modulename", s("pact")), ("param", format!("{a}\",\"{b}"))],
         vec![("modulename", s("pact")), ("param", s("k:aaaa"))],
         // Empty answers.
@@ -293,12 +330,12 @@ fn queries() -> Vec<Vec<(&'static str, String)>> {
             ("name", s("NOPE_X")),
             ("param", a.clone()),
         ],
-        vec![("modulename", s("nope")), ("param", a.clone())],
+        vec![("modulename", s("nope")), ("name", s("X_YIELD"))],
         vec![("modulename", s("pact")), ("param", acct('0'))],
     ]
 }
 
-/// The seek answers every page of every query as the module walk does: rows, order,
+/// The name lookup answers every page of every query as the module walk does: rows, order,
 /// `Chainweb-Next` tokens, offsets and height bounds, across the frozen and hot parts.
 #[test]
 fn seek_pages_equal_the_module_walk() {
@@ -335,7 +372,7 @@ fn seek_pages_equal_the_module_walk() {
             );
         }
     }
-    assert!(nonempty >= 10, "{nonempty} queries with rows");
+    assert!(nonempty >= 15, "{nonempty} queries with rows");
     // The production query has rows in both the frozen ranges and the hot part.
     let q = &queries()[0];
     let heights: Vec<u64> = fetch(&v, q, &pg(250, 0, None, (None, None)), true)
@@ -354,65 +391,85 @@ fn seek_pages_equal_the_module_walk() {
     );
 }
 
-/// The seek reads only the account's txs of the listed events; the module walk reads every
-/// tx of the module.
+/// A pattern name is looked up in the module's event names: only the txs holding a matching
+/// event are read, where the module walk reads every tx of the module.
 #[test]
-fn seek_decodes_fewer_txs() {
+fn pattern_name_decodes_fewer_txs_than_the_module_walk() {
     let (_d, store) = store();
     let v = view(&store);
     let q = [
         ("name", "X_YIELD".to_string()),
         ("modulename", "pact".to_string()),
-        ("param", acct('a')),
     ];
     let p = pg(250, 0, None, (None, None));
     let (new, n_new) = fetch(&v, &q, &p, true);
     let (old, n_old) = fetch(&v, &q, &p, false);
     assert_eq!(new.rows, old.rows);
     assert!(!new.rows.is_empty());
-    assert!(n_new < n_old, "seek decoded {n_new}, walk {n_old}");
-    // The candidates are exactly the txs holding both the account and an event name the
-    // pattern `X_YIELD` matches (`pact.X_YIELD`, `pact.XZYIELD`).
-    let with_both = (1..=TOP)
+    assert!(n_new < n_old, "lookup decoded {n_new}, walk {n_old}");
+    // The candidates are exactly the txs holding an event the pattern matches
+    // (`pact.X_YIELD`, `pact.XZYIELD`).
+    let holding = (1..=TOP)
         .flat_map(|h| (0..=2u8).map(move |c| (c, h)))
         .map(|(c, h)| {
             (0..4)
                 .filter(|&i| {
-                    let evs = tx_events(c, h, i);
-                    let a = acct('a');
-                    evs.iter()
+                    tx_events(c, h, i)
+                        .iter()
                         .any(|e| e["name"] == "X_YIELD" || e["name"] == "XZYIELD")
-                        && evs.iter().any(|e| e.to_string().contains(&a))
                 })
                 .count() as u64
         })
         .sum::<u64>();
-    assert_eq!(n_new, with_both);
+    assert_eq!(n_new, holding);
 }
 
-/// An account the dictionary does not hold answers an empty page without reading a tx.
+/// A pattern that matches no event name of the module answers empty without reading a tx.
 #[test]
-fn unknown_account_answers_empty_without_walking() {
+fn pattern_matching_no_name_answers_empty_without_walking() {
     let (_d, store) = store();
     let v = view(&store);
-    for q in [
-        vec![
-            ("name", "X_YIELD".to_string()),
-            ("modulename", "pact".to_string()),
-            ("param", acct('0')),
-        ],
-        vec![
-            ("modulename", "coin".to_string()),
-            ("param", format!("%{}%", acct('9'))),
-        ],
-        vec![("name", "TRANSFER".to_string()), ("param", acct('0'))],
-    ] {
-        let p = pg(100, 0, None, (None, None));
-        let (new, n_new) = fetch(&v, &q, &p, true);
-        assert!(new.rows.is_empty() && new.next.is_none(), "{q:?}");
-        assert_eq!(n_new, 0, "{q:?}");
-        let (old, n_old) = fetch(&v, &q, &p, false);
-        assert!(old.rows.is_empty(), "{q:?}");
-        assert!(n_old > 0, "{q:?}: the module walk reads the module's txs");
-    }
+    let q = [
+        ("name", "NOPE_X".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    let p = pg(100, 0, None, (None, None));
+    let (new, n_new) = fetch(&v, &q, &p, true);
+    assert!(new.rows.is_empty() && new.next.is_none());
+    assert_eq!(n_new, 0);
+    let (old, n_old) = fetch(&v, &q, &p, false);
+    assert!(old.rows.is_empty());
+    assert!(n_old > 0, "the module walk reads the module's txs");
+}
+
+/// More matching names than the cap: the module's list is walked as before, same answer.
+#[test]
+fn pattern_over_the_cap_falls_back_to_the_module_walk() {
+    let (_d, store) = store();
+    let v = view(&store);
+    let q = [
+        ("name", "X_YIELD".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    let p = pg(250, 0, None, (None, None));
+    // Two names match; a cap of 1 refuses the lookup.
+    let run = |cap: usize, seek: bool| {
+        page_counted(
+            &v,
+            filter(&q),
+            &p,
+            SearchSettings::default(),
+            cap,
+            false,
+            seek,
+        )
+        .unwrap()
+    };
+    let (capped, n_capped) = run(1, true);
+    let (walk, n_walk) = run(CAP, false);
+    let (looked_up, n_looked_up) = run(CAP, true);
+    assert_eq!(capped.rows, walk.rows);
+    assert_eq!(looked_up.rows, walk.rows);
+    assert_eq!(n_capped, n_walk);
+    assert!(n_looked_up < n_walk);
 }

@@ -8,14 +8,6 @@
 //! `search.timeout_ms`; a cut answers what it found, `X-Search-Truncated: true` and a token).
 //! A `name` with LIKE syntax is matched against the dictionary's event names when
 //! `modulename` is given (the same LIKE the rows are filtered with).
-//!
-//! When the candidates are posting lists and `param` is one Pact principal (`k:<hex>`,
-//! optionally between `%`), they are intersected with the principal's `acct` postings,
-//! which hold every tx whose event params name it as a string at any depth
-//! (`kdx_decode::index`). An account the dictionary lacks has no candidates at all. The
-//! filters still check every row, so the rows, their order and the tokens are the posting
-//! walk's. The one difference: a principal only inside a longer string (or an object key)
-//! has no posting, so such an event is not found by the seek.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +38,6 @@ use crate::{ApiError, ApiResult};
 pub(super) struct Filter {
     search: Option<Like>,
     param: Option<Like>,
-    param_raw: Option<String>,
     name: Option<Like>,
     name_raw: Option<String>,
     module: Option<String>,
@@ -57,7 +48,6 @@ impl Filter {
         Filter {
             search: p.get("search").map(Like::new),
             param: p.get("param").map(Like::new),
-            param_raw: p.get("param").map(str::to_owned),
             name: p.get("name").map(Like::new),
             name_raw: p.get("name").map(str::to_owned),
             module: p.get("modulename").map(str::to_owned),
@@ -180,83 +170,6 @@ impl Iterator for Merge<'_> {
     }
 }
 
-/// Keys newest first that both `a` and `b` (newest first, duplicates allowed) hold, each
-/// once.
-struct AndDesc<'v> {
-    a: std::iter::Peekable<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>,
-    b: std::iter::Peekable<Merge<'v>>,
-}
-
-impl Iterator for AndDesc<'_> {
-    type Item = ApiResult<TxKey>;
-    fn next(&mut self) -> Option<Self::Item> {
-        'a: loop {
-            let a = match self.a.next()? {
-                Ok(k) => k,
-                Err(e) => return Some(Err(e)),
-            };
-            loop {
-                match self.b.peek()? {
-                    Err(_) => return self.b.next(),
-                    Ok(k) if *k > a => {
-                        self.b.next();
-                    }
-                    Ok(k) if *k == a => {
-                        while matches!(self.b.peek(), Some(Ok(k)) if *k == a) {
-                            self.b.next();
-                        }
-                        return Some(Ok(a));
-                    }
-                    Ok(_) => continue 'a,
-                }
-            }
-        }
-    }
-}
-
-/// The posting keys of `acct` that at least one of the `evt` entities `lists` holds, newest
-/// first: the hot part by a merge join from its floor, then the frozen ranges in bulk
-/// ([`View::frozen_and_any`], the shorter side's entries probed in the other).
-fn acct_and_any<'v>(
-    view: &'v View,
-    acct: u32,
-    lists: &[u64],
-    q: PostingQuery,
-) -> ApiResult<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>> {
-    let a = (Family::Acct, u64::from(acct));
-    let bs: Vec<(Family, u64)> = lists.iter().map(|e| (Family::Evt, *e)).collect();
-    let hq = PostingQuery {
-        min_height: Some(q.min_height.unwrap_or(0).max(view.hot_floor())),
-        ..q
-    };
-    let mut its = Vec::with_capacity(bs.len());
-    for (f, e) in &bs {
-        its.push(view.postings(*f, *e, hq)?.peekable());
-    }
-    let hot = AndDesc {
-        a: view.postings(a.0, a.1, hq)?.peekable(),
-        b: Merge { its }.peekable(),
-    };
-    let frozen = view.frozen_and_any(a, bs, q, None)?;
-    let mut failed = false;
-    // The first error ends the walk (the frozen part is not read after a hot error).
-    Ok(Box::new(hot.chain(frozen).map_while(move |r| {
-        if failed {
-            return None;
-        }
-        failed = r.is_err();
-        Some(r)
-    })))
-}
-
-/// The account a `param` pattern names: its literal, `%` at either end dropped, when it has
-/// no other LIKE syntax and is a Pact principal. Such a pattern matches only events whose
-/// params text contains the principal.
-fn param_account(param: &str) -> Option<&str> {
-    let lit = param.trim_start_matches('%').trim_end_matches('%');
-    (!lit.contains(['%', '_', '\\']) && kdx_decode::build::is_principal(lit)).then_some(lit)
-}
-
 /// True when `name` uses LIKE syntax (`%`, `_` or an escape), so no event-name id lookup
 /// applies.
 fn is_pattern(name: &str) -> bool {
@@ -300,8 +213,8 @@ pub(super) fn page(
     page_counted(view, f, pg, search, cap, native, true).map(|(p, _)| p)
 }
 
-/// [`page`] and the tx outputs it decoded. `seek: false` takes the plain posting walk (no
-/// account seek, no pattern name lookup): the reference the seek is tested against.
+/// [`page`] and the tx outputs it decoded. `seek: false` takes the plain module walk for a
+/// pattern `name` (no event-name lookup): the reference the lookup is tested against.
 pub(super) fn page_counted(
     view: &View,
     f: Filter,
@@ -366,14 +279,6 @@ fn page_src(
         }
         _ => None,
     };
-    let acct = if seek {
-        f.param_raw
-            .as_deref()
-            .and_then(param_account)
-            .map(str::to_owned)
-    } else {
-        None
-    };
     src.f = f;
     let lists: Option<Vec<u64>> = match (ids, module_id) {
         (Some(ids), _) if ids.is_empty() => return Ok(empty),
@@ -382,21 +287,11 @@ fn page_src(
         (None, None) => None,
     };
     if let Some(lists) = lists {
-        let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = match acct {
-            // Every row names the account: its txs holding one of the lists' events.
-            // An unknown account: no candidate (`collect_page` still checks a `next` token).
-            Some(a) => match view.dict().account_id(&a) {
-                Some(id) => acct_and_any(view, id, &lists, q)?,
-                None => Box::new(std::iter::empty()),
-            },
-            None => {
-                let mut its = Vec::with_capacity(lists.len());
-                for e in lists {
-                    its.push(view.postings(Family::Evt, e, q)?.peekable());
-                }
-                Box::new(Merge { its })
-            }
-        };
+        let mut its = Vec::with_capacity(lists.len());
+        for e in lists {
+            its.push(view.postings(Family::Evt, e, q)?.peekable());
+        }
+        let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(Merge { its });
         return collect_page(view, Candidates::Keys(it.peekable()), src, pg, None);
     }
     // Bounded scan of every block, newest first.
