@@ -43,6 +43,16 @@ impl<'a> ViewDict<'a> {
     /// within `module` when given, at most `cap`; the bool is true when more matched. The
     /// walk stops at the first match past `cap`.
     pub fn event_names(&self, needle: &str, module: Option<&str>, cap: usize) -> (Vec<u32>, bool) {
+        self.event_names_where(module, cap, |name| name.contains(needle))
+    }
+
+    /// [`ViewDict::event_names`] with any test on the qualified name (a LIKE pattern).
+    pub fn event_names_where(
+        &self,
+        module: Option<&str>,
+        cap: usize,
+        hit: impl Fn(&str) -> bool,
+    ) -> (Vec<u32>, bool) {
         let k = DictKind::EventName;
         let mut out = Vec::new();
         let n = self.txn_len(k).max(self.snap.len(k));
@@ -52,7 +62,7 @@ impl<'a> ViewDict<'a> {
         };
         for id in 0..n as u32 {
             if let Some(name) = self.name(k, id) {
-                if in_module(name) && name.contains(needle) {
+                if in_module(name) && hit(name) {
                     if out.len() == cap {
                         return (out, true);
                     }

@@ -6,6 +6,8 @@
 //! are at most `max_event_lists` of them, else the module wildcard list of `modulename`,
 //! else a bounded newest-first scan of every block (`search.max_scan_heights`,
 //! `search.timeout_ms`; a cut answers what it found, `X-Search-Truncated: true` and a token).
+//! A `name` with LIKE syntax is matched against the dictionary's event names when
+//! `modulename` is given (the same LIKE the rows are filtered with).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,6 +97,8 @@ impl Filter {
 struct Src {
     f: Filter,
     cache: HashMap<TxKey, Vec<Ev>>,
+    /// Tx outputs decoded (the walk's work).
+    loaded: u64,
     /// Render rows in the native API's shape (`/api/v1/search/events`).
     native: bool,
 }
@@ -106,6 +110,7 @@ impl Src {
                 self.cache.clear();
             }
             let evs = shapes::events(&shapes::output(view, r)?);
+            self.loaded += 1;
             self.cache.insert(r.key, evs);
         }
         Ok(&self.cache[&r.key])
@@ -205,6 +210,39 @@ pub(super) fn page(
     cap: usize,
     native: bool,
 ) -> ApiResult<Page> {
+    page_counted(view, f, pg, search, cap, native, true).map(|(p, _)| p)
+}
+
+/// [`page`] and the tx outputs it decoded. `seek: false` takes the plain module walk for a
+/// pattern `name` (no event-name lookup): the reference the lookup is tested against.
+pub(super) fn page_counted(
+    view: &View,
+    f: Filter,
+    pg: &Paging,
+    search: SearchSettings,
+    cap: usize,
+    native: bool,
+    seek: bool,
+) -> ApiResult<(Page, u64)> {
+    let mut src = Src {
+        f: Filter::default(),
+        cache: HashMap::new(),
+        loaded: 0,
+        native,
+    };
+    let p = page_src(view, f, pg, search, cap, seek, &mut src)?;
+    Ok((p, src.loaded))
+}
+
+fn page_src(
+    view: &View,
+    f: Filter,
+    pg: &Paging,
+    search: SearchSettings,
+    cap: usize,
+    seek: bool,
+    src: &mut Src,
+) -> ApiResult<Page> {
     let empty = Page {
         rows: Vec::new(),
         next: None,
@@ -230,31 +268,31 @@ pub(super) fn page(
         },
         None => None,
     };
-    let ids = f
-        .name_raw
-        .as_deref()
-        .and_then(|n| name_ids(view, n, f.module.as_deref(), cap));
-    let mut src = Src {
-        f,
-        cache: HashMap::new(),
-        native,
+    let ids = match (f.name_raw.as_deref(), &f.name, f.module.as_deref()) {
+        (Some(n), _, m) if !is_pattern(n) => name_ids(view, n, m, cap),
+        // A pattern within a module: the module's event names it matches.
+        (Some(_), Some(like), Some(m)) if seek => {
+            let (ids, more) = view
+                .dict()
+                .event_names_where(Some(m), cap, |n| like.matches(n));
+            (!more).then_some(ids)
+        }
+        _ => None,
     };
-    if let Some(ids) = ids {
-        if ids.is_empty() {
-            return Ok(empty);
+    src.f = f;
+    let lists: Option<Vec<u64>> = match (ids, module_id) {
+        (Some(ids), _) if ids.is_empty() => return Ok(empty),
+        (Some(ids), _) => Some(ids.into_iter().map(u64::from).collect()),
+        (None, Some(mid)) => Some(vec![evt_module_entity(mid)]),
+        (None, None) => None,
+    };
+    if let Some(lists) = lists {
+        let mut its = Vec::with_capacity(lists.len());
+        for e in lists {
+            its.push(view.postings(Family::Evt, e, q)?.peekable());
         }
-        let mut its = Vec::with_capacity(ids.len());
-        for id in ids {
-            its.push(view.postings(Family::Evt, id as u64, q)?.peekable());
-        }
-        let m: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(Merge { its });
-        return collect_page(view, Candidates::Keys(m.peekable()), &mut src, pg, None);
-    }
-    if let Some(mid) = module_id {
-        let it = view
-            .postings(Family::Evt, evt_module_entity(mid), q)?
-            .peekable();
-        return collect_page(view, Candidates::Keys(it), &mut src, pg, None);
+        let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(Merge { its });
+        return collect_page(view, Candidates::Keys(it.peekable()), src, pg, None);
     }
     // Bounded scan of every block, newest first.
     let floor = store_floor(view).max(pg.min_height.unwrap_or(0));
@@ -276,7 +314,7 @@ pub(super) fn page(
             next: Some(top),
             floor,
         },
-        &mut src,
+        src,
         pg,
         Some(limits),
     )?;

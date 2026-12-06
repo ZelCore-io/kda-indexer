@@ -13,6 +13,8 @@
 pub mod account;
 pub mod coins;
 pub mod events;
+#[cfg(test)]
+mod events_seek_tests;
 pub mod recent;
 pub mod schemas;
 pub mod search;
