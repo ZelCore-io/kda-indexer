@@ -75,10 +75,13 @@ fn postings(b: &DecodedBlock) -> (Vec<(Family, String)>, Option<String>) {
 #[test]
 fn family_six_is_sndr() {
     assert_eq!(Family::Sndr as u8, 6);
-    assert_eq!(Family::ALL.len(), 7);
+    // `sndr` keeps byte 6; the only family after it is `ptok` (7), and nothing past that.
+    assert_eq!(Family::ALL.len(), 8);
     assert_eq!(Family::from_u8(6), Some(Family::Sndr));
-    assert_eq!(Family::from_u8(7), None);
+    assert_eq!(Family::from_u8(7), Some(Family::Ptok));
+    assert_eq!(Family::from_u8(8), None);
     assert_eq!(Family::Sndr.name(), "sndr");
+    assert_eq!(Family::Ptok.name(), "ptok");
     for (i, f) in Family::ALL.into_iter().enumerate() {
         assert_eq!(f as usize, i);
     }

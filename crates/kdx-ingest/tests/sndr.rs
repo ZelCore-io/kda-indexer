@@ -165,7 +165,9 @@ fn drop_family_leaves_exactly_the_tail_without_sndr() {
     assert!(st.postings > 20 && st.undo_ops == st.postings, "{st:?}");
     assert_eq!(tables(&a.hot), tables(&b.hot));
     // The 0b5cb03 freezer loop (`Family::from_u8` of that binary knows 0..=5) accepts every
-    // row, and no undo op names family 6.
+    // row, and no undo op names family 6. (The store never opted in to `ptok`, so the tail
+    // wrote no family-7 row either; an opted-in store also needs `drop-family ptok`.)
+    assert!(!kdx_hot::sndr::ptok_hot_ready(&a.hot.ro().unwrap()).unwrap());
     let ro = a.hot.ro().unwrap();
     for (k, _) in ro.scan(Table::TailPostings, &[], |_| true).unwrap() {
         assert!(Family::REQUIRED.get(k[0] as usize).is_some(), "{k:?}");

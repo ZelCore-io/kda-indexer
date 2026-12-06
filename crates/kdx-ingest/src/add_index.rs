@@ -463,7 +463,10 @@ fn build(
     // 1. txs.seg, row by row: (AccountId << 32 | rel) per sender, request-key prefixes.
     let mut pairs: Vec<u64> = Vec::new();
     let mut rk: Vec<u64> = Vec::new();
-    // (entity, rel) per param token.
+    // (entity, rel) per param token, all in memory: 16 B per posting (`(u64, u32)` padded),
+    // at most `MAX_ENTITIES_PER_TX` per tx, a few on average. A merged range of N txs with p
+    // postings per tx holds about 16·N·p B (10 M txs × 5 ≈ 800 MB) per job; `--jobs`
+    // multiplies it (operations.md).
     let mut ptok: Vec<(u64, u32)> = Vec::new();
     let mut rel = 0u64;
     for row_i in 0..r.txs.rows() {

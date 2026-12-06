@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
+use kdx_hot::env::Txn as _;
 use kdx_hot::HotDict;
 use kdx_segment::{Manifest, RangeKind, RangeWriter, WriteOpts};
 use kdx_types::hash::b64url_encode;
@@ -95,8 +96,18 @@ fn tx_events(chain: u8, height: u32, i: usize) -> Vec<Value> {
         // `XZYIELD` is matched by the pattern `X_YIELD` (`_` is one character).
         3 if height.is_multiple_of(2) => vec![yield_ev("XZYIELD", &a, &b)],
         3 => vec![yield_ev("X_YIELD", &c, &b), yield_ev("X_YIELD", &a, &c)],
+        // A rare module naming the busy account `a` (frozen h3, hot h8), and at h2 and h7 an
+        // output with no JSON value form (`unrepresentable`): no event of it is readable.
+        4 if height == 3 || height == 8 => vec![ev("free.rare", "EVT", json!([a]))],
+        4 if unrepresentable(height) => vec![ev("free.m", "EVT", json!([a]))],
         _ => vec![],
     }
+}
+
+/// Heights whose tx 4 returns a string `parse_untrusted` refuses (its output is stored as raw
+/// bytes, `render_output` answers `Unrepresentable`): anyone can send one.
+fn unrepresentable(height: u32) -> bool {
+    height == 2 || height == 7
 }
 
 fn block(chain: u8, height: u32) -> DecodedBlock {
@@ -108,7 +119,7 @@ fn block(chain: u8, height: u32) -> DecodedBlock {
         b
     };
     let sender = acct('c');
-    let txs: Vec<_> = (0..4)
+    let txs: Vec<_> = (0..5)
         .map(|i| {
             let cmd = json!({
                 "payload": {"exec": {"data": null, "code": format!("(f {height} {i})")}},
@@ -123,8 +134,13 @@ fn block(chain: u8, height: u32) -> DecodedBlock {
             let rk = kdx_types::blake2b_256(cmd.as_bytes()).to_b64url();
             let tx = serde_json::to_vec(&json!({"hash": rk, "sigs": [{"sig": "ab"}], "cmd": cmd}))
                 .unwrap();
+            let data = if i == 4 && unrepresentable(height) {
+                json!("$serde_json::private::Number")
+            } else {
+                json!(1)
+            };
             let out = serde_json::to_vec(&json!({"gas": 1,
-                "result": {"status": "success", "data": 1}, "reqKey": rk, "logs": null,
+                "result": {"status": "success", "data": data}, "reqKey": rk, "logs": null,
                 "events": tx_events(chain, height, i),
                 "metaData": null, "continuation": null, "txId": null}))
             .unwrap();
@@ -205,6 +221,8 @@ fn store_opts(first_optional: bool) -> (tempfile::TempDir, Arc<Store>, Arc<kdx_h
     m.commit(&segdir).unwrap();
     t.set_frozen_frontier(FROZEN[2]).unwrap();
     t.set_next_txnum(first_txnum).unwrap();
+    // The store opted in to hot `ptok` rows (what `add-index --only ptok` sets).
+    t.set_meta_u64(kdx_hot::env::meta::PTOK_HOT, 1).unwrap();
     for h in FROZEN[2]..=TOP {
         for c in 0..=2 {
             let ib = index_block(&block(c, h), &VerifyReport::default(), &mut dict).unwrap();
@@ -357,6 +375,10 @@ fn queries() -> Vec<Vec<(&'static str, String)>> {
         ],
         vec![("modulename", s("free.m")), ("param", s("pay k:aaa"))],
         vec![("modulename", s("free.m")), ("param", s("\\r:zz"))],
+        // A rare module and the busy account: the seek reads at most the module's txs.
+        vec![("modulename", s("free.rare")), ("param", a.clone())],
+        vec![("modulename", s("free.rare")), ("param", s("k:"))],
+        vec![("modulename", s("free.rare")), ("param", b.clone())],
         // Not one principal.
         vec![("modulename", s("pact")), ("param", format!("{a}\",\"{b}"))],
         vec![("modulename", s("pact")), ("param", s("k:aaaa"))],
@@ -379,8 +401,14 @@ fn seek_pages_equal_the_module_walk() {
     let v = view(&store);
     let mut nonempty = 0;
     for q in queries() {
-        let full = fetch(&v, &q, &pg(250, 0, None, (None, None)), false).0;
+        let (full, n_walk) = fetch(&v, &q, &pg(250, 0, None, (None, None)), false);
         assert!(full.next.is_none(), "{q:?}");
+        // The seek's candidates are a subset of the walk's: never more decodes.
+        let n_seek = fetch(&v, &q, &pg(250, 0, None, (None, None)), true).1;
+        assert!(
+            n_seek <= n_walk,
+            "{q:?}: seek decoded {n_seek}, walk {n_walk}"
+        );
         if !full.rows.is_empty() {
             nonempty += 1;
         }
@@ -537,8 +565,15 @@ fn param_seek_decodes_only_the_tokens_txs() {
     let q = [("modulename", "pact".to_string()), ("param", acct('f'))];
     let (page, n) = fetch(&v, &q, &p, true);
     assert!(page.rows.is_empty() && page.next.is_none());
-    // Only the txs past the place cap (overflow mark) are read.
-    assert_eq!(n, 6, "an unknown account reads only the overflow txs");
+    // The overflow txs are `free.m` txs: not in the `pact` lists, so none is read.
+    assert_eq!(n, 0, "an unknown account reads nothing outside the module");
+    // Within their module the overflow txs are read (6, frozen and hot), never more than
+    // the walk reads.
+    let q = [("modulename", "free.m".to_string()), ("param", acct('f'))];
+    let (page, n) = fetch(&v, &q, &p, true);
+    assert!(page.rows.is_empty());
+    assert_eq!(n, 6, "only the module's overflow txs");
+    assert!(n < fetch(&v, &q, &p, false).1);
     // A token only an overflowed tx holds is still found, frozen and hot.
     let q = [
         ("modulename", "free.m".to_string()),
@@ -609,4 +644,88 @@ fn hot_backfill_restores_the_seek() {
     let after = fetch(&v, &q, &p, true);
     assert_eq!((after.0.rows, after.1), (before.0.rows, before.1));
     assert_all_equal(&v);
+}
+
+/// A rare module and a busy account: the seek reads only the module's txs that hold the
+/// account, never the account's other txs (where replacing the module's list would read
+/// every tx of the account).
+#[test]
+fn rare_module_busy_account_decodes_at_most_the_walk() {
+    let (_d, store) = store();
+    let v = view(&store);
+    assert!(v.ptok_ready().unwrap());
+    let p = pg(250, 0, None, (None, None));
+    let q = [
+        ("modulename", "free.rare".to_string()),
+        ("param", acct('a')),
+    ];
+    let (new, n_new) = fetch(&v, &q, &p, true);
+    let (old, n_old) = fetch(&v, &q, &p, false);
+    assert_eq!(new.rows, old.rows);
+    // h3 and h8 on three chains.
+    assert_eq!(new.rows.len(), 6);
+    assert_eq!((n_new, n_old), (6, 6));
+    // Small windows re-seek the busy side; same answer.
+    for range in [(Some(3), Some(3)), (Some(4), Some(8)), (Some(8), None)] {
+        assert_eq!(
+            walk(&v, &q, 1, range, true),
+            walk(&v, &q, 1, range, false),
+            "{range:?}"
+        );
+    }
+}
+
+/// An output with no JSON value form (`"$serde_json::private::Number"`) is not an error for
+/// the `ptok` derivation: the record gives only the overflow entity, as `extract` posts it,
+/// and the seek answers as the walk does (neither can read its events).
+#[test]
+fn unrepresentable_output_posts_only_the_overflow_entity() {
+    let (_d, store, hot) = store_opts(true);
+    let t = hot.ro().unwrap();
+    let dict = HotDict::load(&t).unwrap();
+    let key = kdx_types::TxKey::new(7, 0, 5);
+    let raw = t
+        .get(kdx_hot::Table::TailTxs, &key.to_be_bytes())
+        .unwrap()
+        .expect("hot tx");
+    let r = kdx_types::record::decode_tx(&raw).unwrap();
+    assert!(matches!(
+        kdx_decode::render_output(&r, dict.mem()),
+        Err(kdx_decode::render::RenderError::Unrepresentable(_))
+    ));
+    assert_eq!(
+        kdx_hot::sndr::ptok_entities(&r, dict.mem()).unwrap(),
+        vec![kdx_decode::ptok::OVERFLOW_ENTITY]
+    );
+    drop(t);
+    assert_all_equal(&view(&store));
+}
+
+/// A store that never opted in (no `Meta ptok_hot`) gets no family-7 hot row from the tail,
+/// so an older binary can run on it; the seek is off (the walk answers).
+#[test]
+fn tail_writes_no_ptok_rows_without_the_opt_in() {
+    let d = tempfile::tempdir().unwrap();
+    let g = kdx_hot::Geometry {
+        max_gb: 1,
+        growth_mb: 16,
+    };
+    let hot = kdx_hot::HotStore::open(&d.path().join("hot"), g).unwrap();
+    let mut t = hot.rw().unwrap();
+    assert!(!kdx_hot::sndr::ptok_hot_ready(&t).unwrap());
+    let mut dict = HotDict::load(&t).unwrap();
+    for h in 0..3 {
+        let ib = index_block(&block(0, h), &VerifyReport::default(), &mut dict).unwrap();
+        assert!(ib
+            .idx
+            .iter()
+            .any(|x| x.postings.iter().any(|p| p.0 == kdx_decode::Family::Ptok)));
+        kdx_hot::tail::apply(&mut t, &ib, &mut dict).unwrap();
+    }
+    let f7 = t
+        .scan(kdx_hot::Table::TailPostings, &[7], |k| k[0] == 7)
+        .unwrap();
+    assert!(f7.is_empty(), "{} family-7 rows", f7.len());
+    let other = t.scan(kdx_hot::Table::TailPostings, &[], |_| true).unwrap();
+    assert!(!other.is_empty());
 }

@@ -62,11 +62,18 @@ pub fn write_json_str(s: &str, out: &mut Vec<u8>) {
 
 /// Prefix places one tx may hold (all its events' params together). A tx with more is
 /// posted only under [`OVERFLOW_ENTITY`], which every seek reads: never a silent omission.
+/// Bounds the scan work per tx.
 pub const MAX_PLACES_PER_TX: usize = 4096;
 
-/// The entity of "this tx has more than [`MAX_PLACES_PER_TX`] places": prefix bits 7, which no
-/// token has. Every seek adds its list to the candidates, so such a tx is always rechecked
-/// by the LIKE.
+/// Distinct `ptok` entities one tx may be posted under. A tx with more is posted only under
+/// [`OVERFLOW_ENTITY`]. Bounds the rows (and undo ops) a hostile tx writes to the hot store:
+/// at most this many family-7 rows per tx.
+pub const MAX_ENTITIES_PER_TX: usize = 64;
+
+/// The entity of "this tx is past a per-tx cap ([`MAX_PLACES_PER_TX`],
+/// [`MAX_ENTITIES_PER_TX`]) or its output has no JSON value form": prefix bits 7, which no
+/// token has. Every seek adds its list to the candidates (intersected with the walk's own
+/// candidates), so such a tx is always rechecked exactly as the walk checks it.
 pub const OVERFLOW_ENTITY: u64 = 7 << 61;
 
 /// The distinct tokens of one tx, or the overflow mark.
@@ -155,8 +162,8 @@ pub fn output_tokens(out: &Value) -> Tokens {
 }
 
 /// The `ptok` entities of a CommandResult, ascending and distinct: its tokens' entities, or
-/// only [`OVERFLOW_ENTITY`] past the place cap. `extract`, the freezer and the add-index pass
-/// all post exactly this.
+/// only [`OVERFLOW_ENTITY`] past the place or entity cap. `extract`, the freezer and the
+/// add-index pass all post exactly this.
 pub fn output_entities(out: &Value) -> Vec<u64> {
     let t = output_tokens(out);
     if t.overflow {
@@ -165,6 +172,9 @@ pub fn output_entities(out: &Value) -> Vec<u64> {
     let mut v: Vec<u64> = t.set.iter().filter_map(|x| ptok_entity(x)).collect();
     v.sort_unstable();
     v.dedup();
+    if v.len() > MAX_ENTITIES_PER_TX {
+        return vec![OVERFLOW_ENTITY];
+    }
     v
 }
 
@@ -280,6 +290,19 @@ mod tests {
         assert!(!e.contains(&OVERFLOW_ENTITY));
         let over = format!("{}r:x", "k: ".repeat(MAX_PLACES_PER_TX));
         let e = output_entities(&json!({"events": [{"params": [over]}]}));
+        assert_eq!(e, vec![OVERFLOW_ENTITY]);
+        // Past the distinct-entity cap: only the overflow mark (a bounded row count per tx).
+        let toks_of = |n: usize| {
+            (0..n)
+                .map(|i| format!("r:t{i:08}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let e = output_entities(&json!({"events": [{"params": [toks_of(MAX_ENTITIES_PER_TX)]}]}));
+        assert_eq!(e.len(), MAX_ENTITIES_PER_TX);
+        assert!(!e.contains(&OVERFLOW_ENTITY));
+        let e =
+            output_entities(&json!({"events": [{"params": [toks_of(MAX_ENTITIES_PER_TX + 1)]}]}));
         assert_eq!(e, vec![OVERFLOW_ENTITY]);
         // No token entity collides with the overflow mark.
         assert!(PREFIXES.len() < 8);

@@ -16,8 +16,10 @@
 //! sender's `acct` posting is (same `account_ok`), so `sndr(A) ⊆ acct(A)` for every account.
 //! Ptok: the entity (`crate::ptok::ptok_entity`) of every token in each event's params
 //! text, the coinbase's included; a pure function of the output, so stored records give the
-//! same set (`ptok::output_entities` of the rendered output; past `MAX_PLACES_PER_TX` places only
-//! `OVERFLOW_ENTITY`, which every seek reads).
+//! same set (`ptok::output_entities` of the rendered output; past `MAX_PLACES_PER_TX` places
+//! or `MAX_ENTITIES_PER_TX` entities, or for an unrepresentable output, only `OVERFLOW_ENTITY`,
+//! which every seek reads). The hot tail writes them only once the store opted in
+//! (`Meta ptok_hot`, set by `add-index --only ptok`).
 //! Txs with `cmd_unparsed` get only output-derived postings (events, transfers, defpact).
 
 use kdx_types::record::{BlockRecord, TxRecord};
@@ -285,6 +287,16 @@ fn intern_d3(d3: &crate::receivers::D3Candidates, dict: &mut impl DictMut) {
     }
 }
 
+/// An output with no JSON value form (`Null` here, an `Unrepresentable` render from the
+/// record) has no readable events, but is posted under `ptok::OVERFLOW_ENTITY` so the seek
+/// treats it as the walk does (a candidate whenever the walk's lists hold it). The record
+/// side does the same (`kdx_hot::sndr::ptok_entities`).
+fn unrepresentable_ptok(unrepresentable: bool, p: &mut Vec<(Family, u64)>) {
+    if unrepresentable {
+        p.push((Family::Ptok, crate::ptok::OVERFLOW_ENTITY));
+    }
+}
+
 /// Index entries for every record of the block (`txs` from `build_records(b, ..)`).
 pub fn extract(b: &DecodedBlock, txs: &[TxRecord], dict: &mut impl DictMut) -> Vec<TxIndex> {
     let mut out = Vec::with_capacity(txs.len());
@@ -300,10 +312,12 @@ pub fn extract(b: &DecodedBlock, txs: &[TxRecord], dict: &mut impl DictMut) -> V
                 account_posting(a, dict, &mut p);
             }
             output_postings(&b.coinbase, dict, &mut p);
+            unrepresentable_ptok(b.coinbase_unrepresentable, &mut p);
             // Miners hold coin, so they are holders (stock omits them).
             holder_postings(&b.coinbase, dict, &mut holders);
         } else if let Some(t) = b.txs.get(pos - 1) {
             output_postings(&t.output, dict, &mut p);
+            unrepresentable_ptok(t.flags.output_unrepresentable, &mut p);
             holder_postings(&t.output, dict, &mut holders);
             // Fork heights: mainnet01's on every network (like the seed pass's fallback; on a
             // network with earlier forks this only adds candidates).

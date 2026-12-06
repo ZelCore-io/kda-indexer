@@ -181,6 +181,64 @@ pub fn apply_linear(ctx: &Ctx, pool: &[Value], places: &[Place], chunk: usize) {
     }
 }
 
+/// Make the first user tx of `b` (if any) return a string `parse_untrusted` refuses
+/// (`"$serde_json::private::Number"`), as anyone can: the output is stored as raw bytes and
+/// `render_output` answers `Unrepresentable`. Its key, if any.
+pub fn make_output_unrepresentable(b: &mut DecodedBlock) -> Option<kdx_types::TxKey> {
+    let t = b.txs.first_mut()?;
+    let mut v = t.output.clone();
+    v["result"]["data"] = Value::from("$serde_json::private::Number");
+    t.output_bytes = serde_json::to_vec(&v).unwrap();
+    t.output = Value::Null;
+    t.flags.output_unrepresentable = true;
+    Some(kdx_types::TxKey::new(
+        u32::try_from(b.header.height).unwrap(),
+        b.header.chain_id,
+        1,
+    ))
+}
+
+/// [`apply_linear`] with every block's first user tx made unrepresentable
+/// ([`make_output_unrepresentable`]); the keys of those txs.
+pub fn apply_linear_hostile(
+    ctx: &Ctx,
+    pool: &[Value],
+    places: &[Place],
+    chunk: usize,
+) -> Vec<kdx_types::TxKey> {
+    let mut keys = Vec::new();
+    for c in places.chunks(chunk.max(1)) {
+        let blocks = c
+            .iter()
+            .map(|p| {
+                let mut b = prepare(pool, *p);
+                keys.extend(make_output_unrepresentable(&mut b.0));
+                b
+            })
+            .collect();
+        apply::commit(
+            ctx,
+            &[Batch {
+                chain: 0,
+                fork: None,
+                blocks,
+                halted: false,
+                halt_reason: "",
+            }],
+        )
+        .unwrap();
+    }
+    keys
+}
+
+/// The store's opt-in to hot `ptok` rows (`Meta ptok_hot = 1`, what `add-index --only
+/// ptok` sets): from here the tail writes family-7 rows.
+pub fn opt_in_ptok(ctx: &Ctx) {
+    let mut txn = ctx.hot.rw().unwrap();
+    txn.set_meta_u64(kdx_hot::env::meta::PTOK_HOT, 1).unwrap();
+    txn.commit().unwrap();
+}
+
 /// The follower's reorg batch: unwind to `fork_height` (kept), then apply `places`.
 pub fn apply_fork(ctx: &Ctx, pool: &[Value], fork_height: u32, depth: u32, places: &[Place]) {
     let blocks = places.iter().map(|p| prepare(pool, *p)).collect();

@@ -17,16 +17,26 @@ use common::*;
 use kdx_ingest::add_index::{self, Only, Opts};
 
 /// Ranges of 8 heights, steps of 2, finality 2: two merged ranges, steps and a hot tail.
+/// The writer's store opted in to hot `ptok` rows from its first block.
 fn fixture(dir: &Path, legacy: bool) {
+    fixture_with(dir, legacy, false);
+}
+
+/// [`fixture`]; `hostile`: every block's first user tx returns a string with no JSON value
+/// form (its output is stored as raw bytes, `render_output` answers `Unrepresentable`).
+fn fixture_with(dir: &Path, legacy: bool, hostile: bool) {
     let pool = pool();
     let mut c = ctx(dir, 2, 8, 2);
     c.opts.legacy_segments = legacy;
-    apply_linear(
-        &c,
-        &pool,
-        &branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0),
-        5,
-    );
+    if !legacy {
+        opt_in_ptok(&c);
+    }
+    let all = branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0);
+    if hostile {
+        assert!(apply_linear_hostile(&c, &pool, &all, 5).len() > 4);
+    } else {
+        apply_linear(&c, &pool, &all, 5);
+    }
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     if legacy {
         // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`
@@ -186,6 +196,22 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
     assert!(ready(&b));
 }
 
+/// Unrepresentable outputs (anyone can send one) do not fail `--only ptok`: every entry gets
+/// its `ptok.pst` and the hot pass completes, byte for byte what the writer (which posts them
+/// under the overflow entity) writes.
+#[test]
+fn add_index_ptok_over_unrepresentable_outputs() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    fixture_with(&a, false, true);
+    fixture_with(&b, true, true);
+    let rep = add_index::run(&b.join("segments"), &hot(&b), opts(2, false)).unwrap();
+    assert!(rep.ok(), "{rep:?}");
+    run_ptok(&b);
+    assert_eq!(files(&b), files(&a));
+    assert_eq!(hot_digest(&b), hot_digest(&a), "hot store = the new tail");
+}
+
 /// The rollback that skipped `hot drop-family sndr`: an older binary extended
 /// the tail without family-6 rows while `Meta sndr_hot` stayed 1. After the re-upgrade the
 /// freezer derives every step's `sndr` postings from the records (not from the gappy hot
@@ -199,6 +225,7 @@ fn a_rollback_without_drop_family_is_repaired_by_freeze_and_add_index() {
     {
         let pool = pool();
         let c = ctx(&b, 2, 8, 2);
+        opt_in_ptok(&c);
         let all = branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0);
         // Blocks the older binary applied have no family-6 rows (dropped right after their
         // apply); `sndr_hot` says 1 throughout.

@@ -66,11 +66,19 @@ pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> 
 }
 
 /// The `ptok` entities of a stored record: the tokens of its rendered output's events
-/// (`kdx_decode::ptok::output_entities`), as `extract` posts them for new data.
+/// (`kdx_decode::ptok::output_entities`), as `extract` posts them for new data. An output
+/// stored as raw bytes with no JSON value form (`RenderError::Unrepresentable`: anyone can
+/// send one) is not an error: it gets only `OVERFLOW_ENTITY`, as `extract` posts it, so the
+/// seek keeps it a candidate wherever the walk would reach it. Other render errors are real
+/// corruption and stay errors.
 pub fn ptok_entities(r: &kdx_types::record::TxRecord, dict: &dyn Dict) -> Result<Vec<u64>> {
-    let out = kdx_decode::render_output(r, dict)
-        .map_err(|e| anyhow::anyhow!("output of {:?}: {e}", r.key))?;
-    Ok(kdx_decode::ptok::output_entities(&out))
+    match kdx_decode::render_output(r, dict) {
+        Ok(out) => Ok(kdx_decode::ptok::output_entities(&out)),
+        Err(kdx_decode::render::RenderError::Unrepresentable(_)) => {
+            Ok(vec![kdx_decode::ptok::OVERFLOW_ENTITY])
+        }
+        Err(e) => Err(anyhow::anyhow!("output of {:?}: {e}", r.key)),
+    }
 }
 
 /// [`backfill`] for the `ptok` family: every `TailTxs` record's [`ptok_entities`], then

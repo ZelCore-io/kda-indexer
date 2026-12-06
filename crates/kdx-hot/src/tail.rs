@@ -1,7 +1,7 @@
 //! Applying tail blocks to the hot store and unwinding them (spec §4.3, §4.5).
 
 use anyhow::{bail, Context, Result};
-use kdx_decode::IndexedBlock;
+use kdx_decode::{Family, IndexedBlock};
 use kdx_types::record::{decode_block, encode_block, encode_tx};
 use kdx_types::TxKey;
 
@@ -83,6 +83,10 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
         hash: br.hash,
     });
 
+    // `ptok` (family 7) rows only on a store that opted in (`Meta ptok_hot = 1`, set by
+    // `add-index --only ptok`): a store that never ran the pass holds no family-7 row, so an
+    // older binary (whose freezer rejects family 7) can run on it with no manual step.
+    let ptok = crate::sndr::ptok_hot_ready(txn)?;
     for (r, x) in b.txs.iter().zip(&b.idx) {
         let k = r.key.to_be_bytes();
         buf.clear();
@@ -101,6 +105,9 @@ pub fn apply(txn: &mut RwTxn<'_>, b: &IndexedBlock, dict: &mut HotDict) -> Resul
             }
         }
         for &(f, e) in &x.postings {
+            if f == Family::Ptok && !ptok {
+                continue;
+            }
             if txn.insert(Table::TailPostings, &posting_key(f as u8, e, r.key), &[])? {
                 ops.push(UndoOp::Posting {
                     family: f as u8,

@@ -444,12 +444,9 @@ impl View {
         h >= self.hot_floor()
     }
 
-    /// Whether sender lists can read the `sndr` postings: the switch is on, every
-    /// open range has its `sndr.pst` and every hot tx carries its `sndr` posting
-    /// (`Meta sndr_hot = 1`). Otherwise a sender list is the account's `acct` (or `xfer`)
-    /// postings filtered on the record's `meta.sender`. Sets `kdx_sender_index_ready`.
     /// Whether the compat `param` seek may read the `ptok` postings: every open range has
-    /// its `ptok.pst` and every hot tx carries its `ptok` postings (`Meta ptok_hot = 1`).
+    /// its `ptok.pst` and every hot tx carries its `ptok` postings (`Meta ptok_hot = 1`, the
+    /// store's opt-in: set only by `add-index --only ptok`).
     /// Otherwise `param` stays a row filter over the old candidates.
     pub fn ptok_ready(&self) -> ApiResult<bool> {
         Ok(self.seg.ptok_ready() && kdx_hot::sndr::ptok_hot_ready(&self.txn)?)
@@ -518,6 +515,10 @@ impl View {
         Ok(Some(set.into_iter().collect()))
     }
 
+    /// Whether sender lists can read the `sndr` postings: the switch is on, every
+    /// open range has its `sndr.pst` and every hot tx carries its `sndr` posting
+    /// (`Meta sndr_hot = 1`). Otherwise a sender list is the account's `acct` (or `xfer`)
+    /// postings filtered on the record's `meta.sender`. Sets `kdx_sender_index_ready`.
     pub fn sender_ready(&self) -> ApiResult<bool> {
         let ready = self.seg.sender_ready() && kdx_hot::sndr::hot_ready(&self.txn)?;
         kdx_metrics::get().sender_index_ready.set(i64::from(ready));
