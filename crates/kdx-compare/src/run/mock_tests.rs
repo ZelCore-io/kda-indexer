@@ -10609,6 +10609,15 @@ async fn iscoinbase_block_order_only_against_the_nodes_block() {
         !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
         "{d:?}"
     );
+    // Ours' complete list is the block plus a foreign row off both pages, the count still 31.
+    let mut longer_list = list.clone();
+    longer_list.push("x999".into());
+    let (_d4b, ctx4b) = mk(cb_node(30, false), longer_list, 31).await;
+    let (d, _) = cb_run(&ctx4b, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(
+        !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
+        "{d:?}"
+    );
     // A failed node read.
     let (_d5, ctx5) = mk(cb_node(30, true), list.clone(), 31).await;
     let (d, note) = cb_run(&ctx5, &vars(CB_H, CB_H), &list, 31, &oracle).await;
@@ -10691,6 +10700,15 @@ fn coinbase_block_check_refuses_each_unproven_part() {
     twice[30] = twice[29].clone();
     let e = check(&list, &oracle, 31, &longer(&twice, false)).unwrap_err();
     assert!(e.contains("twice"), "{e}");
+    // A complete list longer than the block: the whole block plus one foreign row that is not
+    // on either page, the count still the block + 1.
+    let mut extra = list.clone();
+    extra.push("x999".into());
+    let e = check(&list, &oracle, 31, &longer(&extra, false)).unwrap_err();
+    assert!(
+        e.contains("ours lists x999, not in the node's block"),
+        "{e}"
+    );
     // A capped list.
     let e = check(&list, &oracle, 31, &longer(&list, true)).unwrap_err();
     assert!(e.contains("not read to its end"), "{e}");
