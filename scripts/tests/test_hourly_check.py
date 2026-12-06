@@ -842,6 +842,25 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertEqual(reads[-1][1], 1.0)
         self.assertEqual(sleeps, [10])
 
+    def test_settle_poll_interval_is_at_least_one_second(self):
+        # A zero (or negative) `fork_settle_poll_s` must not busy-loop: each sleep is >= 1 s.
+        now, sleeps = [0.0], []
+
+        def get(url, accept="application/json", timeout=20):
+            return {"hashes": {"1": {"height": 5, "hash": "S"}}}
+
+        def sleep(s):
+            sleeps.append(s)
+            now[0] += s
+
+        for poll in (0, -3):
+            now[0], sleeps[:] = 0.0, []
+            with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", sleep), \
+                    mock.patch.object(H.time, "monotonic", lambda: now[0]):
+                settled = H.settled_cut(dict(self.CFG, fork_settle_poll_s=poll), "1", 5, "O", {"left": 5})[1]
+            self.assertIs(settled, False)
+            self.assertEqual(sleeps, [1.0] * 5)
+
     def test_lag_path_uses_branch_not_range(self):
         # Ours behind by one: the orphan sibling at our height must not pass.
         res, posts = self.run_follow([{"height": 101, "hash": "CUT"}], "CANON")

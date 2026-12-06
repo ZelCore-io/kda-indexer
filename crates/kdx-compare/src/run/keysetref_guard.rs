@@ -15,13 +15,17 @@
 //! - the node's `(<module>.details "<account>")` on the row's chain holds a keyset reference as
 //!   the guard (an inline keyset there is one stock would render as a `KeysetGuard` too);
 //! - the node's `describe-keyset` of that reference, on the same chain, has exactly ours'
-//!   keys (as a set) and ours' predicate, for each of the two ours selects.
+//!   keys (compared exactly, sorted, with duplicates counted: a multiset, not a set) and ours'
+//!   predicate, for each of the two ours selects.
 //!
-//! Then ours' guard on the row takes stock's `{}`. Every other field of the row, and every
+//! Rows are paired by the `chainId` both sides carry (stock's must exist and equal ours'), never
+//! by position; a selection that aliases `chainId`, `chainAccounts` or `guard`, a row without a
+//! `chainId` or a chain listed twice refuses. Then ours' guard on the row takes stock's `{}`. Every other field of the row, and every
 //! other row, still compares as usual, so anything else that differs stays a difference. A
 //! failed node read, an absent account or a keyset that differs leaves both answers untouched.
 //! At most [`KEYSETREF_MAX_ROWS`] rows are read per compare, two `/local` reads each, through
-//! the shared `/local` limiter.
+//! the shared `/local` limiter; every read is taken from the run's node budget first (spent:
+//! the row refuses and stays a difference).
 
 use serde_json::Map;
 
@@ -77,28 +81,53 @@ fn rows(a: &Answer) -> Option<&Vec<Value>> {
         .as_array()
 }
 
-/// The rows of this shape: (index, chain) where stock's guard is `{}` and ours' selects only
-/// `keys` and `predicate` (at least one), on the same chain.
+/// Whether `query` aliases `name` (`name: ...`): the response key `name` would then hold
+/// another field, so a row's `chainId` (or the path to it) cannot be trusted.
+fn aliases(query: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    query.match_indices(name).any(|(i, _)| {
+        let before = query[..i].chars().next_back();
+        let after = &query[i + name.len()..];
+        !before.is_some_and(word)
+            && !after.chars().next().is_some_and(word)
+            && after.trim_start().starts_with(':')
+    })
+}
+
+/// The rows of this shape: (index in ours', chain) where stock's guard (on the row of the same
+/// `chainId`, which both sides carry) is `{}` and ours' selects only `keys` and `predicate` (at
+/// least one). A chain listed twice on either side, or a row without a numeric `chainId`,
+/// leaves nothing.
 pub(super) fn candidate_rows(ra: &[Value], rb: &[Value]) -> Vec<(usize, u8)> {
     if ra.len() != rb.len() {
         return Vec::new();
     }
     let chain = |r: &Value| text(r.get("chainId")?)?.parse::<u8>().ok();
+    let chains = |rows: &[Value]| -> Option<Vec<u8>> {
+        let c = rows.iter().map(chain).collect::<Option<Vec<_>>>()?;
+        let mut d = c.clone();
+        d.sort_unstable();
+        d.dedup();
+        (d.len() == c.len()).then_some(c)
+    };
+    let (Some(ca), Some(cb)) = (chains(ra), chains(rb)) else {
+        return Vec::new();
+    };
     ra.iter()
-        .zip(rb)
         .enumerate()
-        .filter_map(|(i, (x, y))| {
+        .filter_map(|(i, x)| {
+            let c = ca[i];
+            let y = &rb[cb.iter().position(|&k| k == c)?];
             let gb = y.get("guard")?.as_object()?;
             let ga = x.get("guard")?.as_object()?;
             let only = !ga.is_empty() && ga.keys().all(|k| k == "keys" || k == "predicate");
-            let c = chain(x)?;
-            (gb.is_empty() && only && chain(y) == Some(c)).then_some((i, c))
+            (gb.is_empty() && only).then_some((i, c))
         })
         .collect()
 }
 
-/// Ours' guard `g` against the node's `describe-keyset` answer `ks`: the keys as a set and
-/// the predicate, each when ours selects it.
+/// Ours' guard `g` against the node's `describe-keyset` answer `ks`: the keys (sorted, so
+/// order-free but duplicates counted) and the predicate, each when ours selects it.
 pub(super) fn guard_is_keyset(g: &Value, ks: &Value) -> bool {
     let keys = |v: Option<&Value>| -> Option<Vec<String>> {
         let mut k = v?
@@ -131,6 +160,12 @@ impl Ctx {
         b: &Answer,
     ) -> Option<DiffEntry> {
         let (ra, rb) = (rows(a)?, rows(b)?);
+        if ["chainId", "chainAccounts", "guard"]
+            .iter()
+            .any(|n| aliases(&op.query, n))
+        {
+            return None;
+        }
         let cand = candidate_rows(ra, rb);
         if cand.is_empty() {
             return None;
@@ -139,6 +174,11 @@ impl Ctx {
         let local = self.gql_local();
         let mut done: Vec<(usize, u8, String)> = Vec::new();
         for (i, c) in cand.into_iter().take(KEYSETREF_MAX_ROWS) {
+            // Two node reads per row, taken one at a time: the second only once the first
+            // found a keyset reference. A spent budget leaves the row a difference.
+            if !self.gql.take_node_read() {
+                break;
+            }
             let (r, secs) = local.details_timed(c, &module, &account).await;
             self.gql_count(ROW_RULE_ROUTE, "node", &[(secs * 1000.0) as u64]);
             let Ok(kdx_node::Local::Found { value, .. }) = r else {
@@ -147,6 +187,9 @@ impl Ctx {
             let Some(name) = keysetref_name(&value.guard) else {
                 continue;
             };
+            if !self.gql.take_node_read() {
+                break;
+            }
             let t = std::time::Instant::now();
             let ks = local.describe_keyset(c, &name).await;
             self.gql_count(ROW_RULE_ROUTE, "node", &[t.elapsed().as_millis() as u64]);

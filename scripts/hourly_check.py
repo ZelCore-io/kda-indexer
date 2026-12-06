@@ -1090,7 +1090,9 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
         wait["left"] = max(0.0, left)
         if left <= 0:
             return f, False
-        time.sleep(min(cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]), left))
+        # A poll interval of 0 or less would busy-loop until the budget ends: at least 1 s.
+        poll = max(1.0, cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]))
+        time.sleep(min(poll, left))
 
 
 def chain_follow(cfg):

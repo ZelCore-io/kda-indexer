@@ -736,7 +736,8 @@ wrong. Each entry names the function and the read in `node_read`:
   resolves to a `KeysetGuard` and stock keeps as a `RawGuard` (so stock's guard is `{}` under
   a `... on KeysetGuard` fragment): settled per `fungibleAccount` row only when the node's
   `details` guard there is a keyset reference and its `describe-keyset` has exactly ours'
-  keys and predicate (`graphql-keysetref-guard`), and signer order (`cmd.signers`: stock lists one
+  keys (compared exactly, duplicates counted) and predicate, rows paired by `chainId` and the
+  reads charged to the run's node budget (`graphql-keysetref-guard`), and signer order (`cmd.signers`: stock lists one
   transaction's signers in another order; the node's command order and ours agree, 1 record,
   read on the node; no allowlist rule covers it, so a repeat shows as unexplained in a compare
   run). The fields are listed in
