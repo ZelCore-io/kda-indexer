@@ -406,6 +406,19 @@ its doc.
   (`outside-oracle-window`); an ours-only row inside stock's page stays a diff, never an
   `oracle-gap`. `isCoinbase: false`, a variable left to a default, and every other rule
   (the node checks, the count rules) still treat `isCoinbase` as unchecked.
+- `transactions(isCoinbase: true)` pinned to one chain and one height, with the two pages
+  showing other user rows (a block of more than a page, each side in its own same-height
+  order; seen 2026-12-01, 12-04 and 12-06): the ours-only rows inside stock's page settle
+  (`coinbase-block-order`, visible hit `graphql-iscoinbase-block-order`) only when the node's
+  canonical block there (the cut branch's header and its payload, charged to the compare's
+  node reads) proves all of: ours' `totalCount` is its transactions + 1; ours' complete list
+  (read to its end, at most 500 rows) is exactly the block's transactions and its coinbase,
+  each once; every row of both pages is in that block (a payload request key or the coinbase
+  key, stock's coinbase key also in one of its forms) on that chain, height and block where
+  selected; every stock row is in ours' complete list. The ours-only rows have also passed the
+  window referee's node checks, and rows on both pages still compare field by field. A count
+  off by any amount, a row outside the block, a stock row ours lacks, a capped list, a height
+  range, another filter, a failed read or a spent read budget is reported.
 - All-history `transactions { totalCount }` (no argument with a value but paging, or
   `chainId` alone): stock's indexer lacks whole canonical blocks in three windows on all 20
   chains (2025-10-01 09:31-09:50 UTC, heights about 6227288 to 6227328; 2025-10-13

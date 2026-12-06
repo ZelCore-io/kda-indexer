@@ -10416,6 +10416,331 @@ async fn oracle_coinbase_count_one_uses_the_canonical_block_not_an_orphan() {
     );
 }
 
+/// The `isCoinbase: true` single-block list with page offsets as cursors.
+const CB_DOC: &str = "query QCB($chainId: String, $minHeight: Int, $maxHeight: Int, \
+    $first: Int, $after: String) { transactions(chainId: $chainId, isCoinbase: true, \
+    minHeight: $minHeight, maxHeight: $maxHeight, first: $first, after: $after) { \
+    totalCount pageInfo { hasNextPage endCursor } edges { cursor node { id hash \
+    result { height block { hash chainId } } } } } }";
+const CB_H: u64 = 4_000_100;
+
+/// A synthetic coinbase key in the node's form (base64 over a 43-character hash).
+fn cb_key() -> String {
+    kdx_types::hash::b64url_encode("Z".repeat(43).as_bytes())
+}
+
+/// The node's canonical block `BLKCB` at (chain 0, [`CB_H`]): `n` user transactions
+/// `t000`.., each polled in the block, and the coinbase key [`cb_key`].
+fn cb_node(n: usize, branch_fail: bool) -> NodeMock {
+    let mut node = NodeMock {
+        tip: 7_000_000,
+        branch_fail,
+        ..NodeMock::default()
+    };
+    let rks: Vec<String> = (0..n).map(|i| format!("t{i:03}")).collect();
+    d3_block(&mut node, "BLKCB", CB_H, &rks);
+    let cb = json!({"reqKey": cb_key()}).to_string();
+    node.payloads.get_mut("PBLKCB").unwrap()["coinbase"] =
+        json!(kdx_types::hash::b64url_encode(cb.as_bytes()));
+    for rk in &rks {
+        let (k, v) = h7_poll(rk, "BLKCB", CB_H, json!([]));
+        node.polls.insert(k, v);
+    }
+    node
+}
+
+/// A row of `CB_DOC` in block `BLKCB` at (chain 0, [`CB_H`]).
+fn cb_row(rk: &str) -> Value {
+    let mut e = d3_row("BLKCB", rk);
+    e["node"]["result"] = json!({"height": CB_H, "block": {"hash": "BLKCB", "chainId": 0}});
+    e
+}
+
+/// Ours answering `CB_DOC` from `rows` (request keys), the cursor being the offset.
+fn cb_ours(rows: Vec<String>, total: u64) -> impl Fn(&Value) -> Value + Clone + Send + Sync {
+    move |req: &Value| {
+        let v = &req["variables"];
+        let n = v["first"].as_u64().unwrap_or(25) as usize;
+        let off: usize = v["after"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let page: Vec<Value> = rows.iter().skip(off).take(n).map(|k| cb_row(k)).collect();
+        let end = off + page.len();
+        json!({"data": {"transactions": {"totalCount": total,
+            "pageInfo": {"hasNextPage": end < rows.len(), "endCursor": end.to_string()},
+            "edges": page}}})
+    }
+}
+
+/// One compare of the live shape: ours' first page of `ours` (25 rows of its list, counting
+/// `total`) against the oracle's 25 rows `oracle`, counting 1.
+async fn cb_run(
+    ctx: &Ctx,
+    vars: &serde_json::Map<String, Value>,
+    ours: &[String],
+    total: u64,
+    oracle: &[String],
+) -> (Vec<crate::report::DiffEntry>, Option<String>) {
+    let op = crate::graphql::parse_op("QCB", CB_DOC, false).unwrap();
+    let page = |rows: &[String], n: u64| crate::graphql::Answer {
+        body: json!({"data": {"transactions": {"totalCount": n,
+            "pageInfo": {"hasNextPage": true, "endCursor": "25"},
+            "edges": rows.iter().take(25).map(|k| cb_row(k)).collect::<Vec<_>>()}}}),
+        status: 200,
+        raw: String::new(),
+        ms: vec![0],
+    };
+    let (mut a, mut b) = (page(ours, total), page(oracle, 1));
+    ctx.gql_rules(
+        &ctx.targets["a"],
+        crate::graphql::H6::Stored(&[]),
+        &op,
+        vars,
+        &mut a,
+        &mut b,
+        7_000_000,
+    )
+    .await
+}
+
+/// `transactions(chainId, isCoinbase: true, minHeight = maxHeight, first: 25)` (seen live
+/// 2026-12-01, 12-04, 12-06): both list the block's whole list, the oracle counts 1 and the
+/// two 25-row pages show other user transactions (same-height order differs). Explained only
+/// when ours counts the node's canonical block + 1, ours' complete list is that block, and
+/// every row of both pages is in it and every oracle row in ours' list; rows on both pages
+/// still compare. Ours off by one, an oracle row ours lacks, a failed node read, a spent read
+/// budget and a height range stay diffs.
+#[tokio::test]
+async fn iscoinbase_block_order_only_against_the_nodes_block() {
+    use crate::graphql_window::{COINBASE_BLOCK_ORDER_PATH, ROW_PATH};
+    let rule = r#"[{ field = "transactions.totalCount", rule = "oracle_coinbase_count_one" }]"#;
+    let mk = |node: NodeMock, list: Vec<String>, total: u64| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let au = ours_fn_server(cb_ours(list, total)).await;
+        let ctx = known_class_ctx(
+            node,
+            dir.path(),
+            "kda_indexer_graphql",
+            au.trim_end_matches('/'),
+            r#"[["a", "b"]]"#,
+            rule,
+        )
+        .await;
+        (dir, ctx)
+    };
+    let vars = |lo: u64, hi: u64| {
+        h7_vars(&[
+            ("chainId", json!("0")),
+            ("minHeight", json!(lo)),
+            ("maxHeight", json!(hi)),
+            ("first", json!(25)),
+        ])
+    };
+    let has = |d: &[crate::report::DiffEntry], p: &str| d.iter().any(|e| e.path == p);
+    let tx = |i: usize| format!("t{i:03}");
+    // Ours: the coinbase, then t000..t029; the oracle: the coinbase, then t029 down to t006.
+    let list: Vec<String> = std::iter::once(cb_key()).chain((0..30).map(tx)).collect();
+    let oracle: Vec<String> = std::iter::once(cb_key())
+        .chain((6..30).rev().map(tx))
+        .collect();
+    let (_d1, ctx) = mk(cb_node(30, false), list.clone(), 31).await;
+    let (d, note) = cb_run(&ctx, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(has(&d, COINBASE_BLOCK_ORDER_PATH), "{d:?} {note:?}");
+    assert!(only_hits(&d) && note.is_none(), "{d:?} {note:?}");
+    let hit = d
+        .iter()
+        .find(|e| e.path == COINBASE_BLOCK_ORDER_PATH)
+        .unwrap();
+    assert_eq!(hit.a.as_ref().unwrap()["nodeTxs"], json!(30));
+    assert_eq!(hit.a.as_ref().unwrap()["block"], json!("BLKCB"));
+    assert_eq!(hit.b.as_ref().unwrap()["settled"], json!(6));
+    let req = Ctx::gql_request(
+        &crate::graphql::parse_op("QCB", CB_DOC, false).unwrap(),
+        &vars(CB_H, CB_H),
+    );
+    let c = ctx
+        .allow
+        .classify_known(&crate::normalize::RouteKind::Other, &req, &[], &d);
+    assert_eq!(c.class(&d).0, "allowlisted", "{d:?}");
+    // A height range: not one block, the rows stay a diff.
+    let (d, _) = cb_run(&ctx, &vars(CB_H, CB_H + 1), &list, 31, &oracle).await;
+    assert!(
+        has(&d, ROW_PATH) && !has(&d, COINBASE_BLOCK_ORDER_PATH),
+        "{d:?}"
+    );
+    // Another chain than the block's: the node holds no block there.
+    let mut other = vars(CB_H, CB_H);
+    other.insert("chainId".into(), json!("1"));
+    let (d, _) = cb_run(&ctx, &other, &list, 31, &oracle).await;
+    assert!(
+        !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
+        "{d:?}"
+    );
+    // Ours counts one more than the block + 1 (its pages and list too).
+    let (_d2, ctx2) = mk(cb_node(30, false), list.clone(), 32).await;
+    let (d, note) = cb_run(&ctx2, &vars(CB_H, CB_H), &list, 32, &oracle).await;
+    assert!(
+        has(&d, ROW_PATH) && !has(&d, COINBASE_BLOCK_ORDER_PATH),
+        "{d:?}"
+    );
+    assert!(
+        note.unwrap_or_default()
+            .contains("isCoinbase single-block check not explained"),
+        "count"
+    );
+    // The node's block holds one more transaction than ours lists.
+    let (_d3, ctx3) = mk(cb_node(31, false), list.clone(), 31).await;
+    let (d, note) = cb_run(&ctx3, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(
+        has(&d, ROW_PATH) && !has(&d, COINBASE_BLOCK_ORDER_PATH),
+        "{d:?}"
+    );
+    assert!(
+        note.unwrap_or_default()
+            .contains("isCoinbase single-block check not explained"),
+        "block count"
+    );
+    // An oracle row ours' list lacks (ours' later pages skip t029).
+    let short: Vec<String> = list[..30].to_vec();
+    let (_d4, ctx4) = mk(cb_node(30, false), short, 31).await;
+    let (d, _) = cb_run(&ctx4, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(
+        !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
+        "{d:?}"
+    );
+    // A failed node read.
+    let (_d5, ctx5) = mk(cb_node(30, true), list.clone(), 31).await;
+    let (d, note) = cb_run(&ctx5, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(
+        !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
+        "{d:?}"
+    );
+    assert!(note.is_some(), "node failure");
+    // A spent run budget.
+    let (_d6, ctx6) = mk(cb_node(30, false), list.clone(), 31).await;
+    ctx6.gql
+        .node_budget
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let (d, note) = cb_run(&ctx6, &vars(CB_H, CB_H), &list, 31, &oracle).await;
+    assert!(
+        !has(&d, COINBASE_BLOCK_ORDER_PATH) && !only_hits(&d),
+        "{d:?}"
+    );
+    assert!(note.unwrap_or_default().contains("node read cap"), "budget");
+}
+
+/// [`crate::graphql_window::coinbase_block_check`] on prepared pages: the live shape holds;
+/// ours' count off by one, a row of ours or of the oracle's outside the node's block, an oracle
+/// row ours' complete list lacks, a capped or duplicated list, or a row on another height each
+/// refuse.
+#[test]
+fn coinbase_block_check_refuses_each_unproven_part() {
+    use crate::graphql_window::{coinbase_block_check, prepare_in, Longer};
+    let tx = |i: usize| format!("t{i:03}");
+    let node: Vec<String> = (0..30).map(tx).collect();
+    let cb = cb_key();
+    let hd = json!({"hash": "BLKCB", "height": CB_H, "chainId": 0, "payloadHash": "PBLKCB"});
+    let conn = |rows: &[String]| {
+        json!({"pageInfo": {"hasNextPage": true},
+            "edges": rows.iter().map(|k| cb_row(k)).collect::<Vec<_>>()})
+    };
+    let list: Vec<String> = std::iter::once(cb.clone()).chain(node.clone()).collect();
+    let longer = |rows: &[String], capped: bool| Longer {
+        rows: rows
+            .iter()
+            .map(|k| (k.clone(), cb_row(k)["node"].clone()))
+            .collect(),
+        capped,
+    };
+    let oracle: Vec<String> = std::iter::once(cb.clone())
+        .chain((6..30).rev().map(tx))
+        .collect();
+    let check = |ours: &[String], b: &[String], total: u64, l: &Longer| {
+        let p = prepare_in(&conn(&ours[..25]), &conn(b), "transactions").unwrap();
+        coinbase_block_check(&p, Some(total), l, (0, CB_H), &hd, &node, &cb)
+    };
+    let full = longer(&list, false);
+    let ev = check(&list, &oracle, 31, &full).unwrap();
+    assert_eq!(ev["nodeTxs"], json!(30));
+    // Ours counts one more.
+    assert!(check(&list, &oracle, 32, &full)
+        .unwrap_err()
+        .contains("ours counts 32"));
+    // No totalCount selected.
+    let p = prepare_in(&conn(&list[..25]), &conn(&oracle), "transactions").unwrap();
+    assert!(coinbase_block_check(&p, None, &full, (0, CB_H), &hd, &node, &cb).is_err());
+    // A row of ours' page outside the node's block.
+    let mut stray = list.clone();
+    stray[3] = "x999".into();
+    let e = check(&stray, &oracle, 31, &full).unwrap_err();
+    assert!(e.contains("a row of ours not in the node's block"), "{e}");
+    // A row of the oracle's page outside the node's block.
+    let mut ob = oracle.clone();
+    ob[5] = "x999".into();
+    let e = check(&list, &ob, 31, &full).unwrap_err();
+    assert!(
+        e.contains("a row of the oracle's not in the node's block"),
+        "{e}"
+    );
+    // An oracle row ours' complete list lacks (the list is then also one short).
+    let e = check(&list, &oracle, 31, &longer(&list[..30], false)).unwrap_err();
+    assert!(e.contains("ours' list holds 30 rows"), "{e}");
+    // A list that lists a row twice in place of another.
+    let mut twice = list.clone();
+    twice[30] = twice[29].clone();
+    let e = check(&list, &oracle, 31, &longer(&twice, false)).unwrap_err();
+    assert!(e.contains("twice"), "{e}");
+    // A capped list.
+    let e = check(&list, &oracle, 31, &longer(&list, true)).unwrap_err();
+    assert!(e.contains("not read to its end"), "{e}");
+    // A list over the row bound.
+    let mut big = longer(&list, false);
+    let filler = big.rows[1].clone();
+    big.rows
+        .resize(crate::graphql_window::COINBASE_BLOCK_ROWS + 1, filler);
+    let e = check(&list, &oracle, 31, &big).unwrap_err();
+    assert!(e.contains("more than"), "{e}");
+    // A row on another height.
+    let mut cb_other = conn(&oracle);
+    cb_other["edges"][4]["node"]["result"]["height"] = json!(CB_H + 1);
+    let p = prepare_in(&conn(&list[..25]), &cb_other, "transactions").unwrap();
+    let e = coinbase_block_check(&p, Some(31), &full, (0, CB_H), &hd, &node, &cb).unwrap_err();
+    assert!(e.contains("off the node's block"), "{e}");
+}
+
+/// Only [`crate::graphql_window::COINBASE_INSIDE`] rejections are settled: a row of ours
+/// rejected for another reason stays rejected.
+#[test]
+fn settle_coinbase_inside_settles_only_its_own_rejection() {
+    use crate::graphql_window::{prepare_in, settle_coinbase_inside, Decision, Rejection};
+    let conn = |rows: &[&str]| {
+        json!({"pageInfo": {"hasNextPage": true},
+            "edges": rows.iter().map(|k| cb_row(k)).collect::<Vec<_>>()})
+    };
+    let p = prepare_in(&conn(&["t000", "t001"]), &conn(&["t002"]), "transactions").unwrap();
+    let mut d = Decision::default();
+    let row = |i: usize| Some(p.a[i].edge.clone());
+    d.rejected.push((
+        row(0),
+        None,
+        crate::graphql_window::COINBASE_INSIDE.into(),
+        Rejection::Unchecked,
+    ));
+    d.rejected.push((
+        row(1),
+        None,
+        "an ours-only row whose hash is not the node's".into(),
+        Rejection::Refuted,
+    ));
+    let va = vec![None, None];
+    assert_eq!(settle_coinbase_inside(&mut d, &p, &va), 1);
+    assert_eq!(d.rejected.len(), 1);
+    assert_eq!(d.rejected[0].0, row(1));
+    assert_eq!(d.ours.len(), 1);
+    assert_eq!(d.ours[0]["why"], json!("coinbase-block-order"));
+}
+
 /// The request shapes `coinbase_one_block` reads: variables or literals (an alias is read
 /// here, though the rule's field only names the response key `transactions`); a
 /// variable left to its default, another root field or a non-numeric chain refuse.
