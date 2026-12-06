@@ -38,6 +38,9 @@ pub const MAX_PATTERN_CHARS: usize = 256;
 /// Most unescaped `%` wildcards in one pattern (bounds the matcher's backtracking).
 pub const MAX_PATTERN_WILDCARDS: usize = 8;
 
+/// How often `spawn_gauge_refresh` re-reads the manifest.
+const GAUGE_REFRESH: Duration = Duration::from_secs(10);
+
 /// Count a refusal or a cut answer (`too_short|busy|client_busy|wait_timeout|timeout|cap|lag`).
 pub fn rejected(reason: &'static str) {
     kdx_metrics::get().search_rejected(reason);
@@ -58,6 +61,21 @@ impl SearchCtx {
             index: SearchIndex::new(search_dir, settings.max_candidates),
             settings,
         })
+    }
+
+    /// Keep the search gauges current from a background task (needs a tokio runtime): the
+    /// manifest moves with the tail stage, which may run in another process, and a gauge
+    /// otherwise only moves when a search request reads it.
+    pub fn spawn_gauge_refresh(self: &Arc<SearchCtx>) {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(GAUGE_REFRESH);
+            loop {
+                tick.tick().await;
+                let c = ctx.clone();
+                let _ = tokio::task::spawn_blocking(move || c.index.refresh_gauges()).await;
+            }
+        });
     }
 }
 
@@ -430,14 +448,46 @@ pub struct SearchIndex {
 }
 
 impl SearchIndex {
+    /// Sets the search gauges from an existing manifest at once.
     pub fn new(dir: Option<PathBuf>, max_candidates: usize) -> SearchIndex {
-        SearchIndex {
+        let index = SearchIndex {
             dir,
             max_candidates: max_candidates.max(1),
             cur: ArcSwapOption::empty(),
             checked: Mutex::new(None),
             built_through: std::sync::atomic::AtomicU64::new(u64::MAX),
             stale_from: std::sync::atomic::AtomicU64::new(u64::MAX),
+        };
+        index.refresh_gauges();
+        index
+    }
+
+    /// Remember the manifest's heights and set the `kdx_search_*` gauges from it.
+    fn publish(&self, m: &SearchManifest) {
+        self.built_through.store(
+            u64::from(m.built_through_height),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.stale_from.store(
+            m.stale_from_height.map_or(u64::MAX, u64::from),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let metrics = kdx_metrics::get();
+        metrics.search_docs.set(m.docs as i64);
+        metrics
+            .search_built_through_height
+            .set(i64::from(m.built_through_height));
+    }
+
+    /// Re-read the manifest and set the gauges from it, without opening the searcher or
+    /// waiting for a search request: `kdx_search_built_through_height` follows the tip
+    /// whether or not anyone searches. A missing or unreadable manifest leaves them as they are.
+    /// Blocking (file read).
+    pub fn refresh_gauges(&self) {
+        if let Some(dir) = &self.dir {
+            if let Ok(Some(m)) = SearchManifest::load(dir) {
+                self.publish(&m);
+            }
         }
     }
 
@@ -472,19 +522,7 @@ impl SearchIndex {
         if due {
             match SearchManifest::load(dir) {
                 Ok(Some(m)) => {
-                    self.built_through.store(
-                        u64::from(m.built_through_height),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    self.stale_from.store(
-                        m.stale_from_height.map_or(u64::MAX, u64::from),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let metrics = kdx_metrics::get();
-                    metrics.search_docs.set(m.docs as i64);
-                    metrics
-                        .search_built_through_height
-                        .set(i64::from(m.built_through_height));
+                    self.publish(&m);
                     let stale = self
                         .cur
                         .load()

@@ -161,6 +161,7 @@ pub fn api(
         max_results: cfg.search.max_results as usize,
     };
     let search = kdx_api::search::SearchCtx::new(settings, Some(kdx_search::search_dir(data_dir)));
+    search.spawn_gauge_refresh();
     let mut api = Api::new(store, cfg.api.settings(&cfg.network)?, tips)
         .docs_enabled(cfg.api.docs_enabled)
         .native_routes(kdx_api::native::router(search.clone()))

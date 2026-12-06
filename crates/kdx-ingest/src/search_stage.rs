@@ -287,6 +287,17 @@ fn through_height(chains: &[ChainState]) -> Option<u32> {
         .min()
 }
 
+/// `kdx_search_docs` and `kdx_search_built_through_height` from the manifest the stage owns:
+/// set when it opens (startup from an existing index, after a rebuild swap) and on every
+/// commit, so the tip-lag alert does not wait for a search request to read the manifest.
+fn publish_gauges(m: &SearchManifest) {
+    let metrics = kdx_metrics::get();
+    metrics.search_docs.set(m.docs as i64);
+    metrics
+        .search_built_through_height
+        .set(i64::from(m.built_through_height));
+}
+
 struct StageState {
     data_dir: PathBuf,
     dir: PathBuf,
@@ -306,6 +317,7 @@ impl StageState {
         let dir = search_dir(&o.data_dir);
         let m = SearchManifest::load(&dir)?.context("search/manifest.json vanished")?;
         let w = SearchWriter::open(&dir, STAGE_HEAP_MB)?;
+        publish_gauges(&m);
         let start = (m.built_through_height + 1).saturating_sub(STARTUP_REWIND);
         let chains = (0..kdx_segment::SLOT_WIDTH)
             .map(|_| ChainState {
@@ -499,7 +511,9 @@ impl StageState {
             self.m.built_through_height = self.m.built_through_height.max(through);
             self.m.docs = self.w.num_docs();
             self.m.bytes = dir_bytes(&self.dir)?;
-            self.m.commit(&self.dir)
+            self.m.commit(&self.dir)?;
+            publish_gauges(&self.m);
+            Ok(())
         })?;
         Ok(done.is_some())
     }
