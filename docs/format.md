@@ -76,12 +76,16 @@ cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade")
   entities sort like their tokens and every token starting with a literal is one contiguous
   entity range: the sorted entity lists of the posting files and of `TailPostings` are the
   token dictionary. A tx with more than 4096 prefix places (`MAX_PLACES_PER_TX`, all its
-  events) is posted only under `OVERFLOW_ENTITY` (`7 << 61`, no token's), which every seek
-  reads, so the cap never hides a row. Optional like `sndr`: `Meta ptok_hot = 1` (set at init, by
-  `kdx_hot::sndr::backfill_ptok`, removed by `hot drop-family ptok`); the freezer always
+  events), more than 64 distinct entities (`MAX_ENTITIES_PER_TX`), or an output with no JSON
+  value form (`output_unrepresentable`) is posted only under `OVERFLOW_ENTITY` (`7 << 61`, no
+  token's), which every seek reads, so no cap hides a row and a tx writes at most 64 family-7
+  rows. Optional like `sndr`, and opt-in: `Meta ptok_hot = 1` (set only by
+  `kdx_hot::sndr::backfill_ptok`, the hot pass of `add-index --only ptok`; removed by
+  `hot drop-family ptok`); the tail writes family-7 rows only while it is set. The freezer always
   derives a step's `ptok` postings from the records' rendered outputs, and a merge does so for
   a step without `ptok.pst`. Read only by the compat `/txs/events?param=` seek, and only when
-  every range has `ptok.pst` and `ptok_hot = 1`.
+  every range has `ptok.pst` and `ptok_hot = 1`; the seek intersects the `ptok` union with the
+  walk's own event lists, so it never reads a tx the walk would not.
 - **Key filters** (`kf.fil`): optional per-range Binary Fuse 8 filters over the rk/bh
   key prefixes (see "`kf.fil`"), written by the range writer next to `sndr.pst`.
 - **Versions.** Hot `Meta format_version` 2; `manifest.json` and every `range.toml`

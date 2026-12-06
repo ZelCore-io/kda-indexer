@@ -204,8 +204,13 @@ backfills the hot `ptok` postings (`Meta ptok_hot = 1`). The default run never b
 Same lock, swap and resume rules as below; run it at low priority (`nice -n 19 ionice -c 3`,
 `--jobs 1` or 2). `segments add-index --status` prints, read-only and beside the running
 service, which entries have `sndr.pst`, `kf.fil` and `ptok.pst`, the hot readiness keys and
-`ptok_ready` (the compat `param` seek is on only when it is true). Before a rollback to a
-binary without the family, run `hot drop-family ptok` as for `sndr`.
+`ptok_ready` (the compat `param` seek is on only when it is true). The pass is also the
+store's opt-in: until it has run, the tail writes no `ptok` (family 7) hot rows, so the store
+stays readable by a binary without the family. Each step and merge now renders every tx
+output (for the tokens), a little more freezer CPU. Memory: the pass holds an entry's `ptok`
+postings in memory, 16 B each (a few per tx, at most 64): about 800 MB for a merged range of
+10 M txs, per job. Before a rollback, see "Rolling back to a build without the param-token
+index" below.
 
 **Resumable.** Stopping it (Ctrl-C, kill, a crash) at any point is safe: an entry is either
 untouched, or its committed swap is finished by the next writer start (`run`,
@@ -392,6 +397,24 @@ systemctl start kda-indexer-<network>
   marmalade rows, accounts at most 256 bytes) needs one `reconcile-holders` to match the new
   rule; on such a store, names longer than 256 bytes that were never interned stay out until
   a reindex.
+
+## Rolling back to a build without the param-token index
+
+A store that never ran `segments add-index --only ptok` has no `ptok` (family 7) hot rows and
+no `Meta ptok_hot`: it rolls back with no extra step (an older binary ignores `ptok.pst`; an
+older merge drops it, and the seek then stays off until the pass runs again).
+
+A store that ran the pass (opted in) holds family-7 rows, which an older freezer rejects
+(`posting family`). Offline, with the new binary, before installing the older package:
+
+```sh
+systemctl stop kda-indexer-mainnet01
+kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml hot drop-family ptok
+```
+
+It removes the family-7 rows, their undo ops and `Meta ptok_hot` (the opt-in). If the older
+package also lacks the sender index, run `hot drop-family sndr` too (next section). Going
+forward again: install the new package and run `segments add-index --only ptok`.
 
 ## Rolling back to a build without the sender index
 
