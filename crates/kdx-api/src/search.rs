@@ -38,6 +38,9 @@ pub const MAX_PATTERN_CHARS: usize = 256;
 /// Most unescaped `%` wildcards in one pattern (bounds the matcher's backtracking).
 pub const MAX_PATTERN_WILDCARDS: usize = 8;
 
+/// How often `spawn_gauge_refresh` re-reads the manifest.
+const GAUGE_REFRESH: Duration = Duration::from_secs(10);
+
 /// Count a refusal or a cut answer (`too_short|busy|client_busy|wait_timeout|timeout|cap|lag`).
 pub fn rejected(reason: &'static str) {
     kdx_metrics::get().search_rejected(reason);
@@ -58,6 +61,26 @@ impl SearchCtx {
             index: SearchIndex::new(search_dir, settings.max_candidates),
             settings,
         })
+    }
+
+    /// Keep the search gauges current from a background task (needs a tokio runtime): the
+    /// manifest moves with the tail stage, which may run in another process, and a gauge
+    /// otherwise only moves when a search request reads it.
+    pub fn spawn_gauge_refresh(self: &Arc<SearchCtx>) {
+        self.spawn_gauge_refresh_every(GAUGE_REFRESH);
+    }
+
+    /// `spawn_gauge_refresh` with its own interval (tests use a short one).
+    pub fn spawn_gauge_refresh_every(self: &Arc<SearchCtx>, every: Duration) {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let c = ctx.clone();
+                let _ = tokio::task::spawn_blocking(move || c.index.refresh_gauges()).await;
+            }
+        });
     }
 }
 
@@ -427,17 +450,78 @@ pub struct SearchIndex {
     built_through: std::sync::atomic::AtomicU64,
     /// `stale_from_height` of the manifest last read (`u64::MAX`: none).
     stale_from: std::sync::atomic::AtomicU64,
+    /// The last background refresh could not read the manifest (logged once per change).
+    refresh_failed: std::sync::atomic::AtomicBool,
 }
 
 impl SearchIndex {
+    /// Sets the search gauges and the remembered heights from an existing manifest at once.
+    /// Safe for the heights: no searcher is held yet and the first `get()` is due.
     pub fn new(dir: Option<PathBuf>, max_candidates: usize) -> SearchIndex {
-        SearchIndex {
+        let index = SearchIndex {
             dir,
             max_candidates: max_candidates.max(1),
             cur: ArcSwapOption::empty(),
             checked: Mutex::new(None),
             built_through: std::sync::atomic::AtomicU64::new(u64::MAX),
             stale_from: std::sync::atomic::AtomicU64::new(u64::MAX),
+            refresh_failed: std::sync::atomic::AtomicBool::new(false),
+        };
+        if let Some(dir) = &index.dir {
+            if let Ok(Some(m)) = SearchManifest::load(dir) {
+                index.publish(&m);
+            }
+        }
+        index
+    }
+
+    /// Remember the manifest's heights (what `lagging`/`stale` read, kept in step with the
+    /// searcher `get()` holds) and set the `kdx_search_*` gauges from it.
+    fn publish(&self, m: &SearchManifest) {
+        self.built_through.store(
+            u64::from(m.built_through_height),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.stale_from.store(
+            m.stale_from_height.map_or(u64::MAX, u64::from),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self::set_gauges(m);
+    }
+
+    /// Set the `kdx_search_*` gauges only.
+    fn set_gauges(m: &SearchManifest) {
+        let metrics = kdx_metrics::get();
+        metrics.search_docs.set(m.docs as i64);
+        metrics
+            .search_built_through_height
+            .set(i64::from(m.built_through_height));
+    }
+
+    /// Re-read the manifest and set the gauges from it, without opening the searcher or
+    /// waiting for a search request: `kdx_search_built_through_height` follows the tip
+    /// whether or not anyone searches. Only the gauges move: `built_through()` and
+    /// `stale_from()` stay with the searcher `get()` holds, so a refresh never changes a
+    /// lagging/stale decision before the searcher is reopened. A missing or unreadable
+    /// manifest leaves the gauges as they are (a read error is logged when it starts, not
+    /// on every tick). Blocking (file read).
+    pub fn refresh_gauges(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(dir) = &self.dir else { return };
+        match SearchManifest::load(dir) {
+            Ok(Some(m)) => {
+                Self::set_gauges(&m);
+                self.refresh_failed.store(false, Relaxed);
+            }
+            Ok(None) => self.refresh_failed.store(false, Relaxed),
+            Err(e) => {
+                if !self.refresh_failed.swap(true, Relaxed) {
+                    tracing::warn!(
+                        error = format!("{e:#}"),
+                        "search: manifest unreadable, gauges not refreshed"
+                    );
+                }
+            }
         }
     }
 
@@ -472,19 +556,7 @@ impl SearchIndex {
         if due {
             match SearchManifest::load(dir) {
                 Ok(Some(m)) => {
-                    self.built_through.store(
-                        u64::from(m.built_through_height),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    self.stale_from.store(
-                        m.stale_from_height.map_or(u64::MAX, u64::from),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let metrics = kdx_metrics::get();
-                    metrics.search_docs.set(m.docs as i64);
-                    metrics
-                        .search_built_through_height
-                        .set(i64::from(m.built_through_height));
+                    self.publish(&m);
                     let stale = self
                         .cur
                         .load()
