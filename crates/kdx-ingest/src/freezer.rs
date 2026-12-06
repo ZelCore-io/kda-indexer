@@ -207,6 +207,18 @@ fn sender_posting(ctx: &Ctx, r: &TxRecord) -> Result<Option<(Family, u64)>> {
     Ok(Some((Family::Sndr, u64::from(id))))
 }
 
+/// The `ptok` postings of a stored record, derived from its rendered output as `extract`
+/// derives them from the node's (`kdx_hot::sndr::ptok_entities`). Like `sndr`, every frozen
+/// step takes them from here, never from the hot family-7 rows, so a `ptok.pst` is complete
+/// whatever binary wrote the tail.
+fn ptok_postings(ctx: &Ctx, r: &TxRecord) -> Result<Vec<(Family, u64)>> {
+    let dict = ctx.dict.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(kdx_hot::sndr::ptok_entities(r, dict.mem())?
+        .into_iter()
+        .map(|e| (Family::Ptok, e))
+        .collect())
+}
+
 fn write_hot_step(ctx: &Ctx, start: u32, end: u32, w: &mut RangeWriter) -> Result<u64> {
     let txn = ctx.hot.ro()?;
     // The step's `sndr` postings always come from the records (see `sender_posting`); the
@@ -219,7 +231,7 @@ fn write_hot_step(ctx: &Ctx, start: u32, end: u32, w: &mut RangeWriter) -> Resul
             let key = parse_txkey(&k[9..]).context("posting key")?;
             if key.height() >= start && key.height() < end {
                 let f = Family::from_u8(k[0]).context("posting family")?;
-                if f == Family::Sndr {
+                if matches!(f, Family::Sndr | Family::Ptok) {
                     continue;
                 }
                 let e = u64::from_be_bytes(k[1..9].try_into()?);
@@ -250,6 +262,7 @@ fn write_hot_step(ctx: &Ctx, start: u32, end: u32, w: &mut RangeWriter) -> Resul
                 .map(|r| {
                     let mut p = posts.remove(&r.key).unwrap_or_default();
                     p.extend(sender_posting(ctx, r)?);
+                    p.extend(ptok_postings(ctx, r)?);
                     p.sort_unstable_by_key(|&(f, e)| (f as u8, e));
                     Ok(TxIndex {
                         key: r.key,
@@ -416,6 +429,8 @@ pub fn merge(ctx: &Ctx) -> Result<Option<RangeEntry>> {
         // A step without `sndr.pst` (written before the sender index) gets its sender postings from the
         // records, so the merged range never drops or lacks them.
         let derive_sndr = r.sndr.is_none();
+        // Likewise `ptok.pst` (written before the param-token index).
+        let derive_ptok = r.ptok.is_none();
         for f in Family::ALL {
             let Some(p) = r.family(f) else {
                 continue;
@@ -443,6 +458,9 @@ pub fn merge(ctx: &Ctx) -> Result<Option<RangeEntry>> {
                 let mut p = std::mem::take(&mut posts[rel as usize]);
                 if derive_sndr {
                     p.extend(sender_posting(ctx, &t)?);
+                }
+                if derive_ptok {
+                    p.extend(ptok_postings(ctx, &t)?);
                 }
                 p.sort_unstable_by_key(|&(f, e)| (f as u8, e));
                 idx.push(TxIndex {

@@ -29,9 +29,11 @@ fn fixture(dir: &Path, legacy: bool) {
     );
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     if legacy {
-        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`.
+        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`
+        // (nor the param-token family 7 and `Meta ptok_hot`).
         let mut txn = c.hot.rw().unwrap();
         kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Sndr).unwrap();
+        kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Ptok).unwrap();
         txn.commit().unwrap();
     }
     let m = kdx_segment::Manifest::load(&c.segdir).unwrap().unwrap();
@@ -97,6 +99,34 @@ fn opts(jobs: usize, dry_run: bool) -> Opts {
     }
 }
 
+/// `add-index --only ptok` on `d`: every entry gets `ptok.pst`, the hot store its family-7
+/// rows; then `--status` reports the param seek on.
+fn run_ptok(d: &Path) {
+    let st = add_index::status(&d.join("segments"), &hot(d)).unwrap();
+    assert!(!st.ptok_ready && !st.ptok_missing.is_empty(), "{st:?}");
+    let o = Opts {
+        jobs: 2,
+        only: Only::Ptok,
+        dry_run: false,
+    };
+    let rep = add_index::run(&d.join("segments"), &hot(d), o).unwrap();
+    assert!(rep.ok(), "{rep:?}");
+    assert!(
+        rep.entries.iter().all(|e| e.swapped && e.built == ["ptok"]),
+        "{rep:?}"
+    );
+    assert!(rep.entries.iter().map(|e| e.ptok_txs).sum::<u64>() > 0);
+    assert!(rep.hot.as_ref().unwrap().inserted > 0);
+    let st = add_index::status(&d.join("segments"), &hot(d)).unwrap();
+    assert!(st.ptok_ready && st.ptok == st.entries, "{st:?}");
+    // Resumable: a rerun finds nothing to build and inserts nothing.
+    let rep = add_index::run(&d.join("segments"), &hot(d), o).unwrap();
+    assert!(
+        rep.entries.is_empty() && rep.hot.as_ref().unwrap().inserted == 0,
+        "{rep:?}"
+    );
+}
+
 /// (reference store written with the new files, legacy store) in `<tmp>/a`, `<tmp>/b`.
 fn pair(t: &Path) -> (PathBuf, PathBuf) {
     let (a, b) = (t.join("a"), t.join("b"));
@@ -147,7 +177,9 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
         "{h:?}"
     );
 
-    // sndr.pst, kf.fil and range.toml exactly as the writer writes them; nothing else moved.
+    // Then the param tokens; sndr.pst, kf.fil, ptok.pst and range.toml exactly as the writer
+    // writes them; nothing else moved.
+    run_ptok(&b);
     assert_eq!(files(&b), want);
     assert_eq!(hot_digest(&b), hot_digest(&a), "hot store = the new tail");
     check_deep(&b, "after add-index");
@@ -427,6 +459,7 @@ fn killed_at_each_commit_point_then_recovered_and_completed() {
     let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     // Two entries were completed by the crashed runs and their recovery.
     assert_eq!(rep["totals"]["skipped"], 2, "{rep}");
+    run_ptok(&b);
     assert_eq!(files(&b), want);
     assert_eq!(hot_digest(&b), hot_digest(&a));
     check_deep(&b, "completed");

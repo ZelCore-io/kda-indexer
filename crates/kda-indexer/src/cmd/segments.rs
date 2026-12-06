@@ -179,7 +179,19 @@ pub fn digest(
     Ok(())
 }
 
-/// `segments add-index [--jobs N] [--only sndr|filter] [--dry-run]`: add `sndr.pst`
+/// `segments add-index --status`: the optional indexes' coverage as JSON (entries with
+/// `sndr.pst`, `kf.fil`, `ptok.pst`, the hot readiness keys, whether the `param` seek is on).
+/// Read-only: no data-dir lock, the hot store opened read-only, so it runs beside the service.
+pub fn add_index_status(data_dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let dir = segments_dir(data_dir);
+    let hot = kdx_hot::HotStore::open_ro(&super::hot::hot_dir(data_dir)).context("hot store")?;
+    let st = kdx_ingest::add_index::status(&dir, &hot)?;
+    println!("{}", serde_json::to_string_pretty(&st)?);
+    Ok(())
+}
+
+/// `segments add-index [--jobs N] [--only sndr|filter|ptok] [--dry-run]`: add `sndr.pst`
 /// and `kf.fil` to every entry that lacks them, then the hot sender backfill. Offline: takes
 /// the data-dir lock (the service must be stopped). Prints the JSON report; exit 1 when an
 /// entry or the hot pass failed (the rest is kept; a rerun resumes).

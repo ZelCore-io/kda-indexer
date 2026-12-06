@@ -14,6 +14,9 @@
 //! every `cont` step of it share one posting list.
 //! Sndr: the AccountId of `meta.sender` ([`sender_of`]), pushed exactly where the
 //! sender's `acct` posting is (same `account_ok`), so `sndr(A) ⊆ acct(A)` for every account.
+//! Ptok: the entity (`crate::ptok::ptok_entity`) of every token in each event's params
+//! text, the coinbase's included; a pure function of the output, so stored records give the
+//! same set (`ptok::output_tokens` of the rendered output).
 //! Txs with `cmd_unparsed` get only output-derived postings (events, transfers, defpact).
 
 use kdx_types::record::{BlockRecord, TxRecord};
@@ -41,10 +44,13 @@ pub enum Family {
     Pact = 5,
     /// Txs sent by the account (`meta.sender`). Always a subset of `acct`.
     Sndr = 6,
+    /// Param tokens (`crate::ptok`): every principal-prefixed token in an event's params
+    /// text, under its order-preserving entity. Optional like `sndr`.
+    Ptok = 7,
 }
 
 impl Family {
-    pub const ALL: [Family; 7] = [
+    pub const ALL: [Family; 8] = [
         Family::Xfer,
         Family::Acct,
         Family::Pk,
@@ -52,6 +58,7 @@ impl Family {
         Family::Code,
         Family::Pact,
         Family::Sndr,
+        Family::Ptok,
     ];
     /// The families every format-v2 range stores as a required posting file (`sndr.pst` is
     /// optional and listed in `range.toml` when present).
@@ -75,6 +82,7 @@ impl Family {
             Family::Code => "code",
             Family::Pact => "pact",
             Family::Sndr => "sndr",
+            Family::Ptok => "ptok",
         }
     }
 }
@@ -203,12 +211,23 @@ fn output_postings(out: &Value, dict: &mut impl DictMut, p: &mut Vec<(Family, u6
                 }
             }
         }
+        if let Some(params @ Value::Array(_)) = e.get("params") {
+            for t in ptok_tokens(params) {
+                p.extend(crate::ptok::ptok_entity(&t).map(|x| (Family::Ptok, x)));
+            }
+        }
         let mut acc = Vec::new();
         event_accounts(e, &mut acc);
         for a in acc {
             account_posting(a, dict, p);
         }
     }
+}
+
+fn ptok_tokens(params: &Value) -> std::collections::BTreeSet<String> {
+    let mut t = std::collections::BTreeSet::new();
+    crate::ptok::param_tokens(params, &mut t);
+    t
 }
 
 /// The holder sides of an output's events (`TxIndex::holders`), interned.

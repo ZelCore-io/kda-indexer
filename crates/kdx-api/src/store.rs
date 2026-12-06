@@ -448,6 +448,76 @@ impl View {
     /// open range has its `sndr.pst` and every hot tx carries its `sndr` posting
     /// (`Meta sndr_hot = 1`). Otherwise a sender list is the account's `acct` (or `xfer`)
     /// postings filtered on the record's `meta.sender`. Sets `kdx_sender_index_ready`.
+    /// Whether the compat `param` seek may read the `ptok` postings: every open range has
+    /// its `ptok.pst` and every hot tx carries its `ptok` postings (`Meta ptok_hot = 1`).
+    /// Otherwise `param` stays a row filter over the old candidates.
+    pub fn ptok_ready(&self) -> ApiResult<bool> {
+        Ok(self.seg.ptok_ready() && kdx_hot::sndr::ptok_hot_ready(&self.txn)?)
+    }
+
+    /// The distinct `ptok` entities in `lo..=hi` that the open ranges and the hot table hold,
+    /// ascending (the token dictionary: entities are order-preserving, `kdx_decode::ptok`).
+    /// `None` when there are more than `cap`. A superset is harmless: an entity without
+    /// postings in the request's window reads as an empty list.
+    pub fn ptok_entities(&self, lo: u64, hi: u64, cap: usize) -> ApiResult<Option<Vec<u64>>> {
+        if lo == hi {
+            return Ok(Some(vec![lo]));
+        }
+        let mut set = std::collections::BTreeSet::new();
+        for r in &self.seg.ranges {
+            let Some(p) = &r.ptok else { continue };
+            let n = p.entities();
+            // Entities are stored ascending.
+            let (mut a, mut b) = (0, n);
+            while a < b {
+                let m = (a + b) / 2;
+                if p.entity_at(m) < lo {
+                    a = m + 1;
+                } else {
+                    b = m;
+                }
+            }
+            for i in a..n {
+                let e = p.entity_at(i);
+                if e > hi {
+                    break;
+                }
+                set.insert(e);
+                if set.len() > cap {
+                    return Ok(None);
+                }
+            }
+        }
+        // Hot: one seek per distinct entity (the next key above the last entity's rows).
+        let f = Family::Ptok as u8;
+        let mut after = match lo.checked_sub(1) {
+            Some(e) => posting_key(f, e, TxKey(u64::MAX)).to_vec(),
+            None => vec![f],
+        };
+        loop {
+            let rows = self
+                .txn
+                .scan_chunk(Table::TailPostings, Some(&after), 1, |_| true)?;
+            let Some((k, _)) = rows.first() else { break };
+            if k.first() != Some(&f) || k.len() < 9 {
+                break;
+            }
+            let e = u64::from_be_bytes(k[1..9].try_into().context("posting key")?);
+            if e > hi {
+                break;
+            }
+            set.insert(e);
+            if set.len() > cap {
+                return Ok(None);
+            }
+            if e == u64::MAX {
+                break;
+            }
+            after = posting_key(f, e, TxKey(u64::MAX)).to_vec();
+        }
+        Ok(Some(set.into_iter().collect()))
+    }
+
     pub fn sender_ready(&self) -> ApiResult<bool> {
         let ready = self.seg.sender_ready() && kdx_hot::sndr::hot_ready(&self.txn)?;
         kdx_metrics::get().sender_index_ready.set(i64::from(ready));

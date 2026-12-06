@@ -67,6 +67,19 @@ cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade")
   (`indexed_sender` plus the dictionary), never from a partial set of rows. A merge reads each
   step's `sndr.pst` and derives the postings from the records of a step without one, so the
   merged bytes are the same either way.
+- **`ptok` posting family** (param tokens; family byte 7, file `ptok.pst`, `TailPostings`
+  family 7): for every event, at every place in its params' aeson text (`param_text`, object
+  keys included) where `k:`, `w:`, `r:`, `u:`, `m:`, `p:` or `c:` occurs, the token is the
+  run of printable ASCII other than `"` and `\` starting there (at most 256 bytes)
+  (`kdx_decode::ptok`). Entity: the prefix's index in `kwrumpc` in the top 3 bits, then the
+  first 9 token bytes after the `:` as base-95 digits (byte − 0x20, 0 past the end), so
+  entities sort like their tokens and every token starting with a literal is one contiguous
+  entity range: the sorted entity lists of the posting files and of `TailPostings` are the
+  token dictionary. Optional like `sndr`: `Meta ptok_hot = 1` (set at init, by
+  `kdx_hot::sndr::backfill_ptok`, removed by `hot drop-family ptok`); the freezer always
+  derives a step's `ptok` postings from the records' rendered outputs, and a merge does so for
+  a step without `ptok.pst`. Read only by the compat `/txs/events?param=` seek, and only when
+  every range has `ptok.pst` and `ptok_hot = 1`.
 - **Key filters** (`kf.fil`): optional per-range Binary Fuse 8 filters over the rk/bh
   key prefixes (see "`kf.fil`"), written by the range writer next to `sndr.pst`.
 - **Versions.** Hot `Meta format_version` 2; `manifest.json` and every `range.toml`
@@ -585,6 +598,7 @@ One file per family per range. Families and their entity keys:
 | 4 | `code` | first 8 bytes of the CodeHash, big-endian (verify the full hash on read) |
 | 5 | `pact` | first 8 bytes of the pactId, big-endian: the exec that starts the defpact and every `cont` step (verify the full pactId on read) |
 | 6 | `sndr` | AccountId of the tx's `meta.sender`: txs the account sent (user txs with a parsed cmd and an indexable sender; a subset of `acct`). Optional file, present when `range.toml` lists it |
+| 7 | `ptok` | order-preserving entity of a param token (see "`ptok` posting family"): txs with an event whose params text holds the token. Optional file, present when `range.toml` lists it |
 
 A transfer is an event whose qualified name ends in `TRANSFER` with exactly three params:
 `from` and `to` strings, and an amount that is a number, a string starting with a rational

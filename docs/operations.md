@@ -198,6 +198,15 @@ entry's seconds per tx × the txs left ÷ jobs). Expect roughly 12.5 µs per tx 
 `txs ÷ jobs × 12.5 µs`: for mainnet's 370 M txs about 20 min at `--jobs 4`. Reading is
 sequential and not the limit. If the first entry's rate points much higher, stop it.
 
+**Param tokens (`--only ptok`).** `segments add-index --only ptok` adds `ptok.pst` to every
+entry without one (it renders every tx output, so it is slower than the sender pass) and then
+backfills the hot `ptok` postings (`Meta ptok_hot = 1`). The default run never builds it.
+Same lock, swap and resume rules as below; run it at low priority (`nice -n 19 ionice -c 3`,
+`--jobs 1` or 2). `segments add-index --status` prints, read-only and beside the running
+service, which entries have `sndr.pst`, `kf.fil` and `ptok.pst`, the hot readiness keys and
+`ptok_ready` (the compat `param` seek is on only when it is true). Before a rollback to a
+binary without the family, run `hot drop-family ptok` as for `sndr`.
+
 **Resumable.** Stopping it (Ctrl-C, kill, a crash) at any point is safe: an entry is either
 untouched, or its committed swap is finished by the next writer start (`run`,
 `rebuild-range`, `add-index` itself). Run the same command again; it skips the complete

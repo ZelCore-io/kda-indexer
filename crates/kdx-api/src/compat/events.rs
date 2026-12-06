@@ -8,6 +8,14 @@
 //! `search.timeout_ms`; a cut answers what it found, `X-Search-Truncated: true` and a token).
 //! A `name` with LIKE syntax is matched against the dictionary's event names when
 //! `modulename` is given (the same LIKE the rows are filtered with).
+//!
+//! `param` seek: when those candidates are posting lists (`modulename` or a plain `name`),
+//! the `param` literal head passes `kdx_decode::ptok::seek_literal` (a principal prefix,
+//! then token-charset bytes only) and the store's `ptok` index is complete
+//! (`View::ptok_ready`), the candidates are instead the union of the `ptok` lists of every
+//! token that has that head as a prefix (at most `max_event_lists` entities). Every row the
+//! LIKE accepts is in that union (`kdx_decode::ptok`, exactness), and the LIKE and the other
+//! filters stay the row filter, so pages, tokens, offsets and errors are those of the walk.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +46,7 @@ use crate::{ApiError, ApiResult};
 pub(super) struct Filter {
     search: Option<Like>,
     param: Option<Like>,
+    param_raw: Option<String>,
     name: Option<Like>,
     name_raw: Option<String>,
     module: Option<String>,
@@ -48,6 +57,7 @@ impl Filter {
         Filter {
             search: p.get("search").map(Like::new),
             param: p.get("param").map(Like::new),
+            param_raw: p.get("param").map(str::to_owned),
             name: p.get("name").map(Like::new),
             name_raw: p.get("name").map(str::to_owned),
             module: p.get("modulename").map(str::to_owned),
@@ -186,6 +196,26 @@ fn name_ids(view: &View, name: &str, module: Option<&str>, cap: usize) -> Option
     (!more).then_some(ids)
 }
 
+/// The `ptok` entities whose lists hold every tx with an event `param` matches, or `None`
+/// when the seek does not apply (module doc): no seekable literal, an incomplete index, or
+/// more than `cap` entities.
+fn ptok_lists(view: &View, f: &Filter, cap: usize) -> ApiResult<Option<Vec<u64>>> {
+    let Some(x) = f
+        .param_raw
+        .as_deref()
+        .and_then(kdx_decode::ptok::seek_literal)
+    else {
+        return Ok(None);
+    };
+    let Some((lo, hi)) = kdx_decode::ptok::entity_range(x) else {
+        return Ok(None);
+    };
+    if !view.ptok_ready()? {
+        return Ok(None);
+    }
+    view.ptok_entities(lo, hi, cap.max(1))
+}
+
 /// The bounded newest-first event scan for `search` alone (`/api/v1/search/events`; the
 /// compat engine, rows in the native shape when `native`).
 pub fn search_scan(
@@ -279,17 +309,26 @@ fn page_src(
         }
         _ => None,
     };
-    src.f = f;
     let lists: Option<Vec<u64>> = match (ids, module_id) {
         (Some(ids), _) if ids.is_empty() => return Ok(empty),
         (Some(ids), _) => Some(ids.into_iter().map(u64::from).collect()),
         (None, Some(mid)) => Some(vec![evt_module_entity(mid)]),
         (None, None) => None,
     };
-    if let Some(lists) = lists {
+    // The `param` seek replaces posting-list candidates only (the bounded scan's cut and
+    // token stay as they are).
+    let lists = match lists {
+        Some(l) if seek => match ptok_lists(view, &f, cap)? {
+            Some(p) => Some((Family::Ptok, p)),
+            None => Some((Family::Evt, l)),
+        },
+        l => l.map(|l| (Family::Evt, l)),
+    };
+    src.f = f;
+    if let Some((fam, lists)) = lists {
         let mut its = Vec::with_capacity(lists.len());
         for e in lists {
-            its.push(view.postings(Family::Evt, e, q)?.peekable());
+            its.push(view.postings(fam, e, q)?.peekable());
         }
         let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(Merge { its });
         return collect_page(view, Candidates::Keys(it.peekable()), src, pg, None);

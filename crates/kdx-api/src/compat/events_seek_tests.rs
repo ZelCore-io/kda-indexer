@@ -81,6 +81,10 @@ fn tx_events(chain: u8, height: u32, i: usize) -> Vec<Value> {
             // A principal that is a prefix of another one.
             v.push(ev("free.m", "EVT", json!(["r:ns.ks-2", "r:ns.ks"])));
             v.push(ev("free.m", "EVT2", json!(["r:ns.ks-2"])));
+            // Escapes and keys put prefixes into the text: `\r:zz` holds `r:zz`.
+            if height % 4 == 1 {
+                v.push(ev("free.m", "EVT2", json!(["\r:zz", {"m:key": "v"}])));
+            }
             v
         }
         // `XZYIELD` is matched by the pattern `X_YIELD` (`_` is one character).
@@ -150,6 +154,13 @@ fn block(chain: u8, height: u32) -> DecodedBlock {
 
 /// Heights 1..=8 on chains 0..=2: 1..=5 frozen in two ranges, 6..=8 hot.
 fn store() -> (tempfile::TempDir, Arc<Store>) {
+    let (d, s, _) = store_opts(true);
+    (d, s)
+}
+
+/// [`store`]; `first_optional: false` writes the first range without its optional files
+/// (no `ptok.pst`: an index that does not cover it).
+fn store_opts(first_optional: bool) -> (tempfile::TempDir, Arc<Store>, Arc<kdx_hot::HotStore>) {
     let d = tempfile::tempdir().unwrap();
     let g = kdx_hot::Geometry {
         max_gb: 1,
@@ -170,7 +181,10 @@ fn store() -> (tempfile::TempDir, Arc<Store>) {
             start,
             end,
             first_txnum,
-            WriteOpts::new(1, 0),
+            WriteOpts {
+                optional_files: first_optional || start != FROZEN[0],
+                ..WriteOpts::new(1, 0)
+            },
         )
         .unwrap();
         for h in start..end {
@@ -194,8 +208,8 @@ fn store() -> (tempfile::TempDir, Arc<Store>) {
     }
     dict.persist(&mut t).unwrap();
     t.commit().unwrap();
-    let store = Arc::new(Store::open(hot, d.path()).unwrap());
-    (d, store)
+    let store = Arc::new(Store::open(hot.clone(), d.path()).unwrap());
+    (d, store, hot)
 }
 
 fn view(store: &Arc<Store>) -> View {
@@ -321,6 +335,21 @@ fn queries() -> Vec<Vec<(&'static str, String)>> {
             ("param", s("r:ns.ks-2")),
         ],
         vec![("modulename", s("free.m")), ("name", s("EV_2"))],
+        // Param tokens: escapes, object keys, strict prefixes of a `k:` account (short and
+        // long literal heads), wildcards after the head, a head with a non-token byte.
+        vec![("modulename", s("free.m")), ("param", s("r:zz"))],
+        vec![("modulename", s("free.m")), ("param", s("m:key"))],
+        vec![("modulename", s("free.m")), ("param", s("m:ke_"))],
+        vec![("modulename", s("free.m")), ("param", s("r:ns_ks"))],
+        vec![("modulename", s("free.m")), ("param", s("r:ns.ks%2"))],
+        vec![("modulename", s("free.m")), ("param", s("k:"))],
+        vec![("modulename", s("pact")), ("param", s("k:aaaaaaaaaaaa"))],
+        vec![
+            ("modulename", s("pact")),
+            ("param", format!("k:a%{}", "a".repeat(60))),
+        ],
+        vec![("modulename", s("free.m")), ("param", s("pay k:aaa"))],
+        vec![("modulename", s("free.m")), ("param", s("\\r:zz"))],
         // Not one principal.
         vec![("modulename", s("pact")), ("param", format!("{a}\",\"{b}"))],
         vec![("modulename", s("pact")), ("param", s("k:aaaa"))],
@@ -472,4 +501,95 @@ fn pattern_over_the_cap_falls_back_to_the_module_walk() {
     assert_eq!(looked_up.rows, walk.rows);
     assert_eq!(n_capped, n_walk);
     assert!(n_looked_up < n_walk);
+}
+
+/// The `param` seek reads only the txs of the matching tokens; an unknown account reads none.
+/// (`k:aaa…` is in nearly every tx of the fixture, so rarer tokens show the cut.)
+#[test]
+fn param_seek_decodes_only_the_tokens_txs() {
+    let (_d, store) = store();
+    let v = view(&store);
+    assert!(v.ptok_ready().unwrap());
+    let p = pg(250, 0, None, (None, None));
+    for q in [
+        vec![
+            ("modulename", "free.m".to_string()),
+            ("param", "r:zz".to_string()),
+        ],
+        vec![
+            ("modulename", "free.m".to_string()),
+            ("param", "r:ns.ks".to_string()),
+        ],
+    ] {
+        let (new, n_new) = fetch(&v, &q, &p, true);
+        let (old, n_old) = fetch(&v, &q, &p, false);
+        assert_eq!(new.rows, old.rows);
+        assert!(!new.rows.is_empty());
+        assert!(n_new < n_old, "{q:?}: seek decoded {n_new}, walk {n_old}");
+    }
+    let q = [("modulename", "pact".to_string()), ("param", acct('f'))];
+    let (page, n) = fetch(&v, &q, &p, true);
+    assert!(page.rows.is_empty() && page.next.is_none());
+    assert_eq!(n, 0, "an unknown account reads no tx");
+    // A literal head with a non-token byte takes the walk.
+    let q = [
+        ("modulename", "free.m".to_string()),
+        ("param", format!("pay {}", acct('a'))),
+    ];
+    assert_eq!(fetch(&v, &q, &p, true).1, fetch(&v, &q, &p, false).1);
+}
+
+fn assert_all_equal(v: &View) {
+    for q in queries() {
+        for limit in [2, 250] {
+            assert_eq!(
+                walk(v, &q, limit, (None, None), true),
+                walk(v, &q, limit, (None, None), false),
+                "{q:?} limit {limit}"
+            );
+        }
+    }
+}
+
+/// A range without `ptok.pst`: the index does not cover the store, so `param` walks.
+#[test]
+fn uncovered_range_takes_the_walk() {
+    let (_d, store, _hot) = store_opts(false);
+    let v = view(&store);
+    assert!(!v.ptok_ready().unwrap());
+    let q = [("modulename", "pact".to_string()), ("param", acct('a'))];
+    let p = pg(250, 0, None, (None, None));
+    assert_eq!(fetch(&v, &q, &p, true).1, fetch(&v, &q, &p, false).1);
+    assert_all_equal(&v);
+}
+
+/// Hot postings dropped: the walk until the backfill restores them; the backfill is
+/// resumable (a re-run adds nothing) and the seek then answers as before.
+#[test]
+fn hot_backfill_restores_the_seek() {
+    let (_d, store, hot) = store_opts(true);
+    let q = [("modulename", "pact".to_string()), ("param", acct('a'))];
+    let p = pg(250, 0, None, (None, None));
+    let before = fetch(&view(&store), &q, &p, true);
+    let mut t = hot.rw().unwrap();
+    let st = kdx_hot::sndr::drop_family(&mut t, kdx_decode::Family::Ptok).unwrap();
+    assert!(st.postings > 0);
+    t.commit().unwrap();
+    let v = view(&store);
+    assert!(!v.ptok_ready().unwrap());
+    assert_eq!(fetch(&v, &q, &p, true).1, fetch(&v, &q, &p, false).1);
+    assert_all_equal(&v);
+    drop(v);
+    let mut t = hot.rw().unwrap();
+    let dict = HotDict::load(&t).unwrap();
+    let st = kdx_hot::sndr::backfill_ptok(&mut t, dict.mem()).unwrap();
+    assert!(st.inserted > 0);
+    let again = kdx_hot::sndr::backfill_ptok(&mut t, dict.mem()).unwrap();
+    assert_eq!(again.inserted, 0, "a re-run adds nothing");
+    t.commit().unwrap();
+    let v = view(&store);
+    assert!(v.ptok_ready().unwrap());
+    let after = fetch(&v, &q, &p, true);
+    assert_eq!((after.0.rows, after.1), (before.0.rows, before.1));
+    assert_all_equal(&v);
 }

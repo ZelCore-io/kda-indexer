@@ -214,25 +214,10 @@ pub fn write_aeson_with(v: &Value, out: &mut Vec<u8>, num: &dyn Fn(&str) -> Stri
     }
 }
 
+/// The string encoder of `param_text`: shared with the `ptok` index (`kdx_decode::ptok`),
+/// whose tokens are exact only over this same text.
 fn write_str(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    for c in s.chars() {
-        match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
-            }
-            c => {
-                let mut b = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
+    kdx_decode::ptok::write_json_str(s, out)
 }
 
 /// `paramtext` of chainweb-data: aeson's encoding of the params array.

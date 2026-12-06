@@ -6,6 +6,8 @@
 //! none; [`backfill`] adds them, row for row and op for op as `apply` would have written
 //! them, and sets `Meta sndr_hot = 1`. [`drop_family`] removes them again (rows, undo ops,
 //! the `Meta` key) so an older binary, whose freezer rejects family 6, can run on the store.
+//! The `ptok` family (param tokens) has the same pair: [`backfill_ptok`] (`Meta ptok_hot`)
+//! and `drop_family(Ptok)`.
 //! Both run in the caller's write txn, offline (the tail must not run concurrently).
 
 use anyhow::{bail, ensure, Context, Result};
@@ -26,7 +28,7 @@ const CHUNK: usize = 4096;
 pub struct BackfillStats {
     /// `TailTxs` records read.
     pub txs: u64,
-    /// Records with an indexable sender (each has a family-6 row after the pass).
+    /// Records with at least one posting of the family (sndr: an indexable sender).
     pub senders: u64,
     /// Family-6 rows (and undo ops) this pass added; 0 on a re-run.
     pub inserted: u64,
@@ -49,6 +51,48 @@ pub struct DropStats {
 /// gets no second undo op, so a re-run changes nothing. A sender that passes `account_ok`
 /// but is not in `dict` is an error (`apply` interns it before writing the record).
 pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> {
+    backfill_family(txn, Family::Sndr, meta::SNDR_HOT, |r| {
+        let key = r.key;
+        let Some(sender) =
+            indexed_sender(r).map_err(|e| anyhow::anyhow!("cmd of {key:?}: {e:?}"))?
+        else {
+            return Ok(Vec::new());
+        };
+        let id = dict
+            .find(DictKind::Account, &sender)
+            .with_context(|| format!("sender of {key:?} is not in the dictionary"))?;
+        Ok(vec![u64::from(id)])
+    })
+}
+
+/// The `ptok` entities of a stored record: the tokens of its rendered output's events
+/// (`kdx_decode::ptok::output_tokens`), as `extract` posts them for new data.
+pub fn ptok_entities(r: &kdx_types::record::TxRecord, dict: &dyn Dict) -> Result<Vec<u64>> {
+    let out = kdx_decode::render_output(r, dict)
+        .map_err(|e| anyhow::anyhow!("output of {:?}: {e}", r.key))?;
+    let mut v: Vec<u64> = kdx_decode::ptok::output_tokens(&out)
+        .iter()
+        .filter_map(|t| kdx_decode::ptok::ptok_entity(t))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
+}
+
+/// [`backfill`] for the `ptok` family: every `TailTxs` record's [`ptok_entities`], then
+/// `Meta ptok_hot = 1`. Same undo placement (family 7 sorts last) and re-run rule.
+pub fn backfill_ptok(txn: &mut RwTxn<'_>, dict: &dyn Dict) -> Result<BackfillStats> {
+    backfill_family(txn, Family::Ptok, meta::PTOK_HOT, |r| {
+        ptok_entities(r, dict)
+    })
+}
+
+fn backfill_family(
+    txn: &mut RwTxn<'_>,
+    family: Family,
+    ready_key: &str,
+    mut entities: impl FnMut(&kdx_types::record::TxRecord) -> Result<Vec<u64>>,
+) -> Result<BackfillStats> {
     let mut st = BackfillStats::default();
     // Inserted (key, entity) of the current block, flushed into its Undo row on block change.
     let mut block: Option<(u8, u32)> = None;
@@ -61,27 +105,24 @@ pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> 
             st.txs += 1;
             let bk = (key.chain(), key.height());
             if block != Some(bk) {
-                flush(txn, block, &mut added, &mut st)?;
+                flush(txn, family, block, &mut added, &mut st)?;
                 block = Some(bk);
             }
             let r = decode_tx(v).with_context(|| format!("TailTxs record {key:?}"))?;
             ensure!(r.key == key, "TailTxs record {key:?} holds key {:?}", r.key);
-            let Some(sender) =
-                indexed_sender(&r).map_err(|e| anyhow::anyhow!("cmd of {key:?}: {e:?}"))?
-            else {
+            let ents = entities(&r)?;
+            if ents.is_empty() {
                 continue;
-            };
+            }
             st.senders += 1;
-            let id = dict
-                .find(DictKind::Account, &sender)
-                .with_context(|| format!("sender of {key:?} is not in the dictionary"))?;
-            let ent = id as u64;
-            if txn.insert(
-                Table::TailPostings,
-                &posting_key(Family::Sndr as u8, ent, key),
-                &[],
-            )? {
-                added.push((key, ent));
+            for ent in ents {
+                if txn.insert(
+                    Table::TailPostings,
+                    &posting_key(family as u8, ent, key),
+                    &[],
+                )? {
+                    added.push((key, ent));
+                }
             }
         }
         if rows.len() < CHUNK {
@@ -89,8 +130,8 @@ pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> 
         }
         after = rows.last().map(|r| r.0.clone());
     }
-    flush(txn, block, &mut added, &mut st)?;
-    txn.set_meta_u64(meta::SNDR_HOT, 1)?;
+    flush(txn, family, block, &mut added, &mut st)?;
+    txn.set_meta_u64(ready_key, 1)?;
     Ok(st)
 }
 
@@ -98,6 +139,7 @@ pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> 
 /// block's `Undo` row.
 fn flush(
     txn: &mut RwTxn<'_>,
+    family: Family,
     block: Option<(u8, u32)>,
     added: &mut Vec<(TxKey, u64)>,
     st: &mut BackfillStats,
@@ -114,12 +156,12 @@ fn flush(
         .with_context(|| format!("no Undo row for hot block ({chain}, {height})"))?;
     let mut ops = undo::decode(&v).with_context(|| format!("Undo ({chain}, {height})"))?;
     for (key, entity) in added.drain(..) {
-        let at = op_slot(&ops, key)
+        let at = op_slot(&ops, key, family as u8, entity)
             .with_context(|| format!("Undo ({chain}, {height}) has no Tx op for {key:?}"))?;
         ops.insert(
             at,
             UndoOp::Posting {
-                family: Family::Sndr as u8,
+                family: family as u8,
                 entity,
                 key,
             },
@@ -131,14 +173,19 @@ fn flush(
     Ok(())
 }
 
-/// Where `apply` puts the last posting op of tx `key`: after its `Tx` op, its `Rk` op and its
-/// other `Posting` ops.
-fn op_slot(ops: &[UndoOp], key: TxKey) -> Option<usize> {
+/// Where `apply` puts the posting op `(family, entity)` of tx `key`: after its `Tx` op, its
+/// `Rk` op and its posting ops that sort before it (`apply` writes them in `(family, entity)`
+/// order).
+fn op_slot(ops: &[UndoOp], key: TxKey, family: u8, entity: u64) -> Option<usize> {
     let mut i = ops.iter().position(|o| *o == UndoOp::Tx(key))? + 1;
     while let Some(o) = ops.get(i) {
         match o {
             UndoOp::Rk(_) => {}
-            UndoOp::Posting { key: k, .. } if *k == key => {}
+            UndoOp::Posting {
+                key: k,
+                family: f,
+                entity: e,
+            } if *k == key && (*f, *e) < (family, entity) => {}
             _ => break,
         }
         i += 1;
@@ -150,7 +197,7 @@ fn op_slot(ops: &[UndoOp], key: TxKey) -> Option<usize> {
 /// rows, its `UndoOp::Posting` ops in `Undo` rows, and its `Meta` readiness key. Only `sndr`
 /// is optional; the required families are refused.
 pub fn drop_family(txn: &mut RwTxn<'_>, family: Family) -> Result<DropStats> {
-    if family != Family::Sndr {
+    if !matches!(family, Family::Sndr | Family::Ptok) {
         bail!(
             "posting family {} is required and cannot be dropped",
             family.name()
@@ -188,13 +235,24 @@ pub fn drop_family(txn: &mut RwTxn<'_>, family: Family) -> Result<DropStats> {
         }
         after = rows.last().map(|r| r.0.clone());
     }
-    txn.del(Table::Meta, meta::SNDR_HOT.as_bytes())?;
+    let ready = if family == Family::Sndr {
+        meta::SNDR_HOT
+    } else {
+        meta::PTOK_HOT
+    };
+    txn.del(Table::Meta, ready.as_bytes())?;
     Ok(st)
 }
 
 /// `Meta sndr_hot = 1`: every hot tx carries its `sndr` posting (set by [`backfill`]).
 pub fn hot_ready(txn: &impl Txn) -> Result<bool> {
     Ok(txn.meta_u64(meta::SNDR_HOT)? == Some(1))
+}
+
+/// `Meta ptok_hot = 1`: every hot tx carries its `ptok` postings (a store created by a
+/// binary that writes them, or [`backfill_ptok`]).
+pub fn ptok_hot_ready(txn: &impl Txn) -> Result<bool> {
+    Ok(txn.meta_u64(meta::PTOK_HOT)? == Some(1))
 }
 
 #[cfg(test)]
@@ -228,8 +286,10 @@ mod tests {
                 delta: 2,
             },
         ];
-        assert_eq!(op_slot(&ops, a), Some(5));
-        assert_eq!(op_slot(&ops, b), Some(6));
-        assert_eq!(op_slot(&ops, TxKey::new(9, 1, 3)), None);
+        assert_eq!(op_slot(&ops, a, 6, 0), Some(5));
+        assert_eq!(op_slot(&ops, b, 6, 0), Some(6));
+        assert_eq!(op_slot(&ops, TxKey::new(9, 1, 3), 6, 0), None);
+        // Before the ops of a later family of the same tx (`sndr` before `ptok`).
+        assert_eq!(op_slot(&ops, a, 2, 0), Some(4));
     }
 }

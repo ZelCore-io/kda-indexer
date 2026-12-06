@@ -62,6 +62,8 @@ pub mod meta {
     pub const GEOMETRY: &str = "geometry";
     /// u64 1 when every hot tx carries its `sndr` posting (`sndr::backfill`).
     pub const SNDR_HOT: &str = "sndr_hot";
+    /// u64 1 when every hot tx carries its `ptok` postings (`sndr::backfill_ptok`).
+    pub const PTOK_HOT: &str = "ptok_hot";
     /// The first height of a store started with `run --start-height` (dev): a partial store,
     /// with no all-time counters.
     pub const PARTIAL_FROM: &str = "partial_from";
@@ -116,6 +118,7 @@ impl HotStore {
                 // An empty tail: every tx the tail writes from here on carries its `sndr`
                 // posting (`tail::apply`), so the freezer can take them from the hot store.
                 put(meta::SNDR_HOT, &1u64.to_be_bytes())?;
+                put(meta::PTOK_HOT, &1u64.to_be_bytes())?;
                 // An empty store: the (empty) per-chain counters are exact, and every writer
                 // keeps them so from block 0 (`chaincount.rs`).
                 put(crate::chaincount::READY, &0u64.to_be_bytes())?;
