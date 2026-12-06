@@ -729,8 +729,15 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertIn("after the node's next block", why[0][1])
 
     def run_follow_slept(self, cuts, branch_hash, cfg=None):
-        sleeps = []
-        with mock.patch.object(H.time, "sleep", sleeps.append):
+        # A fake clock: only the sleeps move it.
+        sleeps, now = [], [1000.0]
+
+        def sleep(s):
+            sleeps.append(s)
+            now[0] += s
+
+        with mock.patch.object(H.time, "sleep", sleep), \
+                mock.patch.object(H.time, "monotonic", lambda: now[0]):
             if cfg:
                 with mock.patch.object(self, "CFG", dict(self.CFG, **cfg)):
                     res, posts = self.run_follow(cuts, branch_hash)
@@ -794,10 +801,65 @@ class ChainFollowResampleTest(unittest.TestCase):
             cuts["n"] += 1
             return {"hashes": {"1": {"height": 5, "hash": "S"}, "2": {"height": 5, "hash": "S"}}}
 
-        with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", lambda s: None):
+        now = [0.0]
+
+        def sleep(s):
+            now[0] += s
+
+        with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", sleep), \
+                mock.patch.object(H.time, "monotonic", lambda: now[0]):
             self.assertEqual(H.settled_cut(dict(self.CFG, fork_settle_poll_s=10), "1", 5, "O", wait)[1], False)
             self.assertEqual(H.settled_cut(dict(self.CFG, fork_settle_poll_s=10), "2", 5, "O", wait)[1], False)
         self.assertEqual(cuts["n"], 4)  # 3 reads on chain 1, then 1 on chain 2: budget spent
+
+    def test_settle_budget_is_wall_clock_with_slow_cut_reads(self):
+        # Review L3: each cut read takes 15 s; the 30 s budget counts them, not only the
+        # sleeps, and a read's timeout never runs past what is left (at least 1 s).
+        now, reads, sleeps = [0.0], [], []
+
+        def get(url, accept="application/json", timeout=20):
+            reads.append((now[0], timeout))
+            now[0] += 15
+            return {"hashes": {"1": {"height": 5, "hash": "S"}}}
+
+        def sleep(s):
+            sleeps.append(s)
+            now[0] += s
+
+        wait = {"left": 30}
+        with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", sleep), \
+                mock.patch.object(H.time, "monotonic", lambda: now[0]):
+            f, settled = H.settled_cut(dict(self.CFG, fork_settle_poll_s=10), "1", 5, "O", wait)
+        self.assertIs(settled, False)
+        self.assertEqual(reads, [(0.0, 20.0), (25.0, 5.0)])
+        self.assertEqual(sleeps, [10])
+        self.assertEqual(wait["left"], 0.0)
+        self.assertLessEqual(now[0], 30 + 15)
+        # Spent: another chain reads once with a 1 s timeout and stops.
+        with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", sleep), \
+                mock.patch.object(H.time, "monotonic", lambda: now[0]):
+            self.assertIs(H.settled_cut(self.CFG, "1", 5, "O", wait)[1], False)
+        self.assertEqual(reads[-1][1], 1.0)
+        self.assertEqual(sleeps, [10])
+
+    def test_settle_poll_interval_is_at_least_one_second(self):
+        # A zero (or negative) `fork_settle_poll_s` must not busy-loop: each sleep is >= 1 s.
+        now, sleeps = [0.0], []
+
+        def get(url, accept="application/json", timeout=20):
+            return {"hashes": {"1": {"height": 5, "hash": "S"}}}
+
+        def sleep(s):
+            sleeps.append(s)
+            now[0] += s
+
+        for poll in (0, -3):
+            now[0], sleeps[:] = 0.0, []
+            with mock.patch.object(H, "get_json", get), mock.patch.object(H.time, "sleep", sleep), \
+                    mock.patch.object(H.time, "monotonic", lambda: now[0]):
+                settled = H.settled_cut(dict(self.CFG, fork_settle_poll_s=poll), "1", 5, "O", {"left": 5})[1]
+            self.assertIs(settled, False)
+            self.assertEqual(sleeps, [1.0] * 5)
 
     def test_lag_path_uses_branch_not_range(self):
         # Ours behind by one: the orphan sibling at our height must not pass.

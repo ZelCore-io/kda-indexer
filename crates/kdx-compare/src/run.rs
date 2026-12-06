@@ -798,6 +798,9 @@ pub struct Ctx {
     /// Node reads the stock orphan-block classes may still start this run
     /// ([`orphan_blocks::ORPHAN_CLASS_RUN_READS`]).
     orph_reads: std::sync::atomic::AtomicUsize,
+    /// Stock copies the `blocksFromHeight` page shift may still read this run
+    /// ([`orphan_blocks::SHIFT_COPY_RUN_READS`]).
+    shift_copy_reads: std::sync::atomic::AtomicUsize,
     /// Rows the orphan transfer count class may still read this run
     /// ([`orphan_counts::ORPHAN_COUNT_RUN_ROWS`]).
     pub(crate) orphan_count_rows: std::sync::atomic::AtomicUsize,
@@ -890,6 +893,9 @@ impl Ctx {
             oracle_tips: Mutex::new(HashMap::new()),
             canon: Mutex::new(HashMap::new()),
             orph_reads: std::sync::atomic::AtomicUsize::new(orphan_blocks::ORPHAN_CLASS_RUN_READS),
+            shift_copy_reads: std::sync::atomic::AtomicUsize::new(
+                orphan_blocks::SHIFT_COPY_RUN_READS,
+            ),
             orphan_count_rows: std::sync::atomic::AtomicUsize::new(
                 orphan_counts::ORPHAN_COUNT_RUN_ROWS,
             ),
@@ -4776,6 +4782,7 @@ fn same_decimal(a: &str, b: &str) -> bool {
 }
 
 mod compose;
+mod keysetref_guard;
 mod node_rows;
 mod offset_shift;
 pub(crate) use offset_shift::block_time_is;

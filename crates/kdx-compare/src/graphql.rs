@@ -89,7 +89,7 @@ const SAMPLES_PER_BLOCK: usize = 3;
 /// the node).
 const ROW_RULE_CHECKS: usize = 3;
 /// Summary route of the row rules' and the skew check's own reads.
-const ROW_RULE_ROUTE: &str = "graphql-row-rule";
+pub(crate) const ROW_RULE_ROUTE: &str = "graphql-row-rule";
 /// Summary route of the harness's own nested-list reads (the bounded-list set compare).
 const SCOPED_LIST_ROUTE: &str = "graphql-scoped-list";
 
@@ -1967,7 +1967,7 @@ pub async fn fetch_pages(
 }
 
 impl Ctx {
-    fn gql_count(&self, route: &str, target: &str, ms: &[u64]) {
+    pub(crate) fn gql_count(&self, route: &str, target: &str, ms: &[u64]) {
         let mut s = self.summary.lock().expect("summary");
         for m in ms {
             self.metrics.request(route, target);
@@ -2567,6 +2567,9 @@ impl Ctx {
         let orphan_shift = self
             .gql_orphan_page_shift(shift_tb, op, vars, a, b, st)
             .await;
+        // Ours' resolved keyset reference against stock's guard under a `KeysetGuard`
+        // fragment, proven on the node (allowlist `graphql-keysetref-guard`).
+        let keysetref = self.gql_keysetref_guard(op, vars, a, b).await;
         let mut row_hits = self.gql_row_rules(ta, vars, a, b).await;
         // The oracle's copies of a chain row ours lists once.
         let (chain_dupes, cap_note) = self.gql_oracle_chain_dupes(ta, a, b).await;
@@ -2615,6 +2618,7 @@ impl Ctx {
         d.extend(h6);
         d.extend(n_hit);
         d.extend(orphan_shift);
+        d.extend(keysetref);
         d.extend(row_hits.into_iter().map(|p| DiffEntry {
             path: p.into(),
             kind: DiffKind::Changed,

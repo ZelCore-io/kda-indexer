@@ -35,7 +35,10 @@
 //!   own copy of that block: in the live compare the harness asks stock the same document for
 //!   that one chain (`chainIds: ["<chain>"]`, the request's other arguments kept), and its
 //!   answer must be exactly one row, the same (chain, height, hash). That copy joins stock's
-//!   page and ours' row stays, so every field of it is compared as usual. Without a live
+//!   page and ours' row stays, so every field of it is compared as usual. The row's header
+//!   fields are still checked against the node's header first, except `parent`, which is
+//!   compared with stock's copy only (the node proved that copy's hash). Each copy takes one
+//!   read from the run's stock-copy cap ([`SHIFT_COPY_RUN_READS`]); spent, it refuses. Without a live
 //!   stock (`kda-compare referee`), a failed or other answer, or a field of ours that differs
 //!   from the header, it refuses. The harness never fetches stock's next page (a replayed
 //!   document need not declare `$after`).
@@ -96,6 +99,9 @@ const TX_GAP_MAX_ROWS: usize = 10;
 /// compare already holds the answer) and one per `/poll`. The node reads themselves are bounded
 /// by the compare's node read cap and the run's node budget.
 pub(crate) const ORPHAN_CLASS_RUN_READS: usize = 2_000;
+/// Stock copies of shifted blocks the page shift may read in one run (each is one GraphQL
+/// read of stock, paced like the compare's own; at most [`SHIFT_MAX_CHAINS`] per compare).
+pub(crate) const SHIFT_COPY_RUN_READS: usize = 200;
 /// Chains one page-shift compare reads (the graph has 20).
 const SHIFT_MAX_CHAINS: usize = 20;
 /// Stock rows ours lacks that one page-shift compare reads on the node.
@@ -211,6 +217,31 @@ fn header_part(n: &Value) -> Value {
     Value::Object(m)
 }
 
+/// Ours' shifted row `n` (`canonical` removed) on chain `c` against the node's canonical
+/// header `hd`: `Ok(false)` when the header proves every field, `Ok(true)` when the row also
+/// selects fields the header cannot prove (stock's own copy is then needed), or why not.
+pub(super) fn shifted_row_proof(c: u8, n: &Value, hd: &Value) -> Result<bool, String> {
+    use crate::graphql_window::Field;
+    match block_fields(n, hd, false) {
+        Ok(()) => Ok(false),
+        Err(Field::Differs(f)) => Err(format!(
+            "ours' shifted block on chain {c} differs from the node's header at {f}"
+        )),
+        // The fields the header proves must still be its own: only those.
+        Err(Field::Unchecked(_)) => match block_fields(&header_part(n), hd, false) {
+            Ok(()) => Ok(true),
+            Err(Field::Differs(f)) => Err(format!(
+                "ours' shifted block on chain {c} differs from the node's header at {f}"
+            )),
+            // A header field the node's header does not carry (no `powHash` in it, say).
+            Err(Field::Unchecked(f)) => Err(format!(
+                "ours' shifted block on chain {c} selects {f}, which the node's header does \
+                 not carry"
+            )),
+        },
+    }
+}
+
 /// The document and variables of a one-height `blocksFromHeight` request ([`shift_request`])
 /// asked for chain `c` alone: `chainIds` becomes `["c"]` (its variable's value, when it is
 /// one), every other argument and the selection kept. `None` when the root's argument list
@@ -287,6 +318,17 @@ impl Ctx {
     /// Takes one read from the two classes' run cap; false once it is spent.
     pub(super) fn take_orph_read(&self) -> bool {
         self.orph_reads
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    /// Takes one stock-copy read from the page shift's run cap; false once it is spent.
+    pub(super) fn take_shift_copy_read(&self) -> bool {
+        self.shift_copy_reads
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
@@ -563,30 +605,8 @@ impl Ctx {
                 // Checked `true` above, against the node's branch read.
                 m.remove("canonical");
             }
-            let hd = &canon[&(k.0, k.1)];
-            match block_fields(&n, hd, false) {
-                Ok(()) => {}
-                Err(crate::graphql_window::Field::Differs(f)) => {
-                    return Err(format!(
-                        "ours' shifted block on chain {} differs from the node's header at {f}",
-                        k.0
-                    ));
-                }
-                Err(crate::graphql_window::Field::Unchecked(_)) => {
-                    // The fields the header proves must still be its own: only those.
-                    let provable = header_part(&n);
-                    if let Err(f) = block_fields(&provable, hd, false) {
-                        return Err(format!(
-                            "ours' shifted block on chain {} differs from the node's header at {}",
-                            k.0,
-                            match f {
-                                crate::graphql_window::Field::Differs(f)
-                                | crate::graphql_window::Field::Unchecked(f) => f,
-                            }
-                        ));
-                    }
-                    unproven.push(k.clone());
-                }
+            if shifted_row_proof(k.0, &n, &canon[&(k.0, k.1)])? {
+                unproven.push(k.clone());
             }
         }
         Ok(unproven)
@@ -610,6 +630,9 @@ impl Ctx {
         })?;
         let (q, v) = one_chain_request(&op.query, vars, k.0)
             .ok_or("the document cannot be asked for one chain")?;
+        if !self.take_shift_copy_read() {
+            return Err("the page shift's run cap on stock copies is reached".into());
+        }
         let data = self
             .gql_read_why(tb, &q, Value::Object(v))
             .await

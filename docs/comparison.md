@@ -572,7 +572,9 @@ wrong. Each entry names the function and the read in `node_read`:
     every stock row ours lacks is off the branch, and every field of a block stock's page
     lacks is proven by the node's header or, for a block selecting `transactions`,
     `coinbase` or other data the header cannot prove, compared with stock's own copy of that
-    block, read live for that one chain. The blocks both sides list still compare
+    block, read live for that one chain (its header fields still checked against the
+    node's header, except `parent`, which is compared with stock's copy, whose hash the node
+    proved; at most 200 such copies a run). The blocks both sides list still compare
     on every field
     ([operations.md](operations.md#hourly-validation));
   - `cwd-recent-orphan-block`: on `/txs/recent`, stock's copy of a tx in another block is
@@ -730,7 +732,12 @@ wrong. Each entry names the function and the read in `node_read`:
   (`graphql-r62-payload-data`, `graphql-r75-exec-payload-data`, `graphql-cont-payload-data`,
   `graphql-r75-payload-rollback`,
   `graphql-r75-signer-address`, `graphql-r75-nested-order-index`,
-  `graphql-oracle-decimal-zeros`), and signer order (`cmd.signers`: stock lists one
+  `graphql-oracle-decimal-zeros`), an account guard that references a keyset, which ours
+  resolves to a `KeysetGuard` and stock keeps as a `RawGuard` (so stock's guard is `{}` under
+  a `... on KeysetGuard` fragment): settled per `fungibleAccount` row only when the node's
+  `details` guard there is a keyset reference and its `describe-keyset` has exactly ours'
+  keys (compared exactly, duplicates counted) and predicate, rows paired by `chainId` and the
+  reads charged to the run's node budget (`graphql-keysetref-guard`), and signer order (`cmd.signers`: stock lists one
   transaction's signers in another order; the node's command order and ours agree, 1 record,
   read on the node; no allowlist rule covers it, so a repeat shows as unexplained in a compare
   run). The fields are listed in

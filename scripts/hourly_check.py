@@ -1070,20 +1070,29 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
     """The node's cut entry for chain `ch` once its tip fork at `height` is settled: re-read
     the cut until the chain is past `height` (a child landed, so the branch below it is the one
     the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
-    the follow check's one waiting budget (`fork_settle_s`), shared by every chain.
+    the follow check's one waiting budget (`fork_settle_s`), shared by every chain. It is
+    wall-clock: the cut reads count as well as the sleeps (its end is kept in `wait["until"]`
+    from the first call), and each read's timeout is cut to what is left (at least 1 s), so
+    the whole wait ends within the budget plus about one second.
     Returns (entry, settled); on time-out the last entry read, unsettled."""
+    if "until" not in wait:
+        wait["until"] = time.monotonic() + wait["left"]
+    url = "%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"])
     f = {}
     while True:
-        cut = get_json("%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"]))
+        left = wait["until"] - time.monotonic()
+        cut = get_json(url, timeout=max(1.0, min(20.0, left)))
         f = {str(k): v for k, v in (cut.get("hashes") or {}).items()}.get(ch) or {}
         fh = f.get("height")
         if fh is not None and f.get("hash") and (fh > height or (fh == height and f["hash"] == ours_hash)):
             return f, True
-        if wait["left"] <= 0:
+        left = wait["until"] - time.monotonic()
+        wait["left"] = max(0.0, left)
+        if left <= 0:
             return f, False
-        step = max(1.0, min(cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]), wait["left"]))
-        time.sleep(step)
-        wait["left"] -= step
+        # A poll interval of 0 or less would busy-loop until the budget ends: at least 1 s.
+        poll = max(1.0, cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]))
+        time.sleep(min(poll, left))
 
 
 def chain_follow(cfg):

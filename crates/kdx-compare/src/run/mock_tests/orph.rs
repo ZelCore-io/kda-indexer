@@ -2680,3 +2680,49 @@ fn orph_b_one_chain_request() {
                  x: blocksFromHeight(startHeight: 6, endHeight: 6) { edges { node { hash } } } }";
     assert!(one_chain_request(twice, &serde_json::Map::new(), 1).is_none());
 }
+
+/// Review L5: stock-copy reads count against the page shift's run cap. Spent, the shape is
+/// refused before stock is asked.
+#[tokio::test]
+async fn orph_b_spent_stock_copy_run_cap_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, seen) = live_ctx(shift_node(), copy_ok, dir.path()).await;
+    ctx.shift_copy_reads
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+    assert!(!has_hit(&d), "{d:?}");
+    assert!(!un.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    // One read left: the live shape takes it, and the cap is then spent.
+    ctx.shift_copy_reads
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let (d, un) = shift_rules(&ctx, json!({}), live_ours(), live_stock()).await;
+    assert!(has_hit(&d) && un.is_empty(), "{un:?}");
+    assert_eq!(
+        ctx.shift_copy_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+/// Review L2: a shifted row selecting `powHash` (and a field only stock's copy proves)
+/// against a node header that carries no pow hash is refused as "not carried", not "differs".
+#[test]
+fn orph_b_pow_hash_the_header_lacks_is_not_called_a_difference() {
+    let n = json!({"chainId": 3, "height": H, "hash": "C3", "powHash": "00ab",
+        "transactions": {"totalCount": 2}});
+    let why = super::super::orphan_blocks::shifted_row_proof(3, &n, &header(3, "C3")).unwrap_err();
+    assert!(
+        why.contains("selects powHash") && why.contains("does not carry"),
+        "{why}"
+    );
+    assert!(!why.contains("differs"), "{why}");
+    // A provable field that really differs still says so.
+    let n = json!({"chainId": 3, "height": H, "hash": "C3", "creationTime": "2020-01-01T00:00:00Z",
+        "transactions": {"totalCount": 2}});
+    let why = super::super::orphan_blocks::shifted_row_proof(3, &n, &header(3, "C3")).unwrap_err();
+    assert!(
+        why.contains("differs from the node's header at creationTime"),
+        "{why}"
+    );
+}
