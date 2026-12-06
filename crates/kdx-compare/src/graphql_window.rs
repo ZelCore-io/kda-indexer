@@ -44,7 +44,7 @@
 //!
 //! The pure parts are here; the reads are in [`Ctx::gql_window_referee`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
@@ -188,6 +188,15 @@ pub const COINBASE_KEY_PATH: &str = "/~graphql-r75-coinbase-request-key";
 /// hash), paired with ours' row whose key is the node's coinbase key byte for byte (allowlist
 /// id `graphql-coinbase-oracle-key-form`).
 pub const COINBASE_FORM_PATH: &str = "/~graphql-coinbase-oracle-key-form";
+/// Next to [`WINDOW_PATH`] when ours-only rows inside the oracle's page under
+/// `isCoinbase: true` on one chain and one height were settled by [`coinbase_block_check`]
+/// against the node's canonical block there (allowlist id `graphql-iscoinbase-block-order`).
+pub const COINBASE_BLOCK_ORDER_PATH: &str = "/~graphql-iscoinbase-block-order";
+/// Why [`decide`] rejects an ours-only row inside the oracle's page under `isCoinbase: true`.
+pub const COINBASE_INSIDE: &str =
+    "an ours-only row inside the oracle's page under isCoinbase: true";
+/// Rows of ours' complete list [`coinbase_block_check`] reads at most (else it refuses).
+pub const COINBASE_BLOCK_ROWS: usize = 500;
 /// Next to [`WINDOW_PATH`] when a one-sided oracle row was settled off the
 /// node's chain by the not-in-node-tx check ([`NOT_IN_NODE_TX`]) or as an orphan by the per-block check; it lists those rows
 /// (allowlist id `graphql-r75-h7-off-chain`).
@@ -3643,7 +3652,7 @@ Rejection::Refuted,
             d.rejected.push((
                 Some(ra.edge.clone()),
                 None,
-                "an ours-only row inside the oracle's page under isCoinbase: true".into(),
+                COINBASE_INSIDE.into(),
                 Rejection::Unchecked,
             ));
             continue;
@@ -4314,7 +4323,13 @@ impl Ctx {
             prefix: None,
         };
         let mut d = decide(&prep, &va, &vb, &w);
-        if d.needs_prefix {
+        // `isCoinbase: true` on one chain and one height: the block's whole list, settled
+        // against the node's block (below), which needs ours' complete list.
+        let cb_block = op
+            .zip(root.as_deref())
+            .and_then(|(o, r)| coinbase_one_block(&o.query, r, vars).ok());
+        let cb_inside = |d: &Decision| d.rejected.iter().any(|r| r.2 == COINBASE_INSIDE);
+        if d.needs_prefix || (cb_block.is_some() && cb_inside(&d)) {
             ext = match op {
                 Some(op) => {
                     self.h7_prefix(ta, op, vars, &first_var, prep.a.len(), &field, d.lowest, st)
@@ -4325,8 +4340,30 @@ impl Ctx {
             w.prefix = Some(&ext);
             d = decide(&prep, &va, &vb, &w);
         }
-        // A page cut inside one block, where the window referee does not explain the pair.
         let mut n_note = String::new();
+        let mut cb_hit = None;
+        if let (Some(at), true) = (cb_block, cb_inside(&d)) {
+            let total = ca.get("totalCount").and_then(Value::as_u64);
+            let proof = match w.prefix {
+                Some(Ok(l)) => self.coinbase_block_proof(at, &prep, total, l, st).await,
+                Some(Err(why)) => Err(format!("our complete list: {why}")),
+                None => Err("our complete list is not read".into()),
+            };
+            match proof {
+                Ok(ev) => {
+                    let n = settle_coinbase_inside(&mut d, &prep, &va);
+                    cb_hit = Some(entry(
+                        COINBASE_BLOCK_ORDER_PATH,
+                        Some(ev),
+                        Some(json!({"settled": n})),
+                    ));
+                }
+                Err(why) => {
+                    n_note = format!("; isCoinbase single-block check not explained: {why}")
+                }
+            }
+        }
+        // A page cut inside one block, where the window referee does not explain the pair.
         if !d.explained() || !d.grouped {
             match self
                 .n_apply(ta, query, vars, &prep, a, b, st, (node0, ours0))
@@ -4334,7 +4371,7 @@ impl Ctx {
             {
                 Ok(hit) => return (vec![hit], None),
                 Err(Some(why)) => {
-                    n_note = format!("; single-block order check not explained: {why}")
+                    n_note.push_str(&format!("; single-block order check not explained: {why}"))
                 }
                 Err(None) => {}
             }
@@ -4411,6 +4448,7 @@ impl Ctx {
             }
         }
         let mut out = Vec::new();
+        out.extend(cb_hit);
         if d.above > 0 {
             out.push(entry(crate::graphql::ORACLE_STALL_PATH, None, None));
         }
@@ -6727,6 +6765,128 @@ pub fn single_block_cut(
     Ok(pairs)
 }
 
+/// The `isCoinbase: true` single-block check, for a request that pins one chain and one height
+/// ([`coinbase_one_block`]): both indexers list the block's whole transaction list there
+/// (the coinbase, then the user transactions), each in its own same-height order, so a cut page
+/// may show other rows than the oracle's. Against the node's canonical header `hd` at
+/// `(chain, h)` (the cut branch's), its payload's request keys `node` and its coinbase key `cb`,
+/// it holds only when:
+/// - ours' `totalCount` is `node.len() + 1`;
+/// - ours' complete list (`longer`: not capped, at most [`COINBASE_BLOCK_ROWS`] rows) holds
+///   exactly the block's transactions and its coinbase, each once;
+/// - every row of ours' page and of the oracle's page is a transaction of that block (a request
+///   key of the payload or the coinbase key; an oracle coinbase key also in one of the oracle's
+///   forms for `hd`), on that chain, height and block wherever a row selects them;
+/// - every oracle row is in ours' complete list.
+///
+/// Rows on both pages still compare field by field; this only settles a row's place.
+/// `Ok`: the evidence; `Err`: why not.
+pub fn coinbase_block_check(
+    p: &Prep,
+    total: Option<u64>,
+    longer: &Longer,
+    (chain, h): (u8, u64),
+    hd: &Value,
+    node: &[String],
+    cb: &str,
+) -> Result<Value, String> {
+    let n = node.len() as u64;
+    match total {
+        Some(t) if t == n + 1 => {}
+        Some(t) => {
+            return Err(format!(
+                "ours counts {t}; the node's block holds {n} transactions and a coinbase"
+            ))
+        }
+        None => return Err("ours selects no totalCount".into()),
+    }
+    if longer.capped {
+        return Err("ours' complete list was not read to its end".into());
+    }
+    if longer.rows.len() > COINBASE_BLOCK_ROWS {
+        return Err(format!(
+            "ours' list holds more than {COINBASE_BLOCK_ROWS} rows"
+        ));
+    }
+    let hash = hd.get("hash").and_then(Value::as_str);
+    let mut held: HashSet<&str> = node.iter().map(String::as_str).collect();
+    held.insert(cb);
+    // Ours' complete list is the block, each transaction once.
+    let mut listed: HashSet<String> = HashSet::new();
+    for (_, n) in &longer.rows {
+        let rk = row_id(&json!({ "node": n }))
+            .rk
+            .ok_or("a row of ours' list without a request key")?;
+        if !held.contains(rk.as_str()) {
+            return Err(format!("ours lists {rk}, not in the node's block"));
+        }
+        if !listed.insert(rk.clone()) {
+            return Err(format!("ours lists {rk} twice"));
+        }
+    }
+    if listed.len() != held.len() {
+        return Err(format!(
+            "ours' list holds {} rows; the node's block holds {} with its coinbase",
+            listed.len(),
+            held.len()
+        ));
+    }
+    for (side, rows) in [("ours", &p.a), ("the oracle's", &p.b)] {
+        for r in rows.iter() {
+            let id = &r.id;
+            let rk = id.rk.as_deref().unwrap_or_default();
+            let oracle_cb = side != "ours" && id.coinbase && oracle_coinbase_form(rk, hd).is_some();
+            if id.kind != Some(Kind::Tx) || !(held.contains(rk) || oracle_cb) {
+                return Err(format!(
+                    "a row of {side} not in the node's block: {}",
+                    id.evidence()
+                ));
+            }
+            if id.chain.is_some_and(|c| c != chain)
+                || id.height.is_some_and(|x| x != h)
+                || id.block.as_deref().is_some_and(|b| Some(b) != hash)
+            {
+                return Err(format!(
+                    "a row of {side} off the node's block: {}",
+                    id.evidence()
+                ));
+            }
+            if side != "ours" && !oracle_cb && !listed.contains(rk) {
+                return Err(format!("an oracle row ours' list lacks: {}", id.evidence()));
+            }
+        }
+    }
+    Ok(
+        json!({"chain": chain, "height": h, "block": hash, "nodeTxs": n,
+        "oursList": longer.rows.len(), "ours": p.a.len(), "oracle": p.b.len()}),
+    )
+}
+
+/// Settles [`decide`]'s [`COINBASE_INSIDE`] rejections once [`coinbase_block_check`] holds:
+/// each such row of ours becomes a one-sided row `why` = `coinbase-block-order`. Returns how
+/// many rows it settled.
+pub(crate) fn settle_coinbase_inside(d: &mut Decision, p: &Prep, va: &[Option<Verdict>]) -> usize {
+    let mut settled = 0;
+    let rejected = std::mem::take(&mut d.rejected);
+    for r in rejected {
+        let i = match (&r.0, r.2 == COINBASE_INSIDE) {
+            (Some(e), true) => p.a.iter().position(|ra| ra.edge == *e),
+            _ => None,
+        };
+        let Some(i) = i else {
+            d.rejected.push(r);
+            continue;
+        };
+        let ev = evidence(&p.a[i], va[i].as_ref(), "coinbase-block-order");
+        if !p.a[i].id.indexed() {
+            d.unindexed_ours.push(ev.clone());
+        }
+        d.ours.push(ev);
+        settled += 1;
+    }
+    settled
+}
+
 /// A row tagged with its pair's place, so `normalize_gql`'s tie sort keeps the pairs.
 fn tagged(e: &Value, n: usize) -> Value {
     let mut m = Map::new();
@@ -7008,6 +7168,30 @@ impl Ctx {
             Some(n) => format!("{n}; {why}"),
             None => why,
         });
+    }
+
+    /// [`coinbase_block_check`] against the node's canonical block at `(chain, h)` (the cut
+    /// branch's header, then its payload with outputs, charged to the compare's node reads).
+    async fn coinbase_block_proof(
+        &self,
+        (chain, h): (u8, u64),
+        p: &Prep,
+        total: Option<u64>,
+        longer: &Longer,
+        st: &mut Reads,
+    ) -> Result<Value, String> {
+        let hd = self
+            .h7_canonical(chain, h, st)
+            .await?
+            .ok_or("no canonical header at the height (above the cut)")?;
+        let ph = hd
+            .get("payloadHash")
+            .and_then(Value::as_str)
+            .ok_or("the header has no payload hash")?;
+        let payload = self.h7_payload(chain, ph, st).await?;
+        let node = block_request_keys(&payload)?;
+        let cb = coinbase_key(&payload).ok_or("the node's payload has no coinbase key")?;
+        coinbase_block_check(p, total, longer, (chain, h), &hd, &node, &cb)
     }
 
     /// The node's canonical block at `(chain, h)` (the cut branch's header) and the number of
