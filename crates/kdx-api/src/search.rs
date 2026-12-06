@@ -67,9 +67,14 @@ impl SearchCtx {
     /// manifest moves with the tail stage, which may run in another process, and a gauge
     /// otherwise only moves when a search request reads it.
     pub fn spawn_gauge_refresh(self: &Arc<SearchCtx>) {
+        self.spawn_gauge_refresh_every(GAUGE_REFRESH);
+    }
+
+    /// `spawn_gauge_refresh` with its own interval (tests use a short one).
+    pub fn spawn_gauge_refresh_every(self: &Arc<SearchCtx>, every: Duration) {
         let ctx = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(GAUGE_REFRESH);
+            let mut tick = tokio::time::interval(every);
             loop {
                 tick.tick().await;
                 let c = ctx.clone();
@@ -445,10 +450,13 @@ pub struct SearchIndex {
     built_through: std::sync::atomic::AtomicU64,
     /// `stale_from_height` of the manifest last read (`u64::MAX`: none).
     stale_from: std::sync::atomic::AtomicU64,
+    /// The last background refresh could not read the manifest (logged once per change).
+    refresh_failed: std::sync::atomic::AtomicBool,
 }
 
 impl SearchIndex {
-    /// Sets the search gauges from an existing manifest at once.
+    /// Sets the search gauges and the remembered heights from an existing manifest at once.
+    /// Safe for the heights: no searcher is held yet and the first `get()` is due.
     pub fn new(dir: Option<PathBuf>, max_candidates: usize) -> SearchIndex {
         let index = SearchIndex {
             dir,
@@ -457,12 +465,18 @@ impl SearchIndex {
             checked: Mutex::new(None),
             built_through: std::sync::atomic::AtomicU64::new(u64::MAX),
             stale_from: std::sync::atomic::AtomicU64::new(u64::MAX),
+            refresh_failed: std::sync::atomic::AtomicBool::new(false),
         };
-        index.refresh_gauges();
+        if let Some(dir) = &index.dir {
+            if let Ok(Some(m)) = SearchManifest::load(dir) {
+                index.publish(&m);
+            }
+        }
         index
     }
 
-    /// Remember the manifest's heights and set the `kdx_search_*` gauges from it.
+    /// Remember the manifest's heights (what `lagging`/`stale` read, kept in step with the
+    /// searcher `get()` holds) and set the `kdx_search_*` gauges from it.
     fn publish(&self, m: &SearchManifest) {
         self.built_through.store(
             u64::from(m.built_through_height),
@@ -472,6 +486,11 @@ impl SearchIndex {
             m.stale_from_height.map_or(u64::MAX, u64::from),
             std::sync::atomic::Ordering::Relaxed,
         );
+        Self::set_gauges(m);
+    }
+
+    /// Set the `kdx_search_*` gauges only.
+    fn set_gauges(m: &SearchManifest) {
         let metrics = kdx_metrics::get();
         metrics.search_docs.set(m.docs as i64);
         metrics
@@ -481,12 +500,27 @@ impl SearchIndex {
 
     /// Re-read the manifest and set the gauges from it, without opening the searcher or
     /// waiting for a search request: `kdx_search_built_through_height` follows the tip
-    /// whether or not anyone searches. A missing or unreadable manifest leaves them as they are.
-    /// Blocking (file read).
+    /// whether or not anyone searches. Only the gauges move: `built_through()` and
+    /// `stale_from()` stay with the searcher `get()` holds, so a refresh never changes a
+    /// lagging/stale decision before the searcher is reopened. A missing or unreadable
+    /// manifest leaves the gauges as they are (a read error is logged when it starts, not
+    /// on every tick). Blocking (file read).
     pub fn refresh_gauges(&self) {
-        if let Some(dir) = &self.dir {
-            if let Ok(Some(m)) = SearchManifest::load(dir) {
-                self.publish(&m);
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(dir) = &self.dir else { return };
+        match SearchManifest::load(dir) {
+            Ok(Some(m)) => {
+                Self::set_gauges(&m);
+                self.refresh_failed.store(false, Relaxed);
+            }
+            Ok(None) => self.refresh_failed.store(false, Relaxed),
+            Err(e) => {
+                if !self.refresh_failed.swap(true, Relaxed) {
+                    tracing::warn!(
+                        error = format!("{e:#}"),
+                        "search: manifest unreadable, gauges not refreshed"
+                    );
+                }
             }
         }
     }
