@@ -213,7 +213,11 @@ fn ptok_lists(view: &View, f: &Filter, cap: usize) -> ApiResult<Option<Vec<u64>>
     if !view.ptok_ready()? {
         return Ok(None);
     }
-    view.ptok_entities(lo, hi, cap.max(1))
+    // Txs past the place cap hold only the overflow mark: always candidates.
+    Ok(view.ptok_entities(lo, hi, cap.max(1))?.map(|mut v| {
+        v.push(kdx_decode::ptok::OVERFLOW_ENTITY);
+        v
+    }))
 }
 
 /// The bounded newest-first event scan for `search` alone (`/api/v1/search/events`; the

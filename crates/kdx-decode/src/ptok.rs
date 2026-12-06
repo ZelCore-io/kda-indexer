@@ -60,26 +60,63 @@ pub fn write_json_str(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
+/// Prefix places one tx may hold (all its events' params together). A tx with more is
+/// posted only under [`OVERFLOW_ENTITY`], which every seek reads: never a silent omission.
+pub const MAX_PLACES_PER_TX: usize = 4096;
+
+/// The entity of "this tx has more than [`MAX_PLACES_PER_TX`] places": prefix bits 7, which no
+/// token has. Every seek adds its list to the candidates, so such a tx is always rechecked
+/// by the LIKE.
+pub const OVERFLOW_ENTITY: u64 = 7 << 61;
+
+/// The distinct tokens of one tx, or the overflow mark.
+#[derive(Debug, Default)]
+pub struct Tokens {
+    pub set: BTreeSet<String>,
+    places: usize,
+    pub overflow: bool,
+}
+
 /// The tokens of one encoded text (any bytes): at every prefix place, the run of charset
-/// bytes, cut to [`MAX_TOKEN_LEN`].
-pub fn text_tokens(text: &[u8], out: &mut BTreeSet<String>) {
-    for i in 0..text.len().saturating_sub(1) {
-        if text[i + 1] != b':' || !PREFIXES.contains(&text[i]) {
+/// bytes, cut to [`MAX_TOKEN_LEN`]. Linear: each run's end is found once and shared by the
+/// places inside it; a token is copied only when new. Stops at the place cap.
+pub fn text_tokens(text: &[u8], out: &mut Tokens) {
+    let mut i = 0;
+    while i < text.len() && !out.overflow {
+        if !in_charset(text[i]) {
+            i += 1;
             continue;
         }
-        let run = text[i..].iter().take_while(|&&b| in_charset(b)).count();
-        let tok = &text[i..i + run.min(MAX_TOKEN_LEN)];
-        // Charset bytes are ASCII.
-        out.insert(String::from_utf8_lossy(tok).into_owned());
+        let end = i + text[i..].iter().take_while(|&&b| in_charset(b)).count();
+        for p in i..end.saturating_sub(1) {
+            if text[p + 1] != b':' || !PREFIXES.contains(&text[p]) {
+                continue;
+            }
+            out.places += 1;
+            if out.places > MAX_PLACES_PER_TX {
+                out.overflow = true;
+                out.set.clear();
+                return;
+            }
+            // Charset bytes are ASCII.
+            let tok = std::str::from_utf8(&text[p..end.min(p + MAX_TOKEN_LEN)]).unwrap_or("");
+            if !out.set.contains(tok) {
+                out.set.insert(tok.to_owned());
+            }
+        }
+        i = end;
     }
 }
 
 /// The tokens of an event's params value, as they occur in its `param_text`: every object
 /// key and string value at any depth, each in its aeson encoding.
-pub fn param_tokens(params: &Value, out: &mut BTreeSet<String>) {
+pub fn param_tokens(params: &Value, out: &mut Tokens) {
     let mut buf = Vec::new();
     let mut walk = vec![params];
     while let Some(v) = walk.pop() {
+        if out.overflow {
+            return;
+        }
         match v {
             Value::String(s) => {
                 buf.clear();
@@ -102,8 +139,8 @@ pub fn param_tokens(params: &Value, out: &mut BTreeSet<String>) {
 
 /// The tokens of every event of a CommandResult (`out.events[*].params`, the value the compat
 /// rows read; a non-array `params` reads as `[]`).
-pub fn output_tokens(out: &Value) -> BTreeSet<String> {
-    let mut toks = BTreeSet::new();
+pub fn output_tokens(out: &Value) -> Tokens {
+    let mut toks = Tokens::default();
     for e in out
         .get("events")
         .and_then(Value::as_array)
@@ -115,6 +152,20 @@ pub fn output_tokens(out: &Value) -> BTreeSet<String> {
         }
     }
     toks
+}
+
+/// The `ptok` entities of a CommandResult, ascending and distinct: its tokens' entities, or
+/// only [`OVERFLOW_ENTITY`] past the place cap. `extract`, the freezer and the add-index pass
+/// all post exactly this.
+pub fn output_entities(out: &Value) -> Vec<u64> {
+    let t = output_tokens(out);
+    if t.overflow {
+        return vec![OVERFLOW_ENTITY];
+    }
+    let mut v: Vec<u64> = t.set.iter().filter_map(|x| ptok_entity(x)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Token characters after the prefix and `:` an entity holds.
@@ -176,9 +227,10 @@ mod tests {
     use serde_json::json;
 
     fn toks(v: Value) -> Vec<String> {
-        let mut s = BTreeSet::new();
+        let mut s = Tokens::default();
         param_tokens(&v, &mut s);
-        s.into_iter().collect()
+        assert!(!s.overflow);
+        s.set.into_iter().collect()
     }
 
     #[test]
@@ -206,6 +258,32 @@ mod tests {
         );
         let long = format!("u:{}", "x".repeat(400));
         assert_eq!(toks(json!([long])), vec![long[..MAX_TOKEN_LEN].to_string()]);
+    }
+
+    /// A long `k:k:k:…` string is scanned in linear time and overflows to the reserved
+    /// entity (never a silent drop); just under the cap every place is kept.
+    #[test]
+    fn pathological_strings_are_linear_and_overflow_exactly() {
+        let big = "k:".repeat(1 << 20);
+        let t0 = std::time::Instant::now();
+        let out = json!({"events": [{"params": [big]}]});
+        assert_eq!(output_entities(&out), vec![OVERFLOW_ENTITY]);
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+        // One long run (no cap hit): linear too, the tokens cut at MAX_TOKEN_LEN.
+        let run = format!("k:{}", "a".repeat(1 << 22));
+        let t0 = std::time::Instant::now();
+        assert_eq!(toks(json!([run])), vec![run[..MAX_TOKEN_LEN].to_string()]);
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+        let under = format!("{}r:x", "k: ".repeat(MAX_PLACES_PER_TX - 1));
+        let e = output_entities(&json!({"events": [{"params": [under]}]}));
+        assert_eq!(e.len(), 2, "k: and r:x");
+        assert!(!e.contains(&OVERFLOW_ENTITY));
+        let over = format!("{}r:x", "k: ".repeat(MAX_PLACES_PER_TX));
+        let e = output_entities(&json!({"events": [{"params": [over]}]}));
+        assert_eq!(e, vec![OVERFLOW_ENTITY]);
+        // No token entity collides with the overflow mark.
+        assert!(PREFIXES.len() < 8);
+        assert!(ptok_entity("c:~~~~~~~~~").unwrap() < OVERFLOW_ENTITY);
     }
 
     #[test]
@@ -288,7 +366,7 @@ mod tests {
         let out = json!({"events": [
             {"params": ["k:1"]}, {"params": "m:not-an-array"}, {"params": [{"r:a": "p:b"}]}
         ]});
-        let t: Vec<String> = output_tokens(&out).into_iter().collect();
+        let t: Vec<String> = output_tokens(&out).set.into_iter().collect();
         assert_eq!(t, vec!["k:1", "p:b", "r:a"]);
         assert_ne!(ptok_entity("k:1"), ptok_entity("k:2"));
     }

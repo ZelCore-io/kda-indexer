@@ -58,7 +58,8 @@ fn drop_family_sndr_removes_rows_undo_ops_and_the_ready_key() {
             "counts marker cleared"
         );
         for (k, _) in ro.scan(Table::TailPostings, &[], |_| true).unwrap() {
-            assert!(k[0] <= 5, "{k:?}");
+            // Every family but `sndr` (6) stays, `ptok` (7) included.
+            assert!(k[0] != 6 && k[0] <= 7, "{k:?}");
         }
         for (_, v) in ro.scan(Table::Undo, &[], |_| true).unwrap() {
             for op in undo::decode(&v).unwrap() {

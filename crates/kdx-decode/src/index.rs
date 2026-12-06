@@ -16,7 +16,8 @@
 //! sender's `acct` posting is (same `account_ok`), so `sndr(A) ⊆ acct(A)` for every account.
 //! Ptok: the entity (`crate::ptok::ptok_entity`) of every token in each event's params
 //! text, the coinbase's included; a pure function of the output, so stored records give the
-//! same set (`ptok::output_tokens` of the rendered output).
+//! same set (`ptok::output_entities` of the rendered output; past `MAX_PLACES_PER_TX` places only
+//! `OVERFLOW_ENTITY`, which every seek reads).
 //! Txs with `cmd_unparsed` get only output-derived postings (events, transfers, defpact).
 
 use kdx_types::record::{BlockRecord, TxRecord};
@@ -193,6 +194,11 @@ fn pact_id_of(v: Option<&Value>) -> Option<Hash32> {
 /// Postings from a CommandResult: events (Evt, module wildcard), fungible transfers (Xfer)
 /// and every event's account strings (Acct).
 fn output_postings(out: &Value, dict: &mut impl DictMut, p: &mut Vec<(Family, u64)>) {
+    p.extend(
+        crate::ptok::output_entities(out)
+            .into_iter()
+            .map(|e| (Family::Ptok, e)),
+    );
     let Some(evs) = out.get("events").and_then(Value::as_array) else {
         return;
     };
@@ -211,23 +217,12 @@ fn output_postings(out: &Value, dict: &mut impl DictMut, p: &mut Vec<(Family, u6
                 }
             }
         }
-        if let Some(params @ Value::Array(_)) = e.get("params") {
-            for t in ptok_tokens(params) {
-                p.extend(crate::ptok::ptok_entity(&t).map(|x| (Family::Ptok, x)));
-            }
-        }
         let mut acc = Vec::new();
         event_accounts(e, &mut acc);
         for a in acc {
             account_posting(a, dict, p);
         }
     }
-}
-
-fn ptok_tokens(params: &Value) -> std::collections::BTreeSet<String> {
-    let mut t = std::collections::BTreeSet::new();
-    crate::ptok::param_tokens(params, &mut t);
-    t
 }
 
 /// The holder sides of an output's events (`TxIndex::holders`), interned.

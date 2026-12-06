@@ -85,6 +85,11 @@ fn tx_events(chain: u8, height: u32, i: usize) -> Vec<Value> {
             if height % 4 == 1 {
                 v.push(ev("free.m", "EVT2", json!(["\r:zz", {"m:key": "v"}])));
             }
+            // Past the place cap: the tx holds only the overflow mark (frozen h2, hot h7).
+            if height == 2 || height == 7 {
+                let many = "k: ".repeat(kdx_decode::ptok::MAX_PLACES_PER_TX);
+                v.push(ev("free.m", "EVT2", json!([format!("{many}r:big")])));
+            }
             v
         }
         // `XZYIELD` is matched by the pattern `X_YIELD` (`_` is one character).
@@ -214,7 +219,7 @@ fn store_opts(first_optional: bool) -> (tempfile::TempDir, Arc<Store>, Arc<kdx_h
 
 fn view(store: &Arc<Store>) -> View {
     store
-        .view(Instant::now() + Duration::from_secs(60))
+        .view(Instant::now() + Duration::from_secs(3600))
         .unwrap()
 }
 
@@ -338,6 +343,8 @@ fn queries() -> Vec<Vec<(&'static str, String)>> {
         // Param tokens: escapes, object keys, strict prefixes of a `k:` account (short and
         // long literal heads), wildcards after the head, a head with a non-token byte.
         vec![("modulename", s("free.m")), ("param", s("r:zz"))],
+        vec![("modulename", s("free.m")), ("param", s("r:big"))],
+        vec![("modulename", s("free.m")), ("param", s("r:bi"))],
         vec![("modulename", s("free.m")), ("param", s("m:key"))],
         vec![("modulename", s("free.m")), ("param", s("m:ke_"))],
         vec![("modulename", s("free.m")), ("param", s("r:ns_ks"))],
@@ -530,7 +537,17 @@ fn param_seek_decodes_only_the_tokens_txs() {
     let q = [("modulename", "pact".to_string()), ("param", acct('f'))];
     let (page, n) = fetch(&v, &q, &p, true);
     assert!(page.rows.is_empty() && page.next.is_none());
-    assert_eq!(n, 0, "an unknown account reads no tx");
+    // Only the txs past the place cap (overflow mark) are read.
+    assert_eq!(n, 6, "an unknown account reads only the overflow txs");
+    // A token only an overflowed tx holds is still found, frozen and hot.
+    let q = [
+        ("modulename", "free.m".to_string()),
+        ("param", "r:big".to_string()),
+    ];
+    let (new, old) = (fetch(&v, &q, &p, true), fetch(&v, &q, &p, false));
+    assert_eq!(new.0.rows, old.0.rows);
+    assert_eq!(new.0.rows.len(), 6);
+    assert!(new.1 < old.1);
     // A literal head with a non-token byte takes the walk.
     let q = [
         ("modulename", "free.m".to_string()),

@@ -75,7 +75,9 @@ cannot be upgraded in place; rebuild it (`docs/operations.md`, "Format upgrade")
   first 9 token bytes after the `:` as base-95 digits (byte − 0x20, 0 past the end), so
   entities sort like their tokens and every token starting with a literal is one contiguous
   entity range: the sorted entity lists of the posting files and of `TailPostings` are the
-  token dictionary. Optional like `sndr`: `Meta ptok_hot = 1` (set at init, by
+  token dictionary. A tx with more than 4096 prefix places (`MAX_PLACES_PER_TX`, all its
+  events) is posted only under `OVERFLOW_ENTITY` (`7 << 61`, no token's), which every seek
+  reads, so the cap never hides a row. Optional like `sndr`: `Meta ptok_hot = 1` (set at init, by
   `kdx_hot::sndr::backfill_ptok`, removed by `hot drop-family ptok`); the freezer always
   derives a step's `ptok` postings from the records' rendered outputs, and a merge does so for
   a step without `ptok.pst`. Read only by the compat `/txs/events?param=` seek, and only when

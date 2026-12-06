@@ -66,17 +66,11 @@ pub fn backfill(txn: &mut RwTxn<'_>, dict: &impl Dict) -> Result<BackfillStats> 
 }
 
 /// The `ptok` entities of a stored record: the tokens of its rendered output's events
-/// (`kdx_decode::ptok::output_tokens`), as `extract` posts them for new data.
+/// (`kdx_decode::ptok::output_entities`), as `extract` posts them for new data.
 pub fn ptok_entities(r: &kdx_types::record::TxRecord, dict: &dyn Dict) -> Result<Vec<u64>> {
     let out = kdx_decode::render_output(r, dict)
         .map_err(|e| anyhow::anyhow!("output of {:?}: {e}", r.key))?;
-    let mut v: Vec<u64> = kdx_decode::ptok::output_tokens(&out)
-        .iter()
-        .filter_map(|t| kdx_decode::ptok::ptok_entity(t))
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    Ok(v)
+    Ok(kdx_decode::ptok::output_entities(&out))
 }
 
 /// [`backfill`] for the `ptok` family: every `TailTxs` record's [`ptok_entities`], then
