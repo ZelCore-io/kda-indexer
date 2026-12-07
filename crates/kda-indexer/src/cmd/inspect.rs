@@ -196,6 +196,9 @@ pub fn entity(
             code_entity(&a)
         }
         Family::Pact => pact_entity(&Hash32::from_b64url(name).context("pactId (base64url)")?),
+        Family::Ptok => kdx_decode::ptok::ptok_entity(name).context(
+            "ptok needs a token: a principal prefix (k: w: r: u: m: p: c:) and printable ASCII",
+        )?,
     })
 }
 

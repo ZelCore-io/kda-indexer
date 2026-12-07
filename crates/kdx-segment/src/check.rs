@@ -168,6 +168,7 @@ fn deep_range(r: &RangeReader, dict: Option<&dyn Dict>, rep: &mut CheckReport) {
     for (k, loaded) in [
         (FileKind::Sndr, r.sndr.is_some()),
         (FileKind::KeyFilter, r.filter.is_some()),
+        (FileKind::Ptok, r.ptok.is_some()),
     ] {
         let n = file_name(&r.info.network, k, r.info.start, r.info.end);
         if r.info.files.contains_key(&n) && !loaded {

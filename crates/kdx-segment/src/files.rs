@@ -37,6 +37,8 @@ pub enum FileKind {
     /// `kf.fil`, the range's block-hash and request-key filters. Optional like
     /// [`FileKind::Sndr`].
     KeyFilter,
+    /// `ptok` postings (param tokens). Optional like [`FileKind::Sndr`].
+    Ptok,
 }
 
 impl FileKind {
@@ -55,7 +57,7 @@ impl FileKind {
         FileKind::Range,
     ];
     /// The optional kinds: a range has one exactly when its `range.toml` lists it.
-    pub const OPTIONAL: [FileKind; 2] = [FileKind::Sndr, FileKind::KeyFilter];
+    pub const OPTIONAL: [FileKind; 3] = [FileKind::Sndr, FileKind::KeyFilter, FileKind::Ptok];
     pub fn name(self) -> &'static str {
         match self {
             FileKind::Txs => "txs",
@@ -72,6 +74,7 @@ impl FileKind {
             FileKind::Range => "range",
             FileKind::Sndr => "sndr",
             FileKind::KeyFilter => "kf",
+            FileKind::Ptok => "ptok",
         }
     }
     pub fn ext(self) -> &'static str {
@@ -94,6 +97,7 @@ impl FileKind {
             kdx_decode::Family::Code => FileKind::Code,
             kdx_decode::Family::Pact => FileKind::Pact,
             kdx_decode::Family::Sndr => FileKind::Sndr,
+            kdx_decode::Family::Ptok => FileKind::Ptok,
         }
     }
 }

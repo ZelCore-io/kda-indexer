@@ -441,20 +441,27 @@ enum SegmentsAction {
         start: Option<u32>,
     },
     /// Add the sender index (`sndr.pst`) and the key filters (`kf.fil`) to every range and
-    /// step that lacks them, then backfill the hot store's sender postings. Offline (stop
-    /// the service), crash-safe and resumable; prints a JSON report.
+    /// step that lacks them, then backfill the hot store's sender postings. `--only ptok`
+    /// adds the param-token postings (`ptok.pst`, hot `Meta ptok_hot`) for the compat
+    /// `/txs/events?param=` seek instead. Offline (stop the service), crash-safe and
+    /// resumable; prints a JSON report. `--status` prints the coverage and changes nothing.
     AddIndex {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Entries built in parallel.
         #[arg(long, default_value_t = 4)]
         jobs: usize,
-        /// Build only one of the two files: `sndr` or `filter`.
+        /// Build only one of the two files: `sndr` or `filter`; or `ptok` (never built
+        /// by default).
         #[arg(long)]
         only: Option<String>,
         /// Build and check every entry in a scratch dir, swap nothing, write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Print which entries and whether the hot store have each optional index (JSON);
+        /// read-only, takes no lock.
+        #[arg(long, conflicts_with_all = ["dry_run", "only"])]
+        status: bool,
     },
 }
 
@@ -816,13 +823,15 @@ async fn main() -> anyhow::Result<()> {
                 jobs,
                 only,
                 dry_run,
-            } => kda_indexer::cmd::segments::add_index(
-                &cfg,
-                data_dir.as_deref().unwrap_or(&cfg.data_dir),
-                jobs,
-                only.as_deref(),
-                dry_run,
-            ),
+                status,
+            } => {
+                let dd = data_dir.as_deref().unwrap_or(&cfg.data_dir);
+                if status {
+                    kda_indexer::cmd::segments::add_index_status(dd)
+                } else {
+                    kda_indexer::cmd::segments::add_index(&cfg, dd, jobs, only.as_deref(), dry_run)
+                }
+            }
             SegmentsAction::Digest {
                 data_dir,
                 content,

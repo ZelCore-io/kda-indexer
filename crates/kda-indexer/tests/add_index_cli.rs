@@ -17,21 +17,33 @@ use common::*;
 use kdx_ingest::add_index::{self, Only, Opts};
 
 /// Ranges of 8 heights, steps of 2, finality 2: two merged ranges, steps and a hot tail.
+/// The writer's store opted in to hot `ptok` rows from its first block.
 fn fixture(dir: &Path, legacy: bool) {
+    fixture_with(dir, legacy, false);
+}
+
+/// [`fixture`]; `hostile`: every block's first user tx returns a string with no JSON value
+/// form (its output is stored as raw bytes, `render_output` answers `Unrepresentable`).
+fn fixture_with(dir: &Path, legacy: bool, hostile: bool) {
     let pool = pool();
     let mut c = ctx(dir, 2, 8, 2);
     c.opts.legacy_segments = legacy;
-    apply_linear(
-        &c,
-        &pool,
-        &branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0),
-        5,
-    );
+    if !legacy {
+        opt_in_ptok(&c);
+    }
+    let all = branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0);
+    if hostile {
+        assert!(apply_linear_hostile(&c, &pool, &all, 5).len() > 4);
+    } else {
+        apply_linear(&c, &pool, &all, 5);
+    }
     while kdx_ingest::freezer::tick(&c).unwrap().is_some() {}
     if legacy {
-        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`.
+        // The tail of a build before the sender index: no family-6 rows, no `Meta sndr_hot`
+        // (nor the param-token family 7 and `Meta ptok_hot`).
         let mut txn = c.hot.rw().unwrap();
         kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Sndr).unwrap();
+        kdx_hot::sndr::drop_family(&mut txn, kdx_decode::Family::Ptok).unwrap();
         txn.commit().unwrap();
     }
     let m = kdx_segment::Manifest::load(&c.segdir).unwrap().unwrap();
@@ -97,6 +109,34 @@ fn opts(jobs: usize, dry_run: bool) -> Opts {
     }
 }
 
+/// `add-index --only ptok` on `d`: every entry gets `ptok.pst`, the hot store its family-7
+/// rows; then `--status` reports the param seek on.
+fn run_ptok(d: &Path) {
+    let st = add_index::status(&d.join("segments"), &hot(d)).unwrap();
+    assert!(!st.ptok_ready && !st.ptok_missing.is_empty(), "{st:?}");
+    let o = Opts {
+        jobs: 2,
+        only: Only::Ptok,
+        dry_run: false,
+    };
+    let rep = add_index::run(&d.join("segments"), &hot(d), o).unwrap();
+    assert!(rep.ok(), "{rep:?}");
+    assert!(
+        rep.entries.iter().all(|e| e.swapped && e.built == ["ptok"]),
+        "{rep:?}"
+    );
+    assert!(rep.entries.iter().map(|e| e.ptok_txs).sum::<u64>() > 0);
+    assert!(rep.hot.as_ref().unwrap().inserted > 0);
+    let st = add_index::status(&d.join("segments"), &hot(d)).unwrap();
+    assert!(st.ptok_ready && st.ptok == st.entries, "{st:?}");
+    // Resumable: a rerun finds nothing to build and inserts nothing.
+    let rep = add_index::run(&d.join("segments"), &hot(d), o).unwrap();
+    assert!(
+        rep.entries.is_empty() && rep.hot.as_ref().unwrap().inserted == 0,
+        "{rep:?}"
+    );
+}
+
 /// (reference store written with the new files, legacy store) in `<tmp>/a`, `<tmp>/b`.
 fn pair(t: &Path) -> (PathBuf, PathBuf) {
     let (a, b) = (t.join("a"), t.join("b"));
@@ -147,11 +187,29 @@ fn add_index_gives_the_writers_bytes_and_backfills_the_hot_store() {
         "{h:?}"
     );
 
-    // sndr.pst, kf.fil and range.toml exactly as the writer writes them; nothing else moved.
+    // Then the param tokens; sndr.pst, kf.fil, ptok.pst and range.toml exactly as the writer
+    // writes them; nothing else moved.
+    run_ptok(&b);
     assert_eq!(files(&b), want);
     assert_eq!(hot_digest(&b), hot_digest(&a), "hot store = the new tail");
     check_deep(&b, "after add-index");
     assert!(ready(&b));
+}
+
+/// Unrepresentable outputs (anyone can send one) do not fail `--only ptok`: every entry gets
+/// its `ptok.pst` and the hot pass completes, byte for byte what the writer (which posts them
+/// under the overflow entity) writes.
+#[test]
+fn add_index_ptok_over_unrepresentable_outputs() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    fixture_with(&a, false, true);
+    fixture_with(&b, true, true);
+    let rep = add_index::run(&b.join("segments"), &hot(&b), opts(2, false)).unwrap();
+    assert!(rep.ok(), "{rep:?}");
+    run_ptok(&b);
+    assert_eq!(files(&b), files(&a));
+    assert_eq!(hot_digest(&b), hot_digest(&a), "hot store = the new tail");
 }
 
 /// The rollback that skipped `hot drop-family sndr`: an older binary extended
@@ -167,6 +225,7 @@ fn a_rollback_without_drop_family_is_repaired_by_freeze_and_add_index() {
     {
         let pool = pool();
         let c = ctx(&b, 2, 8, 2);
+        opt_in_ptok(&c);
         let all = branch(&(0..POOL_LEN).collect::<Vec<_>>(), 0, 0, 0);
         // Blocks the older binary applied have no family-6 rows (dropped right after their
         // apply); `sndr_hot` says 1 throughout.
@@ -427,6 +486,7 @@ fn killed_at_each_commit_point_then_recovered_and_completed() {
     let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     // Two entries were completed by the crashed runs and their recovery.
     assert_eq!(rep["totals"]["skipped"], 2, "{rep}");
+    run_ptok(&b);
     assert_eq!(files(&b), want);
     assert_eq!(hot_digest(&b), hot_digest(&a));
     check_deep(&b, "completed");

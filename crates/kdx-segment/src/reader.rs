@@ -56,6 +56,9 @@ pub struct RangeReader {
     /// `sndr.pst`: `None` when `range.toml` does not list it, or lists it but the
     /// file is missing (a WARN and `kdx_segment_optional_missing`).
     pub sndr: Option<Postings>,
+    /// `ptok.pst`: like `sndr`. Present means every tx of the range has its param-token
+    /// postings (the compat `param` seek reads it only when every range has one).
+    pub ptok: Option<Postings>,
     /// `kf.fil`, in owned memory: `None` when not listed, missing, or not trusted
     /// (size, blake3, header or key counts disagree with `range.toml`). Without it every
     /// lookup probes the range's index, as before the filter existed.
@@ -149,6 +152,14 @@ impl RangeReader {
             Some((p, _)) => Some(Postings::open(&p, e.first_txnum)?),
             None => None,
         };
+        let ptok = match listed(FileKind::Ptok) {
+            Some((p, _)) if !p.exists() => {
+                missing("ptok", &p);
+                None
+            }
+            Some((p, _)) => Some(Postings::open(&p, e.first_txnum)?),
+            None => None,
+        };
         let filter = match listed(FileKind::KeyFilter).filter(|_| filters) {
             Some((p, _)) if !p.exists() => {
                 missing("kf", &p);
@@ -201,6 +212,7 @@ impl RangeReader {
             bh,
             postings,
             sndr,
+            ptok,
             filter,
             rank,
             toml_id,
@@ -211,6 +223,7 @@ impl RangeReader {
     pub fn family(&self, f: Family) -> Option<&Postings> {
         match f {
             Family::Sndr => self.sndr.as_ref(),
+            Family::Ptok => self.ptok.as_ref(),
             _ => self.postings.get(f as usize),
         }
     }
@@ -482,6 +495,11 @@ impl Segments {
     /// the segments (an empty store is ready).
     pub fn sender_ready(&self) -> bool {
         self.ranges.iter().all(|r| r.sndr.is_some())
+    }
+
+    /// True when every range has its `ptok` postings (an empty store is ready).
+    pub fn ptok_ready(&self) -> bool {
+        self.ranges.iter().all(|r| r.ptok.is_some())
     }
 
     /// Bytes of key filters these ranges hold in memory.

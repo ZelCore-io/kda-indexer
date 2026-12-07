@@ -77,12 +77,12 @@ pub fn stats(cfg: &Config, data_dir: &Path, digest: bool) -> anyhow::Result<()> 
 fn droppable(name: &str) -> anyhow::Result<kdx_decode::Family> {
     use kdx_decode::Family;
     match Family::ALL.into_iter().find(|f| f.name() == name) {
-        Some(Family::Sndr) => Ok(Family::Sndr),
+        Some(f @ (Family::Sndr | Family::Ptok)) => Ok(f),
         Some(f) => anyhow::bail!(
             "posting family {} is required and cannot be dropped",
             f.name()
         ),
-        None => anyhow::bail!("unknown posting family {name:?} (droppable: sndr)"),
+        None => anyhow::bail!("unknown posting family {name:?} (droppable: sndr, ptok)"),
     }
 }
 
@@ -115,7 +115,11 @@ pub fn drop_family(cfg: &Config, data_dir: &Path, family: &str) -> anyhow::Resul
         st.postings,
         st.undo_ops,
         st.undo_rows,
-        meta::SNDR_HOT
+        if family == kdx_decode::Family::Ptok.name() {
+            meta::PTOK_HOT
+        } else {
+            meta::SNDR_HOT
+        }
     );
     Ok(())
 }
@@ -126,7 +130,7 @@ pub fn drop_family(cfg: &Config, data_dir: &Path, family: &str) -> anyhow::Resul
 fn meta_line(k: &[u8], v: &[u8]) -> String {
     let name = String::from_utf8_lossy(k);
     let shown = match (name.as_ref(), v.len()) {
-        (meta::FORMAT_VERSION | meta::NEXT_TXNUM | meta::SNDR_HOT, 8) => {
+        (meta::FORMAT_VERSION | meta::NEXT_TXNUM | meta::SNDR_HOT | meta::PTOK_HOT, 8) => {
             u64::from_be_bytes(v.try_into().unwrap_or_default()).to_string()
         }
         (meta::FROZEN_FRONTIER, 4) => {
@@ -173,6 +177,7 @@ mod tests {
     #[test]
     fn only_sndr_can_be_dropped() {
         assert_eq!(droppable("sndr").unwrap(), kdx_decode::Family::Sndr);
+        assert_eq!(droppable("ptok").unwrap(), kdx_decode::Family::Ptok);
         for f in ["acct", "xfer", "pk", "evt", "code", "pact"] {
             let e = droppable(f).unwrap_err().to_string();
             assert!(e.contains("required"), "{f}: {e}");

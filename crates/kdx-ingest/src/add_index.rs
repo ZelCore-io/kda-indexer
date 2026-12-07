@@ -18,6 +18,13 @@
 //! Resumable: a finished entry has both files; a crash after the journal is finished by
 //! `swap::recover` (every writer start, and this command's start); an uncommitted rebuild dir
 //! is dropped. Entries run in parallel on a bounded pool, each independent.
+//!
+//! `--only ptok` adds `ptok.pst` (the param-token postings, `kdx_decode::ptok`) instead:
+//! step 1 renders each record's output and takes its tokens' entities
+//! (`kdx_hot::sndr::ptok_entities`, the dictionary only read), steps 2 and 4 as above (no
+//! subset check: `ptok` has no parent family), then the hot `ptok` backfill sets
+//! `Meta ptok_hot`. Never part of the default run. Same resume rule: a finished entry lists
+//! `ptok.pst`. [`status`] reports the coverage without writing anything.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +55,7 @@ pub enum Only {
     Both,
     Sndr,
     Filter,
+    Ptok,
 }
 
 impl Only {
@@ -56,14 +64,18 @@ impl Only {
             None => Ok(Only::Both),
             Some("sndr") => Ok(Only::Sndr),
             Some("filter") => Ok(Only::Filter),
-            Some(o) => bail!("--only {o:?}: expected sndr or filter"),
+            Some("ptok") => Ok(Only::Ptok),
+            Some(o) => bail!("--only {o:?}: expected sndr, filter or ptok"),
         }
     }
     fn sndr(self) -> bool {
-        self != Only::Filter
+        matches!(self, Only::Both | Only::Sndr)
     }
     fn filter(self) -> bool {
-        self != Only::Sndr
+        matches!(self, Only::Both | Only::Filter)
+    }
+    fn ptok(self) -> bool {
+        self == Only::Ptok
     }
 }
 
@@ -88,6 +100,9 @@ pub struct EntryReport {
     pub sndr_entities: u64,
     pub sndr_bytes: u64,
     pub filter_bytes: u64,
+    /// Txs with at least one `ptok` posting, and the file's size.
+    pub ptok_txs: u64,
+    pub ptok_bytes: u64,
     pub seconds: f64,
     pub swapped: bool,
     pub error: Option<String>,
@@ -142,6 +157,13 @@ impl Report {
 struct Need {
     sndr: bool,
     filter: bool,
+    ptok: bool,
+}
+
+impl Need {
+    fn any(self) -> bool {
+        self.sndr || self.filter || self.ptok
+    }
 }
 
 /// What `e` lacks: `sndr.pst` not listed or listed but missing; `kf.fil` not listed, missing
@@ -150,6 +172,7 @@ fn need(r: &RangeReader, only: Only) -> Need {
     Need {
         sndr: only.sndr() && r.sndr.is_none(),
         filter: only.filter() && r.filter.is_none(),
+        ptok: only.ptok() && r.ptok.is_none(),
     }
 }
 
@@ -191,7 +214,7 @@ pub fn run(segdir: &Path, hot: &HotStore, opts: Opts) -> Result<Report> {
             let r = RangeReader::open(segdir, e, &m.network)
                 .with_context(|| format!("open {} {}..{}", e.kind.name(), e.start, e.end))?;
             let n = need(&r, opts.only);
-            if n.sndr || n.filter {
+            if n.any() {
                 work.push(e.clone());
             } else {
                 skipped += 1;
@@ -211,7 +234,8 @@ pub fn run(segdir: &Path, hot: &HotStore, opts: Opts) -> Result<Report> {
         Some(m) => run_entries(segdir, &m.network, &work, &dict, opts, total_txs),
         None => Vec::new(),
     };
-    let hot_rep = opts.only.sndr().then(|| hot_pass(hot, &dict, opts.dry_run));
+    let hot_rep = (opts.only.sndr() || opts.only.ptok())
+        .then(|| hot_pass(hot, &dict, opts.dry_run, opts.only.ptok()));
     let mut totals = Totals {
         entries: entries.len() + skipped,
         skipped,
@@ -379,10 +403,10 @@ pub fn add_entry(
         .map(|k| {
             file_name(
                 net,
-                if *k == "sndr" {
-                    FileKind::Sndr
-                } else {
-                    FileKind::KeyFilter
+                match *k {
+                    "sndr" => FileKind::Sndr,
+                    "ptok" => FileKind::Ptok,
+                    _ => FileKind::KeyFilter,
                 },
                 e.start,
                 e.end,
@@ -431,7 +455,7 @@ fn build(
         txs: e.tx_count,
         ..Default::default()
     };
-    if !n.sndr && !n.filter {
+    if !n.any() {
         bail!("nothing to add");
     }
     let fname = |k: FileKind| file_name(net, k, e.start, e.end);
@@ -439,6 +463,11 @@ fn build(
     // 1. txs.seg, row by row: (AccountId << 32 | rel) per sender, request-key prefixes.
     let mut pairs: Vec<u64> = Vec::new();
     let mut rk: Vec<u64> = Vec::new();
+    // (entity, rel) per param token, all in memory: 16 B per posting (`(u64, u32)` padded),
+    // at most `MAX_ENTITIES_PER_TX` per tx, a few on average. A merged range of N txs with p
+    // postings per tx holds about 16·N·p B (10 M txs × 5 ≈ 800 MB) per job; `--jobs`
+    // multiplies it (operations.md).
+    let mut ptok: Vec<(u64, u32)> = Vec::new();
     let mut rel = 0u64;
     for row_i in 0..r.txs.rows() {
         let row = r.txs.row(row_i)?;
@@ -459,6 +488,11 @@ fn build(
                     })?;
                     pairs.push(u64::from(id) << 32 | rel);
                 }
+            }
+            if n.ptok {
+                let ents = kdx_hot::sndr::ptok_entities(&rec, dict)?;
+                rep.ptok_txs += u64::from(!ents.is_empty());
+                ptok.extend(ents.into_iter().map(|x| (x, rel as u32)));
             }
             rel += 1;
             kdx_types::heartbeat::beat(kdx_types::heartbeat::Component::Ingest);
@@ -509,6 +543,38 @@ fn build(
             },
         );
         rep.built.push("sndr");
+    }
+
+    if n.ptok {
+        // ptok.pst, as the writer writes it: entities ascending, each list ascending.
+        ptok.sort_unstable();
+        let total = ptok.len() as u64;
+        let path = dir.join(fname(FileKind::Ptok));
+        let mut pw = PostingsWriter::create(&path, Family::Ptok, e.tx_count)?;
+        for run in ptok.chunk_by(|a, b| a.0 == b.0) {
+            let list: Vec<u32> = run.iter().map(|p| p.1).collect();
+            pw.push(run[0].0, &list)?;
+        }
+        drop(ptok);
+        let (entities, entries) = pw.finish()?;
+        ensure!(
+            entries == total,
+            "ptok.pst holds {entries} of {total} postings"
+        );
+        Postings::open(&path, e.first_txnum).context("written ptok.pst")?;
+        rep.ptok_bytes = std::fs::metadata(&path)?.len();
+        info.postings.insert(
+            Family::Ptok.name().to_string(),
+            PostingStat { entities, entries },
+        );
+        info.files.insert(
+            fname(FileKind::Ptok),
+            FileStat {
+                bytes: rep.ptok_bytes,
+                blake3: blake3_file(&path)?,
+            },
+        );
+        rep.built.push("ptok");
     }
 
     if n.filter {
@@ -583,11 +649,15 @@ fn within_acct(acct: &Postings, ent: u64, list: &[u32], first: u64) -> Result<()
 /// `Meta sndr_hot` is already 1: it is idempotent and takes seconds, and a tail
 /// an older binary extended after a rollback without `hot drop-family sndr` still says 1
 /// while its newer rows lack their `sndr` postings. A dry run only counts the tail's txs.
-fn hot_pass(hot: &HotStore, dict: &kdx_hot::HotDict, dry_run: bool) -> HotReport {
+fn hot_pass(hot: &HotStore, dict: &kdx_hot::HotDict, dry_run: bool, ptok: bool) -> HotReport {
     let t0 = Instant::now();
     let mut rep = HotReport::default();
     let r = (|| -> Result<()> {
-        rep.already_ready = kdx_hot::sndr::hot_ready(&hot.ro()?)?;
+        rep.already_ready = if ptok {
+            kdx_hot::sndr::ptok_hot_ready(&hot.ro()?)?
+        } else {
+            kdx_hot::sndr::hot_ready(&hot.ro()?)?
+        };
         if dry_run {
             // Read-only (the hot store may be opened read-only): the tail txs to walk.
             use kdx_hot::Txn;
@@ -595,7 +665,11 @@ fn hot_pass(hot: &HotStore, dict: &kdx_hot::HotDict, dry_run: bool) -> HotReport
             return Ok(());
         }
         let mut txn = hot.rw()?;
-        let st = kdx_hot::sndr::backfill(&mut txn, dict)?;
+        let st = if ptok {
+            kdx_hot::sndr::backfill_ptok(&mut txn, dict.mem())?
+        } else {
+            kdx_hot::sndr::backfill(&mut txn, dict)?
+        };
         txn.commit()?;
         rep.txs = st.txs;
         rep.senders = st.senders;
@@ -617,6 +691,46 @@ fn hot_pass(hot: &HotStore, dict: &kdx_hot::HotDict, dry_run: bool) -> HotReport
         "add-index: hot sender backfill"
     );
     rep
+}
+
+/// `segments add-index --status`: the coverage of the optional files, read-only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Status {
+    pub entries: usize,
+    /// Entries listing each optional file (and the reader taking it).
+    pub sndr: usize,
+    pub kf: usize,
+    pub ptok: usize,
+    /// `[start, end)` of the entries without `ptok.pst`.
+    pub ptok_missing: Vec<(u32, u32)>,
+    pub sndr_hot: bool,
+    pub ptok_hot: bool,
+    /// Every entry has `ptok.pst` and `Meta ptok_hot = 1`: the compat `param` seek is on.
+    pub ptok_ready: bool,
+}
+
+/// The coverage report of `--status` (no lock, no write; the hot store may be read-only).
+pub fn status(segdir: &Path, hot: &HotStore) -> Result<Status> {
+    let mut st = Status::default();
+    if let Some(m) = Manifest::load(segdir)? {
+        for e in &m.entries {
+            let r = RangeReader::open(segdir, e, &m.network)
+                .with_context(|| format!("open {} {}..{}", e.kind.name(), e.start, e.end))?;
+            st.entries += 1;
+            st.sndr += usize::from(r.sndr.is_some());
+            st.kf += usize::from(r.filter.is_some());
+            if r.ptok.is_some() {
+                st.ptok += 1;
+            } else {
+                st.ptok_missing.push((e.start, e.end));
+            }
+        }
+    }
+    let txn = hot.ro()?;
+    st.sndr_hot = kdx_hot::sndr::hot_ready(&txn)?;
+    st.ptok_hot = kdx_hot::sndr::ptok_hot_ready(&txn)?;
+    st.ptok_ready = st.ptok_hot && st.ptok_missing.is_empty();
+    Ok(st)
 }
 
 /// Entries of `report` by start (tests).

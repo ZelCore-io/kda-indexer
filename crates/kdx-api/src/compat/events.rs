@@ -8,6 +8,16 @@
 //! `search.timeout_ms`; a cut answers what it found, `X-Search-Truncated: true` and a token).
 //! A `name` with LIKE syntax is matched against the dictionary's event names when
 //! `modulename` is given (the same LIKE the rows are filtered with).
+//!
+//! `param` seek: when those candidates are posting lists (`modulename` or a plain `name`),
+//! the `param` literal head passes `kdx_decode::ptok::seek_literal` (a principal prefix,
+//! then token-charset bytes only) and the store's `ptok` index is complete
+//! (`View::ptok_ready`), the candidates are those posting lists intersected with the union
+//! of the `ptok` lists of every token that has that head as a prefix (at most
+//! `max_event_lists` entities) and the overflow list. Every row the LIKE accepts is in that
+//! union (`kdx_decode::ptok`, exactness), the intersection is a subset of the walk's
+//! candidates (the seek never decodes a tx the walk would not), and the LIKE and the other
+//! filters stay the row filter, so pages, tokens, offsets and errors are those of the walk.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +48,7 @@ use crate::{ApiError, ApiResult};
 pub(super) struct Filter {
     search: Option<Like>,
     param: Option<Like>,
+    param_raw: Option<String>,
     name: Option<Like>,
     name_raw: Option<String>,
     module: Option<String>,
@@ -48,6 +59,7 @@ impl Filter {
         Filter {
             search: p.get("search").map(Like::new),
             param: p.get("param").map(Like::new),
+            param_raw: p.get("param").map(str::to_owned),
             name: p.get("name").map(Like::new),
             name_raw: p.get("name").map(str::to_owned),
             module: p.get("modulename").map(str::to_owned),
@@ -170,6 +182,98 @@ impl Iterator for Merge<'_> {
     }
 }
 
+/// One side of an [`Intersect`]: the newest-first merge of `(fam, e)` lists for `e` in
+/// `ents`, and how many keys it skipped in a row (past [`LEAP`] it re-seeks).
+struct Side<'v> {
+    fam: Family,
+    ents: Vec<u64>,
+    it: std::iter::Peekable<Merge<'v>>,
+    run: usize,
+}
+
+/// Keys one side may skip in a row before it re-seeks to the other side's key (one posting
+/// seek per list), so a busy list paired with a rare one costs about the rare one's length.
+const LEAP: usize = 32;
+
+impl<'v> Side<'v> {
+    fn new(view: &'v View, fam: Family, ents: Vec<u64>, q: PostingQuery) -> ApiResult<Self> {
+        let mut its = Vec::with_capacity(ents.len());
+        for &e in &ents {
+            its.push(view.postings(fam, e, q)?.peekable());
+        }
+        Ok(Side {
+            fam,
+            ents,
+            it: Merge { its }.peekable(),
+            run: 0,
+        })
+    }
+
+    /// Drops this side's keys above `to`.
+    fn skip_above(&mut self, view: &'v View, q: PostingQuery, to: TxKey) -> ApiResult<()> {
+        self.run += 1;
+        if self.run < LEAP {
+            self.it.next();
+            return Ok(());
+        }
+        self.run = 0;
+        let mut its = Vec::with_capacity(self.ents.len());
+        for &e in &self.ents {
+            its.push(view.postings_at_or_below(self.fam, e, q, to)?.peekable());
+        }
+        self.it = Merge { its }.peekable();
+        Ok(())
+    }
+}
+
+/// The keys two newest-first streams share, newest first, each once: the `param` seek's
+/// candidates (the walk's lists `a` and the `ptok` union `b`). Every key it yields is one the
+/// walk reads, so the seek never decodes more txs than the walk.
+struct Intersect<'v> {
+    view: &'v View,
+    q: PostingQuery,
+    a: Side<'v>,
+    b: Side<'v>,
+}
+
+impl Intersect<'_> {
+    fn step(&mut self) -> ApiResult<Option<TxKey>> {
+        loop {
+            let ka = match self.a.it.peek() {
+                None => return Ok(None),
+                Some(Ok(k)) => *k,
+                Some(Err(_)) => return self.a.it.next().transpose(),
+            };
+            let kb = match self.b.it.peek() {
+                None => return Ok(None),
+                Some(Ok(k)) => *k,
+                Some(Err(_)) => return self.b.it.next().transpose(),
+            };
+            if ka > kb {
+                self.a.skip_above(self.view, self.q, kb)?;
+            } else if kb > ka {
+                self.b.skip_above(self.view, self.q, ka)?;
+            } else {
+                // Skip the duplicates of `ka` in both streams (`Merge` keeps them).
+                for s in [&mut self.a, &mut self.b] {
+                    s.run = 0;
+                    while matches!(s.it.peek(), Some(Ok(k)) if *k == ka) {
+                        s.it.next();
+                    }
+                }
+                return Ok(Some(ka));
+            }
+        }
+    }
+}
+
+impl Iterator for Intersect<'_> {
+    type Item = ApiResult<TxKey>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.step().transpose()
+    }
+}
+
 /// True when `name` uses LIKE syntax (`%`, `_` or an escape), so no event-name id lookup
 /// applies.
 fn is_pattern(name: &str) -> bool {
@@ -184,6 +288,31 @@ fn name_ids(view: &View, name: &str, module: Option<&str>, cap: usize) -> Option
     }
     let (ids, more) = view.dict().event_names(name, module, cap);
     (!more).then_some(ids)
+}
+
+/// The `ptok` entities whose lists hold every tx with an event `param` matches, or `None`
+/// when the seek does not apply (module doc): no seekable literal, an incomplete index, or
+/// more than `cap` entities.
+fn ptok_lists(view: &View, f: &Filter, cap: usize) -> ApiResult<Option<Vec<u64>>> {
+    let Some(x) = f
+        .param_raw
+        .as_deref()
+        .and_then(kdx_decode::ptok::seek_literal)
+    else {
+        return Ok(None);
+    };
+    let Some((lo, hi)) = kdx_decode::ptok::entity_range(x) else {
+        return Ok(None);
+    };
+    if !view.ptok_ready()? {
+        return Ok(None);
+    }
+    // Txs past a per-tx cap, or with an unrepresentable output, hold only the overflow
+    // mark: always in the union (then intersected with the walk's lists).
+    Ok(view.ptok_entities(lo, hi, cap.max(1))?.map(|mut v| {
+        v.push(kdx_decode::ptok::OVERFLOW_ENTITY);
+        v
+    }))
 }
 
 /// The bounded newest-first event scan for `search` alone (`/api/v1/search/events`; the
@@ -279,19 +408,31 @@ fn page_src(
         }
         _ => None,
     };
-    src.f = f;
     let lists: Option<Vec<u64>> = match (ids, module_id) {
         (Some(ids), _) if ids.is_empty() => return Ok(empty),
         (Some(ids), _) => Some(ids.into_iter().map(u64::from).collect()),
         (None, Some(mid)) => Some(vec![evt_module_entity(mid)]),
         (None, None) => None,
     };
+    // The `param` seek narrows posting-list candidates only (the bounded scan's cut and
+    // token stay as they are): the walk's lists intersected with the `ptok` union, so it
+    // never reads a tx the walk would not.
+    let ptok = match &lists {
+        Some(_) if seek => ptok_lists(view, &f, cap)?,
+        _ => None,
+    };
+    src.f = f;
     if let Some(lists) = lists {
-        let mut its = Vec::with_capacity(lists.len());
-        for e in lists {
-            its.push(view.postings(Family::Evt, e, q)?.peekable());
-        }
-        let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(Merge { its });
+        let evt = Side::new(view, Family::Evt, lists, q)?;
+        let it: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = match ptok {
+            Some(p) => Box::new(Intersect {
+                view,
+                q,
+                a: evt,
+                b: Side::new(view, Family::Ptok, p, q)?,
+            }),
+            None => Box::new(evt.it),
+        };
         return collect_page(view, Candidates::Keys(it.peekable()), src, pg, None);
     }
     // Bounded scan of every block, newest first.

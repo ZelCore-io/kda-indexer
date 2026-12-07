@@ -517,7 +517,7 @@ impl RangeWriter {
 
         let mut pstats = BTreeMap::new();
         for (fam, col) in Family::ALL.iter().zip(postings) {
-            if *fam == Family::Sndr && !opts.optional_files {
+            if matches!(fam, Family::Sndr | Family::Ptok) && !opts.optional_files {
                 continue;
             }
             let mut pw = PostingsWriter::create(

@@ -53,7 +53,11 @@ const WRITER_BASE_MB: u64 = 1024;
 /// Bytes per buffered posting entry: 16 B of key plus Vec growth headroom.
 const POSTING_ENTRY_BYTES: u64 = 32;
 /// Posting families buffered by the writer: one buffer per family of `Family::ALL` (`pact`
-/// since format v2, `sndr` since the sender index), as `RangeWriter::create` allocates them.
+/// since format v2, `sndr` since the sender index, `ptok` since the param-token index), as
+/// `RangeWriter::create` allocates them. Each buffer spills to the ETL dir at
+/// `postings_mem_entries`, so a family with several postings per tx (`ptok`: a few on
+/// average, at most `kdx_decode::ptok::MAX_ENTITIES_PER_TX`) spills more often; it does not
+/// raise this bound.
 const POSTING_FAMILIES: u64 = kdx_decode::Family::ALL.len() as u64;
 /// How often the RSS guard samples while backfill runs.
 const RSS_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
