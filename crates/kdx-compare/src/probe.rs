@@ -10,7 +10,11 @@
 //! up to `min(ours' tip, the node's lowest cut) - max(min_depth, REPLICA_TIP_MARGIN)`
 //! ([`probe_top`]): heights near the tip are never drawn, so a block still moving is not
 //! probed. A chain's genesis height (0, and the graph-change height of chains 10-19) is never
-//! drawn: ours' REST hides genesis txs. An empty block (no user tx) is probed for at most a
+//! drawn: ours' REST hides genesis txs. Each draw reads the [`WINDOW`] canonical blocks at and
+//! below the drawn height (above the chain's genesis) and keeps the highest with a user tx,
+//! else the drawn (empty) block: most mainnet blocks are coinbase-only, and one block per draw
+//! spent the read budget on them. Every block of the node is still reachable; a block after a
+//! long empty run is likelier kept. An empty block (no user tx) is probed for at most a
 //! quarter of the blocks: emptiness is decided from the node's payload before ours is asked,
 //! and an empty block past the quota is not asked at all (`skip: "empty-quota"`), so every
 //! block ours answered for is reported. `--block <chain>:<height>` probes given blocks
@@ -69,8 +73,8 @@
 //! [`crate::diff::json_exact_eq`], where the numbers `1` and `1.0` are equal: the probe proves
 //! values and completeness, not JSON types.
 //!
-//! **Read budget.** `--max-node-reads` (default [`DEFAULT_NODE_READS`], two per block drawn,
-//! empty ones included) and `--max-queries` (default [`DEFAULT_QUERIES`] to ours, all pairs
+//! **Read budget.** `--max-node-reads` (default [`DEFAULT_NODE_READS`], two per draw: a header
+//! range and a payload batch; two per block given with `--block` or `--recheck`) and `--max-queries` (default [`DEFAULT_QUERIES`] to ours, all pairs
 //! together) bound one run;
 //! each target's own rate cap and the node client's `node_max_rps` still apply. A block reached
 //! with the budget spent is skipped (`skip: "budget"`), a pair whose queries no longer fit is
@@ -96,10 +100,9 @@ use crate::target::Target;
 /// Blocks per run by default: about twice the hourly floor of 15 compared blocks, so a few
 /// blocks not compared (refused, shed, partial, capped) still leave the hour well above it.
 pub const DEFAULT_BLOCKS: usize = 32;
-/// Node reads per run by default: two per block read, empty or not. Most mainnet blocks are
-/// coinbase-only and at most a quarter of the blocks may be empty, so 24 of the 32 need a user
-/// tx: at one block in five non-empty that is about 120 reads of blocks (240 node reads), with
-/// room to spare up to 200 blocks read.
+/// Node reads per run by default: two per draw (a window of [`WINDOW`] blocks). Blocks with a
+/// user tx are 2-6% of mainnet heights, so a window holds one about 50-85% of the time: 32
+/// blocks take about 30-55 draws (60-110 node reads), with room to spare up to 200 draws.
 pub const DEFAULT_NODE_READS: usize = 400;
 /// Queries to ours per run by default, every pair together: about 12 per non-empty block on a
 /// REST and a GraphQL pair (event names, transfer accounts, two GraphQL lists), 4 per empty
@@ -126,6 +129,11 @@ pub const PAGE: usize = 100;
 pub const MAX_PAGES: usize = 5;
 /// Draws per wanted block at most (empty blocks past the quota are redrawn).
 const DRAWS_PER_BLOCK: usize = 8;
+/// Heights read per draw: the drawn height and the ones below it. Mainnet blocks with a user tx
+/// are rare (2-6% of heights drawn by the hourly runs of 2026-12-07), so a draw of one block
+/// spent most of the read budget on empty ones; a window of 32 holds one at least ~70% of the
+/// time at 4%.
+pub const WINDOW: u64 = 32;
 /// Diff lines kept per outcome.
 const DIFFS_KEPT: usize = 20;
 /// Request key text of a coinbase row in ours' REST answers.
@@ -1365,6 +1373,78 @@ async fn read_block(
         .map_err(|w| line(&id, None, at, None, all_pairs(pairs, "node-unprovable", &w)))
 }
 
+/// Reads the canonical blocks of chain `at.0` at `lo..=at.1` from the node (two node reads: a
+/// header range and a payload batch) and keeps the highest with a user tx, else the block at
+/// `at.1` (empty). `Err`: the line to emit instead, as [`read_block`]'s.
+async fn read_window(
+    ctx: &Ctx,
+    pairs: &[(String, String, bool)],
+    at: (u8, u64),
+    lo: u64,
+    budget: &mut Budget,
+) -> Result<NodeBlock, Value> {
+    let id = format!("probe:{}:{}", at.0, at.1);
+    if budget.node_reads < 2 {
+        return Err(line(&id, None, at, Some("budget"), vec![]));
+    }
+    budget.node_reads -= 2;
+    let fetched = crate::gen::random::fetch_window(&ctx.node, &ctx.tips, at.0, lo, at.1).await;
+    let window = match fetched {
+        Ok(w) if !w.is_empty() => w,
+        Ok(_) => {
+            let n = format!("the node has no canonical block at {}/{}", at.0, at.1);
+            return Err(line(
+                &id,
+                None,
+                at,
+                None,
+                all_pairs(pairs, "node-unreachable", &n),
+            ));
+        }
+        Err(e) => {
+            let n = format!("node read: {e:#}");
+            return Err(line(
+                &id,
+                None,
+                at,
+                None,
+                all_pairs(pairs, "node-unreachable", &n),
+            ));
+        }
+    };
+    let has_tx = |p: &Value| {
+        p.get("transactions")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+    };
+    // Highest first: the first with a user tx, else the drawn height's (empty) block.
+    let (header, payload) = window.iter().find(|(_, p)| has_tx(p)).unwrap_or(&window[0]);
+    let got = (
+        at.0,
+        header.get("height").and_then(Value::as_u64).unwrap_or(at.1),
+    );
+    let id = format!("probe:{}:{}", got.0, got.1);
+    let b = crate::gen::random::decode_checked(header, payload).map_err(|e| {
+        let n = format!("node read: block {}/{}: {e:#}", got.0, got.1);
+        line(
+            &id,
+            None,
+            got,
+            None,
+            all_pairs(pairs, "node-unreachable", &n),
+        )
+    })?;
+    node_block(header, &b).map_err(|w| {
+        line(
+            &id,
+            None,
+            got,
+            None,
+            all_pairs(pairs, "node-unprovable", &w),
+        )
+    })
+}
+
 /// Asks ours for one block read from the node, on every pair, or on a re-check only the pairs
 /// and keys it names. Every block asked is one line.
 async fn ask_ours(
@@ -1512,6 +1592,7 @@ pub(crate) async fn run_probes(
     // Moves to the next chain when one has no height on the graph below the top.
     let mut skew = 0usize;
     let mut seen = BTreeSet::new();
+    let mut drawn = BTreeSet::new();
     let max_draws = opts.blocks.saturating_mul(DRAWS_PER_BLOCK);
     while kept < opts.blocks && draws < max_draws && budget.node_reads >= 2 {
         let c = chains[(kept + skew) % chains.len()];
@@ -1534,10 +1615,14 @@ pub(crate) async fn run_probes(
             skew += 1;
             continue;
         };
-        if !seen.insert((c, h)) {
+        if !drawn.insert((c, h)) {
             continue;
         }
-        let nb = match read_block(ctx, pairs, (c, h), &mut budget).await {
+        // The window below the drawn height, on the chain's graph and above its genesis.
+        let lo = h
+            .saturating_sub(WINDOW - 1)
+            .max(genesis.map_or(0, |g| g + 1));
+        let nb = match read_window(ctx, pairs, (c, h), lo, &mut budget).await {
             Ok(nb) => nb,
             Err(v) => {
                 kept += 1;
@@ -1545,11 +1630,21 @@ pub(crate) async fn run_probes(
                 continue;
             }
         };
+        // Two windows can keep the same block: it is probed once.
+        if !seen.insert((nb.chain, nb.height)) {
+            continue;
+        }
         if nb.user_rks.is_empty() {
             // Decided before ours is asked: an empty block past the quota costs no query.
             if empty >= max_empty {
-                let id = format!("probe:{c}:{h}");
-                emit(line(&id, Some(&nb), (c, h), Some("empty-quota"), vec![]))?;
+                let id = format!("probe:{c}:{}", nb.height);
+                emit(line(
+                    &id,
+                    Some(&nb),
+                    (c, nb.height),
+                    Some("empty-quota"),
+                    vec![],
+                ))?;
                 continue;
             }
             empty += 1;

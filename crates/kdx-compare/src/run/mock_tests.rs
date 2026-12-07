@@ -277,6 +277,17 @@ async fn node_server(n: NodeMock) -> String {
             ),
         )
         .route(
+            "/chainweb/0.0/mainnet01/chain/{c}/payload/outputs/batch",
+            post(
+                move |State(n): State<NodeMock>, uri: Uri, Json(hashes): Json<Vec<String>>| async move {
+                    log(&n, &uri);
+                    let found: Vec<Value> =
+                        hashes.iter().filter_map(|h| n.payloads.get(h).cloned()).collect();
+                    Json(found)
+                },
+            ),
+        )
+        .route(
             "/chainweb/0.0/mainnet01/chain/{c}/pact/api/v1/poll",
             post(
                 move |State(n): State<NodeMock>,

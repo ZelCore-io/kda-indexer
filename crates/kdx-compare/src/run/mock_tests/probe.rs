@@ -776,6 +776,106 @@ async fn probe_empty_blocks_past_the_quota_are_not_asked() {
     assert_eq!(*calls.lock().unwrap(), 4 * asked.len());
 }
 
+#[tokio::test]
+async fn probe_finds_sparse_blocks_with_a_tx_within_the_read_budget() {
+    // Top 200 (node tip 210 less min_depth 10) on chains 0-9; one block in 25 has a user tx,
+    // sparser than mainnet's 2-6%. 40 node reads: 20 single-block draws would find about one.
+    let mut node = NodeMock {
+        tip: 210,
+        ..NodeMock::default()
+    };
+    for c in 0..10 {
+        for h in 1..=200 {
+            let txs = if h % 25 == 0 {
+                vec![vec![ev("coin", "TRANSFER", json!(["k:a", "k:b", 1.5]))]]
+            } else {
+                vec![]
+            };
+            install(&mut node, &block(c, h, txs));
+        }
+    }
+    let calls = node.calls.clone();
+    let opts = ProbeOpts {
+        blocks: 8,
+        seed: 7,
+        max_node_reads: 40,
+        ..test_opts()
+    };
+    let lines = probe_opts(node, Ours::default(), opts).await;
+    let asked: Vec<&Value> = lines
+        .iter()
+        .filter(|l| !l["outcomes"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(asked.len(), 8, "{lines:?}");
+    let with_tx = asked
+        .iter()
+        .filter(|l| l["height"].as_u64().unwrap() % 25 == 0)
+        .count();
+    assert!(with_tx >= 6, "at most a quarter empty: {lines:?}");
+    // Every block probed once, none near the tip, none a genesis height.
+    let mut at: Vec<(u64, u64)> = asked
+        .iter()
+        .map(|l| (l["chain"].as_u64().unwrap(), l["height"].as_u64().unwrap()))
+        .collect();
+    at.sort();
+    at.dedup();
+    assert_eq!(at.len(), 8);
+    assert!(at.iter().all(|&(_, h)| (1..=200).contains(&h)), "{at:?}");
+    // Two node reads per draw: a header range and a payload batch.
+    let calls = calls.lock().unwrap();
+    let ranges = calls
+        .iter()
+        .filter(|c| c.contains("/header/branch"))
+        .count();
+    let batches = calls
+        .iter()
+        .filter(|c| c.contains("/outputs/batch"))
+        .count();
+    assert_eq!(ranges, batches, "{calls:?}");
+    assert!(ranges <= 20, "{ranges} draws");
+}
+
+#[tokio::test]
+async fn probe_window_keeps_the_highest_block_with_a_tx_below_the_draw() {
+    // Every height on chains 0-9 is empty but 7 and 12: a draw at 12-20 keeps 12, at 7-11
+    // keeps 7, below 7 keeps the drawn (empty) block. Never a block above the draw.
+    let mut node = NodeMock {
+        tip: 30,
+        ..NodeMock::default()
+    };
+    for c in 0..10 {
+        for h in 1..=20 {
+            let txs = if h == 7 || h == 12 {
+                vec![vec![ev("coin", "TRANSFER", json!(["k:a", "k:b", 1.5]))]]
+            } else {
+                vec![]
+            };
+            install(&mut node, &block(c, h, txs));
+        }
+    }
+    let opts = ProbeOpts {
+        blocks: 12,
+        seed: 3,
+        ..test_opts()
+    };
+    let lines = probe_opts(node, Ours::default(), opts).await;
+    let asked: Vec<&Value> = lines
+        .iter()
+        .filter(|l| !l["outcomes"].as_array().unwrap().is_empty())
+        .collect();
+    let empty = asked
+        .iter()
+        .filter(|l| ![7, 12].contains(&l["height"].as_u64().unwrap()))
+        .count();
+    assert!(empty <= 3, "a quarter of 12: {lines:?}");
+    assert!(asked.len() > empty, "{lines:?}");
+    for l in &lines {
+        if l["skip"] == json!("empty-quota") {
+            assert!(![7, 12].contains(&l["height"].as_u64().unwrap()), "{l}");
+        }
+    }
+}
+
 fn xchain_block() -> Blk {
     block(
         CHAIN,

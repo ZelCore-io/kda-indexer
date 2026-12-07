@@ -159,6 +159,41 @@ pub async fn fetch_block(
     Ok(Some((header, b)))
 }
 
+/// The canonical blocks of `chain` at `lo..=hi` on the cut's branch, highest first: each
+/// header with its payload (outputs included), undecoded. One header range read and one
+/// payload batch per `batch_limit` hashes (a hash a batch left out is read singly).
+pub async fn fetch_window(
+    node: &NodeClient,
+    tips: &Tips,
+    chain: u8,
+    lo: u64,
+    hi: u64,
+) -> anyhow::Result<Vec<(Value, Value)>> {
+    let upper = tips
+        .cut_hash(chain)
+        .with_context(|| format!("no cut hash for chain {chain}"))?;
+    let headers = node.header_branch_all(chain, &upper, lo, hi).await?;
+    let hashes = headers
+        .iter()
+        .map(|h| {
+            h.get("payloadHash")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .context("header without payloadHash")
+        })
+        .collect::<anyhow::Result<Vec<String>>>()?;
+    let payloads = node.payloads_with_outputs(chain, &hashes).await?;
+    let mut out = Vec::with_capacity(headers.len());
+    for (header, ph) in headers.into_iter().zip(hashes).rev() {
+        let p = payloads
+            .get(&ph)
+            .cloned()
+            .with_context(|| format!("no payload {ph}"))?;
+        out.push((header, p));
+    }
+    Ok(out)
+}
+
 /// Requests derived from one random user tx of the block at `(chain, height)`.
 pub async fn block_requests(
     node: &NodeClient,
