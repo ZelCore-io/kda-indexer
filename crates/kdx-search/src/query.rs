@@ -172,6 +172,30 @@ impl Searcher {
         w: Window,
         deadline: Instant,
     ) -> Result<Candidates, SearchError> {
+        self.candidates_in(p, w, deadline, false)
+    }
+
+    /// Like [`Searcher::candidates`] for a caller that serves only complete heights: once
+    /// no height of the window can be complete (`complete_above` reached `w.hi`, e.g. more
+    /// than `max_candidates` bodies in a window that reaches the upper expansion window,
+    /// where every reach is `hi`), the walk stops and nothing is verified. Such an answer is
+    /// `truncated` with no hashes and `complete_above == Some(w.hi)`, never `Timeout`.
+    pub fn complete_candidates(
+        &self,
+        p: &Like,
+        w: Window,
+        deadline: Instant,
+    ) -> Result<Candidates, SearchError> {
+        self.candidates_in(p, w, deadline, true)
+    }
+
+    fn candidates_in(
+        &self,
+        p: &Like,
+        w: Window,
+        deadline: Instant,
+        complete_only: bool,
+    ) -> Result<Candidates, SearchError> {
         let grams = grams(p).ok_or(SearchError::NoIndexPath)?;
         let f = self.fields;
         let clauses: Vec<(Occur, Box<dyn Query>)> = grams
@@ -225,10 +249,20 @@ impl Searcher {
                         } else {
                             dropped = dropped.max(Some(key.0));
                         }
+                        // Reach never exceeds `hi`: nothing walked later can make a
+                        // height complete again.
+                        if complete_only && dropped >= Some(w.hi) {
+                            break 'segments;
+                        }
                     }
                 }
                 doc = sc.advance();
             }
+        }
+        if complete_only && dropped >= Some(w.hi) {
+            out.truncated = true;
+            out.complete_above = Some(w.hi);
+            return Ok(out);
         }
         let mut cands: Vec<Ranked> = top.into_iter().map(|Reverse(x)| x).collect();
         cands.sort_unstable_by(|a, b| b.cmp(a));
@@ -520,5 +554,83 @@ mod tests {
         let s = Searcher::open(dir.path(), 100).unwrap().unwrap();
         let c = s.candidates(&p, w, far).unwrap();
         assert!(!c.truncated && c.complete_above.is_none());
+    }
+
+    /// `complete_candidates` agrees with `candidates` wherever a height can be complete, and
+    /// gives up without verifying once none can.
+    #[test]
+    fn complete_candidates_skip_verification_when_no_height_can_be_complete() {
+        let mut docs: Vec<(String, u64, u64)> = (0..3)
+            .map(|c| (format!("(dex.swap \"pool-{c}\")"), 10, 40))
+            .collect();
+        for h in 11..40u64 {
+            docs.push((format!("(dex.swap \"once-{h}\")"), h, h));
+        }
+        let p = Like::new("dex.swap");
+        let far = Instant::now() + Duration::from_secs(10);
+        let fwd: Vec<usize> = (0..docs.len()).collect();
+        let dir = index_of(&docs, &fwd, 4);
+        let s = Searcher::open(dir.path(), 6).unwrap().unwrap();
+        let w = Window {
+            lo: 0,
+            hi: 35,
+            upper_from: 1_001,
+        };
+        let (a, b) = (
+            s.candidates(&p, w, far).unwrap(),
+            s.complete_candidates(&p, w, far).unwrap(),
+        );
+        assert_eq!((a.hashes, a.complete_above), (b.hashes, b.complete_above));
+        // Capped in a window that reaches the upper expansion window: nothing verified.
+        let c = s.complete_candidates(&p, Window::ALL, far).unwrap();
+        assert!(c.truncated && c.hashes.is_empty() && c.examined == 0);
+        assert_eq!(c.complete_above, Some(u64::MAX));
+        // A passed deadline is not a timeout: the caller scans.
+        let past = Instant::now() - Duration::from_millis(1);
+        let c = s.complete_candidates(&p, Window::ALL, past).unwrap();
+        assert_eq!(c.complete_above, Some(u64::MAX));
+        // Uncapped: every hit, as before.
+        let s = Searcher::open(dir.path(), 100).unwrap().unwrap();
+        let c = s.complete_candidates(&p, Window::ALL, far).unwrap();
+        assert!(!c.truncated && c.hashes.len() == docs.len());
+    }
+
+    /// Micro-benchmark (H1 of the PR #145 review): a pattern with 30,000 bodies and the
+    /// production cap of 10,000, asked with no maxheight (the window reaches the upper
+    /// expansion window). `candidates` walks and verifies 10,000 bodies only to report that
+    /// no height is complete; `complete_candidates` stops at the 10,001st admitted body.
+    /// Prints both timings (`--nocapture`) and asserts only the work done.
+    #[test]
+    fn complete_candidates_tip_query_cost_with_more_bodies_than_the_cap() {
+        let docs: Vec<(String, u64, u64)> = (0..30_000u64)
+            .map(|i| {
+                let h = 1 + i / 4;
+                (
+                    format!("(coin.transfer \"k:{i:064x}\" \"k:{:064x}\" {i}.0)", i + 1),
+                    h,
+                    h,
+                )
+            })
+            .collect();
+        let order: Vec<usize> = (0..docs.len()).collect();
+        let dir = index_of(&docs, &order, 5_000);
+        let s = Searcher::open(dir.path(), 10_000).unwrap().unwrap();
+        let p = Like::new("coin.transfer");
+        let far = Instant::now() + Duration::from_secs(60);
+        let t = Instant::now();
+        let old = s.candidates(&p, Window::ALL, far).unwrap();
+        let old_t = t.elapsed();
+        let t = Instant::now();
+        let new = s.complete_candidates(&p, Window::ALL, far).unwrap();
+        let new_t = t.elapsed();
+        eprintln!(
+            "30k bodies, cap 10k, tip window: candidates {old_t:?} ({} verified), \
+             complete_candidates {new_t:?} ({} verified)",
+            old.examined, new.examined
+        );
+        assert_eq!(old.examined, 10_000);
+        assert_eq!(old.complete_above, Some(u64::MAX));
+        assert_eq!(new.examined, 0);
+        assert_eq!(new.complete_above, Some(u64::MAX));
     }
 }

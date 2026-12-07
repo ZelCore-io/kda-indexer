@@ -126,15 +126,19 @@ pub async fn code(
             };
             let window = (lp.min_height, max_h);
             let (hits, rebuilt_through, capped, partial) =
-                match index_path(view, &ctx, &pat, window, until) {
+                match index_path(view, &ctx, &pat, window, until, false) {
                     IndexPath::Hits {
                         hits,
                         rebuilt_through,
-                        capped,
+                        complete_above,
                         lagging,
                         covers,
-                        ..
-                    } => (hits, rebuilt_through, capped, lagging || !covers),
+                    } => (
+                        hits,
+                        rebuilt_through,
+                        complete_above.is_some(),
+                        lagging || !covers,
+                    ),
                     IndexPath::Timeout => {
                         return Ok(json(&json!({
                             "items": [], "next_cursor": null, "truncated": true,
