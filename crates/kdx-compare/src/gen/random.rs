@@ -1,6 +1,7 @@
 //! Random sampling (spec section 7.2 item 2): a random canonical block below
 //! `min(tip) - min_depth`, one random user tx in it, and the requests derived from that tx.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -160,15 +161,17 @@ pub async fn fetch_block(
 }
 
 /// The canonical blocks of `chain` at `lo..=hi` on the cut's branch, highest first: each
-/// header with its payload (outputs included), undecoded. One header range read and one
-/// payload batch per `batch_limit` hashes (a hash a batch left out is read singly).
+/// header with its payload (outputs included), undecoded, or `None` when no batch answer held
+/// it. One header range read and one payload batch per `batch_limit` hashes
+/// ([`window_reads`]); a payload a batch left out is not re-read singly, so the node reads per
+/// window stay bounded. `Err`: the header range or a batch failed.
 pub async fn fetch_window(
     node: &NodeClient,
     tips: &Tips,
     chain: u8,
     lo: u64,
     hi: u64,
-) -> anyhow::Result<Vec<(Value, Value)>> {
+) -> anyhow::Result<Vec<(Value, Option<Value>)>> {
     let upper = tips
         .cut_hash(chain)
         .with_context(|| format!("no cut hash for chain {chain}"))?;
@@ -182,16 +185,30 @@ pub async fn fetch_window(
                 .context("header without payloadHash")
         })
         .collect::<anyhow::Result<Vec<String>>>()?;
-    let payloads = node.payloads_with_outputs(chain, &hashes).await?;
-    let mut out = Vec::with_capacity(headers.len());
-    for (header, ph) in headers.into_iter().zip(hashes).rev() {
-        let p = payloads
-            .get(&ph)
-            .cloned()
-            .with_context(|| format!("no payload {ph}"))?;
-        out.push((header, p));
+    let mut payloads: HashMap<String, Value> = HashMap::with_capacity(hashes.len());
+    for chunk in hashes.chunks(node.batch_limit().max(1) as usize) {
+        for entry in node.payload_batch_raw(chain, chunk).await? {
+            if let Some(h) = entry.get("payloadHash").and_then(Value::as_str) {
+                payloads.entry(h.to_string()).or_insert(entry);
+            }
+        }
     }
-    Ok(out)
+    Ok(headers
+        .into_iter()
+        .zip(hashes)
+        .rev()
+        .map(|(header, ph)| {
+            let p = payloads.get(&ph).cloned();
+            (header, p)
+        })
+        .collect())
+}
+
+/// Node reads [`fetch_window`] makes for `n` heights: the header range and its payload
+/// batches. The header range is one page for any window the node serves in one (Chainweb's
+/// page holds far more than a probe window); more pages are not counted.
+pub fn window_reads(node: &NodeClient, n: u64) -> usize {
+    1 + n.div_ceil(u64::from(node.batch_limit().max(1))) as usize
 }
 
 /// Requests derived from one random user tx of the block at `(chain, height)`.

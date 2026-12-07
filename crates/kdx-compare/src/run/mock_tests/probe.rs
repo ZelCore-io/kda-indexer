@@ -835,17 +835,15 @@ async fn probe_finds_sparse_blocks_with_a_tx_within_the_read_budget() {
     assert!(ranges <= 20, "{ranges} draws");
 }
 
-#[tokio::test]
-async fn probe_window_keeps_the_highest_block_with_a_tx_below_the_draw() {
-    // Every height on chains 0-9 is empty but 7 and 12: a draw at 12-20 keeps 12, at 7-11
-    // keeps 7, below 7 keeps the drawn (empty) block. Never a block above the draw.
+/// Chains 0-9 at heights 1-20, a user tx only at `tx` heights; tip 30 (top 20).
+fn window_node(tx: &[u64]) -> NodeMock {
     let mut node = NodeMock {
         tip: 30,
         ..NodeMock::default()
     };
     for c in 0..10 {
         for h in 1..=20 {
-            let txs = if h == 7 || h == 12 {
+            let txs = if tx.contains(&h) {
                 vec![vec![ev("coin", "TRANSFER", json!(["k:a", "k:b", 1.5]))]]
             } else {
                 vec![]
@@ -853,9 +851,16 @@ async fn probe_window_keeps_the_highest_block_with_a_tx_below_the_draw() {
             install(&mut node, &block(c, h, txs));
         }
     }
+    node
+}
+
+/// One kept block (`blocks: 1`, so no empty one): its height and the last window read's
+/// `(minheight, maxheight)`.
+async fn kept_one(node: NodeMock, seed: u64) -> (u64, (u64, u64)) {
+    let calls = node.calls.clone();
     let opts = ProbeOpts {
-        blocks: 12,
-        seed: 3,
+        blocks: 1,
+        seed,
         ..test_opts()
     };
     let lines = probe_opts(node, Ours::default(), opts).await;
@@ -863,16 +868,124 @@ async fn probe_window_keeps_the_highest_block_with_a_tx_below_the_draw() {
         .iter()
         .filter(|l| !l["outcomes"].as_array().unwrap().is_empty())
         .collect();
-    let empty = asked
+    assert_eq!(asked.len(), 1, "{lines:?}");
+    let q = |c: &str, k: &str| -> u64 {
+        let v = c.split(&format!("{k}=")).nth(1).unwrap();
+        v.split('&').next().unwrap().parse().unwrap()
+    };
+    let calls = calls.lock().unwrap();
+    let last = calls
         .iter()
-        .filter(|l| ![7, 12].contains(&l["height"].as_u64().unwrap()))
-        .count();
-    assert!(empty <= 3, "a quarter of 12: {lines:?}");
-    assert!(asked.len() > empty, "{lines:?}");
-    for l in &lines {
-        if l["skip"] == json!("empty-quota") {
-            assert!(![7, 12].contains(&l["height"].as_u64().unwrap()), "{l}");
+        .rev()
+        .find(|c| c.contains("/header/branch") && c.contains("minheight"))
+        .unwrap();
+    (
+        asked[0]["height"].as_u64().unwrap(),
+        (q(last, "minheight"), q(last, "maxheight")),
+    )
+}
+
+#[tokio::test]
+async fn probe_window_keeps_a_seeded_block_with_a_tx_not_only_the_highest() {
+    // Tx blocks at 7 and 12. A seed pins the kept block, and a draw whose window holds both
+    // can keep the lower one (the highest-first rule never would).
+    let seen_low_with_both = {
+        let mut hit = None;
+        for seed in 0..40 {
+            let (h, (lo, hi)) = kept_one(window_node(&[7, 12]), seed).await;
+            assert!([7, 12].contains(&h), "seed {seed}: kept {h}");
+            assert!(
+                (lo..=hi).contains(&h),
+                "seed {seed}: {h} outside {lo}..={hi}"
+            );
+            if h == 7 && hi >= 12 {
+                hit = Some(seed);
+                break;
+            }
         }
+        hit.expect("some seed keeps 7 from a window that holds 12")
+    };
+    // The same seed keeps the same block.
+    let again = kept_one(window_node(&[7, 12]), seen_low_with_both).await;
+    assert_eq!(again.0, 7);
+    assert!(again.1 .1 >= 12, "{again:?}");
+}
+
+#[tokio::test]
+async fn probe_window_reaches_adjacent_tx_blocks_alike() {
+    // Tx blocks at 11 and 12, back to back. Keeping the highest would reach 11 only from a
+    // draw at exactly 11; the uniform pick keeps either from any draw at 12-20.
+    let (mut n11, mut n12) = (0, 0);
+    for seed in 0..30 {
+        match kept_one(window_node(&[11, 12]), seed).await.0 {
+            11 => n11 += 1,
+            12 => n12 += 1,
+            h => panic!("seed {seed}: kept {h}"),
+        }
+    }
+    assert!(n11 >= 8 && n12 >= 8, "11: {n11}, 12: {n12}");
+}
+
+#[tokio::test]
+async fn probe_window_without_its_payload_batch_is_not_compared() {
+    // Every window read fails at the header range: each draw is node-unreachable, ours is
+    // never asked.
+    let mut node = window_node(&[7, 12]);
+    node.branch_fail = true;
+    let o = Ours::default();
+    let calls = o.calls.clone();
+    let opts = ProbeOpts {
+        blocks: 4,
+        seed: 1,
+        ..test_opts()
+    };
+    let lines = probe_opts(node, o, opts).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for l in &lines {
+        for p in ["compat/node", "gql/node"] {
+            assert_eq!(class_of(l, p), "node-unreachable", "{l}");
+        }
+    }
+    assert_eq!(*calls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn probe_window_skips_a_payload_the_batch_left_out() {
+    // The payload of the tx block at 12 is gone on every chain: 12 is never kept, 7 is, and
+    // nothing is compared against a block the node did not serve.
+    let without_12 = || {
+        let mut n = window_node(&[7, 12]);
+        let gone: Vec<String> = n
+            .branch
+            .iter()
+            .filter(|((_, h), _)| *h == 12)
+            .map(|(_, hd)| hd["payloadHash"].as_str().unwrap().to_string())
+            .collect();
+        for ph in &gone {
+            n.payloads.remove(ph);
+        }
+        n
+    };
+    for seed in 0..10 {
+        let (h, (lo, hi)) = kept_one(without_12(), seed).await;
+        assert_eq!(h, 7, "seed {seed}: window {lo}..={hi}");
+    }
+    // A drawn empty block whose payload is gone (no tx in its window) is node-unreachable.
+    let mut node = window_node(&[]);
+    node.payloads.clear();
+    let lines = probe_opts(
+        node,
+        Ours::default(),
+        ProbeOpts {
+            blocks: 4,
+            seed: 2,
+            ..test_opts()
+        },
+    )
+    .await;
+    assert!(!lines.is_empty());
+    for l in &lines {
+        assert_eq!(class_of(l, "compat/node"), "node-unreachable", "{l}");
     }
 }
 

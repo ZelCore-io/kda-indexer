@@ -125,8 +125,8 @@ DEFAULTS = {
     # Node-forward probes (E1, `kda-compare probe-batch`): blocks per hour and the run's
     # read budget (node reads, queries to ours on every pair together). 0 blocks: off, and v2
     # stays INCONCLUSIVE (floor-probe). 32 blocks is about twice the floor of 15 compared;
-    # 400 node reads are up to 200 draws, each a window of 32 heights keeping its highest block
-    # with a user tx (2-6% of mainnet blocks have one; at most a quarter of the probed blocks
+    # 400 node reads are up to 200 draws, each a window of 32 heights keeping one block
+    # with a user tx (chosen with the seed) (2-6% of mainnet blocks have one; at most a quarter of the probed blocks
     # may be empty, so a block per draw ran out of reads below the floor); 800 queries is about
     # 12 per non-empty block on a REST and a GraphQL pair, with room for paging and retries.
     "probe_blocks": 32,
