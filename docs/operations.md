@@ -1232,7 +1232,8 @@ of `hourly-check.toml.example`.
 ### v2 verdict (shadow)
 
 The report also carries `v2`, the verdict without the stock oracle (checker-after-oracles
-design, section 3), computed next to the verdict above and never setting the exit code. It
+design, section 3), computed next to the verdict above; it sets the exit code only under
+`gate = "v2"` (see "Gate: v1 or v2" below). It
 reads only the node pairs (B `node` or `node_local`), the replica pairs (ours against ours on
 another host, with the node referee classes) and the internal pair (GraphQL against the
 native API); the pair roles come from the compare config's `pairs` and target kinds. A pair
@@ -1370,6 +1371,45 @@ The v2 block is also written alone, with the hour and the v1 status, to
 hour and the 23 before it whose files are in `out_dir` (`v1_v2` in the report): `v1/v2 last
 <n> hour(s): agree <a>, differ <d>, no v2 <x>`, and one line per hour where they differ.
 
+### Gate: v1 or v2
+
+`gate` in `hourly-check.toml` picks the verdict that sets `status`, `reasons`, the exit code
+and the wrapper's line; any other value is a config error (exit 2):
+
+- `gate = "v1"` (the default): v1, the stock-based verdict above, gates; v2 is the shadow.
+- `gate = "v2"`: v2 gates; v1 is still computed as the shadow. The compare config then needs
+  no stock pair (`chainweb_data`, `kda_txs`, `graphql_oracle`): with only ours, a peer host and
+  the node, the hour passes on the replica pairs (node as referee), the node pairs, the probes
+  and the golden slice. v1's floor counts node and replica items too, so v1 does not go
+  INCONCLUSIVE just because stock is gone.
+
+Either way the report carries `gate`, `v1` (`status`, `reasons`) and `v2`;
+`hourly-v2-<hour>.json` carries `gate` and `v1_status`, and the `v1_v2` comparison reads v1
+from `v1` (or from `status` in reports written before the key existed). Under `gate = "v2"`
+the summary's first line ends with `gate v2 (v1 shadow <status>)` and lists v1's reasons as
+`v1 shadow reason:`.
+
+Cross-host rules under v2, unchanged by the switch: kda-compare clamps both hosts to their
+common tip, so tip drift is bounded by height. An item equal only after the clamp dropped rows
+(`replica-tip-skew`) or after a re-check at a stable tip (`replica-settled`) is timing: it
+counts as compared and never fails. A peer that did not answer (`peer-error`, a replica
+`b-error` or `oracle-fault`) or that lags the node (`peer-lagging`) is not compared, never a
+difference against ours; enough of them (10% of the items with a replica pair) or a
+differential floor missed makes the hour INCONCLUSIVE (`peer-unavailable`,
+`floor-differential`). A difference the node settles fails and names the host
+(`host-divergence:a` or `host-divergence:peer`); one it cannot settle is `node-undecided`.
+
+Rollout:
+
+1. Parallel day: keep `gate = "v1"` with the stock pairs and add the peer and node pairs
+   (replica `[ours, peer]` for REST and GraphQL, `[ours, "node"]`), `golden_dir` and the
+   probes. v2 runs as the shadow; read `v1/v2 last <n> hour(s)` in the summary (the `v1_v2`
+   block) and adjudicate every hour where they differ.
+2. Set `gate = "v2"`. The wrapper line now ends with `gate=v2` and quiet hours are no longer
+   accepted.
+3. Remove the `["gql", "oracle"]` pair and `[targets.oracle]`, later the `cwd` and `kdatxs`
+   pairs and targets, from the compare config, and run `kda-compare --config <compare config> check-config`.
+
 ### The hourly wrapper
 
 `kdx-hourly-wrap` (installed as `/usr/share/kda-indexer/compare/kdx-hourly-wrap`; the timer runs
@@ -1395,6 +1435,12 @@ example `graphql sampled 60 compared 0`, `deadline hit`, `not_run 12` or `nothin
 reason ends with `INCONCLUSIVE kept: not only the coverage floor`. So a quiet hour is accepted
 only when every kind of traffic was checked: a GraphQL family with no pair (after the oracle is
 removed) shows up as NOT-ACCEPTED, never as a pass.
+
+With `gate = "v2"` in the hourly config there is no acceptance rule (design section 3.2: v2
+tops up quiet hours with golden and probe items, so INCONCLUSIVE always means something was
+unavailable and should alert): every exit 3 stays 3 with the note `INCONCLUSIVE kept: gate
+v2, no acceptance rule`, and the line ends with ` gate=v2` after the `v2=` part. Under
+`gate = "v1"` the line is unchanged.
 
 ## Golden capture
 
