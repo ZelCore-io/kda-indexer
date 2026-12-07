@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `transaction(requestKey)` | the row as the window referee proves an ours-only row ([`decide`]: canonicity by `/poll` and the cut's branch, every selected field, `cmd`, `creationTime`, signers, cross-chain legs, the filter); a `null` answer by `/poll` on the asked chains (the node holds no such tx, or holds it in another block than `blockHash`) |
 //! | `transactions(blockHash)` | the block's canonicity on the cut's branch first (a block off it: unprovable, its rows not refuted as orphans); then every row as above, and the list exact: the request keys of the block's payload, with a complete first page (never for `after`, `before` or `last`); `totalCount` when it is the number of rows listed |
-//! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]), and the list complete only for a complete first page (never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
+//! | `blocksFromHeight` | every row against the canonical header at its height (every selected field, [`crate::graphql_window::block_fields`]; a row of only `chainId` and `height` by the node holding a canonical header there, the rows in ascending height), at most `first` rows (else [`BLOCKS_DEFAULT_PAGE`]), and the list complete only for a complete first page (`hasNextPage` false, or not selected and every pair of the range listed; never for `after`, `before` or `last`) of a range below the node's cut less [`REPLICA_TIP_MARGIN`] of at most [`BLOCKS_PAIRS_MAX`] (chain, height) pairs, on distinct chains (the request's, or the chain graph's when it names none; an empty list unprovable) each in the chain graph for the whole range: every pair listed once, a missing pair a difference only when the node's canonical header there is read (within the read cap) |
 //! | `lastBlockHeight` | the node's highest chain at most [`MAX_TIP_SKEW`] above ours and at most [`LAST_HEIGHT_ABOVE`] below it; a difference is checked again after a short wait |
 //! | `events` in one block (`blockHash`, or `minHeight` = `maxHeight`) | every row as above (`/poll` places it; the event at its index in the canonical block's payload output, never `/poll`'s re-rendering, on name, parameters and `moduleHash`; the block); a block hash off the cut's branch unprovable; the list exact only for a complete first page (never for `after`, `before`, `last` or `first`) of canonical blocks: the node's events of `qualifiedEventName` in each block's payload outputs (coinbase included), by request key and index (by count per request key when rows carry no index; the coinbase by count per chain), each listed once; `totalCount` when it is the number of rows listed |
 //! | `networkInfo` | `networkId`, `nodeChains` and `numberOfChains` against the node's `/info`; `countersOfEachChain` `chainId` against the cut's chains and `blocksCount` against the cut's height less the chain's genesis height, within [`MAX_TIP_SKEW`] below and [`LAST_HEIGHT_ABOVE`] above (a difference checked again after a short wait); every other field unprovable; ours' own "not ready" errors (HTTP 200, every code `NOT_AVAILABLE` or `TIMEOUT`) leave the fields they null open and the rest proven (a provable difference wins), any other error answer is `a-error` |
@@ -81,6 +81,9 @@ const PACT_META: &[&str] = &[
 /// `blocksFromHeight`: the most (chain, height) pairs a range may hold for its completeness to
 /// be checked; a wider range is [`NODE_UNPROVABLE`] before any work.
 pub const BLOCKS_PAIRS_MAX: u64 = 2000;
+/// `blocksFromHeight`: the page ours serves without `first` (or with `first: 0`), stock's
+/// default page; a page lists at most `first` (else this many) rows.
+pub const BLOCKS_DEFAULT_PAGE: u64 = 20;
 /// `blocksFromHeight`: missing pairs named in a difference, at most.
 const MISSING_SAMPLES: usize = 10;
 /// `lastBlockHeight`: ours may stand this many blocks above the node's highest chain (ours may
@@ -150,6 +153,33 @@ pub(crate) fn shape(op: &GqlOp, vars: &Map<String, Value>) -> Option<Shape> {
         "networkInfo" => Shape::NetInfo,
         _ => return None,
     })
+}
+
+/// The (chain, height) of each `blocksFromHeight` edge when every edge selects only `chainId`,
+/// `height` (and `__typename` `Block`, or the edge's `cursor`, no node fact): `None` when any
+/// selects more or a value is unreadable, or there are no edges.
+fn bare_block_rows(edges: &[Value]) -> Option<Vec<(u8, u64)>> {
+    if edges.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(edges.len());
+    for e in edges {
+        let e = e.as_object()?;
+        if e.keys().any(|k| k != "node" && k != "cursor") {
+            return None;
+        }
+        let n = e.get("node")?.as_object()?;
+        let only = n.iter().all(|(k, v)| {
+            k == "chainId" || k == "height" || (k == "__typename" && v.as_str() == Some("Block"))
+        });
+        if !only {
+            return None;
+        }
+        let c = as_u64(n.get("chainId")?).and_then(|c| u8::try_from(c).ok())?;
+        let h = as_u64(n.get("height")?)?;
+        out.push((c, h));
+    }
+    Some(out)
 }
 
 /// Whether an `events` filter names one block (its hash, or one height) and nothing else the
@@ -812,7 +842,26 @@ impl Ctx {
         let Some(edges) = conn.get("edges").and_then(Value::as_array).cloned() else {
             return Err(Fail::unprovable("no edges selected".into()));
         };
-        let p = self.nc_rows(ta, op, vars, root, &edges, st).await;
+        // Rows that select only `chainId` and `height` name no block to prove by hash: each
+        // says "a block at (chain, height)", proven below by the node's canonical header there.
+        let bare = bare_block_rows(&edges);
+        let p = match &bare {
+            Some(rows) => RowsProof {
+                // The same order rule as a full row's: ascending height, in edge order.
+                refuted: if rows.windows(2).any(|x| x[0].1 > x[1].1) {
+                    vec!["ours is not in ascending height order".into()]
+                } else {
+                    Vec::new()
+                },
+                open: Vec::new(),
+                rows: rows
+                    .iter()
+                    .map(|(c, h)| (Some(*c), Some(*h), None, false))
+                    .collect(),
+                idx: vec![None; rows.len()],
+            },
+            None => self.nc_rows(ta, op, vars, root, &edges, st).await,
+        };
         Self::nc_rows_result(&p, cut, "/data/blocksFromHeight/edges")?;
         if !extra.is_empty() {
             return Err(Fail::unprovable(format!(
@@ -839,11 +888,40 @@ impl Ctx {
                     .into(),
             ));
         }
-        if conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) != Some(&Value::Bool(false)) {
-            return Err(Fail::unprovable(
-                "the page is cut or `hasNextPage` is not selected".into(),
+        // The page ours serves: `first`, else (absent, null or 0) the default page. More rows
+        // than that is a difference; a range longer than the page is never listed whole on it.
+        let page = match arg_value(op, root, vars, "first") {
+            None => BLOCKS_DEFAULT_PAGE,
+            Some(v) => match as_u64(&v) {
+                Some(0) => BLOCKS_DEFAULT_PAGE,
+                Some(n) => n,
+                None => return Err(Fail::unprovable(format!("unreadable `first` {v}"))),
+            },
+        };
+        if edges.len() as u64 > page {
+            let d = vec![entry(
+                "/data/blocksFromHeight/edges",
+                DiffKind::Extra,
+                Some(json!(edges.len())),
+                Some(json!(page)),
+            )];
+            return Err(Fail::Class(
+                NODE_DIFF,
+                d,
+                format!("ours lists {} rows on a page of {page}", edges.len()),
             ));
         }
+        // `hasNextPage` true: the page is cut. Not selected: the page may be cut, so the range's
+        // completeness is proven only when ours lists every (chain, height) pair of it (below).
+        let next_unknown = match conn.get("pageInfo").and_then(|p| p.get("hasNextPage")) {
+            Some(Value::Bool(false)) => false,
+            None => true,
+            Some(_) => {
+                return Err(Fail::unprovable(
+                    "the page is cut (`hasNextPage` true) or `hasNextPage` is null".into(),
+                ))
+            }
+        };
         // The chains, once each, every one in the chain graph for the whole range.
         let graph_start = self.graph.chains_at(start);
         let graph_end = self.graph.chains_at(end);
@@ -916,6 +994,30 @@ impl Ctx {
                     format!("ours lists chain {c} height {h} outside the range or twice"),
                 ));
             }
+        }
+        // A bare row (`chainId` and `height` only) is proven by the node's canonical header at
+        // its pair; one the node holds no header for is not proven (never a difference here).
+        if bare.is_some() {
+            for (c, h) in &seen {
+                match self.h7_canonical(*c, *h, st).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(Fail::unprovable(format!(
+                            "chain {c} height {h}: the node holds no canonical header"
+                        )))
+                    }
+                    Err(w) => return Err(Fail::Class(open_class(&w), Vec::new(), w)),
+                }
+            }
+        }
+        // Without `hasNextPage` a missing pair may be on a next page: no difference, unproven.
+        // Every pair listed (each distinct, in range, proven above) is the whole range.
+        let listed = seen.len() as u128;
+        if next_unknown && listed < pairs {
+            return Err(Fail::unprovable(format!(
+                "`hasNextPage` is not selected and ours lists {listed} of the range's {pairs} \
+                 (chain, height) pairs: the page may be cut"
+            )));
         }
         // Each missing pair is a difference only once the node's canonical header there is
         // read (within the read cap); counted, never collected beyond the samples.
