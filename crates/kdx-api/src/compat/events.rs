@@ -183,7 +183,8 @@ impl Iterator for Merge<'_> {
 }
 
 /// One side of an [`Intersect`]: the newest-first merge of `(fam, e)` lists for `e` in
-/// `ents`, and how many keys it skipped in a row (past [`LEAP`] it re-seeks).
+/// `ents`, and `run`, how many keys it has dropped since its last match or re-seek (the
+/// other side advancing does not reset it; past [`LEAP`] it re-seeks).
 struct Side<'v> {
     fam: Family,
     ents: Vec<u64>,

@@ -98,7 +98,12 @@ fn tx_events(chain: u8, height: u32, i: usize) -> Vec<Value> {
         3 => vec![yield_ev("X_YIELD", &c, &b), yield_ev("X_YIELD", &a, &c)],
         // A rare module naming the busy account `a` (frozen h3, hot h8), and at h2 and h7 an
         // output with no JSON value form (`unrepresentable`): no event of it is readable.
-        4 if height == 3 || height == 8 => vec![ev("free.rare", "EVT", json!([a]))],
+        // A name that exists only in hot data (hot h8): no frozen range holds it.
+        4 if height == 8 => vec![
+            ev("free.rare", "EVT", json!([a])),
+            ev("free.hot", "HOT_ONLY", json!(["hot"])),
+        ],
+        4 if height == 3 => vec![ev("free.rare", "EVT", json!([a]))],
         4 if unrepresentable(height) => vec![ev("free.m", "EVT", json!([a]))],
         _ => vec![],
     }
@@ -504,6 +509,105 @@ fn pattern_matching_no_name_answers_empty_without_walking() {
     let (old, n_old) = fetch(&v, &q, &p, false);
     assert!(old.rows.is_empty());
     assert!(n_old > 0, "the module walk reads the module's txs");
+}
+
+/// The seek and the module walk give the same pages for `q` (rows and `next` tokens, at
+/// two page sizes), and return the rows.
+fn same_as_walk(v: &View, q: &[(&str, String)]) -> Vec<Value> {
+    for limit in [1, 250] {
+        let new = walk(v, q, limit, (None, None), true);
+        let old = walk(v, q, limit, (None, None), false);
+        assert_eq!(new, old, "{q:?} at limit {limit}");
+    }
+    walk(v, q, 250, (None, None), true)
+        .into_iter()
+        .flat_map(|(rows, _)| rows)
+        .collect()
+}
+
+/// `Like` is case-sensitive on names: `x_yield` matches nothing in `pact` on either path.
+#[test]
+fn lowercase_pattern_name_matches_nothing_on_both_paths() {
+    let (_d, store) = store();
+    let v = view(&store);
+    let q = [
+        ("name", "x_yield".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    assert!(same_as_walk(&v, &q).is_empty());
+    // The upper-case spelling does match, so the empty answer is not a fixture accident.
+    let up = [
+        ("name", "X_YIELD".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    assert!(!same_as_walk(&v, &up).is_empty());
+}
+
+/// An event's name is module-qualified (`free.m.EVT`), and a pattern may spell the module into
+/// it (`m.EV_`, with the dot): the lookup matches it as the module walk does.
+#[test]
+fn pattern_crossing_the_module_dot_matches_like_the_walk() {
+    let (_d, store) = store();
+    let v = view(&store);
+    for name in ["m.EV_", "free.m.EV_", "m.EVT", "%.EVT"] {
+        let q = [
+            ("name", name.to_string()),
+            ("modulename", "free.m".to_string()),
+        ];
+        let rows = same_as_walk(&v, &q);
+        assert!(!rows.is_empty(), "{name}");
+        assert!(rows
+            .iter()
+            .all(|r| r["name"].as_str().unwrap().starts_with("free.m.EVT")));
+    }
+    // A pattern whose dot part matches nothing answers empty on both paths.
+    let q = [
+        ("name", "m.NOPE_".to_string()),
+        ("modulename", "free.m".to_string()),
+    ];
+    assert!(same_as_walk(&v, &q).is_empty());
+}
+
+/// A name that exists only in hot heights (no frozen range holds it) is found by the lookup,
+/// by exact name and by pattern.
+#[test]
+fn name_seen_only_in_hot_data_is_found() {
+    let (_d, store) = store();
+    let v = view(&store);
+    for name in ["HOT_ONLY", "HOT_ON_Y", "HOT%"] {
+        let q = [
+            ("name", name.to_string()),
+            ("modulename", "free.hot".to_string()),
+        ];
+        let rows = same_as_walk(&v, &q);
+        assert!(!rows.is_empty(), "{name} is in the hot tail");
+        assert!(rows.iter().all(|r| r["height"].as_u64() == Some(8)));
+    }
+}
+
+/// A `next` token from another query, sent where no name matches: the lookup answers empty
+/// with no `next`, as the module walk does.
+#[test]
+fn stale_next_token_with_no_matching_name_answers_empty() {
+    let (_d, store) = store();
+    let v = view(&store);
+    let live = [
+        ("name", "X_YIELD".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    let first = fetch(&v, &live, &pg(1, 0, None, (None, None)), true).0;
+    let token = first.next.expect("a second page exists");
+    let q = [
+        ("name", "NOPE_X".to_string()),
+        ("modulename", "pact".to_string()),
+    ];
+    let p = pg(100, 0, Some(token), (None, None));
+    let (new, n_new) = fetch(&v, &q, &p, true);
+    let (old, _) = fetch(&v, &q, &p, false);
+    assert!(new.rows.is_empty() && new.next.is_none());
+    assert_eq!(n_new, 0);
+    assert_eq!(new.rows, old.rows);
+    assert_eq!(new.next, old.next);
 }
 
 /// More matching names than the cap: the module's list is walked as before, same answer.

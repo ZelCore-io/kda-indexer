@@ -265,6 +265,35 @@ kda-indexer -c <config> reconcile-counts      # [--threads N] [--data-dir D]
 systemctl start kda-indexer-<network>
 ```
 
+**Which offline commands clear the markers.** Opening the store clears nothing; only these
+writes do (each logs `readiness marker cleared`, or `the counts do not follow the hot store`
+(row counts) or `the counters do not follow the hot store` (chain counters) for a stale
+stamp). With the marker cleared, GraphQL `totalCount` walks the lists and
+`countersOfEachChain` answers `NOT_AVAILABLE` until `reconcile-counts` (about 35 minutes on
+mainnet) has run, so run it before starting the service again. Rows marked "and holders"
+also clear the module-holders marker: run `reconcile-holders` as well.
+
+| Command | Row-count marker | Chain-counter marker |
+| --- | --- | --- |
+| `segments add-index` (not `--dry-run`) | cleared | kept |
+| `hot drop-family` | cleared | kept |
+| `rebuild-range` (not `--dry-run`) | cleared | cleared (and holders) |
+| `backfill` | cleared only when the hot store does not match the manifest at a resume (unless the range's stored counts can be subtracted), and for a tx whose output does not render | same, except for the render case |
+| `backfill --from H` with H above 0, into a new data dir | as the row above | cleared (and holders) |
+| `run --start-height` (a partial store) | kept | cleared (and holders) |
+| `unwind`, `run`, `tail` | cleared if the stored counts do not follow the hot tips or `next_txnum`, or if an undone tx has no hot record (`undone tx has no hot record`) | same rule |
+| `reconcile-counts` | cleared first, set last | cleared first, set last, except on a partial store (below) |
+
+- `reconcile-counts --check` returns before it clears anything. A `reconcile-counts` run that
+  is interrupted leaves both markers cleared: run it again.
+- On a partial store (`run --start-height`, or `backfill --from H` with H above 0)
+  `reconcile-counts` restores only the row counts. It never sets the chain-counter marker
+  again, so `countersOfEachChain` stays `NOT_AVAILABLE` by design: a store without history
+  below H has no all-time counters.
+- `reconcile-balances` and `reconcile-holders` do not touch the row-count or chain-counter
+  markers. After any command marked "cleared" above, check with `reconcile-counts --check` or
+  the service's startup log, and run `reconcile-counts`.
+
 - It clears the marker first, reads every frozen record on `--threads` workers (default
   `[balances] history_walk_threads`, else the cores less 2), then the hot records, rebuilds
   the whole table and sets the marker last. It takes the data-dir lock, so the service must
@@ -416,6 +445,13 @@ It removes the family-7 rows, their undo ops and `Meta ptok_hot` (the opt-in). I
 package also lacks the sender index, run `hot drop-family sndr` too (next section). Going
 forward again: install the new package and run `segments add-index --only ptok`.
 
+**Rolled back without the drop, then forward again.** An older binary does not write family-7
+rows for the blocks it applies, while `Meta ptok_hot` still says 1, so the new binary would
+trust a hot tail with gaps. After such a rollback, run `segments add-index --only ptok` again
+before starting the new unit: the hot pass re-adds the rows and re-sets the marker. (If the
+older freezer met a family-7 row it stopped with `posting family`; `hot drop-family ptok`
+with the new binary gets it freezing again.)
+
 ## Rolling back to a build without the sender index
 
 A build with the sender index writes the `sndr` posting family (family 6, the txs an account sent;
@@ -431,7 +467,7 @@ kda-indexer -c /opt/coins/kda-indexer/mainnet01/config/mainnet01.toml hot drop-f
 It takes the data-dir lock and runs one write txn: it deletes every `TailPostings` row of
 family 6, strips the matching `UndoOp::Posting` ops from the `Undo` rows (so an unwind by the
 old binary finds nothing it does not know) and deletes `Meta sndr_hot`. It prints the counts.
-Only `sndr` can be dropped; the required families are refused. A data dir without a hot
+Only the optional families `sndr` and `ptok` can be dropped; the required ones are refused. A data dir without a hot
 store is refused (exit 1); nothing is created. Then install the old package and start the
 unit.
 
