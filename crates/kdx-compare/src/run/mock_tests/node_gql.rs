@@ -440,6 +440,99 @@ async fn t6a_blocks_no_page_info_with_a_missing_pair_is_unprovable() {
 }
 
 #[tokio::test]
+async fn t6a_blocks_no_page_info_out_of_order_is_a_difference() {
+    // Bare rows keep the order rule of full rows: ascending height.
+    let a = same(bl_answer_no_page(&[101, 100]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("ascending height order"), "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_no_page_info_bad_rows_are_differences() {
+    // A row on a chain not asked.
+    let mut a = bl_answer_no_page(&[100, 101]);
+    a["data"]["blocksFromHeight"]["edges"][1]["node"]["chainId"] = json!("1");
+    let o = case(
+        Some(bl_node(200)),
+        same(a),
+        BL_DOC_NO_PAGE,
+        range(Some(101)),
+    )
+    .await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A row above the range.
+    let a = same(bl_answer_no_page(&[100, 101, 102]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    // A pair listed twice after the whole range.
+    let a = same(bl_answer_no_page(&[100, 101, 101]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_bare_rows_with_a_next_page_are_unprovable() {
+    let doc = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!]) \
+        { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds) \
+        { pageInfo { hasNextPage } edges { node { chainId height } } } }";
+    let mut a = bl_answer_no_page(&[100, 101]);
+    a["data"]["blocksFromHeight"]["pageInfo"] = json!({"hasNextPage": true});
+    let o = case(Some(bl_node(200)), same(a), doc, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(note(&o).contains("`hasNextPage` true"), "{}", note(&o));
+}
+
+/// The crawl with a page size.
+const BL_DOC_FIRST: &str = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!], \
+    $first: Int) { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, \
+    chainIds: $chainIds, first: $first) { edges { node { chainId height } } } }";
+
+#[tokio::test]
+async fn t6a_blocks_more_rows_than_the_page_is_a_difference() {
+    let mut vars = range(Some(101));
+    vars["first"] = json!(1);
+    // Both pairs on a page of 1: more than ours serves.
+    let a = same(bl_answer_no_page(&[100, 101]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_FIRST, vars.clone()).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("2 rows on a page of 1"), "{}", note(&o));
+    // The correct page of 1: the range is longer than the page, unprovable.
+    let a = same(bl_answer_no_page(&[100]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_FIRST, vars.clone()).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // The same with `hasNextPage: false` and full rows.
+    let doc = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!], $first: Int) \
+        { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds, \
+        first: $first) { pageInfo { hasNextPage } edges { node { hash height chainId } } } }";
+    let a = same(bl_answer(&[("H100", 100), ("H101", 101)]));
+    let o = case(Some(bl_node(200)), a, doc, vars).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_more_rows_than_the_default_page_is_a_difference() {
+    let mut node = bl_node(200);
+    for h in 100..=130 {
+        node.canon.insert((0, h), format!("H{h}"));
+    }
+    let heights: Vec<u64> = (100..=121).collect();
+    // 22 pairs without `first`: the default page is 20.
+    let a = same(bl_answer_no_page(&heights));
+    let o = case(Some(node.clone()), a, BL_DOC_NO_PAGE, range(Some(121))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+    assert!(note(&o).contains("22 rows on a page of 20"), "{}", note(&o));
+    // The correct default page: 20 of the 22, unprovable.
+    let a = same(bl_answer_no_page(&heights[..20]));
+    let o = case(Some(node.clone()), a, BL_DOC_NO_PAGE, range(Some(121))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // 20 pairs in a range of 20: the whole range, a match.
+    let a = same(bl_answer_no_page(&heights[..20]));
+    let o = case(Some(node), a, BL_DOC_NO_PAGE, range(Some(119))).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+}
+
+#[tokio::test]
 async fn t6a_blocks_node_down() {
     let a = same(bl_answer(&[("H100", 100)]));
     let o = case(None, a, BL_DOC, range(Some(100))).await;

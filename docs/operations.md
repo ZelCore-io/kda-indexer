@@ -844,8 +844,10 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    read cap. A `blocksFromHeight` page that does not select `hasNextPage` is complete only
    when it lists every (chain, height) pair of the range (else `node-unprovable`, never a
    difference), and a row that selects only `chainId` and `height` (the explorers' range
-   crawl) is proven by the node's canonical header at that pair. `transactions(blockHash)` on a block off the node's canonical branch is
-   `node-unprovable`. A tx row's `goodResult` and `badResult`, and a `/v1/txs` row's `result`
+   crawl) is proven by the node's canonical header at that pair. Either way the rows must be
+   in ascending height and number at most `first` (20 without it); more rows than the page,
+   or a row out of order, is a difference. `transactions(blockHash)` on a block off the
+   node's canonical branch is `node-unprovable`. A tx row's `goodResult` and `badResult`, and a `/v1/txs` row's `result`
    and `success` (`node-rows`), are checked against the block payload's output for the key,
    its bytes recomputed up to the canonical header's `payloadHash`, never against `/poll`:
    for older txs `/poll` re-renders the result lossily (a guard argument without `refInfo`; a
