@@ -267,9 +267,11 @@ systemctl start kda-indexer-<network>
 
 **Which offline commands clear the markers.** Opening the store clears nothing; only these
 writes do (each logs `readiness marker cleared`, or `the counts do not follow the hot store`
-for a stale stamp). With the marker cleared, GraphQL `totalCount` walks the lists and
+(row counts) or `the counters do not follow the hot store` (chain counters) for a stale
+stamp). With the marker cleared, GraphQL `totalCount` walks the lists and
 `countersOfEachChain` answers `NOT_AVAILABLE` until `reconcile-counts` (about 35 minutes on
-mainnet) has run, so run it before starting the service again:
+mainnet) has run, so run it before starting the service again. Rows marked "and holders"
+also clear the module-holders marker: run `reconcile-holders` as well.
 
 | Command | Row-count marker | Chain-counter marker |
 | --- | --- | --- |
@@ -277,13 +279,20 @@ mainnet) has run, so run it before starting the service again:
 | `hot drop-family` | cleared | kept |
 | `rebuild-range` (not `--dry-run`) | cleared | cleared (and holders) |
 | `backfill` | cleared only when the hot store does not match the manifest at a resume (unless the range's stored counts can be subtracted), and for a tx whose output does not render | same, except for the render case |
+| `backfill --from H` with H above 0, into a new data dir | as the row above | cleared (and holders) |
 | `run --start-height` (a partial store) | kept | cleared (and holders) |
-| `unwind`, `run`, `tail` | cleared only if the stored counts do not follow the hot tips or `next_txnum` | same rule |
-| `reconcile-counts` | cleared first, set last | cleared first, set last |
+| `unwind`, `run`, `tail` | cleared if the stored counts do not follow the hot tips or `next_txnum`, or if an undone tx has no hot record (`undone tx has no hot record`) | same rule |
+| `reconcile-counts` | cleared first, set last | cleared first, set last, except on a partial store (below) |
 
-`reconcile-balances` and `reconcile-holders` do not touch the row-count or chain-counter
-markers. After any command marked "cleared" above, check with `reconcile-counts --check` or
-the service's startup log, and run `reconcile-counts`.
+- `reconcile-counts --check` returns before it clears anything. A `reconcile-counts` run that
+  is interrupted leaves both markers cleared: run it again.
+- On a partial store (`run --start-height`, or `backfill --from H` with H above 0)
+  `reconcile-counts` restores only the row counts. It never sets the chain-counter marker
+  again, so `countersOfEachChain` stays `NOT_AVAILABLE` by design: a store without history
+  below H has no all-time counters.
+- `reconcile-balances` and `reconcile-holders` do not touch the row-count or chain-counter
+  markers. After any command marked "cleared" above, check with `reconcile-counts --check` or
+  the service's startup log, and run `reconcile-counts`.
 
 - It clears the marker first, reads every frozen record on `--threads` workers (default
   `[balances] history_walk_threads`, else the cores less 2), then the hot records, rebuilds

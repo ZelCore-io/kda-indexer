@@ -581,9 +581,7 @@ fn name_seen_only_in_hot_data_is_found() {
         ];
         let rows = same_as_walk(&v, &q);
         assert!(!rows.is_empty(), "{name} is in the hot tail");
-        assert!(rows
-            .iter()
-            .all(|r| r["height"].as_u64().unwrap() == 8 || r["height"].is_null()));
+        assert!(rows.iter().all(|r| r["height"].as_u64() == Some(8)));
     }
 }
 
