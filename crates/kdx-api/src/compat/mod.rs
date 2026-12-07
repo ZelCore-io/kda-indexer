@@ -392,6 +392,13 @@ pub trait RowSource {
 pub enum Candidates<'v> {
     /// TxKeys newest first (posting lists), grouped by height here.
     Keys(std::iter::Peekable<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>),
+    /// Like `Keys`, for keys that are every row only from height `done` up (a capped code
+    /// search): when they run out, the page ends with a height-done token at `done` and
+    /// `truncated`, so the answer never skips a lower row.
+    CutKeys {
+        keys: std::iter::Peekable<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>,
+        done: u32,
+    },
     /// Every tx of every height from `next` down to `floor` (bounded scan).
     Scan { next: Option<u32>, floor: u32 },
 }
@@ -477,11 +484,15 @@ pub fn collect_page(
     let no_block = BlockRecord::default();
     let mut blocks: BTreeMap<(u8, u32), BlockRecord> = BTreeMap::new();
     let hide = !src.lists_genesis();
+    let cut_at = match &cands {
+        Candidates::CutKeys { done, .. } => Some(*done),
+        _ => None,
+    };
     loop {
         view.check_deadline()?;
         // One height's txs.
         let (h, txs): (u32, Vec<TxRecord>) = match &mut cands {
-            Candidates::Keys(it) => {
+            Candidates::Keys(it) | Candidates::CutKeys { keys: it, .. } => {
                 if let Some(l) = scan {
                     if progressed && Instant::now() >= l.until {
                         if let Some(Ok(k)) = it.peek() {
@@ -497,7 +508,19 @@ pub fn collect_page(
                         }
                     }
                 }
-                let Some(first) = it.next() else { break };
+                let Some(first) = it.next() else {
+                    if let Some(done) = cut_at {
+                        // Every height from `done` up is listed; the lower ones are not.
+                        let owed = u16::try_from(skip).unwrap_or(u16::MAX);
+                        let next = Cursor::height_done(view, done, SUB_HEIGHT_DONE, owed)?;
+                        return Ok(Page {
+                            rows: out,
+                            next: Some(next),
+                            truncated: true,
+                        });
+                    }
+                    break;
+                };
                 let first = first?;
                 let h = first.height();
                 let mut keys = vec![first];

@@ -10,7 +10,11 @@
 //! truncated; with no hit, or no 3-character run, the bounded newest-first scan runs
 //! (`search.max_scan_heights`, `search.timeout_ms`). Either path answers what it found with
 //! `X-Search-Truncated: true` when the deadline or a cap cut it, plus `Chainweb-Next` when
-//! there is more to read.
+//! there is more to read. A cut ends at a whole height, never inside the listed range: when
+//! the candidate cap leaves bodies out, the index hits are served only above
+//! `complete_above` (the highest height a left-out body can reach) and the page ends with a
+//! height-done token there; when that leaves no height (the window reaches the upper
+//! expansion window, where any body can have a tx), the bounded scan answers.
 //! Genesis-block txs are listed, as chainweb-data does (6E-F); the other compat list routes
 //! hide them. chainweb-data also matches `cont` txs through their initial tx's code; this route does
 //! not (allowlist class `search-cont-history`).
@@ -63,6 +67,11 @@ pub const PACT_CAP: usize = 1_000;
 /// `X-Search-Truncated: true`. With no index hit, or no 3-character run, a bounded
 /// newest-first scan runs (`search.max_scan_heights`, `search.timeout_ms`). A cut
 /// answer carries `X-Search-Truncated: true` and, when there is more, `Chainweb-Next`.
+/// A cut never leaves a hole: the answer lists every match from its first row's height
+/// down to the height where it stops (a whole height), and `Chainweb-Next` resumes below
+/// that height. When more code bodies match than the candidate cap (`search.max_candidates`)
+/// admits, the index serves only the heights the bodies it kept cover completely, and the
+/// bounded scan answers when no height is covered (as near the tip).
 /// Genesis transactions are listed here (the other list routes hide them). Difference from
 /// chainweb-data: its `cont` transactions also match through the initial code of their
 /// defpact; here they do not. The route takes one slot of the search gate (`503` when
@@ -90,7 +99,7 @@ pub const PACT_CAP: usize = 1_000;
         (status = 200, description = "Transaction summaries", body = Vec<TxSummary>, content_type = "application/json",
             headers(
                 ("Chainweb-Next" = String, description = "Token of the next page (`search` only); absent on the last page."),
-                ("X-Search-Truncated" = String, description = "`true` when the scan deadline or a cap cut the answer short, or the code index served hits that may not be every match (fallback mode, lag)."),
+                ("X-Search-Truncated" = String, description = "`true` when the scan deadline or a cap cut the answer short, or the code index served hits that may not be every match (fallback mode, lag). A cut answer ends at a whole height: every match above it is listed, and `Chainweb-Next` resumes below it."),
             )),
         (status = 400, description = "Both `search` and `pactid`, a parameter that does not parse, a pattern that is too long or has too many `%`, `offset` above 10,000, `next` with `offset`, or an invalid `next`", body = String, content_type = "text/plain"),
         (status = 404, description = "`You must specify a search string`: neither `search` nor `pactid`", body = String, content_type = "text/plain"),
@@ -205,11 +214,14 @@ impl RowSource for Summaries {
 
 /// What the code index offers for a pattern.
 pub enum IndexPath {
-    /// Verified candidate bodies, and whether the candidate cap cut them.
+    /// Verified candidate bodies.
     Hits {
         hits: Vec<CodeHit>,
         rebuilt_through: Option<u32>,
-        capped: bool,
+        /// Set when the candidate cap or a deadline left bodies out: the hits are every
+        /// match only at heights above this one (`kdx_search::Candidates::complete_above`,
+        /// clamped to u32).
+        complete_above: Option<u32>,
         /// The index trails the tip or is marked stale (see `search::lagging`).
         lagging: bool,
         /// The index holds every body the pattern can match (`search::index_covers`), read
@@ -224,13 +236,16 @@ pub enum IndexPath {
 
 /// Ask the code index for `raw` with heights `min..=max`. The hits are verified; whether
 /// they are every match is the caller's call (`lagging`, and `search::index_covers` for a
-/// fallback-mode index that leaves short bodies out).
+/// fallback-mode index that leaves short bodies out). `complete_only`: the caller serves
+/// only complete heights, so the index gives up without verifying once none can be
+/// (`kdx_search::Searcher::complete_candidates`), leaving the budget to the scan.
 pub fn index_path(
     view: &View,
     ctx: &SearchCtx,
     raw: &str,
     (min, max): (Option<u32>, Option<u32>),
     until: Instant,
+    complete_only: bool,
 ) -> IndexPath {
     let Some(s) = ctx.index.get() else {
         return IndexPath::None;
@@ -254,7 +269,13 @@ pub fn index_path(
         hi: max.map_or(u64::MAX, u64::from),
         upper_from: u64::from(view.code_upper_from(s.manifest.rebuilt_through_height)),
     };
-    match s.candidates(&Like::new(raw), w, until) {
+    let like = Like::new(raw);
+    let found = if complete_only {
+        s.complete_candidates(&like, w, until)
+    } else {
+        s.candidates(&like, w, until)
+    };
+    match found {
         Ok(c) => {
             if c.truncated {
                 rejected("cap");
@@ -271,7 +292,7 @@ pub fn index_path(
                     })
                     .collect(),
                 rebuilt_through: s.manifest.rebuilt_through_height,
-                capped: c.truncated,
+                complete_above: c.complete_above.map(clamp),
                 lagging,
                 covers,
             }
@@ -334,7 +355,10 @@ pub fn search_page(view: &View, ctx: &SearchCtx, raw: &str, pg: &Paging) -> ApiR
     // a fallback index leaves out).
     // `covers` and the hits come from one index snapshot (`index_path`), so a swap between
     // two reads can never serve fallback hits without the truncated mark.
-    let path = index_path(view, ctx, raw, (pg.min_height, max_h), until);
+    // Only complete heights are served: a capped pattern whose window reaches the upper
+    // expansion window (no maxheight, or one near the tip) goes to the scan without
+    // verifying any body, so the scan keeps the whole budget (PR #145 review, H1).
+    let path = index_path(view, ctx, raw, (pg.min_height, max_h), until, true);
     let (partial, no_hits) = match &path {
         IndexPath::Hits {
             hits,
@@ -349,11 +373,8 @@ pub fn search_page(view: &View, ctx: &SearchCtx, raw: &str, pg: &Paging) -> ApiR
         }
         _ => (false, false),
     };
-    // Out of time already: the scan could not read a height either.
-    if partial && no_hits && Instant::now() >= until {
-        rejected("timeout");
-        return Ok(empty(true));
-    }
+    // With no usable hits the scan answers, even out of time: it reads at least one height,
+    // so a truncated page always carries a token (never an empty last page mid-history).
     let path = if partial && no_hits {
         IndexPath::None
     } else {
@@ -384,11 +405,22 @@ fn scan_or_hits(
         IndexPath::Hits {
             hits,
             rebuilt_through,
-            capped,
+            complete_above,
             ..
         } => {
+            // The cap (or a deadline) left bodies out: they cannot have a tx above
+            // `complete_above`, so the hits are served from there up and the page ends
+            // with a height-done token at that boundary, never with a hole below a row it
+            // lists. When no height is complete (the window reaches the upper expansion
+            // window, where any body can have a tx) the bounded scan answers instead.
+            let tip = view.max_data_height()?.unwrap_or(0);
+            let top = max_h.map_or(tip, |m| m.min(tip));
+            let min_h = pg.min_height.unwrap_or(0);
+            if complete_above.is_some_and(|a| a >= top) {
+                return scan_or_hits(view, raw, pg, IndexPath::None, false, max_h, limits);
+            }
             let q = PostingQuery {
-                min_height: pg.min_height,
+                min_height: complete_above.map_or(pg.min_height, |a| Some(min_h.max(a + 1))),
                 max_height: max_h,
                 chain: None,
                 before: None,
@@ -396,6 +428,16 @@ fn scan_or_hits(
             // Starting the walks and reading rows each get half of what is left of the
             // request deadline (at least the search budget).
             let (keys, cut) = view.code_txs(&hits, rebuilt_through, q, half_left(view))?;
+            if cut.is_some() {
+                rejected("timeout");
+            }
+            // Walks not started bound the complete range the same way.
+            let below = complete_above.max(cut);
+            // The scan reads at least one height even out of time, so its page ends or
+            // carries a token.
+            if below.is_some_and(|b| b >= top) {
+                return scan_or_hits(view, raw, pg, IndexPath::None, false, max_h, limits);
+            }
             let mut src = Summaries {
                 like: None,
                 hashes: Some(hits.iter().map(|h| h.hash).collect()),
@@ -404,27 +446,32 @@ fn scan_or_hits(
                 until: until.max(half_left(view)),
                 ..limits
             };
-            let mut page = collect_page(
-                view,
-                Candidates::Keys(keys.peekable()),
-                &mut src,
-                pg,
-                Some(rows),
-            )?;
-            if page.truncated || cut {
+            // Only a boundary above `minheight` leaves rows unlisted.
+            let cands = match below.filter(|&b| b >= min_h) {
+                Some(b) => {
+                    let keys: Box<dyn Iterator<Item = ApiResult<TxKey>> + '_> = Box::new(
+                        keys.take_while(move |k| k.as_ref().map_or(true, |k| k.height() > b)),
+                    );
+                    Candidates::CutKeys {
+                        keys: keys.peekable(),
+                        done: b + 1,
+                    }
+                }
+                None => Candidates::Keys(keys.peekable()),
+            };
+            let mut page = collect_page(view, cands, &mut src, pg, Some(rows))?;
+            if page.truncated && cut.is_none() && below.is_none() {
                 rejected("timeout");
             }
-            page.truncated |= capped || cut || partial;
+            page.truncated |= partial;
             if partial && page.rows.is_empty() && page.next.is_none() {
-                if Instant::now() >= until {
-                    return Ok(empty(true));
-                }
                 return scan_or_hits(view, raw, pg, IndexPath::None, false, max_h, limits);
             }
             Ok(page)
         }
-        // Nothing found in time: no token (it would repeat the same query).
-        IndexPath::Timeout => Ok(empty(true)),
+        // The index ran out of time: the scan answers (at least one height, so a truncated
+        // page carries a token).
+        IndexPath::Timeout => scan_or_hits(view, raw, pg, IndexPath::None, false, max_h, limits),
         IndexPath::None => {
             let floor = store_floor(view).max(pg.min_height.unwrap_or(0));
             let top = match (view.max_data_height()?, max_h) {
@@ -438,6 +485,17 @@ fn scan_or_hits(
             let mut src = Summaries {
                 like: Some(Like::new(raw)),
                 hashes: None,
+            };
+            // Out of the search budget already (the index spent it): read one height anyway,
+            // within the request deadline, so a truncated page always carries a token and
+            // paging moves on (an empty truncated page with no token ends paging mid-history).
+            let limits = if Instant::now() >= until {
+                ScanLimits {
+                    max_heights: 1,
+                    until: view.deadline,
+                }
+            } else {
+                limits
             };
             let page = collect_page(
                 view,
@@ -876,7 +934,402 @@ mod tests {
             ..super::super::SearchSettings::default()
         };
         let ctx = SearchCtx::new(settings, Some(kdx_search::search_dir(d.path())));
+        // The scan still reads one height, so the truncated page carries a token (an empty
+        // truncated page with no token would end a client's paging mid-history).
         let page = search_page(&view, &ctx, "zzz-nothing", &paging(None, None)).unwrap();
-        assert!(page.next.is_none() && page.rows.is_empty());
+        assert!(page.rows.is_empty());
+        assert!(!page.truncated || page.next.is_some());
+    }
+
+    /// Three popular bodies used at heights 10 and 40 (chains 0..=2), and one unique body
+    /// per height 11..=39 (chain 3): every body matches `dex.swap`. With a small candidate
+    /// cap the popular bodies (newest `last_h`) used to crowd out the unique ones, leaving a
+    /// hole between the rows of 40 and those of 10.
+    fn crowded() -> Vec<IndexedBlock> {
+        let mut bs = Vec::new();
+        for c in 0..3u8 {
+            let code = format!("(free.dex.swap \"pool-{c}\")");
+            bs.push(block(c, 10, &code));
+            bs.push(block(c, 40, &code));
+        }
+        for h in 11..40u32 {
+            bs.push(block(3, h, &format!("(free.dex.swap \"once-{h}\")")));
+        }
+        bs.sort_by_key(|b| b.block.height);
+        bs
+    }
+
+    /// The hot store of `blocks` with a complete code index built over them.
+    fn full_index(blocks: &[IndexedBlock]) -> (tempfile::TempDir, Arc<Store>) {
+        let d = tempfile::tempdir().unwrap();
+        let g = Geometry {
+            max_gb: 1,
+            growth_mb: 16,
+        };
+        let hot = Arc::new(HotStore::open(&d.path().join("hot"), g).unwrap());
+        {
+            let mut w = hot.rw().unwrap();
+            w.set_meta(kdx_hot::env::meta::NETWORK, b"mainnet01")
+                .unwrap();
+            let mut dict = HotDict::load(&w).unwrap();
+            for b in blocks {
+                kdx_hot::tail::apply(&mut w, b, &mut dict).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let o = kdx_search::BuildOpts {
+            data_dir: d.path().to_path_buf(),
+            mode: kdx_search::ModeSel::Full,
+            threads: 1,
+            heap_mb: 64,
+            trial_docs: 0,
+            stop: Default::default(),
+        };
+        kdx_search::rebuild(&o, &hot).unwrap();
+        let store = Arc::new(Store::open(hot, d.path()).unwrap());
+        (d, store)
+    }
+
+    /// [`crowded`] with heights 10..=40 in frozen ranges of 4 heights (segments) and one
+    /// non-matching block at 41 in the hot store, the code index built over both: the upper expansion
+    /// window starts at the hot floor (41), so a window up to 40 ranks bodies by their real
+    /// `last_h` and the index answers complete heights (`complete_above`) for real.
+    fn segmented_index() -> (tempfile::TempDir, Arc<Store>) {
+        let d = tempfile::tempdir().unwrap();
+        let g = Geometry {
+            max_gb: 1,
+            growth_mb: 16,
+        };
+        let hot = Arc::new(HotStore::open(&d.path().join("hot"), g).unwrap());
+        let segdir = d.path().join("segments");
+        let mut m = kdx_segment::Manifest::new("mainnet01");
+        // Distinct block hashes per (chain, height), as on a real chain.
+        let blocks: Vec<IndexedBlock> = crowded()
+            .into_iter()
+            .map(|mut b| {
+                b.block.hash.0[1] = b.block.height as u8;
+                // A segment finds a tx by its index in the block: put the coinbase at 0.
+                let cb = TxKey::new(b.block.height as u32, b.block.chain, 0);
+                b.txs.insert(
+                    0,
+                    TxRecord {
+                        key: cb,
+                        ..TxRecord::default()
+                    },
+                );
+                b.idx.insert(
+                    0,
+                    TxIndex {
+                        key: cb,
+                        postings: Vec::new(),
+                        pact_id: None,
+                        code_hash: None,
+                        d3: Default::default(),
+                        holders: Vec::new(),
+                    },
+                );
+                b
+            })
+            .collect();
+        let mut next_txnum = 0;
+        // Ranges of 4 heights: a doc's census `last_h` is its last range's last height.
+        for start in (10..41).step_by(4) {
+            let end = (start + 4).min(41);
+            let mut w = kdx_segment::RangeWriter::create(
+                &segdir,
+                &d.path().join(format!("etl-{start}")),
+                "mainnet01",
+                kdx_segment::RangeKind::Step,
+                start,
+                end,
+                next_txnum,
+                kdx_segment::WriteOpts::new(1, 0),
+            )
+            .unwrap();
+            for b in blocks
+                .iter()
+                .filter(|b| (start..end).contains(&(b.block.height as u32)))
+            {
+                w.push(b).unwrap();
+            }
+            let entry = w.finish().unwrap();
+            next_txnum = entry.end_txnum();
+            m.push(entry).unwrap();
+        }
+        m.commit(&segdir).unwrap();
+        {
+            let mut t = hot.rw().unwrap();
+            t.set_meta(kdx_hot::env::meta::NETWORK, b"mainnet01")
+                .unwrap();
+            t.set_frozen_frontier(41).unwrap();
+            t.set_next_txnum(next_txnum).unwrap();
+            let mut dict = HotDict::load(&t).unwrap();
+            kdx_hot::tail::apply(&mut t, &block(0, 41, "(coin.details \"x\")"), &mut dict).unwrap();
+            dict.persist(&mut t).unwrap();
+            t.commit().unwrap();
+        }
+        let o = kdx_search::BuildOpts {
+            data_dir: d.path().to_path_buf(),
+            mode: kdx_search::ModeSel::Full,
+            threads: 1,
+            heap_mb: 64,
+            trial_docs: 0,
+            stop: Default::default(),
+        };
+        kdx_search::rebuild(&o, &hot).unwrap();
+        let store = Arc::new(Store::open(hot, d.path()).unwrap());
+        (d, store)
+    }
+
+    /// Every row of `pg` and the pages after it, as (height, requestKey) pairs, and the
+    /// number of pages. Asserts that no page is empty, truncated and without a token.
+    fn all_pages(view: &View, ctx: &SearchCtx, raw: &str, mut pg: Paging) -> (Vec<Value>, usize) {
+        let mut out = Vec::new();
+        for n in 1..=100 {
+            let page = search_page(view, ctx, raw, &pg).unwrap();
+            assert!(
+                !page.truncated || page.next.is_some() || !page.rows.is_empty(),
+                "page {n}: empty, truncated and no token"
+            );
+            out.extend(
+                page.rows
+                    .iter()
+                    .map(|r| serde_json::json!([r["height"], r["requestKey"]])),
+            );
+            let Some(next) = page.next else {
+                return (out, n);
+            };
+            pg.next = Some(next);
+            // `offset` is sent with the first page only: a height-done token carries the
+            // rows it still owes.
+            pg.offset = 0;
+        }
+        panic!("paging did not end");
+    }
+
+    /// End to end over real segments (PR #145 review, M2): `candidates` -> `complete_above`
+    /// -> `CutKeys` -> height-done token -> next page, with no injected cut height. A scan
+    /// of one height per page cannot produce the first page, so the index answered it; the
+    /// capped pages, offset included, list exactly the uncapped rows (the old selection,
+    /// the newest bodies served whole, skipped heights 11..=36 here).
+    #[test]
+    fn a_capped_index_pages_through_complete_heights_over_segments() {
+        let (d, store) = segmented_index();
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(view.hot_floor(), 41);
+        let capped = ctx_with(&d, 6, 1);
+        let wide = ctx_with(&d, 10_000, 20_000);
+        let page = search_page(&view, &capped, "dex.swap", &window(None, Some(40), 50)).unwrap();
+        // Reach 40: the three popular bodies and those of 38 and 39 (range 38..=40); the
+        // sixth is one of range 34..=37 (reach 37): heights 38..=40 are complete.
+        assert_eq!(heights(&page), vec![40, 40, 40, 39, 38]);
+        assert!(page.truncated && page.next.is_some());
+        for (limit, offset) in [(50, 0), (4, 0), (2, 4), (10, 7), (3, 8)] {
+            let pg = Paging {
+                offset,
+                ..window(None, Some(40), limit)
+            };
+            let (a, pages) = all_pages(&view, &capped, "dex.swap", pg);
+            let (b, _) = all_pages(&view, &wide, "dex.swap", pg);
+            assert_eq!(a, b, "limit {limit} offset {offset}");
+            assert!(pages > 1, "limit {limit} offset {offset}");
+            assert_eq!(
+                a.len(),
+                35 - offset as usize,
+                "limit {limit} offset {offset}"
+            );
+        }
+    }
+
+    /// No search time left (PR #145 review, M1): the index cannot answer and the scan reads
+    /// one height per page, so every truncated page carries a token and paging still lists
+    /// every row.
+    #[test]
+    fn no_search_time_left_still_pages_to_the_end() {
+        let (d, store) = segmented_index();
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let settings = super::super::SearchSettings {
+            timeout_ms: 0,
+            max_candidates: 6,
+            ..super::super::SearchSettings::default()
+        };
+        let starved = SearchCtx::new(settings, Some(kdx_search::search_dir(d.path())));
+        let wide = ctx_with(&d, 10_000, 20_000);
+        for max in [None, Some(40)] {
+            let (a, _) = all_pages(&view, &starved, "dex.swap", window(None, max, 7));
+            let (b, _) = all_pages(&view, &wide, "dex.swap", window(None, max, 7));
+            assert_eq!(a, b, "maxheight {max:?}");
+            assert_eq!(a.len(), 35);
+        }
+    }
+
+    fn ctx_with(d: &tempfile::TempDir, max_candidates: usize, max_scan: u32) -> Arc<SearchCtx> {
+        let settings = super::super::SearchSettings {
+            max_candidates,
+            max_scan_heights: max_scan,
+            ..super::super::SearchSettings::default()
+        };
+        SearchCtx::new(settings, Some(kdx_search::search_dir(d.path())))
+    }
+
+    fn heights(page: &Page) -> Vec<u64> {
+        page.rows
+            .iter()
+            .map(|r| r["height"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn window(min: Option<u32>, max: Option<u32>, limit: usize) -> Paging {
+        Paging {
+            limit,
+            max_height: max,
+            ..paging(min, None)
+        }
+    }
+
+    /// The candidate cap never leaves a hole inside the answered range: every matching
+    /// row between the first and the last row listed is listed, and a single-height query
+    /// lists that height's rows (it used to answer none, the popular bodies filling the cap).
+    #[test]
+    fn a_capped_search_has_no_hole_inside_its_range() {
+        let (d, store) = full_index(&crowded());
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let ctx = ctx_with(&d, 3, 20_000);
+        let page = search_page(&view, &ctx, "dex.swap", &window(None, None, 10)).unwrap();
+        assert_eq!(
+            heights(&page),
+            vec![40, 40, 40, 39, 38, 37, 36, 35, 34, 33],
+            "a hole below 40"
+        );
+        // minheight = maxheight: the height's own row.
+        for h in [30u32, 11, 39] {
+            let page = search_page(&view, &ctx, "dex.swap", &window(Some(h), Some(h), 10)).unwrap();
+            assert_eq!(heights(&page), vec![u64::from(h)], "height {h}");
+        }
+        let page = search_page(&view, &ctx, "dex.swap", &window(Some(10), Some(10), 10)).unwrap();
+        assert_eq!(heights(&page), vec![10, 10, 10]);
+    }
+
+    /// The same data answered with and without the cap biting (two replicas whose indexes
+    /// or settings differ) gives the same rows in the same order, page after page.
+    #[test]
+    fn capped_and_uncapped_indexes_answer_the_same_rows() {
+        let (d, store) = full_index(&crowded());
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let all = |ctx: &SearchCtx, min: Option<u32>, max: Option<u32>| {
+            let mut out = Vec::new();
+            let mut pg = window(min, max, 7);
+            for _ in 0..20 {
+                let page = search_page(&view, ctx, "dex.swap", &pg).unwrap();
+                out.extend(page.rows.iter().map(|r| r["requestKey"].clone()));
+                out.extend(page.rows.iter().map(|r| r["height"].clone()));
+                let Some(n) = page.next else { return out };
+                pg.next = Some(n);
+            }
+            panic!("paging did not end");
+        };
+        let capped = ctx_with(&d, 3, 20_000);
+        let wide = ctx_with(&d, 10_000, 20_000);
+        for (min, max) in [(None, None), (Some(20), Some(35)), (Some(30), Some(30))] {
+            assert_eq!(
+                all(&capped, min, max),
+                all(&wide, min, max),
+                "{min:?}..{max:?}"
+            );
+        }
+        let first = |ctx: &SearchCtx| {
+            heights(&search_page(&view, ctx, "dex.swap", &window(None, None, 10)).unwrap())
+        };
+        assert_eq!(first(&capped), first(&wide));
+    }
+
+    /// A capped search still costs a bounded amount and says so: the scan stops after
+    /// `max_scan_heights` heights at a height boundary, flags the page and hands a token
+    /// that resumes exactly below it.
+    #[test]
+    fn a_capped_search_stays_bounded_and_flagged() {
+        let (d, store) = full_index(&crowded());
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let ctx = ctx_with(&d, 3, 5);
+        let page = search_page(&view, &ctx, "dex.swap", &window(None, None, 50)).unwrap();
+        assert!(page.truncated);
+        assert_eq!(heights(&page), vec![40, 40, 40, 39, 38, 37, 36]);
+        let mut pg = window(None, None, 50);
+        pg.next = page.next;
+        let page = search_page(&view, &ctx, "dex.swap", &pg).unwrap();
+        assert!(page.truncated);
+        assert_eq!(heights(&page), vec![35, 34, 33, 32, 31]);
+    }
+
+    /// Index hits complete only above a height (`complete_above`, below the upper
+    /// expansion window) are served down to that height, then the page ends with a
+    /// height-done token there, flagged: the next page lists the heights below.
+    #[test]
+    fn hits_complete_above_a_height_end_the_page_at_that_height() {
+        let blocks = crowded();
+        let (d, store) = full_index(&blocks);
+        let view = store
+            .view(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let ctx = ctx_with(&d, 10_000, 20_000);
+        // The kept bodies: the popular ones and the unique ones of 36..=39.
+        let mut hits: Vec<CodeHit> = (0..3u8)
+            .map(|c| CodeHit {
+                hash: blake2b_128(format!("(free.dex.swap \"pool-{c}\")").as_bytes()),
+                first_h: 10,
+                last_h: 40,
+            })
+            .collect();
+        for h in 36..40u32 {
+            hits.push(CodeHit {
+                hash: blake2b_128(format!("(free.dex.swap \"once-{h}\")").as_bytes()),
+                first_h: h,
+                last_h: h,
+            });
+        }
+        let path = |complete_above| IndexPath::Hits {
+            hits: hits.clone(),
+            rebuilt_through: Some(40),
+            complete_above,
+            lagging: false,
+            covers: true,
+        };
+        let limits = ScanLimits {
+            max_heights: 20_000,
+            until: Instant::now() + Duration::from_secs(5),
+        };
+        let pg = window(None, None, 10);
+        let page =
+            scan_or_hits(&view, "dex.swap", &pg, path(Some(35)), false, None, limits).unwrap();
+        // Not the popular bodies' rows at 10: the page stops at 36.
+        assert_eq!(heights(&page), vec![40, 40, 40, 39, 38, 37, 36]);
+        assert!(page.truncated);
+        let next = page.next.expect("a token at the boundary");
+        let pg2 = Paging {
+            next: Some(next),
+            ..pg
+        };
+        let page = search_page(&view, &ctx, "dex.swap", &pg2).unwrap();
+        assert_eq!(heights(&page), (26..=35).rev().collect::<Vec<u64>>());
+        // A boundary below `minheight` cuts nothing: the window is complete.
+        let pg = window(Some(37), None, 10);
+        let page =
+            scan_or_hits(&view, "dex.swap", &pg, path(Some(35)), false, None, limits).unwrap();
+        assert_eq!(heights(&page), vec![40, 40, 40, 39, 38, 37]);
+        assert!(!page.truncated && page.next.is_none());
+        // No complete height in the window: the bounded scan answers.
+        let page =
+            scan_or_hits(&view, "dex.swap", &pg, path(Some(40)), false, None, limits).unwrap();
+        assert_eq!(heights(&page), vec![40, 40, 40, 39, 38, 37]);
     }
 }

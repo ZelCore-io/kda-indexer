@@ -298,7 +298,12 @@ its doc.
   lists, a field that differs on a row both sides list, and any answer without the header
   are reported.
 - A `search=` or `pactid=` answer cut by its scan window or the 1,000-tx pact cap carries
-  `X-Search-Truncated` (`search-window`, `pactid-cap`).
+  `X-Search-Truncated` (`search-window`, `pactid-cap`). A cut `search=` answer stops at a
+  whole height (a partial index aside, see [api.md](api.md)): it lists every match from its first row's height down to where it stops
+  (no hole inside that range, whatever the candidate cap kept), so it is a prefix of
+  stock's list, and two replicas' cut answers agree row for row on the heights both cover.
+  Rows stock lists below the cut height are the `search-window` class; a row stock lists
+  inside the range ours covers is not.
 - `/txs/search?search=` matches a tx's own code, not the code of a continuation's first step
   (`search-cont-history`). Stock's continuation rows leave the compare; ours' page is cut to
   stock's remaining count only when stock's page was full (its limit, or a pending page),

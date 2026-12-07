@@ -895,17 +895,19 @@ impl View {
     /// The posting entity is an 8-byte prefix of the hash: the caller checks each record
     /// with [`code_hit`] on the record it decodes anyway (one decode per row).
     ///
-    /// Each walk is started (its first key read) here, in `hits` order (newest bodies first),
-    /// until `prime_until`; the rest are dropped and the bool says so (a truncated answer
-    /// rather than a 504 when many hits walk long windows). The deadline is checked every 64
-    /// items after that.
+    /// Each walk is started (its first key read) here, in `hits` order (highest reach
+    /// first), until `prime_until`; the rest are dropped (a truncated answer rather than a 504
+    /// when many hits walk long windows) and the returned height says from where up the walks
+    /// started are still every walk that can list a key: the highest height a dropped walk
+    /// could reach (`None`: none was dropped). The deadline is checked every 64 items after
+    /// that.
     pub fn code_txs(
         &self,
         hits: &[CodeHit],
         rebuilt_through: Option<u32>,
         q: PostingQuery,
         prime_until: Instant,
-    ) -> ApiResult<(KeyIter<'_>, bool)> {
+    ) -> ApiResult<(KeyIter<'_>, Option<u32>)> {
         // Hits sharing an entity walk its postings once, at the first hit's place.
         let mut order: Vec<(u64, u32, u32)> = Vec::new();
         let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -926,10 +928,20 @@ impl View {
         let q_min = q.min_height.unwrap_or(0);
         let q_max = q.max_height.unwrap_or(u32::MAX);
         let mut its: Vec<Box<dyn Iterator<Item = ApiResult<TxKey>> + '_>> = Vec::new();
-        let mut cut = false;
-        for (entity, first_h, last_h) in order {
+        let mut cut: Option<u32> = None;
+        for (i, &(entity, first_h, last_h)) in order.iter().enumerate() {
             if Instant::now() >= prime_until {
-                cut = true;
+                // The highest height a walk not started could list.
+                cut = order[i..]
+                    .iter()
+                    .map(|&(_, f, l)| {
+                        if q_max >= upper_from || f >= upper_from {
+                            q_max
+                        } else {
+                            l.min(q_max)
+                        }
+                    })
+                    .max();
                 break;
             }
             let mut windows = Vec::with_capacity(2);
@@ -1778,12 +1790,12 @@ mod code_search_tests {
         let far = Instant::now() + Duration::from_secs(30);
         let (keys, cut) = view.code_txs(&hits, Some(5), q, far).unwrap();
         let hs: Vec<u32> = keys.map(|k| k.unwrap().height()).collect();
-        assert!(!cut);
+        assert!(cut.is_none());
         assert_eq!(hs, (10..=20).rev().collect::<Vec<_>>());
         // A spent budget starts no walk: an empty, truncated answer.
         let past = Instant::now() - Duration::from_millis(1);
         let (keys, cut) = view.code_txs(&hits, Some(5), q, past).unwrap();
-        assert!(cut);
+        assert_eq!(cut, Some(u32::MAX));
         assert_eq!(keys.count(), 0);
         // ±2 heights near the tip.
         let near = PostingQuery {
