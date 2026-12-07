@@ -14,6 +14,10 @@ and keeps exit 3. Every other exit passes through. Appends one line per run to
 <out_dir>/hourly-verdicts.log (`<UTC time> rc=<n> <status> [<note>] v2=<status> <counts>`). The
 v2 part is the shadow verdict hourly_check.py printed on its `v2=` line in this run (`v2=NONE`
 when it printed none); it never changes the exit code or the note.
+With `gate = "v2"` in the hourly config (v2 gates, design section 3.2) there is no acceptance
+rule: every INCONCLUSIVE keeps exit 3 (`INCONCLUSIVE kept: gate v2, no acceptance rule`),
+since v2 tops up quiet hours with golden and probe items, and the line ends with `gate=v2`.
+Under `gate = "v1"` (the default) the line is unchanged.
 
 KDX_HOURLY_CHECK overrides the path of hourly_check.py (tests)."""
 import json
@@ -49,6 +53,8 @@ def coverage_gaps(rep):
 
 def decide(rep):
     """(final exit code or None, note) for an hour whose hourly_check exit code was 3."""
+    if rep.get("gate") == "v2":
+        return None, "INCONCLUSIVE kept: gate v2, no acceptance rule"
     c = (rep.get("replay") or {}).get("classes", {})
     reasons = rep.get("reasons") or []
     follow = rep.get("follow") or {}
@@ -85,7 +91,9 @@ def latest_report(out_dir):
 def main(args):
     cfg_path = args[args.index("--config") + 1]
     with open(cfg_path, "rb") as f:
-        out_dir = tomllib.load(f).get("out_dir", "/var/lib/kda-indexer/hourly")
+        conf = tomllib.load(f)
+    out_dir = conf.get("out_dir", "/var/lib/kda-indexer/hourly")
+    gate = conf.get("gate", "v1")
     p = subprocess.run([sys.executable, CHECK] + args, capture_output=True, text=True)
     sys.stdout.write(p.stdout)
     sys.stderr.write(p.stderr)
@@ -96,10 +104,13 @@ def main(args):
         except (OSError, ValueError) as ex:
             rep, why = {}, "INCONCLUSIVE NOT-ACCEPTED (report unreadable: %s)" % type(ex).__name__
         if not why:
+            if gate == "v2":
+                rep = dict(rep, gate="v2")  # the config says v2 even if the report predates the key
             final, why = decide(rep)
     status = {0: "PASS", 1: "FAIL", 2: "NOT-RUN", 3: "INCONCLUSIVE"}.get(rc, "rc%d" % rc)
     parts = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rc=%d" % rc, status]
-    line = " ".join(parts + ([why] if why else []) + [v2_note(p.stdout)])
+    line = " ".join(parts + ([why] if why else []) + [v2_note(p.stdout)]
+                    + (["gate=%s" % gate] if gate != "v1" else []))
     print(line)
     try:
         with open(os.path.join(out_dir, "hourly-verdicts.log"), "a") as f:

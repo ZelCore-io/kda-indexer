@@ -62,7 +62,7 @@ not-compared and not-run) than `min_compared_share` of the sample or `min_compar
 is higher: stock down all hour, or the deadline hit before the answers came back; or any
 stock-unconfirmed item.
 
-v2 (shadow, `v2` in the report and the `v2=` summary line; the exit code stays v1's): the
+v2 (`v2` in the report and the `v2=` summary line; a shadow under gate v1, see Gate): the
 verdict without the stock oracle (checker-after-oracles design, section 3). It reads only the
 node, replica and internal pairs (roles from the compare config's `pairs` and target kinds);
 stock-pair outcomes are ignored, ours' `a-error` on any pair is ours-error, and an outcome of
@@ -73,6 +73,10 @@ pairs, or any of v1's follow, restart, 5xx and log failures. INCONCLUSIVE, never
 run, unknown roles, any unattributed outcome, the deadline hit, a coverage floor missed
 (V2_DIFF_SHARE, V2_NODE_MIN, V2_TOTAL_MIN), or many peer-error/peer-lagging items
 (V2_PEER_UNAVAILABLE_SHARE). There is no acceptance path.
+
+Gate (`gate` in the config): "v1" (default) gates on v1 and v2 is the shadow, as above; "v2"
+gates on v2 (`status`, `reasons`, the exit code) and v1 becomes the shadow. Either way the
+report keeps both: `v1` {status, reasons}, `v2`, and `gate`. Under "v2" no stock pair is needed.
 """
 
 import argparse
@@ -134,7 +138,13 @@ DEFAULTS = {
     # config load, `config_errors`).
     "golden_dir": None,
     "golden_slice": 100,
+    # Which verdict sets `status`, the exit code and the wrapper's line (GATES): "v1" (the
+    # stock-based verdict gates, v2 is the shadow) or "v2" (the verdict without the stock
+    # oracle gates; v1 is still computed, as the shadow, and kept in the report's `v1`). Under
+    # "v2" the compare config needs no stock pair (no chainweb_data, kda_txs, graphql_oracle).
+    "gate": "v1",
 }
+GATES = ("v1", "v2")
 SIGNATURES_KEPT = 5000
 # Examples kept per report: unexplained ones, and separately the stock-unconfirmed ones (their
 # own cap and their own saved signatures, so a burst of them never pushes out or marks `seen`
@@ -169,8 +179,9 @@ STOCK = {"b-error", "oracle-fault"}
 # answer) and `peer-lagging` (a balance-bearing operation refused because the peer lagged the
 # node by more than 20 blocks, kda-compare's fixed lag tolerance, not this script's
 # `ready_max_lag`) are a coverage loss, not a wrong answer: not compared. Nothing alerts on the
-# `peer-lagging` share yet; that, and gates on dirty rows, the drain and not ready, come with
-# the T5 coverage floor.
+# `peer-lagging` share in v1; v2 does (the peer-unavailable gate, V2_PEER_UNAVAILABLE_SHARE,
+# and the differential floor, which counts neither as compared). Gates on dirty rows, the drain
+# and not ready are not built yet.
 # `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
 # or the peer is ours reached by another address) are config errors: they FAIL the hour.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
@@ -1571,6 +1582,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         "per_route": node_rows,
         "total": {k: sum(r[k] for r in node_rows.values()) for k in ROW_COUNTS}}
     rep["v2"]["status"], rep["v2"]["reasons"] = v2_verdict(rep, cfg)
+    apply_gate(rep, cfg)
     if not dry:
         state = {"signatures": list(seen)[-SIGNATURES_KEPT:],
                  "unconfirmed_signatures": list(seen_unconfirmed)[-SIGNATURES_KEPT:],
@@ -1582,10 +1594,23 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
     return rep
 
 
+def apply_gate(rep, cfg):
+    """Make the verdict named by `gate` the report's `status`/`reasons` (what the exit code and
+    the wrapper read). v1's own verdict is kept in `v1` whichever gates; under gate v2 it is the
+    shadow (and needs no stock pair: v1's floor counts node and replica items too)."""
+    rep["gate"] = cfg.get("gate", DEFAULTS["gate"])
+    rep["v1"] = {"status": rep["status"], "reasons": list(rep["reasons"])}
+    if rep["gate"] == "v2":
+        rep["status"], rep["reasons"] = rep["v2"]["status"], list(rep["v2"]["reasons"])
+    rep["pass"] = rep["status"] == "PASS"
+
+
 def summary_text(rep):
     out = ["hour %s  %s  lines %d  sampled %d  not-run %d  skipped_local %d" % (
         rep["hour"], rep["status"], rep["lines"], rep["sampled"],
         rep["replay"].get("not_run", 0), rep.get("skipped_local", 0))]
+    if rep.get("gate") == "v2":
+        out[0] += "  gate v2 (v1 shadow %s)" % v1_status(rep)
     c = rep["replay"]["classes"]
     out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in PRINT_ORDER if c.get(k))
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
@@ -1616,10 +1641,15 @@ def summary_text(rep):
         out.append("  reason: " + r)
     if rep.get("v2", {}).get("status"):
         v2 = rep["v2"]
-        out.append("v2 shadow (not gating): classes " + " ".join(
+        gating = rep.get("gate") == "v2"
+        out.append("v2 %s: classes " % ("(gating)" if gating else "shadow (not gating)") + " ".join(
             "%s=%d" % (k, v2["classes"][k]) for k in V2_ORDER + ["not-run"] if v2["classes"].get(k)))
-        for r in v2["reasons"]:
-            out.append("  v2 reason: " + r)
+        if gating:
+            for r in (rep.get("v1") or {}).get("reasons") or []:
+                out.append("  v1 shadow reason: " + r)
+        else:
+            for r in v2["reasons"]:
+                out.append("  v2 reason: " + r)
         rows = ((v2.get("families") or {}).get("node") or {}).get("rows") or {}
         tot = rows.get("total") or {}
         if tot.get("listed") or tot.get("window_blocks") or tot.get("ours_not_2xx"):
@@ -1671,14 +1701,21 @@ def v2_report(rep):
     """The `hourly-v2-<hour>.json` document: the v2 block with the hour, beside the v1 verdict
     it shadows."""
     return dict(rep.get("v2") or {}, hour=rep["hour"], sampled=rep.get("sampled", 0),
-                v1_status=rep.get("status"))
+                v1_status=v1_status(rep), gate=rep.get("gate", "v1"))
+
+
+def v1_status(rep):
+    """v1's verdict of a report: `v1.status`, or `status` in a report from before the gate
+    switch (v1 always gated then)."""
+    v1 = rep.get("v1")
+    return v1.get("status") if isinstance(v1, dict) else rep.get("status")
 
 
 def v1_v2_compare(out_dir, rep, hours=V1_V2_HOURS):
     """v1 against v2 per hour: this hour and the last `hours` - 1 whose `hourly-<hour>.json`
     and `hourly-v2-<hour>.json` are in `out_dir`. {"hours": [{hour, v1, v2, agree}],
     "agree", "differ", "v1_only"}. An hour without its v2 file reads v2 `NONE`."""
-    rows = {rep["hour"]: (rep.get("status"), (rep.get("v2") or {}).get("status") or "NONE")}
+    rows = {rep["hour"]: (v1_status(rep), (rep.get("v2") or {}).get("status") or "NONE")}
     try:
         names = os.listdir(out_dir)
     except OSError:
@@ -1690,7 +1727,7 @@ def v1_v2_compare(out_dir, rep, hours=V1_V2_HOURS):
         hour = m.group(1)
         try:
             with open(os.path.join(out_dir, n)) as f:
-                v1 = json.load(f).get("status")
+                v1 = v1_status(json.load(f))
         except (OSError, ValueError, AttributeError):
             continue
         try:
@@ -1718,6 +1755,8 @@ def v1_v2_text(cmp):
 def config_errors(cfg):
     """Value errors of the hourly config that would otherwise surface mid-run."""
     errs = []
+    if cfg.get("gate") not in GATES:
+        errs.append("gate must be one of %s, not %r" % (", ".join('"%s"' % g for g in GATES), cfg.get("gate")))
     g = cfg.get("golden_slice")
     if isinstance(g, bool) or not isinstance(g, int) or g < V2_GOLDEN_MIN:
         errs.append("golden_slice must be an integer of at least %d (the golden floor), not %r"

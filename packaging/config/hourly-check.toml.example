@@ -4,8 +4,9 @@
 #   python3 /usr/share/kda-indexer/compare/hourly_check.py --config /etc/kda-indexer/hourly-check.toml
 # Exit 0 = pass, 1 = fail, 2 = could not run or busy, 3 = inconclusive. Output: a summary on stdout and
 # <out_dir>/hourly-<YYYY-MM-DDTHH>.json (with `coverage`: sampled, compared, not_compared and
-# not_run by family, compat REST vs graphql, and `deadline_hit`; and `v2`, the shadow verdict
-# without the stock oracle, which never sets the exit code: docs/operations.md "v2 verdict (shadow)").
+# not_run by family, compat REST vs graphql, and `deadline_hit`; `v2`, the verdict without the stock
+# oracle; `v1`, the stock-based verdict; and `gate`: docs/operations.md "v2 verdict (shadow)" and
+# "Gate: v1 or v2").
 #
 # To keep a log of the verdicts and accept a quiet hour, run the wrapper instead
 # (docs/operations.md, "The hourly wrapper"; installed as
@@ -49,6 +50,12 @@ probe_max_queries = 800     # queries to ours of one probe run at most, all pair
 # (golden_manifest_sha256) and names ours' targets through its [<ours>, "node"] pairs.
 # golden_dir = "<corpus dir>"
 golden_slice = 100       # corpus entries replayed per hour (rotating; an integer of at least the floor of 50)
+# Which verdict gates (status, exit code, the wrapper's line): "v1" (default; the stock-based
+# verdict, v2 the shadow) or "v2" (the verdict without stock: replica/peer pairs with the node as
+# referee, node checks, probes, golden; v1 the shadow). Any other value: exit 2. Under "v2" the
+# compare config needs no stock pair, and the wrapper accepts no quiet hour (no ACCEPTED rule).
+# Rollout: docs/operations.md "Gate: v1 or v2".
+gate = "v1"
 # Probes, like replays, must reach ours from loopback or a host in its api.request_log
 # internal_clients, or their designed 503s count toward the v1 5xx reason.
 
