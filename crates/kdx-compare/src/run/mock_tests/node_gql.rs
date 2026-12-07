@@ -385,6 +385,60 @@ async fn t6a_blocks_unprovable() {
     assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
 }
 
+/// The explorers' range crawl selects no `pageInfo`: `{ edges { node { chainId height } } }`.
+const BL_DOC_NO_PAGE: &str = "query Q($startHeight: Int!, $endHeight: Int, $chainIds: [String!]) \
+    { blocksFromHeight(startHeight: $startHeight, endHeight: $endHeight, chainIds: $chainIds) \
+    { edges { node { chainId height } } } }";
+
+fn bl_answer_no_page(heights: &[u64]) -> Value {
+    let edges: Vec<Value> = heights
+        .iter()
+        .map(|h| json!({"node": {"chainId": "0", "height": h}}))
+        .collect();
+    json!({"data": {"blocksFromHeight": {"edges": edges}}})
+}
+
+#[tokio::test]
+async fn t6a_blocks_no_page_info_every_pair_listed_is_complete() {
+    // Every (chain, height) pair of the range listed, each proven: the page holds the whole
+    // range, `hasNextPage` or not.
+    let a = same(bl_answer_no_page(&[100, 101]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    // A pair the node holds no canonical header for is not proven.
+    let a = same(bl_answer_no_page(&[100, 101]));
+    let mut node = bl_node(200);
+    node.canon.remove(&(0, 101));
+    let o = case(Some(node), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // A pair listed twice is still a difference.
+    let a = same(bl_answer_no_page(&[100, 100]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_DIFF, "{}", note(&o));
+}
+
+#[tokio::test]
+async fn t6a_blocks_no_page_info_with_a_missing_pair_is_unprovable() {
+    // A pair missing may be on a next page ours was not asked about: never a difference, and
+    // never equal.
+    let a = same(bl_answer_no_page(&[100]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    assert!(
+        note(&o).contains("lists 1 of the range's 2"),
+        "{}",
+        note(&o)
+    );
+    // Nothing listed: the same.
+    let a = same(bl_answer_no_page(&[]));
+    let o = case(Some(bl_node(200)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+    // Near the node's tip the range is still unprovable, every pair listed or not.
+    let a = same(bl_answer_no_page(&[100, 101]));
+    let o = case(Some(bl_node(102)), a, BL_DOC_NO_PAGE, range(Some(101))).await;
+    assert_eq!(o.class, NODE_UNPROVABLE, "{}", note(&o));
+}
+
 #[tokio::test]
 async fn t6a_blocks_node_down() {
     let a = same(bl_answer(&[("H100", 100)]));
