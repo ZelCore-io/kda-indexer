@@ -359,6 +359,26 @@ impl Postings {
         u64::from_le_bytes(self.map[a..a + 8].try_into().expect("8"))
     }
 
+    /// Entities in `lo..hi` (half-open), ascending: two binary searches on the directory.
+    pub fn entities_between(&self, lo: u64, hi: u64) -> Vec<u64> {
+        let first = |x: u64| {
+            let (mut l, mut h) = (0usize, self.n);
+            while l < h {
+                let mid = (l + h) / 2;
+                if self.entity_at(mid) < x {
+                    l = mid + 1;
+                } else {
+                    h = mid;
+                }
+            }
+            l
+        };
+        if lo >= hi {
+            return Vec::new();
+        }
+        (first(lo)..first(hi)).map(|i| self.entity_at(i)).collect()
+    }
+
     fn find(&self, entity: u64) -> Option<usize> {
         let (mut lo, mut hi) = (0usize, self.n);
         while lo < hi {

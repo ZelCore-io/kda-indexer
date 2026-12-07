@@ -801,7 +801,13 @@ pub async fn query_transfers(
         // `fungibleName` is checked here as `list_source` checks it.
         (true, Some(a)) if request_key.is_none() && block_hash.is_none() => {
             fungible_name.as_deref().map(fungible_arg).transpose()?;
-            SourceSpec::Acct(name_arg("accountName", a)?.to_owned())
+            SourceSpec::AcctNft(name_arg("accountName", a)?.to_owned())
+        }
+        // Without `fungibleName` an account's transfers are read from its `xfer` lists.
+        (false, Some(a))
+            if fungible_name.is_none() && request_key.is_none() && block_hash.is_none() =>
+        {
+            SourceSpec::XferAny(name_arg("accountName", a)?.to_owned())
         }
         _ => list_source(
             account_name.as_deref(),

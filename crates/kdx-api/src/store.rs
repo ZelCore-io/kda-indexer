@@ -941,6 +941,47 @@ impl View {
         Ok(with_deadline(hot.chain(frozen), self.deadline))
     }
 
+    /// The entities of family `f` in `lo..hi` (half-open) that have a posting list in any
+    /// frozen range or in the hot table, ascending and deduplicated. Every list a walk of
+    /// `(f, e)` could read for an `e` in the span is named (an entity listed here may have no
+    /// key in the view's own heights; its walk is then empty). One directory search per range
+    /// and one seek per hot entity; the deadline is checked per range and per hot entity.
+    pub fn entities_between(&self, f: Family, lo: u64, hi: u64) -> ApiResult<Vec<u64>> {
+        let mut out = Vec::new();
+        if lo >= hi {
+            return Ok(out);
+        }
+        for r in &self.seg.ranges {
+            self.check_deadline()?;
+            if let Some(p) = r.family(f) {
+                out.extend(p.entities_between(lo, hi));
+            }
+        }
+        let mut next = Some(lo);
+        while let Some(e) = next.filter(|e| *e < hi) {
+            self.check_deadline()?;
+            let from = posting_key(f as u8, e, TxKey::new(0, 0, 0));
+            let rows = self.txn.scan_limit(Table::TailPostings, &from, 1, |k| {
+                k.first() == Some(&(f as u8))
+            })?;
+            next = None;
+            if let Some((k, _)) = rows.first() {
+                let got = k
+                    .get(1..9)
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map(u64::from_be_bytes)
+                    .context("posting key")?;
+                if got < hi {
+                    out.push(got);
+                    next = got.checked_add(1);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
     /// The `(f, entity)` postings at `min_height` or above, **oldest first** (frozen, then
     /// hot), read lazily: the frozen ranges one list at a time, the hot part in chunks of
     /// [`HOT_CHUNK`] keys. Same keys as [`View::postings`] with that `min_height`, reversed;

@@ -43,7 +43,7 @@ use async_graphql::Context;
 use kdx_api::compat::shapes::{self, Ev};
 use kdx_api::store::PactStep;
 use kdx_api::{ApiError, ApiResult, Cursor, PostingQuery, View};
-use kdx_decode::index::xfer_entity;
+use kdx_decode::index::{evt_module_entity, xfer_entity};
 use kdx_decode::Family;
 use kdx_types::record::{BlockRecord, TxRecord};
 use kdx_types::{Dict, DictKind, Hash32, TxKey};
@@ -192,12 +192,22 @@ pub fn creation_time(cmd: &Value) -> Option<crate::scalars::DateTime> {
 }
 
 /// Load the tx at `k` (or the record already read).
+/// Txs [`load`] has read since the process started (one relaxed add per load). Lets a test
+/// bound the work of a list without timing it.
+static TX_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of txs [`load`] has read since the process started.
+pub fn tx_loads() -> u64 {
+    TX_LOADS.load(Ordering::Relaxed)
+}
+
 pub fn load(
     view: &View,
     k: TxKey,
     rec: Option<TxRecord>,
     blocks: &mut Blocks,
 ) -> ApiResult<Option<Arc<TxData>>> {
+    TX_LOADS.fetch_add(1, Ordering::Relaxed);
     let rec = match rec {
         Some(r) => r,
         None => match view.tx(k)? {
@@ -244,6 +254,17 @@ pub enum SourceSpec {
     Acct(String),
     /// Txs with a transfer of `module` on the account's side (`xfer` postings).
     Xfer { account: String, module: String },
+    /// Txs with a transfer of any module on the account's side: the union of the account's
+    /// `xfer` lists (one per module it moved). `transfers(accountName)` without
+    /// `fungibleName`: every row it lists is a transfer with the account on a side, which
+    /// has an `xfer` posting of that module, so the union holds every listed tx and skips
+    /// the account's txs without a transfer (all of its txs before events existed).
+    XferAny(String),
+    /// Txs touching the account that hold an event of an NFT ledger: per ledger, the
+    /// intersection of the account's `acct` postings and the ledger's module-wildcard `evt`
+    /// postings, merged. `transfers(accountName, isNFT: true)`: an NFT row is a ledger
+    /// `TRANSFER` of a tx in the account's `acct` postings, so no listed tx is skipped.
+    AcctNft(String),
     /// Txs the account sent (`meta.sender`): its `sndr` postings when the view is
     /// sender-ready, else its `acct` postings (the rows keep the sender filter).
     Sndr(String),
@@ -606,6 +627,8 @@ enum Src {
     Post(Family, u64),
     /// Keys in both posting lists (a merge-intersection of two newest-first walks).
     And((Family, u64), (Family, u64)),
+    /// Keys in any of the sources (a merge-union, each key once); members are `Post` or `And`.
+    Any(Vec<Src>),
     /// The copies of a request key, only the one at `(chain, height)` when given.
     Rk(Hash32, Option<(u8, u32)>),
     Block(u8, u32),
@@ -680,6 +703,36 @@ fn resolve(view: &View, s: &SourceSpec) -> ApiResult<Src> {
                 _ => Src::Empty,
             }
         }
+        SourceSpec::XferAny(a) => match d.find(DictKind::Account, a) {
+            // An account the postings cannot name keeps the account walk.
+            Some(id) if !kdx_decode::build::account_ok(a) => Src::Post(Family::Acct, u64::from(id)),
+            Some(id) => {
+                let lo = xfer_entity(id, 0);
+                let hi = lo + (1 << 32);
+                Src::Any(
+                    view.entities_between(Family::Xfer, lo, hi)?
+                        .into_iter()
+                        .map(|e| Src::Post(Family::Xfer, e))
+                        .collect(),
+                )
+            }
+            None => Src::Empty,
+        },
+        SourceSpec::AcctNft(a) => match d.find(DictKind::Account, a) {
+            Some(id) => Src::Any(
+                kdx_hot::nft::ledgers()
+                    .iter()
+                    .filter_map(|l| d.find(DictKind::Module, l))
+                    .map(|m| {
+                        Src::And(
+                            (Family::Acct, u64::from(id)),
+                            (Family::Evt, evt_module_entity(m)),
+                        )
+                    })
+                    .collect(),
+            ),
+            None => Src::Empty,
+        },
         SourceSpec::EvtName(q) => match d.find(DictKind::EventName, q) {
             Some(id) => Src::Post(Family::Evt, u64::from(id)),
             None => Src::Empty,
@@ -887,12 +940,25 @@ fn oldest_keys<'v>(
     from: Option<TxKey>,
     cb_first: bool,
 ) -> ApiResult<Option<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>> {
-    let Src::Post(fam, entity) = *src else {
-        return Ok(None);
-    };
     if cb_first {
         return Ok(None);
     }
+    if let Src::Any(members) = src {
+        if !members.iter().all(|m| matches!(m, Src::Post(..))) {
+            return Ok(None);
+        }
+        let mut walks = Vec::with_capacity(members.len());
+        for m in members {
+            match oldest_keys(view, m, f, caps, from, cb_first)? {
+                Some(w) => walks.push(w),
+                None => return Ok(None),
+            }
+        }
+        return Ok(Some(Box::new(MergeUnion::new(walks, false))));
+    }
+    let Src::Post(fam, entity) = *src else {
+        return Ok(None);
+    };
     let b = Bounds {
         min_h: from.map(|k| k.height()),
         ..Bounds::default()
@@ -957,6 +1023,16 @@ fn keys<'v>(
                 .filter(move |r| r.as_ref().map_or(true, |k| keep(*k)))
                 .map(|r| r.map(|k| (k, None))),
             )
+        }
+        Src::Any(members) => {
+            let mut walks: Vec<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>> =
+                Vec::with_capacity(members.len());
+            for m in members {
+                walks.push(Box::new(
+                    keys(view, m, f, caps, b)?.map(|r| r.map(|(k, _)| k)),
+                ));
+            }
+            Box::new(MergeUnion::new(walks, true).map(|r| r.map(|k| (k, None))))
         }
         Src::Rk(rk, at) => listed(
             view.txs_by_rk(rk)?
@@ -1030,6 +1106,60 @@ const INTERSECT_CHECK: usize = 1024;
 /// input keys and ends with [`ApiError::Deadline`] once it has passed: a long `xfer` list
 /// with few sends is skipped inside one `next()`, so the caller's per-output-key checks
 /// cannot bound it.
+/// The union of key walks that share one order (newest first when `desc`, else oldest
+/// first), each key once. Every walk is strictly monotone; an error ends the union.
+struct MergeUnion<'v> {
+    walks: Vec<std::iter::Peekable<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>>,
+    desc: bool,
+    done: bool,
+}
+
+impl<'v> MergeUnion<'v> {
+    fn new(walks: Vec<Box<dyn Iterator<Item = ApiResult<TxKey>> + 'v>>, desc: bool) -> Self {
+        MergeUnion {
+            walks: walks.into_iter().map(Iterator::peekable).collect(),
+            desc,
+            done: false,
+        }
+    }
+}
+
+impl Iterator for MergeUnion<'_> {
+    type Item = ApiResult<TxKey>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut best: Option<TxKey> = None;
+        for w in &mut self.walks {
+            match w.peek() {
+                None => {}
+                Some(Err(_)) => {
+                    self.done = true;
+                    return w.next();
+                }
+                Some(Ok(k)) => {
+                    let better = best.is_none_or(|b| if self.desc { *k > b } else { *k < b });
+                    if better {
+                        best = Some(*k);
+                    }
+                }
+            }
+        }
+        let Some(k) = best else {
+            self.done = true;
+            return None;
+        };
+        for w in &mut self.walks {
+            if matches!(w.peek(), Some(Ok(x)) if *x == k) {
+                w.next();
+            }
+        }
+        Some(Ok(k))
+    }
+}
+
 struct IntersectDesc<A, B> {
     a: A,
     b: B,
@@ -1462,10 +1592,30 @@ fn stored_count(view: &View, spec: &ListSpec, src: &Src, rows: &Rows) -> ApiResu
     if let Src::Heights = src {
         return all_history_count(view, f, rows);
     }
+    let d = view.dict();
+    // The union of an account's `xfer` lists lists the rows the `acct` source did
+    // (`SourceSpec::XferAny`): same stored count.
+    let acct_post;
+    let src = match (src, rows) {
+        (
+            Src::Any(_),
+            Rows::Transfers {
+                module: None,
+                account: Some(a),
+                nft: false,
+            },
+        ) if matches!(spec.source, SourceSpec::XferAny(_)) => {
+            let Some(id) = d.find(DictKind::Account, a) else {
+                return Ok(None);
+            };
+            acct_post = Src::Post(Family::Acct, u64::from(id));
+            &acct_post
+        }
+        _ => src,
+    };
     let &Src::Post(fam, e) = src else {
         return Ok(None);
     };
-    let d = view.dict();
     let evt = |q: &str| d.find(DictKind::EventName, q).map(u64::from);
     let acct = |a: &str| d.find(DictKind::Account, a);
     let plain_txs = |r: &Rows| {
