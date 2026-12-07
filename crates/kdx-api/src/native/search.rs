@@ -133,6 +133,7 @@ pub async fn code(
                         capped,
                         lagging,
                         covers,
+                        ..
                     } => (hits, rebuilt_through, capped, lagging || !covers),
                     IndexPath::Timeout => {
                         return Ok(json(&json!({
@@ -180,6 +181,7 @@ pub async fn code(
                 };
                 Ok(vec![(0, summary(view, r, b)?)])
             })?;
+            let cut_walks = cut_walks.is_some();
             if cut_walks {
                 rejected("timeout");
             }
