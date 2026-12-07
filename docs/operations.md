@@ -1354,8 +1354,16 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
   deadline): `probe_blocks` canonical blocks (default 32) drawn with a seed derived from the
   hour, one chain after another, at heights up to ours' tip and the node's lowest cut less
   `max(min_depth, 5)`, so nothing near the tip is probed, and never a chain's genesis height
-  (0, and the graph-change height of chains 10-19: ours' REST hides genesis txs). Each block is
-  read from the node (header on the cut's branch and payload with outputs, two reads); an
+  (0, and the graph-change height of chains 10-19: ours' REST hides genesis txs). Each draw
+  reads the 32 heights at and below the drawn one from the node (headers on the cut's branch
+  and their payloads with outputs, two reads: a range and a batch) and keeps one of its blocks
+  with a user tx, chosen uniformly with the run's seed (so busy stretches are not
+  under-sampled), else the drawn one (only 2-6% of mainnet blocks have a user tx; one block per
+  draw spent the 400 reads on empty blocks and kept 12-19, around the floor of 15). The window
+  saves round trips, not data: a run reads about 1,000-1,800 mostly coinbase-only payloads. A
+  payload the batch leaves out only drops that block from the draw's choice; a failed read is
+  `node-unreachable` for the draw. When two draws keep the same block, the second writes no
+  line (logged on stderr); an
   empty block (no user tx) is kept for at most a quarter of the blocks, decided before ours is
   asked, so an empty block past that quota costs no query (`skip: "empty-quota"`) and every
   block ours answered for is reported. Ours is asked on every `[<ours>, "node"]` pair: REST

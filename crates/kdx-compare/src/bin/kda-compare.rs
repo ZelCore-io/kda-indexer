@@ -73,7 +73,7 @@ enum Cmd {
         /// Seed of the block sampler (the hourly check derives it from the hour).
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        /// Node reads for the whole run at most (two per block).
+        /// Node reads for the whole run at most (two per draw of a window of blocks).
         #[arg(long, default_value_t = kdx_compare::probe::DEFAULT_NODE_READS)]
         max_node_reads: usize,
         /// Queries to ours for the whole run at most, every pair together.
