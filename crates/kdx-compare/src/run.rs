@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::allowlist::Allowlist;
 use crate::config::CompareConfig;
 use crate::diff::{
-    cut_to_common_range, diff_route, follow_pages, recent_diff, DiffEntry, DiffKind, Paged,
+    cut_to_common_range, diff_route, follow_pages, recent_diff, Cover, DiffEntry, DiffKind, Paged,
     PAGE_CUT_PATH, PAGE_DUP_PATH, STATS_ESTIMATE_PATH, STATS_SUPPLY_PATH,
 };
 use crate::gen::random::{canonical_header, RandomGen};
@@ -775,11 +775,11 @@ fn search_page_full(path_and_query: &str, rows: usize, page_cut: bool) -> bool {
 /// says `X-Search-Truncated` and left a `Chainweb-Next` pending, and holds fewer rows than the
 /// limit (a full page can end inside a height). Such an answer lists every match from its
 /// first row's height down to its last height (PR 145), so it is a prefix of the whole list.
-fn search_cut_whole(req: &Request, p: &Paged) -> bool {
-    let Some(last) = p.pages.last() else {
-        return false;
-    };
-    req.route == RouteKind::Search
+/// When the pending token is a height-done token, its height is the side's floor (it covers
+/// every height down to it, even below its last row); see [`Cover::Whole`].
+fn search_cut_whole(req: &Request, p: &Paged) -> Option<Cover> {
+    let last = p.pages.last()?;
+    let whole = req.route == RouteKind::Search
         && req.path_and_query.contains("search=")
         && p.truncated
         && last.status == 200
@@ -788,7 +788,19 @@ fn search_cut_whole(req: &Request, p: &Paged) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
         && query_limit(&req.path_and_query)
             .zip(last.json().and_then(|v| v.as_array().map(Vec::len)))
-            .is_some_and(|(limit, n)| n < limit)
+            .is_some_and(|(limit, n)| n < limit);
+    whole.then(|| Cover::Whole(last.next_token().and_then(height_done_of)))
+}
+
+/// The height of a kda-indexer height-done token (kdx-api `cursor.rs`: unpadded base64url of
+/// `version 1 | TxKey (height in the high 32 bits) | sub | fp`, sub `u16::MAX` marking
+/// height-done); `None` for any other token.
+fn height_done_of(token: &str) -> Option<u64> {
+    let b = kdx_types::hash::b64url_decode(token).ok()?;
+    if b.len() != 15 || b[0] != 1 || b[9..11] != [0xff, 0xff] {
+        return None;
+    }
+    Some(u64::from(u32::from_be_bytes(b[1..5].try_into().ok()?)))
 }
 
 fn query_limit(path_and_query: &str) -> Option<usize> {
@@ -1352,10 +1364,15 @@ impl Ctx {
         // A kda-indexer `search=` answer cut by its scan or candidate cap ends at a whole
         // height, so that height stays in the compare (see [`search_cut_whole`]).
         let compat = |k| k == crate::config::TargetKind::KdaIndexerCompat;
-        let (whole_a, whole_b) = (
-            compat(ta.kind) && search_cut_whole(req, &pa),
-            compat(tb.kind) && search_cut_whole(req, &pb),
+        let (cover_a, cover_b) = (
+            compat(ta.kind)
+                .then(|| search_cut_whole(req, &pa))
+                .flatten(),
+            compat(tb.kind)
+                .then(|| search_cut_whole(req, &pb))
+                .flatten(),
         );
+        let whole_a = cover_a.is_some();
         // Ours' cut decides the common range (stock reaches at least as deep).
         let search_cut = whole_a
             && (!pb.truncated
@@ -1365,9 +1382,9 @@ impl Ctx {
         let page_cut = req.route.paginated()
             && cut_to_common_range(
                 &mut va,
-                crate::diff::Cover::of(pa.truncated, whole_a),
+                cover_a.unwrap_or(Cover::of(pa.truncated, false)),
                 &mut vb,
-                crate::diff::Cover::of(pb.truncated, whole_b),
+                cover_b.unwrap_or(Cover::of(pb.truncated, false)),
             );
         // chainweb-data's Chainweb-Next cursor is (height, request key, idx) without the chain:
         // after a page that ends on a coinbase row it skips the coinbase rows of the other
@@ -2054,7 +2071,10 @@ impl Ctx {
             let mut dropped = 0usize;
             if let Value::Array(xb) = &mut vb {
                 let before = xb.len();
-                let stock_full = pb.truncated || page_cut || row_limit.is_some_and(|l| before >= l);
+                // After ours' whole-height cut both sides are cut by height already, so ours'
+                // rows of its last height are real and stay.
+                let stock_full = !whole_a
+                    && (pb.truncated || page_cut || row_limit.is_some_and(|l| before >= l));
                 xb.retain(|r| {
                     !(r.get("code").is_some_and(Value::is_null)
                         && r.get("initialCode").is_some_and(|c| !c.is_null()))

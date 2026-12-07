@@ -102,6 +102,10 @@ pub(super) struct SideMock {
     pub truncated: bool,
     /// `/txs/search` answers carry a `Chainweb-Next` (a page left pending).
     pub next: bool,
+    /// `X-Search-Truncated` value when `truncated` (default `true`).
+    pub truncated_value: Option<&'static str>,
+    /// `Chainweb-Next` value when `next` (default `t`).
+    pub next_value: Option<String>,
     pub recent: Value,
     pub coins: String,
     /// `/txs/events` answer (any query).
@@ -365,12 +369,16 @@ async fn side_server(s: SideMock) -> String {
             get(|State(s): State<SideMock>| async move {
                 let mut r: Response = Json(s.search.clone()).into_response();
                 if s.truncated {
-                    r.headers_mut()
-                        .insert("x-search-truncated", "true".parse().unwrap());
+                    r.headers_mut().insert(
+                        "x-search-truncated",
+                        s.truncated_value.unwrap_or("true").parse().unwrap(),
+                    );
                 }
                 if s.next {
-                    r.headers_mut()
-                        .insert("chainweb-next", "t".parse().unwrap());
+                    r.headers_mut().insert(
+                        "chainweb-next",
+                        s.next_value.as_deref().unwrap_or("t").parse().unwrap(),
+                    );
                 }
                 r
             }),
@@ -3734,6 +3742,129 @@ async fn a_cut_search_prefix_of_stock_is_a_page_cut() {
     let (class, _, paths) = case(&[("x", 10), ("y", 10), ("e", 9), ("u", 8), ("v", 8)]).await;
     assert_eq!(class, "diff");
     assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+}
+
+/// A kda-indexer height-done token at `done` (kdx-api `cursor.rs` layout).
+fn height_done_token(done: u32) -> String {
+    let mut b = [0u8; 15];
+    b[0] = 1;
+    b[1..5].copy_from_slice(&done.to_be_bytes());
+    b[9..11].copy_from_slice(&u16::MAX.to_be_bytes());
+    kdx_types::hash::b64url_encode(&b)
+}
+
+/// Edge cases of ours' whole-height `search=` cut against a stock page of 10: an `offset`,
+/// an answer with no rows, a header other than `true`, the height-done token's floor, and
+/// stock's `cont` rows (dropped) on a whole cut.
+#[tokio::test]
+async fn cut_search_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let rows = |order: &[(&str, u64)]| {
+        Value::Array(
+            order
+                .iter()
+                .map(|(rk, h)| {
+                    let mut r = row(rk, 0, *h, &format!("B{h}"));
+                    // `c*` rows are cont txs stock matches through their initial code.
+                    if rk.starts_with('c') {
+                        r["code"] = Value::Null;
+                        r["initialCode"] = json!("(coin.transfer)");
+                    }
+                    r
+                })
+                .collect(),
+        )
+    };
+    let stock_rows: &[(&str, u64)] = &[
+        ("x", 10),
+        ("y", 10),
+        ("z", 9),
+        ("u", 8),
+        ("v", 8),
+        ("w", 7),
+        ("p", 6),
+        ("q", 5),
+        ("r", 4),
+        ("s", 3),
+    ];
+    let prefix: &[(&str, u64)] = &[("x", 10), ("y", 10), ("z", 9), ("u", 8), ("v", 8)];
+    let case = |a: &[(&str, u64)],
+                stock: &[(&str, u64)],
+                path: &'static str,
+                header: Option<&'static str>,
+                token: Option<String>| {
+        let a = SideMock {
+            search: rows(a),
+            truncated: true,
+            truncated_value: header,
+            next: true,
+            next_value: token,
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            search: rows(stock),
+            next: true,
+            ..SideMock::default()
+        };
+        let (node, out) = (node.clone(), dir.path().to_path_buf());
+        async move {
+            let (ctx, _) = setup(node, a, b, &out).await;
+            compare(&ctx, path).await
+        }
+    };
+    let path = "/txs/search?search=coin.transfer&limit=10";
+    let cut = vec!["search-page-cut".to_string()];
+    // offset > 0: the prefix is still the explained cut.
+    let (class, ids, paths) = case(
+        prefix,
+        stock_rows,
+        "/txs/search?search=coin.transfer&limit=10&offset=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((class.as_str(), &ids), ("allowlisted", &cut), "{paths:?}");
+    // Ours truncated with no rows: nothing to cut by, the full compare shows the gap.
+    let (class, ids, paths) = case(&[], stock_rows, path, None, None).await;
+    assert_eq!(class, "diff", "{paths:?}");
+    assert!(!ids.contains(&cut[0]), "{ids:?}");
+    // A header other than `true`: not a whole cut, never the search-page-cut class.
+    let (_, ids, paths) = case(prefix, stock_rows, path, Some("1"), None).await;
+    assert!(!ids.contains(&cut[0]), "{ids:?} {paths:?}");
+    // A height-done token at 8 (ours' last height): the explained cut.
+    let (class, ids, paths) =
+        case(prefix, stock_rows, path, None, Some(height_done_token(8))).await;
+    assert_eq!((class.as_str(), &ids), ("allowlisted", &cut), "{paths:?}");
+    // A height-done token at 7, below ours' last row: stock's w at 7 is in ours' range, so
+    // ours' hole there shows.
+    let (class, _, paths) = case(prefix, stock_rows, path, None, Some(height_done_token(7))).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // Stock lists a cont row (dropped) inside ours' range: ours' rows of its last height are
+    // not trimmed by stock's remaining count, so an extra row of ours at 8 shows.
+    let stock_c: &[(&str, u64)] = &[
+        ("x", 10),
+        ("y", 10),
+        ("z", 9),
+        ("c", 9),
+        ("u", 8),
+        ("v", 8),
+        ("w", 7),
+        ("p", 6),
+        ("q", 5),
+        ("r", 4),
+    ];
+    let extra: &[(&str, u64)] = &[("x", 10), ("y", 10), ("z", 9), ("u", 8), ("v", 8), ("e", 8)];
+    let (class, _, paths) = case(extra, stock_c, path, None, None).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // The same without the extra row: no row diff.
+    let (_, _, paths) = case(prefix, stock_c, path, None, None).await;
+    assert!(paths.iter().all(|p| p.starts_with("/~")), "{paths:?}");
 }
 
 /// Replica pair: two cut `search=` answers of different length compare on the heights both

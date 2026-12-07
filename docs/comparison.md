@@ -306,7 +306,18 @@ its doc.
   partly inside it), and reports `/~search-page-cut`; a row missing, extra or different
   inside that range is a diff, and a cut answer has no other explanation. Two replicas' cut
   answers are compared the same way on the heights both cover, with no hit: a shorter cut is
-  no difference, a different row inside the common range is.
+  no difference, a different row inside the common range is. When ours' last page ends with a
+  height-done token, its height is ours' floor, so a hole of ours between that height and
+  ours' last row still shows against stock's rows there. The cut drops rows by height only
+  when both sides are height-descending, every row has a height and no row of ours lies
+  below its floor; otherwise the answers are compared in full, so a stray row shows. On a
+  whole cut, ours' rows are not trimmed to stock's count after stock's `cont` rows leave
+  (`search-cont-history`): both sides are already cut by height.
+  Known gaps: with `search-window` gone, a stock answer that is empty or short inside its own
+  range (stock holes) is now an unexplained diff, and the harness has no node referee for
+  `search=` rows, so each one needs a manual node check. A replica pair's `search=` answers
+  are not trimmed to a common tip (no `drop_above` for search), so tip drift between replicas
+  can still show as a diff.
 - `/txs/search?search=` matches a tx's own code, not the code of a continuation's first step
   (`search-cont-history`). Stock's continuation rows leave the compare; ours' page is cut to
   stock's remaining count only when stock's page was full (its limit, or a pending page),
