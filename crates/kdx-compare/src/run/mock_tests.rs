@@ -100,6 +100,12 @@ pub(super) struct NodeMock {
 pub(super) struct SideMock {
     pub search: Value,
     pub truncated: bool,
+    /// `/txs/search` answers carry a `Chainweb-Next` (a page left pending).
+    pub next: bool,
+    /// `X-Search-Truncated` value when `truncated` (default `true`).
+    pub truncated_value: Option<&'static str>,
+    /// `Chainweb-Next` value when `next` (default `t`).
+    pub next_value: Option<String>,
     pub recent: Value,
     pub coins: String,
     /// `/txs/events` answer (any query).
@@ -363,8 +369,16 @@ async fn side_server(s: SideMock) -> String {
             get(|State(s): State<SideMock>| async move {
                 let mut r: Response = Json(s.search.clone()).into_response();
                 if s.truncated {
-                    r.headers_mut()
-                        .insert("x-search-truncated", "true".parse().unwrap());
+                    r.headers_mut().insert(
+                        "x-search-truncated",
+                        s.truncated_value.unwrap_or("true").parse().unwrap(),
+                    );
+                }
+                if s.next {
+                    r.headers_mut().insert(
+                        "chainweb-next",
+                        s.next_value.as_deref().unwrap_or("t").parse().unwrap(),
+                    );
                 }
                 r
             }),
@@ -411,6 +425,17 @@ pub(super) async fn setup(
     b: SideMock,
     out: &std::path::Path,
 ) -> (Ctx, Arc<Mutex<Vec<String>>>) {
+    setup_with(node, a, b, out, "chainweb_data").await
+}
+
+/// [`setup`] with B of kind `b_kind` (`kda_indexer_compat` for a replica pair).
+pub(super) async fn setup_with(
+    node: NodeMock,
+    a: SideMock,
+    b: SideMock,
+    out: &std::path::Path,
+    b_kind: &str,
+) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let calls = node.calls.clone();
     let (nu, au, bu) = (
         node_server(node).await,
@@ -435,7 +460,7 @@ url = "{au}"
 kind = "kda_indexer_compat"
 [targets.b]
 url = "{bu}"
-kind = "chainweb_data"
+kind = "{b_kind}"
 "#
     ))
     .unwrap();
@@ -3644,6 +3669,245 @@ async fn search_ties_within_a_height_compare_as_a_set() {
     let (class, _, paths) = case(&[("y", 10), ("x", 10), ("x", 10), ("z", 9)]).await;
     assert_eq!(class, "diff");
     assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+}
+
+/// A `search=` answer of ours cut at a whole height (`X-Search-Truncated` and a pending
+/// `Chainweb-Next`, fewer rows than the limit) that is a prefix of stock's list is the
+/// `search-page-cut` class; a hole, an extra row or a different row inside the heights ours
+/// covers (its last height included) stays a diff.
+#[tokio::test]
+async fn a_cut_search_prefix_of_stock_is_a_page_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let rows = |order: &[(&str, u64)]| {
+        Value::Array(
+            order
+                .iter()
+                .map(|(rk, h)| row(rk, 0, *h, &format!("B{h}")))
+                .collect(),
+        )
+    };
+    // Stock: a full page of 10 with more pending.
+    let stock = SideMock {
+        search: rows(&[
+            ("x", 10),
+            ("y", 10),
+            ("z", 9),
+            ("u", 8),
+            ("v", 8),
+            ("w", 7),
+            ("p", 6),
+            ("q", 5),
+            ("r", 4),
+            ("s", 3),
+        ]),
+        next: true,
+        ..SideMock::default()
+    };
+    let path = "/txs/search?search=coin.transfer&limit=10";
+    let case = |a: &[(&str, u64)]| {
+        let a = SideMock {
+            search: rows(a),
+            truncated: true,
+            next: true,
+            ..SideMock::default()
+        };
+        let (node, stock, out) = (node.clone(), stock.clone(), dir.path().to_path_buf());
+        async move {
+            let (ctx, _) = setup(node, a, stock, &out).await;
+            compare(&ctx, path).await
+        }
+    };
+    // The prefix down to the whole height 8: explained, with the visible hit only.
+    let (class, ids, paths) = case(&[("x", 10), ("y", 10), ("z", 9), ("u", 8), ("v", 8)]).await;
+    assert_eq!(class, "allowlisted", "{paths:?}");
+    assert_eq!(ids, vec!["search-page-cut".to_string()]);
+    // A hole inside the range (z at 9): a diff.
+    let (class, _, paths) = case(&[("x", 10), ("y", 10), ("u", 8), ("v", 8)]).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // A hole at ours' last (whole) height (v at 8): a diff.
+    let (class, _, paths) = case(&[("x", 10), ("y", 10), ("z", 9), ("u", 8)]).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // An extra row inside the range: a diff.
+    let (class, _, paths) =
+        case(&[("x", 10), ("y", 10), ("e", 9), ("z", 9), ("u", 8), ("v", 8)]).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // A different row inside the range (e in place of z): a diff.
+    let (class, _, paths) = case(&[("x", 10), ("y", 10), ("e", 9), ("u", 8), ("v", 8)]).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+}
+
+/// A kda-indexer height-done token at `done` (kdx-api `cursor.rs` layout).
+fn height_done_token(done: u32) -> String {
+    let mut b = [0u8; 15];
+    b[0] = 1;
+    b[1..5].copy_from_slice(&done.to_be_bytes());
+    b[9..11].copy_from_slice(&u16::MAX.to_be_bytes());
+    kdx_types::hash::b64url_encode(&b)
+}
+
+/// Edge cases of ours' whole-height `search=` cut against a stock page of 10: an `offset`,
+/// an answer with no rows, a header other than `true`, the height-done token's floor, and
+/// stock's `cont` rows (dropped) on a whole cut.
+#[tokio::test]
+async fn cut_search_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let rows = |order: &[(&str, u64)]| {
+        Value::Array(
+            order
+                .iter()
+                .map(|(rk, h)| {
+                    let mut r = row(rk, 0, *h, &format!("B{h}"));
+                    // `c*` rows are cont txs stock matches through their initial code.
+                    if rk.starts_with('c') {
+                        r["code"] = Value::Null;
+                        r["initialCode"] = json!("(coin.transfer)");
+                    }
+                    r
+                })
+                .collect(),
+        )
+    };
+    let stock_rows: &[(&str, u64)] = &[
+        ("x", 10),
+        ("y", 10),
+        ("z", 9),
+        ("u", 8),
+        ("v", 8),
+        ("w", 7),
+        ("p", 6),
+        ("q", 5),
+        ("r", 4),
+        ("s", 3),
+    ];
+    let prefix: &[(&str, u64)] = &[("x", 10), ("y", 10), ("z", 9), ("u", 8), ("v", 8)];
+    let case = |a: &[(&str, u64)],
+                stock: &[(&str, u64)],
+                path: &'static str,
+                header: Option<&'static str>,
+                token: Option<String>| {
+        let a = SideMock {
+            search: rows(a),
+            truncated: true,
+            truncated_value: header,
+            next: true,
+            next_value: token,
+            ..SideMock::default()
+        };
+        let b = SideMock {
+            search: rows(stock),
+            next: true,
+            ..SideMock::default()
+        };
+        let (node, out) = (node.clone(), dir.path().to_path_buf());
+        async move {
+            let (ctx, _) = setup(node, a, b, &out).await;
+            compare(&ctx, path).await
+        }
+    };
+    let path = "/txs/search?search=coin.transfer&limit=10";
+    let cut = vec!["search-page-cut".to_string()];
+    // offset > 0: the prefix is still the explained cut.
+    let (class, ids, paths) = case(
+        prefix,
+        stock_rows,
+        "/txs/search?search=coin.transfer&limit=10&offset=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((class.as_str(), &ids), ("allowlisted", &cut), "{paths:?}");
+    // Ours truncated with no rows: nothing to cut by, the full compare shows the gap.
+    let (class, ids, paths) = case(&[], stock_rows, path, None, None).await;
+    assert_eq!(class, "diff", "{paths:?}");
+    assert!(!ids.contains(&cut[0]), "{ids:?}");
+    // A header other than `true`: not a whole cut, never the search-page-cut class.
+    let (_, ids, paths) = case(prefix, stock_rows, path, Some("1"), None).await;
+    assert!(!ids.contains(&cut[0]), "{ids:?} {paths:?}");
+    // A height-done token at 8 (ours' last height): the explained cut.
+    let (class, ids, paths) =
+        case(prefix, stock_rows, path, None, Some(height_done_token(8))).await;
+    assert_eq!((class.as_str(), &ids), ("allowlisted", &cut), "{paths:?}");
+    // A height-done token at 7, below ours' last row: stock's w at 7 is in ours' range, so
+    // ours' hole there shows.
+    let (class, _, paths) = case(prefix, stock_rows, path, None, Some(height_done_token(7))).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // Stock lists a cont row (dropped) inside ours' range: ours' rows of its last height are
+    // not trimmed by stock's remaining count, so an extra row of ours at 8 shows.
+    let stock_c: &[(&str, u64)] = &[
+        ("x", 10),
+        ("y", 10),
+        ("z", 9),
+        ("c", 9),
+        ("u", 8),
+        ("v", 8),
+        ("w", 7),
+        ("p", 6),
+        ("q", 5),
+        ("r", 4),
+    ];
+    let extra: &[(&str, u64)] = &[("x", 10), ("y", 10), ("z", 9), ("u", 8), ("v", 8), ("e", 8)];
+    let (class, _, paths) = case(extra, stock_c, path, None, None).await;
+    assert_eq!(class, "diff");
+    assert!(paths.iter().any(|p| !p.starts_with("/~")), "{paths:?}");
+    // The same without the extra row: no row diff.
+    let (_, _, paths) = case(prefix, stock_c, path, None, None).await;
+    assert!(paths.iter().all(|p| p.starts_with("/~")), "{paths:?}");
+}
+
+/// Replica pair: two cut `search=` answers of different length compare on the heights both
+/// cover (no difference); a different row inside that common range is one.
+#[tokio::test]
+async fn replica_cut_searches_compare_on_their_common_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let side = |order: &[(&str, u64)]| SideMock {
+        search: Value::Array(
+            order
+                .iter()
+                .map(|(rk, h)| row(rk, 0, *h, &format!("B{h}")))
+                .collect(),
+        ),
+        truncated: true,
+        next: true,
+        ..SideMock::default()
+    };
+    let path = "/txs/search?search=coin.transfer&limit=10";
+    let case = |a: &[(&str, u64)], b: &[(&str, u64)]| {
+        let (a, b) = (side(a), side(b));
+        let (node, out) = (node.clone(), dir.path().to_path_buf());
+        async move {
+            let (ctx, _) = setup_with(node, a, b, &out, "kda_indexer_compat").await;
+            compare(&ctx, path).await
+        }
+    };
+    let long = [("x", 10), ("y", 10), ("z", 9), ("u", 8), ("w", 7)];
+    // Ours cut shorter than the peer, the peer shorter than ours: equal on the common range.
+    let (class, _, paths) = case(&long[..3], &long).await;
+    assert_eq!(class, "match", "{paths:?}");
+    let (class, _, paths) = case(&long, &long[..4]).await;
+    assert_eq!(class, "match", "{paths:?}");
+    // A row missing inside the common range (z at 9 on the peer): not equal.
+    let (class, _, _) = case(&long[..4], &[("x", 10), ("y", 10), ("u", 8), ("w", 7)]).await;
+    assert_ne!(class, "match");
+    // A different row inside the common range: not equal.
+    let (class, _, _) = case(&long[..3], &[("x", 10), ("y", 10), ("e", 9), ("u", 8)]).await;
+    assert_ne!(class, "match");
 }
 
 /// The referee runs the live compare's rules with the document, so the

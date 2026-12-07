@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::allowlist::Allowlist;
 use crate::config::CompareConfig;
 use crate::diff::{
-    cut_to_common_depth, diff_route, follow_pages, recent_diff, DiffEntry, DiffKind, Paged,
+    cut_to_common_range, diff_route, follow_pages, recent_diff, Cover, DiffEntry, DiffKind, Paged,
     PAGE_CUT_PATH, PAGE_DUP_PATH, STATS_ESTIMATE_PATH, STATS_SUPPLY_PATH,
 };
 use crate::gen::random::{canonical_header, RandomGen};
@@ -67,6 +67,10 @@ const PACTID_TIE_ORDER_PATH: &str = "/~pactid-tie-order";
 /// Visible hit of `/txs/search?search=` rows of one height in another order (allowlist id
 /// `search-tie-order`; a harness checklist item).
 const SEARCH_TIE_ORDER_PATH: &str = "/~search-tie-order";
+/// Visible hit of a `/txs/search?search=` answer of ours cut at a whole height
+/// (`X-Search-Truncated` with `Chainweb-Next`): stock's rows below the cut leave the compare
+/// (allowlist id `search-page-cut`).
+const SEARCH_PAGE_CUT_PATH: &str = "/~search-page-cut";
 
 /// JSON path of the visible allowlist hit for [`events_as_multiset`].
 const EVENT_ORDER_PATH: &str = "/~event-order";
@@ -767,6 +771,38 @@ fn search_page_full(path_and_query: &str, rows: usize, page_cut: bool) -> bool {
     rows >= limit
 }
 
+/// Whether a kda-indexer `/txs/search?search=` side stopped at a whole height: its last page
+/// says `X-Search-Truncated` and left a `Chainweb-Next` pending, and holds fewer rows than the
+/// limit (a full page can end inside a height). Such an answer lists every match from its
+/// first row's height down to its last height (PR 145), so it is a prefix of the whole list.
+/// When the pending token is a height-done token, its height is the side's floor (it covers
+/// every height down to it, even below its last row); see [`Cover::Whole`].
+fn search_cut_whole(req: &Request, p: &Paged) -> Option<Cover> {
+    let last = p.pages.last()?;
+    let whole = req.route == RouteKind::Search
+        && req.path_and_query.contains("search=")
+        && p.truncated
+        && last.status == 200
+        && last
+            .header("x-search-truncated")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        && query_limit(&req.path_and_query)
+            .zip(last.json().and_then(|v| v.as_array().map(Vec::len)))
+            .is_some_and(|(limit, n)| n < limit);
+    whole.then(|| Cover::Whole(last.next_token().and_then(height_done_of)))
+}
+
+/// The height of a kda-indexer height-done token (kdx-api `cursor.rs`: unpadded base64url of
+/// `version 1 | TxKey (height in the high 32 bits) | sub | fp`, sub `u16::MAX` marking
+/// height-done); `None` for any other token.
+fn height_done_of(token: &str) -> Option<u64> {
+    let b = kdx_types::hash::b64url_decode(token).ok()?;
+    if b.len() != 15 || b[0] != 1 || b[9..11] != [0xff, 0xff] {
+        return None;
+    }
+    Some(u64::from(u32::from_be_bytes(b[1..5].try_into().ok()?)))
+}
+
 fn query_limit(path_and_query: &str) -> Option<usize> {
     let q = path_and_query.split_once('?')?.1;
     url::form_urlencoded::parse(q.as_bytes())
@@ -1325,8 +1361,31 @@ impl Ctx {
             && sb == 200
             && compose::edge_shape(&va, &vb))
         .then(|| (va.clone(), vb.clone()));
+        // A kda-indexer `search=` answer cut by its scan or candidate cap ends at a whole
+        // height, so that height stays in the compare (see [`search_cut_whole`]).
+        let compat = |k| k == crate::config::TargetKind::KdaIndexerCompat;
+        let (cover_a, cover_b) = (
+            compat(ta.kind)
+                .then(|| search_cut_whole(req, &pa))
+                .flatten(),
+            compat(tb.kind)
+                .then(|| search_cut_whole(req, &pb))
+                .flatten(),
+        );
+        let whole_a = cover_a.is_some();
+        // Ours' cut decides the common range (stock reaches at least as deep).
+        let search_cut = whole_a
+            && (!pb.truncated
+                || min_height(&vb)
+                    .zip(min_height(&va))
+                    .is_some_and(|(b, a)| b <= a));
         let page_cut = req.route.paginated()
-            && cut_to_common_depth(&mut va, pa.truncated, &mut vb, pb.truncated);
+            && cut_to_common_range(
+                &mut va,
+                cover_a.unwrap_or(Cover::of(pa.truncated, false)),
+                &mut vb,
+                cover_b.unwrap_or(Cover::of(pb.truncated, false)),
+            );
         // chainweb-data's Chainweb-Next cursor is (height, request key, idx) without the chain:
         // after a page that ends on a coinbase row it skips the coinbase rows of the other
         // chains at that height (seen live: /txs/events coin.TRANSFER at 3293927, 10 of 20
@@ -2012,7 +2071,10 @@ impl Ctx {
             let mut dropped = 0usize;
             if let Value::Array(xb) = &mut vb {
                 let before = xb.len();
-                let stock_full = pb.truncated || page_cut || row_limit.is_some_and(|l| before >= l);
+                // After ours' whole-height cut both sides are cut by height already, so ours'
+                // rows of its last height are real and stay.
+                let stock_full = !whole_a
+                    && (pb.truncated || page_cut || row_limit.is_some_and(|l| before >= l));
                 xb.retain(|r| {
                     !(r.get("code").is_some_and(Value::is_null)
                         && r.get("initialCode").is_some_and(|c| !c.is_null()))
@@ -2205,7 +2267,12 @@ impl Ctx {
         }
         if page_cut && !replica {
             d.push(DiffEntry {
-                path: PAGE_CUT_PATH.into(),
+                path: if search_cut {
+                    SEARCH_PAGE_CUT_PATH
+                } else {
+                    PAGE_CUT_PATH
+                }
+                .into(),
                 kind: DiffKind::Changed,
                 a: Some(json!(pa.pages.len())),
                 b: Some(json!(pb.pages.len())),

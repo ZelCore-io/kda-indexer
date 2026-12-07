@@ -527,16 +527,16 @@ ruling = "The full-store comparison; accepted after a sampled review (zero hits;
 owner_note = "ACCEPTED after a sampled review (zero hits in the sampled run; flipped on its originating ruling's node evidence, the full-store comparison: the node as referee)."
 
 [[entry]]
-id = "search-window"
+id = "search-page-cut"
 route = "search"
-json_path_glob = "/**"
-condition = "any"
+json_path_glob = "/~search-page-cut"
+condition = "changed"
 request_contains = "search="
 a_header = "x-search-truncated"
-reason = "kda-indexer cut its answer and said so with X-Search-Truncated: a `search=` with no literal run of 3 characters, or a window past search.max_scan_heights, runs the bounded newest-first scan and stops at its height or time limit; on the index path the candidate cap or the time budget drops the oldest bodies. chainweb-data scans the whole window, so rows below the cut differ. An answer without the header is compared in full."
+reason = "kda-indexer cut its search= answer at a whole height and said so with X-Search-Truncated and Chainweb-Next: a search with no literal run of 3 characters, a window past search.max_scan_heights, the candidate cap or the time budget. The cut answer lists every match from its first row's height down to its last height, so it is a prefix of chainweb-data's list. The harness compares only the heights both sides hold (ours' last height included) and reports this visible hit; a missing, extra or different row inside that range is still a diff."
 status = "PROPOSED"
-ruling = "The harness design; added after review (X-Search-Truncated). Restored after review."
-owner_note = "PROPOSED: restored; an earlier cleanup had removed it for zero hits in a sampled run, which could not log REST hits; the next sampled run decides. Earlier note: the harness design, like event-search-window."
+ruling = "The harness design; replaces the earlier search-window entry, which explained any difference of an answer with X-Search-Truncated."
+owner_note = "PROPOSED: follows the no-holes search cut (PR 145). The next sampled run decides."
 
 [[entry]]
 id = "coins-supply-tolerance"

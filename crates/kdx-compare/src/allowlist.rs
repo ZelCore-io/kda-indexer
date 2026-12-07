@@ -432,7 +432,7 @@ mod tests {
 
     /// A `search=` diff is excused only when kda-indexer said it cut the answer.
     #[test]
-    fn search_window_needs_a_truncated_answer() {
+    fn search_page_cut_needs_a_truncated_answer() {
         let al = shipped();
         let a = serde_json::json!([{"requestKey": "x", "height": 10}]);
         let b = serde_json::json!([{"requestKey": "y", "height": 10}]);
@@ -442,12 +442,28 @@ mod tests {
         let (left, ids) = al.classify_request(&RouteKind::Search, req, &[], &d);
         assert_eq!(left.len(), d.len(), "a plain search diff is unexplained");
         assert!(ids.is_empty());
-        // `search-window` is back (PROPOSED; a sampled run could not log REST
-        // hits): a cut answer's diff is its visible hit.
+        // A cut answer is a prefix of stock's list (no hole inside its range): only the
+        // harness's visible cut hit is explained, never a row diff inside the range.
         let cut = [("x-search-truncated".to_string(), "true".to_string())];
         let (left, ids) = al.classify_request(&RouteKind::Search, req, &cut, &d);
+        assert_eq!(
+            left.len(),
+            d.len(),
+            "a row diff of a cut answer stays a diff"
+        );
+        assert!(ids.is_empty());
+        let hit = [crate::report::DiffEntry {
+            path: "/~search-page-cut".into(),
+            kind: crate::report::DiffKind::Changed,
+            a: None,
+            b: None,
+        }];
+        let (left, ids) = al.classify_request(&RouteKind::Search, req, &cut, &hit);
         assert!(left.is_empty());
-        assert_eq!(ids, vec!["search-window".to_string()]);
+        assert_eq!(ids, vec!["search-page-cut".to_string()]);
+        // Without the header, the hit is not explained.
+        let (left, _) = al.classify_request(&RouteKind::Search, req, &[], &hit);
+        assert_eq!(left.len(), 1);
     }
 
     /// `event-search-window` explains only whole rows stock lists and kda-indexer lacks, and
@@ -641,7 +657,6 @@ mod tests {
             "cwd-page-boundary-dup",
             "oracle-unstable",
             "kdatxs-gap",
-            "search-window",
             "kdatxs-gap-cont-d7bf62",
             "cwd-hole-tx-au4cjml8",
             "cwd-hole-txs-au4cjml8",
