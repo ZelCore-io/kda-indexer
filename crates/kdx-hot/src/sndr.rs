@@ -251,8 +251,9 @@ pub fn hot_ready(txn: &impl Txn) -> Result<bool> {
     Ok(txn.meta_u64(meta::SNDR_HOT)? == Some(1))
 }
 
-/// `Meta ptok_hot = 1`: every hot tx carries its `ptok` postings (a store created by a
-/// binary that writes them, or [`backfill_ptok`]).
+/// `Meta ptok_hot = 1`: every hot tx carries its `ptok` postings. Only the `--only ptok`
+/// hot pass ([`backfill_ptok`]) sets it (a store never opts in by itself), and
+/// [`drop_family`] clears it.
 pub fn ptok_hot_ready(txn: &impl Txn) -> Result<bool> {
     Ok(txn.meta_u64(meta::PTOK_HOT)? == Some(1))
 }

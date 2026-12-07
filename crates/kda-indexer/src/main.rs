@@ -309,10 +309,11 @@ enum HotAction {
         digest: bool,
     },
     /// Remove an optional posting family from the hot store (offline, takes the lock):
-    /// its `TailPostings` rows, its undo ops and its readiness key. Only `sndr`. Run before
-    /// going back to a binary that does not know the family.
+    /// its `TailPostings` rows, its undo ops and its readiness key. `sndr` (required before
+    /// going back to a binary without it) or `ptok` (the opt-in param-token index; drop it
+    /// before going back to a binary that does not know the family).
     DropFamily {
-        /// Family name (`sndr`).
+        /// Family name (`sndr` or `ptok`).
         family: String,
         /// Data directory (default: `data_dir` from the config).
         #[arg(long)]
