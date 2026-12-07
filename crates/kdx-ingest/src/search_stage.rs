@@ -108,11 +108,28 @@ fn periodic_mode(cfg: ModeSel, live: Mode) -> ModeSel {
     }
 }
 
+/// The live manifest, read from `search/` (not the stage's copy), when a periodic rebuild is
+/// due by it. A rebuild that just finished swapped in a new manifest the stage has not
+/// reopened on yet: deciding by the stage's copy would start another full rebuild at once.
+fn due_manifest(o: &SearchStageOpts, now: u64, tip: Option<u32>) -> Result<Option<SearchManifest>> {
+    // None mid-swap: the next check decides.
+    let Some(m) = SearchManifest::load(&search_dir(&o.data_dir))? else {
+        return Ok(None);
+    };
+    let due = kdx_search::build::rebuild_due(
+        &m,
+        now,
+        tip,
+        o.rebuild_every_secs,
+        o.rebuild_window_heights,
+    );
+    Ok(due.then_some(m))
+}
+
 /// Start a periodic rebuild when one is due and none ran in the last `REBUILD_RETRY`.
 fn maybe_start_periodic(
     ctx: &Arc<Ctx>,
     o: &SearchStageOpts,
-    m: &SearchManifest,
     last_try: &mut Option<Instant>,
 ) -> Result<Option<Periodic>> {
     if o.rebuild_every_secs == 0 && o.rebuild_window_heights == 0 {
@@ -123,10 +140,9 @@ fn maybe_start_periodic(
     }
     let tip = kdx_search::census::hot_tip(&ctx.hot)?;
     let now = kdx_search::manifest::now_secs();
-    if !kdx_search::build::rebuild_due(m, now, tip, o.rebuild_every_secs, o.rebuild_window_heights)
-    {
+    let Some(m) = due_manifest(o, now, tip)? else {
         return Ok(None);
-    }
+    };
     *last_try = Some(Instant::now());
     let flag = Arc::new(AtomicBool::new(false));
     let bo = BuildOpts {
@@ -250,7 +266,7 @@ fn tail_loop(
             }
             if periodic.is_none() && checked.elapsed() >= REBUILD_CHECK {
                 checked = Instant::now();
-                *periodic = maybe_start_periodic(ctx, o, &st.m, last_try)?;
+                *periodic = maybe_start_periodic(ctx, o, last_try)?;
             }
             if st.swapped()? {
                 tracing::info!("search stage: index rebuilt elsewhere, reopening");
@@ -540,5 +556,70 @@ mod through_tests {
         assert_eq!(through_height(&v), Some(49));
         assert_eq!(through_height(&[st(1, false), st(1, false)]), None);
         assert_eq!(through_height(&[st(0, true)]), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod periodic_tests {
+    use super::*;
+
+    fn manifest(built_at: u64, rebuilt_through: u32) -> SearchManifest {
+        SearchManifest {
+            format: kdx_search::manifest::FORMAT,
+            tantivy: "0.27.0".into(),
+            mode: "full".into(),
+            fallback_min_len: 0,
+            built_through_height: rebuilt_through,
+            rebuilt_through_height: Some(rebuilt_through),
+            stale_from_height: None,
+            docs: 0,
+            bytes: 0,
+            built_at,
+        }
+    }
+
+    fn opts(data_dir: PathBuf) -> SearchStageOpts {
+        SearchStageOpts {
+            data_dir,
+            mode: ModeSel::Auto,
+            commit_secs: 60,
+            build_threads: 1,
+            heap_mb: 64,
+            rebuild_every_secs: 7 * 86_400,
+            rebuild_window_heights: 30_000,
+        }
+    }
+
+    /// A finished periodic rebuild swapped in a fresh manifest while the stage still holds
+    /// the old one (due by its window): the next check reads `search/` and starts nothing.
+    #[test]
+    fn a_rebuild_just_swapped_in_is_not_due_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o = opts(tmp.path().to_path_buf());
+        let dir = search_dir(&o.data_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (now, tip) = (2_000_000, Some(7_470_220));
+        let stage_copy = manifest(now - 6 * 86_400, 7_439_999);
+        assert!(kdx_search::build::rebuild_due(
+            &stage_copy,
+            now,
+            tip,
+            o.rebuild_every_secs,
+            o.rebuild_window_heights
+        ));
+        manifest(now, 7_459_999).commit(&dir).unwrap();
+        assert_eq!(due_manifest(&o, now, tip).unwrap(), None);
+        // Once the live index is due itself, it is the one reported.
+        let old = manifest(now - 6 * 86_400, 7_439_999);
+        old.commit(&dir).unwrap();
+        assert_eq!(due_manifest(&o, now, tip).unwrap(), Some(old));
+    }
+
+    /// Mid-swap (no manifest): nothing starts.
+    #[test]
+    fn no_manifest_is_not_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o = opts(tmp.path().to_path_buf());
+        assert_eq!(due_manifest(&o, 2_000_000, Some(7_470_220)).unwrap(), None);
     }
 }
