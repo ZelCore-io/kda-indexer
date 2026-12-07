@@ -496,16 +496,58 @@ pub const PAGE_CUT_PATH: &str = "/~page-cut";
 /// arrays are cut to the rows strictly above the highest such last height. Returns true when
 /// it cut anything.
 pub fn cut_to_common_depth(a: &mut Value, a_trunc: bool, b: &mut Value, b_trunc: bool) -> bool {
+    cut_to_common_range(a, Cover::of(a_trunc, false), b, Cover::of(b_trunc, false))
+}
+
+/// How far down one paged side's rows reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    /// Not cut: the side holds every row below its first.
+    All,
+    /// Cut at a page: its last height may continue on the next page.
+    Partial,
+    /// Cut at a whole height (a capped `/txs/search?search=` answer of kda-indexer, which
+    /// ends with `X-Search-Truncated` and `Chainweb-Next` after every row of its last height):
+    /// its last height is complete.
+    Whole,
+}
+
+impl Cover {
+    pub fn of(truncated: bool, whole: bool) -> Cover {
+        match (truncated, whole) {
+            (false, _) => Cover::All,
+            (true, false) => Cover::Partial,
+            (true, true) => Cover::Whole,
+        }
+    }
+}
+
+/// [`cut_to_common_depth`] with each side's [`Cover`]: both item arrays keep only the heights
+/// both sides hold completely. A [`Cover::Whole`] side's last height stays in the compare
+/// unless the other side was cut partly at that same height; rows inside the common range are
+/// compared as usual, so a hole or an extra row there still shows. Returns true when it cut
+/// anything.
+pub fn cut_to_common_range(a: &mut Value, ca: Cover, b: &mut Value, cb: Cover) -> bool {
     let (Value::Array(xa), Value::Array(xb)) = (&mut *a, &mut *b) else {
         return false;
     };
     let height = |v: &Value| v.get("height").and_then(Value::as_u64);
-    let last = |x: &[Value], t: bool| if t { x.last().and_then(height) } else { None };
-    let Some(cut) = last(xa, a_trunc).max(last(xb, b_trunc)) else {
-        return false;
+    // The lowest height a side holds completely: (height, inclusive).
+    let floor = |x: &[Value], c: Cover| match c {
+        Cover::All => None,
+        Cover::Partial => x.last().and_then(height).map(|h| (h, false)),
+        Cover::Whole => x.last().and_then(height).map(|h| (h, true)),
     };
-    // Rows are height-descending: keep those above the cut height.
-    let keep = |v: &Value| height(v).is_some_and(|h| h > cut);
+    let (fa, fb) = (floor(xa, ca), floor(xb, cb));
+    if fa.is_none() && fb.is_none() {
+        return false;
+    }
+    // Rows are height-descending: keep the heights both sides hold completely.
+    let covers = |f: Option<(u64, bool)>, h: u64| match f {
+        None => true,
+        Some((l, inclusive)) => h > l || (inclusive && h == l),
+    };
+    let keep = |v: &Value| height(v).is_some_and(|h| covers(fa, h) && covers(fb, h));
     let before = xa.len() + xb.len();
     xa.retain(keep);
     xb.retain(keep);
@@ -654,6 +696,59 @@ mod harness_rule_tests {
         let mut b = json!([row(7, 1)]);
         assert!(!cut_to_common_depth(&mut a, false, &mut b, false));
         assert!(!diff_route(&RouteKind::Events, &a, &b).is_empty());
+    }
+
+    /// A side cut at a whole height keeps that height in the compare, unless the other side
+    /// was cut partly at the same height; a shorter whole cut is the common range.
+    #[test]
+    fn whole_height_cut_keeps_its_last_height() {
+        let row = |h: u64, rk: &str| json!({"height": h, "requestKey": rk});
+        let hs = |v: &Value| -> Vec<u64> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["height"].as_u64().unwrap())
+                .collect()
+        };
+        // Ours ends whole at 8; stock goes deeper and is cut partly at 6.
+        let mut a = json!([row(10, "x"), row(9, "y"), row(8, "u"), row(8, "v")]);
+        let mut b = json!([
+            row(10, "x"),
+            row(9, "y"),
+            row(8, "u"),
+            row(8, "v"),
+            row(7, "w"),
+            row(6, "q")
+        ]);
+        assert!(cut_to_common_range(
+            &mut a,
+            Cover::Whole,
+            &mut b,
+            Cover::Partial
+        ));
+        assert_eq!((hs(&a), hs(&b)), (vec![10, 9, 8, 8], vec![10, 9, 8, 8]));
+        // Stock cut partly at the same height 8: that height leaves the compare.
+        let mut a = json!([row(10, "x"), row(8, "u")]);
+        let mut b = json!([row(10, "x"), row(8, "v")]);
+        assert!(cut_to_common_range(
+            &mut a,
+            Cover::Whole,
+            &mut b,
+            Cover::Partial
+        ));
+        assert_eq!((hs(&a), hs(&b)), (vec![10], vec![10]));
+        // Two whole cuts of different length: the common range is the shorter one, inclusive.
+        let mut a = json!([row(10, "x"), row(9, "y")]);
+        let mut b = json!([row(10, "x"), row(9, "y"), row(7, "w")]);
+        assert!(cut_to_common_range(
+            &mut a,
+            Cover::Whole,
+            &mut b,
+            Cover::Whole
+        ));
+        assert_eq!((hs(&a), hs(&b)), (vec![10, 9], vec![10, 9]));
+        // Nothing cut on either side: nothing changes.
+        assert!(!cut_to_common_range(&mut a, Cover::All, &mut b, Cover::All));
     }
 
     #[test]
