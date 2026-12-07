@@ -314,8 +314,8 @@ its doc.
   whole cut, ours' rows are not trimmed to stock's count after stock's `cont` rows leave
   (`search-cont-history`): both sides are already cut by height.
   Known gaps: with `search-window` gone, a stock answer that is empty or short inside its own
-  range (stock holes) is now an unexplained diff, and the harness has no node referee for
-  `search=` rows, so each one needs a manual node check. A replica pair's `search=` answers
+  range (stock holes) is now an unexplained diff unless the node check of stock's missing
+  `search=` rows (up to the per-run node gap-check budget) proves ours' rows on chain. A replica pair's `search=` answers
   are not trimmed to a common tip (no `drop_above` for search), so tip drift between replicas
   can still show as a diff.
 - `/txs/search?search=` matches a tx's own code, not the code of a continuation's first step
