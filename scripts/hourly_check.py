@@ -706,13 +706,23 @@ def has_throttled(line):
 
 def with_recheck(first, again, roles):
     """`first` with what its re-check `again` says, for v1 and v2. Only an unexplained item can
-    clear to timing; `recheck_throttled`: ours was throttled on both passes (ours-error)."""
-    return dict(first, recheck=item_class(again),
+    clear to timing; `recheck_throttled`: ours was throttled on both passes (ours-error).
+    `recheck_outcomes` keeps the re-check's outcomes: a throttled item takes a worse re-check
+    class (`worse_than_throttled`), and its example and signature come from them."""
+    return dict(first, recheck=item_class(again), recheck_outcomes=again.get("outcomes") or [],
                 recheck_clears=item_class(first) == "unexplained" and recheck_clears(first, again),
                 recheck_throttled=has_throttled(first) and has_throttled(again),
                 recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
                 recheck_v2=v2_item_class(again, roles),
                 recheck_v2_clears=recheck_clears(*v2_views(first, again, roles)))
+
+
+def worse_than_throttled(c, order):
+    """True when class `c` ranks worse than `throttled` in `order` (ORDER or V2_ORDER). An item
+    throttled on the first pass was compared only by its re-check, so a re-check class worse
+    than throttled (a difference, ours or config failing) is the item's class; a clean re-check
+    leaves it throttled, so the throttle cover still counts it."""
+    return c in order and order.index(c) < order.index("throttled")
 
 
 def v2_final_class(v, roles):
@@ -726,6 +736,8 @@ def v2_final_class(v, roles):
     if v.get("recheck_throttled") is True and c2 != "config-error":
         # Ours still throttled ~30 s later, its bucket refilled: not throttling but a fault.
         return "ours-error"
+    if c2 == "throttled" and worse_than_throttled(v.get("recheck_v2"), V2_ORDER):
+        return v["recheck_v2"]
     if c2 == "unexplained" and v.get("recheck_v2_clears") is True:
         # The differences become timing; the item's other outcomes keep their class, so an
         # unattributed outcome still makes the hour INCONCLUSIVE.
@@ -1325,6 +1337,9 @@ def verdict(rep, cfg):
     cover = throttle_cover(c, rep["replay"].get("per_route") or {}, rep.get("sampled", 0))
     if cover:
         why.append(cover)
+    if rep["replay"].get("throttled_unchecked"):
+        # v2 is INCONCLUSIVE `deadline` here too.
+        why.append("%d throttled item(s) not re-checked, deadline hit" % rep["replay"]["throttled_unchecked"])
     if c.get(UNCONFIRMED):
         why.append("%d difference(s) against stock not re-confirmed: stock failed on the re-check "
                    "(%s)" % (c[UNCONFIRMED], UNCONFIRMED))
@@ -1334,12 +1349,15 @@ def verdict(rep, cfg):
 def throttle_cover(classes, per_route, sampled):
     """Why throttling hides too much of the hour (None: it does not): more items throttled than
     max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
-    throttled (a whole route family uncompared while the global floors still pass)."""
+    throttled (a whole route family uncompared while the global floors still pass). Items not
+    compared for another reason (`not-compared`, v2 `ignored`) do not stop a route counting as
+    wholly throttled."""
     why = []
     n, cap = classes.get("throttled", 0), max(THROTTLE_MAX, math.ceil(THROTTLE_SHARE * sampled))
     if n > cap:
         why.append("%d of %d sampled items throttled by ours after retries, cap %d" % (n, sampled, cap))
-    whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(pc.values()))
+    whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(
+        k for c, k in pc.items() if c not in ("not-compared", "ignored")))
     if whole:
         why.append("every sampled item throttled on %s" % ", ".join(whole))
     return "; ".join(why) or None
@@ -1538,14 +1556,23 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             v = got.get(it["id"])
             c = "not-run" if v is None else item_class(v)
             r = v.get("recheck") if v is not None else None
+            from_recheck = False
             if v is not None and v.get("recheck_throttled") is True and c != "config-error":
                 c = "ours-error"
             elif v is not None and v.get("recheck_clears") is True:
                 c = "timing"
             elif r == "ours-error":
                 c = "ours-error"
+            elif c == "throttled" and worse_than_throttled(r, ORDER):
+                # Throttled first, then a real answer on the re-check: the re-check is the only
+                # comparison the item got, so its difference (or failure) is the item's class.
+                c, from_recheck = r, True
             elif v is not None and v.get("recheck_unconfirmed") is True:
                 c = UNCONFIRMED
+            if c == "throttled" and "recheck" not in v:
+                # Never asked again (the deadline cut the re-check): a limiter that never
+                # refills would look the same, so v1 cannot pass on it (`verdict`).
+                rep["replay"]["throttled_unchecked"] = rep["replay"].get("throttled_unchecked", 0) + 1
             cls[c] += 1
             per[it["route"]][c] += 1
             # v2 (shadow): the same re-check, read on the v2 pairs only.
@@ -1566,7 +1593,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                         acc = node_rows.setdefault(it["route"], dict.fromkeys(ROW_COUNTS, 0))
                         add_row_stats(acc, o["rows"])
             if c in ("unexplained", UNCONFIRMED):
-                sig = signature(it["route"], v)
+                src = {"outcomes": v["recheck_outcomes"]} if from_recheck else v
+                sig = signature(it["route"], src)
                 sigs, examples, cap = ((seen, rep["replay"]["examples"], EXAMPLES_KEPT) if c == "unexplained"
                                        else (seen_unconfirmed, rep["replay"]["unconfirmed_examples"],
                                              UNCONFIRMED_EXAMPLES_KEPT))
@@ -1574,7 +1602,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 sigs.pop(sig, None)
                 sigs[sig] = True
                 if len(examples) < cap:
-                    rec = next((o.get("record") for o in v.get("outcomes") or [] if o.get("record")), {}) or {}
+                    rec = next((o.get("record") for o in src.get("outcomes") or [] if o.get("record")), {}) or {}
                     examples.append({
                         "route": it["route"], "new": new, "signature": sig, "class": c,
                         "request": it.get("path") or (it.get("query", "")[:200] + " " + json.dumps(it.get("variables"))[:200]),
