@@ -388,11 +388,15 @@ class V2Outcomes(unittest.TestCase):
         # kda-compare's `a-throttled`: ours' per-client Pact throttle still on after the
         # retries. Not compared and not a pass of the request, never ours-error; counted on
         # the summary line. On a stock pair it stays visible too.
+        # Transient: throttled on the first pass only (the re-check answers), so it stays
+        # throttled, and two items are under the cover cap.
         def ans(i, again):
             return tagged(i, ("compat/peer", "match"),
-                          ("compat/node", "a-throttled" if i == 0 else "match"),
-                          ("compat/cwd", "a-throttled" if i == 1 else "match"))
+                          ("compat/node", "a-throttled" if i == 0 and not again else "match"),
+                          ("compat/cwd", "a-throttled" if i == 1 and not again else "match"))
         with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
             self.assertEqual(rep["v2"]["classes"].get("throttled"), 2, rep["v2"]["classes"])
             self.assertNotIn("ours-error", rep["v2"]["classes"])
             self.assertNotIn("ours-error", codes(rep))
@@ -406,6 +410,50 @@ class V2Outcomes(unittest.TestCase):
         line = tagged(0, ("compat/peer", "match"), ("compat/node", "a-throttled"))
         self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
         self.assertEqual(H.item_class(line), "throttled")
+
+    def test_ours_still_throttled_on_the_recheck_is_ours_error(self):
+        # A bucket that never refills (or a rate key every client shares, or a burst below a
+        # full request): ours still throttled ~30 s later on the re-check is a real fault.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i == 0 else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("ours-error", codes(rep))
+            self.assertEqual(rep["v2"]["classes"].get("ours-error"), 1, rep["v2"]["classes"])
+            self.assertNotIn("throttled", rep["v2"]["classes"])
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(rep["replay"]["classes"].get("ours-error"), 1)
+
+    def test_many_throttled_items_are_inconclusive(self):
+        # Transient each time, but more than the cap: too much of the hour went uncompared.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i < 6 and not again else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 6)
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(codes(rep), {"throttle-cover"})
+            self.assertEqual(rep["status"], "INCONCLUSIVE")
+        self.assertIn("throttle-cover", H.V2_INCONCLUSIVE_CODES)
+
+    def test_a_route_with_every_item_throttled_is_inconclusive(self):
+        # One route wholly throttled (transiently, under the cap) while the global floors pass.
+        extra = [rest("/txs/events?search=k%05d" % (900 + i), "/txs/events") for i in range(3)]
+
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i >= 900 and not again else "match"))
+        with Hour(250, ans, extra=extra) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 3, rep["v2"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(codes(rep), {"throttle-cover"})
+            self.assertTrue(any("every sampled item throttled on" in r and "/txs/events" in r
+                                for r in rep["v2"]["reasons"]), rep["v2"]["reasons"])
+            self.assertEqual(rep["status"], "INCONCLUSIVE")
+        # A route with one item compared is not wholly throttled.
+        self.assertIsNone(H.throttle_cover({"throttled": 3, "equal": 250},
+                                           {"compat:/txs/events": {"throttled": 3, "equal": 1}}, 253))
 
     def test_peer_error_and_lagging_are_counted_and_many_are_inconclusive(self):
         def ans(k_err, k_lag):

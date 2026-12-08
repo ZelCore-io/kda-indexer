@@ -812,7 +812,8 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    the harness's normalisers, field rules, allowlist and node oracles, and
    each target's `rate_rps`: keep chainweb-data at 1 r/s and kda-txs and the GraphQL indexer at
    2 r/s or less; `concurrency` (default 2) bounds the requests in flight. A request that
-   differs is asked again once after `recheck_delay_s`. The whole run, re-check included, has
+   differs, or that ours throttled (`throttled` below), is asked again once after
+   `recheck_delay_s`. The whole run, re-check included, has
    one deadline, `deadline_minutes` (default 50) from the start: the re-check only gets the
    time left. What did not answer by then counts as `not-run`.
 3. **Classify.** Each request takes the worst class of its pairs:
@@ -827,7 +828,7 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    | `stock-unavailable` | the stock side failed, or answered a server fault with no data, where ours answered well (`oracle-fault`, [comparison.md](comparison.md)); not compared | no |
    | `stock-unconfirmed` | a difference only against stock pairs whose re-check found those stock pairs failing (`b-error`, `oracle-fault`) and nothing else wrong: stock could not re-confirm it. Ours failing or differing on the re-check is never softened. Listed in the examples (marked `stock-unconfirmed`) with its signature | no, but the hour is INCONCLUSIVE (never accepted by the wrapper) |
    | `not-compared` | nothing to compare (a tip-only GraphQL document, no oracle; a GraphQL node check whose node read failed, `node-unreachable`, or that the node cannot prove, `node-unprovable`; a replay of ours' `next=` cursor that chainweb-data answers 500 with exactly "Invalid next token", `cursor-unreadable`) | no |
-   | `throttled` | kda-compare's `a-throttled`: ours answered with its own per-client throttle (a GraphQL error whose `extensions.limit` is `pact_rate` or `pact_busy`, [graphql.md](graphql.md)), still on after kda-compare backed off and retried 3 times (2, 4, 8 s). The replay sends many Pact items from one client, so it can drain ours' bucket. Not compared and never a pass of that request; counted on its own in `classes` and on the `v2=` line (`throttled=`). An item with a difference on another pair stays `unexplained`. Any other error, a fixed cap such as `pact_items` or a throttle error next to another error included, stays `ours-error`; the indexer's limits are not changed for the checker | no (lowers coverage) |
+   | `throttled` | kda-compare's `a-throttled`: ours answered with its own per-client throttle (a GraphQL error whose `extensions.limit` is `pact_rate` or `pact_busy`, [graphql.md](graphql.md)), still on after kda-compare backed off and retried 3 times (2, 4, 8 s, each plus a jitter of up to half, a hash of the request so throttled workers do not retry in lockstep and a run stays reproducible). The replay sends many Pact items from one client, so it can drain ours' bucket. Not compared and never a pass of that request; counted on its own in `classes` and on the `v2=` line (`throttled=`). An item with a difference on another pair stays `unexplained`. The item is asked again after `recheck_delay_s` (30 s, the bucket has refilled by then): still throttled there, it is `ours-error`, since a limiter that never lets one client through is a real fault (a bucket that never refills, a rate key every client shares behind a proxy, a burst below a full request). Any other error, a fixed cap such as `pact_items` or a throttle error next to another error included, stays `ours-error`; the indexer's limits are not changed for the checker | no, but INCONCLUSIVE (`throttle-cover`) when more than max(5, 2% of sampled) items end throttled, or every sampled item of a route does; FAIL (`ours-error`) when still throttled on the re-check |
    | `ours-error` | kda-indexer failed | yes |
    | `unexplained` | any other difference | yes |
 
@@ -1234,7 +1235,9 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    "... did not reach 3 blocks past it within N s" when the budget ends inside the window
    with ours off the branch (nothing proves ours). The budget is wall-clock: the cut reads
    count as well as the waits, and each read's timeout is cut to what is left, so the wait
-   ends within about 301 s.
+   ends within about 301 s. Known gap (not checked yet): when ours' tip is above the node's
+   cut on a chain (ours ahead of the node), no hash is compared on that chain; only the lag
+   is judged.
    From `/metrics`: halted chains, 5xx since the last
    run, the balance drain (`kdx_balance_dirty_rows` and its change), and the request log's
    dropped lines. Restarts from the unit (`NRestarts`, `MainPID`).
@@ -1418,7 +1421,8 @@ GraphQL `peer-error`) is `peer-error`. A config error on the re-check is `config
 `replay-error`, `lag`, `hash`, `halted`, `follow-incomplete`, `served-lag`, `restart`, `5xx`,
 `no-lines`; INCONCLUSIVE `dry-run`, `roles`, `unattributed`, `deadline`, `floor-differential`,
 `floor-node`, `floor-total`, `peer-unavailable`, `floor-probe`, `floor-golden`,
-`golden-replay-error`. The v2 part of the summary ends with one line
+`golden-replay-error`, `throttle-cover` (too many items, or a whole route, throttled by ours;
+v1 gives the same reason as INCONCLUSIVE). The v2 part of the summary ends with one line
 `v2=<status> unexplained=.. ours-error=.. config-error=.. unattributed=.. throttled=.. peer-error=..
 peer-lagging=.. compared=<n>/<sampled> differential=<n>/<sampled> node=<n>/<with a node pair>
 codes=<codes>`.

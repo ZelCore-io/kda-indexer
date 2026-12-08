@@ -228,9 +228,18 @@ OURS = {"a-error"}
 # kda-compare's `a-throttled`: ours answered with its own per-client throttle (a GraphQL error
 # whose `extensions.limit` is `pact_rate` or `pact_busy`, docs/graphql.md), still on after
 # kda-compare backed off and retried. The replay sends many Pact items from one client, so it
-# can drain ours' bucket. Not compared, so never a pass of that request, and not ours-error:
-# its own class, `throttled`, counted on the summary lines. Any other error stays `a-error`.
+# can drain ours' bucket. Not compared, so never a pass of that request: its own class,
+# `throttled`, counted on the summary lines. Any other error stays `a-error`. A throttled item
+# is asked again after `recheck_delay_s` (the bucket has refilled by then); still throttled on
+# that re-check, it is ours-error (a limiter that never lets the client through is a real
+# fault: a bucket that never refills, a rate key shared by every client, a burst below a full
+# request). Many throttled items, or a route with every item throttled, make the hour
+# INCONCLUSIVE (`throttle_cover`).
 THROTTLED = {"a-throttled"}
+# The throttle cover gate: INCONCLUSIVE when more items than max(THROTTLE_MAX,
+# ceil(THROTTLE_SHARE * sampled)) end throttled, or when every sampled item of a route does.
+THROTTLE_MAX = 5
+THROTTLE_SHARE = 0.02
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash
 # to the request key), so the outcome is flagged even when every projected field agrees. With
 # no difference recorded it is `legacy-equal`; with any difference it stays unexplained.
@@ -298,12 +307,12 @@ V2_GOLDEN_MIN = 50
 # follow-incomplete, served-lag, restart, 5xx, no-lines. INCONCLUSIVE: dry-run, roles,
 # unattributed, deadline, floor-differential, floor-node, floor-total, peer-unavailable,
 # floor-probe, floor-golden, golden-replay-error (the golden replay did not run, with its
-# reason).
+# reason), throttle-cover (`throttle_cover`).
 V2_FAIL_CODES = ("unexplained", "ours-error", "config-error", "replay-error", "lag", "hash",
                  "halted", "follow-incomplete", "served-lag", "restart", "5xx", "no-lines")
 V2_INCONCLUSIVE_CODES = ("dry-run", "roles", "unattributed", "deadline", "floor-differential",
                          "floor-node", "floor-total", "peer-unavailable", "floor-probe",
-                         "floor-golden", "golden-replay-error")
+                         "floor-golden", "golden-replay-error", "throttle-cover")
 
 
 def write_private(path, text):
@@ -690,9 +699,17 @@ def v2_views(first, again, roles):
     return view(first), view(again)
 
 
+def has_throttled(line):
+    """True when an outcome of the verdict line is ours throttled (`a-throttled`)."""
+    return not line.get("skip") and any(outcome_class(o) == "throttled" for o in line.get("outcomes") or [])
+
+
 def with_recheck(first, again, roles):
-    """`first` with what its re-check `again` says, for v1 and v2."""
-    return dict(first, recheck=item_class(again), recheck_clears=recheck_clears(first, again),
+    """`first` with what its re-check `again` says, for v1 and v2. Only an unexplained item can
+    clear to timing; `recheck_throttled`: ours was throttled on both passes (ours-error)."""
+    return dict(first, recheck=item_class(again),
+                recheck_clears=item_class(first) == "unexplained" and recheck_clears(first, again),
+                recheck_throttled=has_throttled(first) and has_throttled(again),
                 recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
                 recheck_v2=v2_item_class(again, roles),
                 recheck_v2_clears=recheck_clears(*v2_views(first, again, roles)))
@@ -706,6 +723,9 @@ def v2_final_class(v, roles):
     if v is None:
         return "not-run"
     c2 = v2_item_class(v, roles)
+    if v.get("recheck_throttled") is True and c2 != "config-error":
+        # Ours still throttled ~30 s later, its bucket refilled: not throttling but a fault.
+        return "ours-error"
     if c2 == "unexplained" and v.get("recheck_v2_clears") is True:
         # The differences become timing; the item's other outcomes keep their class, so an
         # unattributed outcome still makes the hour INCONCLUSIVE.
@@ -1302,10 +1322,27 @@ def verdict(rep, cfg):
                 c.get("not-compared", 0), c.get("not-run", 0),
                 ", deadline hit" if rep["replay"].get("deadline_hit") else "")
             + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
+    cover = throttle_cover(c, rep["replay"].get("per_route") or {}, rep.get("sampled", 0))
+    if cover:
+        why.append(cover)
     if c.get(UNCONFIRMED):
         why.append("%d difference(s) against stock not re-confirmed: stock failed on the re-check "
                    "(%s)" % (c[UNCONFIRMED], UNCONFIRMED))
     return ("INCONCLUSIVE", why) if why else ("PASS", why)
+
+
+def throttle_cover(classes, per_route, sampled):
+    """Why throttling hides too much of the hour (None: it does not): more items throttled than
+    max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
+    throttled (a whole route family uncompared while the global floors still pass)."""
+    why = []
+    n, cap = classes.get("throttled", 0), max(THROTTLE_MAX, math.ceil(THROTTLE_SHARE * sampled))
+    if n > cap:
+        why.append("%d of %d sampled items throttled by ours after retries, cap %d" % (n, sampled, cap))
+    whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(pc.values()))
+    if whole:
+        why.append("every sampled item throttled on %s" % ", ".join(whole))
+    return "; ".join(why) or None
 
 
 def v2_verdict(rep, cfg):
@@ -1335,6 +1372,9 @@ def v2_verdict(rep, cfg):
         inc.append(("roles", "the compare config's pairs could not be read"))
     if c.get("unattributed"):
         inc.append(("unattributed", "%d item(s) with an outcome of no known pair" % c["unattributed"]))
+    cover = throttle_cover(c, v2.get("per_route") or {}, rep.get("sampled", 0))
+    if cover:
+        inc.append(("throttle-cover", cover))
     if rep["replay"].get("deadline_hit") or c.get("not-run"):
         inc.append(("deadline", "deadline hit, %d item(s) not run" % c.get("not-run", 0)))
     fam = v2["families"]
@@ -1481,7 +1521,9 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         rep["replay"]["dry_run"] = True
     if not dry and items:
         got, err = replay(cfg, items, deadline)
-        diffs = [it for it in items if it["id"] in got and item_class(got[it["id"]]) == "unexplained"]
+        # Asked again: every unexplained item, and every item where ours was throttled.
+        diffs = [it for it in items if it["id"] in got and (item_class(got[it["id"]]) == "unexplained"
+                                                            or has_throttled(got[it["id"]]))]
         if diffs:
             time.sleep(max(0.0, min(cfg["recheck_delay_s"], deadline - time.monotonic())))
             again, err2 = replay(cfg, diffs, deadline)
@@ -1496,7 +1538,9 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             v = got.get(it["id"])
             c = "not-run" if v is None else item_class(v)
             r = v.get("recheck") if v is not None else None
-            if v is not None and v.get("recheck_clears") is True:
+            if v is not None and v.get("recheck_throttled") is True and c != "config-error":
+                c = "ours-error"
+            elif v is not None and v.get("recheck_clears") is True:
                 c = "timing"
             elif r == "ours-error":
                 c = "ours-error"

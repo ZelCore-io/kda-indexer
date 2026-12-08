@@ -276,6 +276,41 @@ async fn t2_a_peer_that_does_not_answer_is_peer_error() {
     assert_eq!(out[0].class, PEER_ERROR);
 }
 
+/// A throttle answer of our build (docs/graphql.md "Errors"): 2xx, every error naming
+/// `extensions.limit` = `pact_rate`.
+fn throttled_answer(_: u64) -> Option<Value> {
+    Some(json!({"data": {"fungibleAccount": null}, "errors": [{
+        "message": "[ERROR][RAW_QUERY][RATE_LIMIT] Too many Pact queries from this client",
+        "extensions": {"code": "INTERNAL_SERVER_ERROR", "limit": "pact_rate"}}]}))
+}
+
+/// Ours still throttled after the retries: `a-throttled` (not compared), never a match, and
+/// ours was asked once plus once per retry.
+#[tokio::test]
+async fn t2_ours_throttled_is_a_throttled() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], throttled_answer);
+    let b = Side::new(&[100], account("1.5"));
+    let ctx = replica_ctx(a.clone(), b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].class, crate::graphql::A_THROTTLED);
+    assert_eq!(a.requests(), 4, "one try and three retries");
+}
+
+/// The peer (our build) still throttling the checker's client: `peer-error`, not compared.
+#[tokio::test]
+async fn t2_peer_throttled_is_peer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let b = Side::new(&[100], throttled_answer);
+    let ctx = replica_ctx(a, b.clone(), dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].class, PEER_ERROR);
+    assert_eq!(b.requests(), 4, "one try and three retries");
+}
+
 /// Root list rows above the clamp (the lower tip less the margin) are not compared: ours
 /// shows a row the peer has not indexed yet, both at stable tips, and the pages match below.
 #[tokio::test]

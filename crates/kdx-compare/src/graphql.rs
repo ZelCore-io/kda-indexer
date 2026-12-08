@@ -1473,6 +1473,26 @@ const THROTTLE_BACKOFF_MS: &[u64] = if cfg!(test) {
     &[2_000, 4_000, 8_000]
 };
 
+/// The pause before retry `attempt` of a throttled answer: `base_ms` plus a jitter of up to
+/// half of it. Workers throttled together would otherwise retry in lockstep and drain ours'
+/// bucket again each time. The jitter is a hash of the target, the operation, its variables
+/// and the attempt, so it differs between requests but the same request always waits the
+/// same (a seeded or repeated run stays reproducible: no generator state).
+pub(crate) fn throttle_pause(
+    base_ms: u64,
+    target: &str,
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+    attempt: usize,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // DefaultHasher::new() has fixed keys: the same input hashes the same in every run.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (target, &op.stem, attempt).hash(&mut h);
+    serde_json::to_string(vars).unwrap_or_default().hash(&mut h);
+    base_ms + h.finish() % (base_ms / 2 + 1)
+}
+
 /// An answer's own errors ([`Answer::only_own_errors`]): why, and the errors (their `path`s name
 /// the nulled fields).
 pub(crate) struct OwnErrors {
@@ -2025,11 +2045,12 @@ impl Ctx {
         self.gql_count(&op.route(), &t.name, &a.ms);
         // Ours' per-client throttle (or a peer's, our build): back off and ask again. Still
         // throttled after the last retry, the caller classes it `a-throttled`.
-        for ms in THROTTLE_BACKOFF_MS {
+        for (i, ms) in THROTTLE_BACKOFF_MS.iter().enumerate() {
             if !a.throttled() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+            let pause = throttle_pause(*ms, &t.name, op, vars, i);
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
             a = fetch_pages(t, op, vars, depth, ours).await?;
             self.gql_count(&op.route(), &t.name, &a.ms);
         }
