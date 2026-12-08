@@ -300,7 +300,7 @@ pub fn rehash_from_a(tx: &DecodedTx, cw: &Value) -> (bool, bool) {
         }
     };
     let a = |k: &str| cw.get(k).cloned();
-    if c.pointer("/payload/exec").is_some() {
+    if c.pointer("/payload/exec").is_some_and(|v| !v.is_null()) {
         set(&mut c, "/payload/exec/code", a("code"));
         set(&mut c, "/payload/exec/data", a("data"));
     } else {
