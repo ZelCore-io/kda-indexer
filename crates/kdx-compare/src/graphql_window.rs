@@ -1236,6 +1236,12 @@ pub fn payload_members(q: &str) -> Option<(bool, bool)> {
     Some((has("on ExecutionPayload"), has("on ContinuationPayload")))
 }
 
+/// The member `k` (`exec` or `cont`) of a signed command's `payload`. A member the node
+/// serves as an explicit null (`{"exec": null, "cont": {...}}`) is absent, as in the oracle.
+fn payload_member<'a>(pl: Option<&'a Value>, k: &str) -> Option<&'a Value> {
+    pl.and_then(|p| p.get(k)).filter(|v| !v.is_null())
+}
+
 /// Why ours' `cmd.payload` `m`, which selects no field of its member (only
 /// `__typename`, or nothing), is not the node's command `node`'s, or `None`. Right only when
 /// the document's fragments (`members`: whether it selects `... on ExecutionPayload` and
@@ -1248,8 +1254,8 @@ pub fn bare_payload_mismatch(
 ) -> Option<String> {
     let pl = node.get("payload");
     let (exec, cont) = (
-        pl.and_then(|p| p.get("exec")).is_some(),
-        pl.and_then(|p| p.get("cont")).is_some(),
+        payload_member(pl, "exec").is_some(),
+        payload_member(pl, "cont").is_some(),
     );
     let Some((sel_exec, sel_cont)) = members else {
         return Some("cmd.payload (the document's fragments are unknown)".into());
@@ -1598,8 +1604,8 @@ pub fn cmd_mismatch(c: &Value, node: &Value) -> Option<String> {
         }
     }
     let pl = node.get("payload");
-    let exec = pl.and_then(|p| p.get("exec"));
-    let cont = pl.and_then(|p| p.get("cont"));
+    let exec = payload_member(pl, "exec");
+    let cont = payload_member(pl, "cont");
     if let Some(p) = c.get("payload").and_then(Value::as_object) {
         for (k, x) in p {
             let ok = match k.as_str() {
@@ -7766,9 +7772,8 @@ fn node_field(cmd: &Value, suffix: &str, ours_tx: &Value) -> Option<Value> {
     }
     if suffix == "/cmd/payload/data" {
         // An exec's `exec.data`, else a continuation's `cont.data`.
-        let p = cmd
-            .pointer("/payload/exec")
-            .or_else(|| cmd.pointer("/payload/cont"))?;
+        let pl = cmd.get("payload");
+        let p = payload_member(pl, "exec").or_else(|| payload_member(pl, "cont"))?;
         return Some(p.get("data").cloned().unwrap_or(Value::Null));
     }
     let i = suffix
@@ -7861,7 +7866,7 @@ impl Ctx {
                     // A continuation (seen live: WSt_lYb6..., ours the node's cont.data
                     // object, the oracle "{}"): only against the oracle's "{}", the class
                     // seen; any other oracle value stays.
-                    "/cmd/payload/data" if cmd.pointer("/payload/cont").is_some() => {
+                    "/cmd/payload/data" if payload_member(cmd.get("payload"), "cont").is_some() => {
                         (3, theirs == Some(json!("{}")) && data_is_node())
                     }
                     "/cmd/payload/data" => (1, data_is_node()),
@@ -8484,5 +8489,97 @@ mod tests {
         nohead[2]["node"].as_object_mut().unwrap().remove("height");
         let r = stock_self_transfer_count("k:s", (3, 4), &nohead, Some(&rows), 1_000, 500);
         assert!(err(r).contains("no height"));
+    }
+
+    /// A signed command's `payload` can carry an explicit null for the member it does not
+    /// use (`{"exec": null, "cont": {...}}`, a 2022 continuation): a null member is absent.
+    fn null_member_cmds() -> (Value, Value) {
+        let cont = json!({"payload": {"exec": null, "cont": {
+            "pactId": "udFcPactId", "step": 1, "rollback": false, "data": {}, "proof": "pr"}}});
+        let exec =
+            json!({"payload": {"cont": null, "exec": {"code": "(+ 1 2)", "data": {"a": 1}}}});
+        (cont, exec)
+    }
+
+    #[test]
+    fn cmd_mismatch_reads_a_null_exec_as_absent_on_a_continuation() {
+        let (cont, _) = null_member_cmds();
+        let ours = json!({"payload": {
+            "data": "{}", "pactId": "udFcPactId", "step": 1, "rollback": false, "proof": "pr"}});
+        assert_eq!(cmd_mismatch(&ours, &cont), None);
+        // A real mismatch is still reported.
+        let wrong = json!({"payload": {"data": "{\"a\":1}", "pactId": "udFcPactId"}});
+        assert_eq!(
+            cmd_mismatch(&wrong, &cont).as_deref(),
+            Some("cmd.payload.data")
+        );
+        // `code` is an exec field: a continuation has none.
+        let code = json!({"payload": {"code": "(+ 1 2)"}});
+        assert_eq!(
+            cmd_mismatch(&code, &cont).as_deref(),
+            Some("cmd.payload.code")
+        );
+    }
+
+    #[test]
+    fn cmd_mismatch_reads_a_null_cont_as_absent_on_an_exec() {
+        let (_, exec) = null_member_cmds();
+        let ours = json!({"payload": {"code": "(+ 1 2)", "data": "{\"a\":1}"}});
+        assert_eq!(cmd_mismatch(&ours, &exec), None);
+        let bad_code = json!({"payload": {"code": "(+ 1 3)"}});
+        assert_eq!(
+            cmd_mismatch(&bad_code, &exec).as_deref(),
+            Some("cmd.payload.code")
+        );
+        let bad_data = json!({"payload": {"data": "{}"}});
+        assert_eq!(
+            cmd_mismatch(&bad_data, &exec).as_deref(),
+            Some("cmd.payload.data")
+        );
+        // A continuation field is not an exec's.
+        let step = json!({"payload": {"step": 1}});
+        assert_eq!(
+            cmd_mismatch(&step, &exec).as_deref(),
+            Some("cmd.payload.step")
+        );
+    }
+
+    #[test]
+    fn bare_payload_mismatch_picks_the_member_that_is_not_null() {
+        let (cont, exec) = null_member_cmds();
+        let m = Map::new();
+        // The document selects the exec fragment only: the node's continuation is right.
+        assert_eq!(bare_payload_mismatch(&m, &cont, Some((true, false))), None);
+        assert_eq!(bare_payload_mismatch(&m, &exec, Some((false, true))), None);
+        // Selecting the node's own member is a mismatch, named for that member.
+        assert!(bare_payload_mismatch(&m, &cont, Some((false, true)))
+            .is_some_and(|e| e.contains("ContinuationPayload")));
+        assert!(bare_payload_mismatch(&m, &exec, Some((true, false)))
+            .is_some_and(|e| e.contains("ExecutionPayload")));
+        // Both null, or both set, is still no single member.
+        let neither = json!({"payload": {"exec": null, "cont": null}});
+        assert!(bare_payload_mismatch(&m, &neither, Some((true, false)))
+            .is_some_and(|e| e.contains("no single member")));
+        // `__typename` is checked against the member that is present.
+        let mut tn = Map::new();
+        tn.insert("__typename".into(), json!("ExecutionPayload"));
+        assert_eq!(
+            bare_payload_mismatch(&tn, &cont, Some((true, false))).as_deref(),
+            Some("cmd.payload.__typename")
+        );
+    }
+
+    #[test]
+    fn node_field_data_reads_the_non_null_member() {
+        let (cont, exec) = null_member_cmds();
+        let ours = json!({});
+        assert_eq!(
+            node_field(&cont, "/cmd/payload/data", &ours),
+            Some(json!({}))
+        );
+        assert_eq!(
+            node_field(&exec, "/cmd/payload/data", &ours),
+            Some(json!({"a": 1}))
+        );
     }
 }
