@@ -10418,6 +10418,10 @@ async fn pact_b_error_only_where_ours_answered_well() {
                     Json(json!({"errors": [{"message": "x"}], "data": null})).into_response()
                 }
                 "null-root" => Json(json!({"data": {"pactQuery": null}})).into_response(),
+                "limited" => Json(json!({"data": {"pactQuery": null}, "errors": [{
+                    "message": "[ERROR][RAW_QUERY][RATE_LIMIT] Too many Pact queries",
+                    "extensions": {"code": "INTERNAL_SERVER_ERROR", "limit": "pact_rate"}}]}))
+                .into_response(),
                 "no-data" => Json(json!({})).into_response(),
                 "bad-input" => (
                     StatusCode::BAD_REQUEST,
@@ -10454,6 +10458,8 @@ async fn pact_b_error_only_where_ours_answered_well() {
         ("errors", "diff"),
         ("null-root", "diff"),
         ("no-data", "diff"),
+        // Ours' per-client Pact throttle, still on after the retries: not compared.
+        ("limited", crate::graphql::A_THROTTLED),
         // Ours' 4xx is ours' own error before the oracle is read.
         ("bad-input", "a-error"),
     ] {

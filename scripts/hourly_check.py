@@ -113,11 +113,15 @@ DEFAULTS = {
     "deadline_minutes": 50,
     "recheck_delay_s": 30,
     "ready_max_lag": 20,
-    # Follow check: how long a lag-0 tip whose hash is not the cut's waits for the node's next
-    # block on that chain (a tip fork settles when a child lands; blocks are ~30 s apart),
-    # re-reading the cut every `fork_settle_poll_s`.
-    "fork_settle_s": 150,
+    # Follow check: how long a hash that is not on the node's branch waits for the node's
+    # chain to settle (blocks are ~30 s apart), re-reading the cut every `fork_settle_poll_s`.
+    # A lag-0 tip waits for the node's next block; a mismatch fewer than `fork_settle_depth`
+    # blocks below the node's tip (the reorg window: the node's own branch at our height can
+    # still switch, seen live 2026-12-08) is judged again on each deeper block until the node
+    # is that many blocks past our height. One budget for every chain.
+    "fork_settle_s": 300,
     "fork_settle_poll_s": 10,
+    "fork_settle_depth": 3,
     "max_5xx_share": 0.005,
     "min_5xx": 2,
     "min_compared_share": 0.6,
@@ -221,12 +225,18 @@ CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
 OURS = {"a-error"}
+# kda-compare's `a-throttled`: ours answered with its own per-client throttle (a GraphQL error
+# whose `extensions.limit` is `pact_rate` or `pact_busy`, docs/graphql.md), still on after
+# kda-compare backed off and retried. The replay sends many Pact items from one client, so it
+# can drain ours' bucket. Not compared, so never a pass of that request, and not ours-error:
+# its own class, `throttled`, counted on the summary lines. Any other error stays `a-error`.
+THROTTLED = {"a-throttled"}
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash
 # to the request key), so the outcome is flagged even when every projected field agrees. With
 # no difference recorded it is `legacy-equal`; with any difference it stays unexplained.
 LEGACY = {"legacy-cmd"}
 # Worst first: an item takes the worst class of its pairs.
-ORDER = ["config-error", "ours-error", "unexplained", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
+ORDER = ["config-error", "ours-error", "unexplained", "throttled", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
          "stock-unavailable", "not-compared"]
 LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b?"}
 # Classes of an item whose answers were compared (a difference was compared too).
@@ -260,7 +270,7 @@ OUR_KINDS = OUR_PEER_KINDS | {"kda_indexer_native"}
 # config is `unattributed`: a difference there is unexplained, anything else makes the hour
 # INCONCLUSIVE. Worst first, as ORDER.
 V2_ROLES = ("node", "replica", "internal")
-V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "timing", "known-gap",
+V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "throttled", "timing", "known-gap",
             "allowlisted", "legacy-equal", "equal", "peer-lagging", "peer-error", "not-compared",
             "ignored"]
 V2_COMPARED = set(COMPARED)
@@ -522,6 +532,8 @@ def outcome_class(o):
         return "stock-unavailable"
     if c in NOT_COMPARED:
         return "not-compared"
+    if c in THROTTLED:
+        return "throttled"
     if c in OURS:
         return "ours-error"
     if c in LEGACY and no_difference(o):
@@ -637,7 +649,7 @@ def stock_recheck_unconfirmed(first, again, roles):
 def v2_outcome_class(o, roles):
     """The v2 class of one pair's outcome (see V2_ORDER)."""
     c = outcome_class(o)
-    if c in ("config-error", "ours-error"):
+    if c in ("config-error", "ours-error", "throttled"):
         return c
     role = role_of(o, roles)
     if role is None:
@@ -1078,10 +1090,10 @@ def canonical_hash(cfg, ch, height, upper):
     return hashes[0] if len(hashes) == 1 else None
 
 
-def settled_cut(cfg, ch, height, ours_hash, wait):
+def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
     """The node's cut entry for chain `ch` once its tip fork at `height` is settled: re-read
-    the cut until the chain is past `height` (a child landed, so the branch below it is the one
-    the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
+    the cut until the chain reaches `min_height` (default `height + 1`: a child landed, so the
+    branch below it is the one the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
     the follow check's one waiting budget (`fork_settle_s`), shared by every chain. It is
     wall-clock: the cut reads count as well as the sleeps (its end is kept in `wait["until"]`
     from the first call), and each read's timeout is cut to what is left (at least 1 s), so
@@ -1090,13 +1102,15 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
     if "until" not in wait:
         wait["until"] = time.monotonic() + wait["left"]
     url = "%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"])
+    if min_height is None:
+        min_height = height + 1
     f = {}
     while True:
         left = wait["until"] - time.monotonic()
         cut = get_json(url, timeout=max(1.0, min(20.0, left)))
         f = {str(k): v for k, v in (cut.get("hashes") or {}).items()}.get(ch) or {}
         fh = f.get("height")
-        if fh is not None and f.get("hash") and (fh > height or (fh == height and f["hash"] == ours_hash)):
+        if fh is not None and f.get("hash") and (fh >= min_height or (fh == height and f["hash"] == ours_hash)):
             return f, True
         left = wait["until"] - time.monotonic()
         wait["left"] = max(0.0, left)
@@ -1105,6 +1119,37 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
         # A poll interval of 0 or less would busy-loop until the budget ends: at least 1 s.
         poll = max(1.0, cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]))
         time.sleep(min(poll, left))
+
+
+def settle_hash(cfg, ch, height, ours_hash, wait, f, row):
+    """Judges ours' `ours_hash` at `height` against the node's canonical branch, starting from
+    the cut entry `f` (None: wait for the node's next block first), inside the reorg window.
+    A match on the node's branch passes at once. A mismatch fewer than `fork_settle_depth`
+    blocks below the node's tip is not final: the node's own branch at that height can still
+    switch (it held a sibling there and built on it, then reorged onto ours), so it is judged
+    again on each deeper block ([`settled_cut`], the shared `fork_settle_s` budget) until the
+    node's chain is `fork_settle_depth` blocks past `height`. Sets `row["hash_ok"]`, and
+    `row["depth"]` (how far past `height` the node's chain was at the last judgement);
+    `row["unsettled"]` when the budget ran out first, which fails (nothing proves ours)."""
+    depth = max(1, int(cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"])))
+    target = height + 1
+    while True:
+        if f is None:
+            f, settled = settled_cut(cfg, ch, height, ours_hash, wait, target)
+            row["resampled"] = True
+            if not settled:
+                row["hash_ok"] = False
+                row["unsettled"] = True
+                return
+        if f["height"] == height and f.get("hash") == ours_hash:
+            row["hash_ok"] = True  # the node's tip is now ours
+            return
+        row["depth"] = f["height"] - height
+        row["hash_ok"] = canonical_hash(cfg, ch, height, f["hash"]) == ours_hash
+        if row["hash_ok"] or row["depth"] >= depth:
+            return
+        # Within the reorg window: judge again once the node has a deeper block.
+        target, f = f["height"] + 1, None
 
 
 def chain_follow(cfg):
@@ -1118,7 +1163,9 @@ def chain_follow(cfg):
     height is the one the node's next block built on. `hash_ok` is False when ours' hash is
     off that branch, or when the node's chain does not move past our height within
     `fork_settle_s` (`unsettled`: nothing proves ours); `resampled` records that the re-sample
-    ran."""
+    ran. Every mismatch, at lag 0 or behind, is judged inside the reorg window
+    ([`settle_hash`]): it fails only once the node's chain is `fork_settle_depth` blocks past
+    our height and ours is still off its branch."""
     res = {"chains": {}, "errors": []}
     try:
         st = get_json(cfg["native_url"] + "/status")
@@ -1139,14 +1186,7 @@ def chain_follow(cfg):
                 if ours_hash and n["height"] == ours_h:
                     row["hash_ok"] = ours_hash == n.get("hash")
                     if not row["hash_ok"]:
-                        f, settled = settled_cut(cfg, ch, ours_h, ours_hash, wait)
-                        row["resampled"] = True
-                        if not settled:
-                            row["unsettled"] = True
-                        elif f["height"] == ours_h:
-                            row["hash_ok"] = True  # the node's tip is now ours
-                        else:
-                            row["hash_ok"] = canonical_hash(cfg, ch, ours_h, f["hash"]) == ours_hash
+                        settle_hash(cfg, ch, ours_h, ours_hash, wait, None, row)
                 elif ours_hash and n["height"] > ours_h:
                     if not n.get("hash"):
                         # The branch is judged from the cut's hash: without one there is no
@@ -1154,7 +1194,7 @@ def chain_follow(cfg):
                         row["hash_ok"] = False
                         res["errors"].append("cut %s has no hash at height %s" % (ch, n["height"]))
                     else:
-                        row["hash_ok"] = canonical_hash(cfg, ch, ours_h, n["hash"]) == ours_hash
+                        settle_hash(cfg, ch, ours_h, ours_hash, wait, n, row)
             except Exception as ex:  # noqa: BLE001
                 res["errors"].append("header %s@%s: %s" % (ch, ours_h, ex))
         res["chains"][ch] = row
@@ -1211,12 +1251,22 @@ def failures(rep, cfg, c):
         if r.get("lag") is not None and r["lag"] > lim:
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
-            if r.get("unsettled"):
+            budget = cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"])
+            if r.get("unsettled") and r.get("depth") is None:
                 why.append(("hash", "chain %s hash differs from the node's tip at height %s, and the node's "
-                            "chain did not move past it within %ss" % (ch, r["ours"], cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"]))))
+                            "chain did not move past it within %ss" % (ch, r["ours"], budget)))
+            elif r.get("unsettled"):
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s "
+                            "with the node %d block(s) past it, and the node's chain did not reach %d "
+                            "blocks past it within %ss" % (
+                                ch, r["ours"], r["depth"],
+                                cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"]), budget)))
+            elif r.get("depth") is not None:
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s "
+                            "once the node's chain was %d block(s) past it" % (ch, r["ours"], r["depth"])))
             else:
-                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s%s"
-                            % (ch, r["ours"], " after the node's next block" if r.get("resampled") else "")))
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s"
+                            % (ch, r["ours"])))
         if r.get("halted"):
             why.append(("halted", "chain %s halted" % ch))
     if rep["follow"]["errors"]:
@@ -1351,10 +1401,11 @@ def v2_line(rep):
     fam = v2.get("families") or {}
     d, n = fam.get("differential") or {}, fam.get("node") or {}
     codes = sorted({r.split(":", 1)[0] for r in v2.get("reasons") or []})
-    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d peer-error=%d "
-            "peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
+    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d "
+            "peer-error=%d peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
                 v2.get("status", "NONE"), c.get("unexplained", 0), c.get("ours-error", 0),
-                c.get("config-error", 0), c.get("unattributed", 0), d.get("peer_error", 0),
+                c.get("config-error", 0), c.get("unattributed", 0), c.get("throttled", 0),
+                d.get("peer_error", 0),
                 d.get("peer_lagging", 0), (v2.get("total") or {}).get("compared", 0), rep.get("sampled", 0),
                 d.get("compared", 0), d.get("sampled", 0), n.get("compared", 0), n.get("attempted", 0),
                 ",".join(codes) or "-"))

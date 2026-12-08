@@ -384,6 +384,29 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["v2"]["status"], "FAIL")
             self.assertIn("ours-error", codes(rep))
 
+    def test_ours_throttled_is_its_own_class_not_ours_error(self):
+        # kda-compare's `a-throttled`: ours' per-client Pact throttle still on after the
+        # retries. Not compared and not a pass of the request, never ours-error; counted on
+        # the summary line. On a stock pair it stays visible too.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i == 0 else "match"),
+                          ("compat/cwd", "a-throttled" if i == 1 else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 2, rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", codes(rep))
+            self.assertIn(" throttled=2 ", H.v2_line(rep))
+        self.assertEqual(H.outcome_class({"class": "a-throttled"}), "throttled")
+        self.assertNotIn("throttled", H.COMPARED)
+        self.assertNotIn("throttled", H.V2_COMPARED)
+        # A difference elsewhere in the item still wins.
+        line = tagged(0, ("compat/peer", "replica-diff"), ("compat/node", "a-throttled"))
+        self.assertEqual(H.v2_item_class(line, ROLES), "unexplained")
+        line = tagged(0, ("compat/peer", "match"), ("compat/node", "a-throttled"))
+        self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
+        self.assertEqual(H.item_class(line), "throttled")
+
     def test_peer_error_and_lagging_are_counted_and_many_are_inconclusive(self):
         def ans(k_err, k_lag):
             def f(i, again):

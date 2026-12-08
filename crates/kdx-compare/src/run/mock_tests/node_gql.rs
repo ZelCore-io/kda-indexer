@@ -720,6 +720,87 @@ async fn t6a_pact_tip_race() {
     assert_eq!(o.class, NODE_SKEW, "{}", note(&o));
 }
 
+/// Ours' answer to a Pact query its per-client rate bucket refused (docs/graphql.md).
+fn pq_limited(limit: &str) -> Value {
+    json!({"data": {"pactQuery": null}, "errors": [{
+        "message": "[ERROR][RAW_QUERY][RATE_LIMIT] Too many Pact queries from this client, retry later",
+        "path": ["pactQuery"],
+        "extensions": {"code": "INTERNAL_SERVER_ERROR", "limit": limit},
+        "code": "INTERNAL_SERVER_ERROR"}]})
+}
+
+/// Ours answers `first` for the first `n` requests, then `then`; `calls` counts them.
+fn ours_after(n: usize, first: Value, then: Value, calls: Arc<AtomicUsize>) -> Side {
+    Side::new(&[0], move |_| {
+        Some(if calls.fetch_add(1, Ordering::Relaxed) < n {
+            first.clone()
+        } else {
+            then.clone()
+        })
+    })
+}
+
+/// A replay that drained ours' Pact rate bucket: retried with back-off, and compared once
+/// ours answers.
+#[tokio::test]
+async fn t6a_pact_throttled_then_answered() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a = ours_after(
+        2,
+        pq_limited("pact_rate"),
+        pq(PREC, "success", Some("12"), None),
+        calls.clone(),
+    );
+    let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+    assert_eq!(o.class, "match", "{}", note(&o));
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+/// Still throttled after every retry: `a-throttled` (not compared), never `a-error`.
+#[tokio::test]
+async fn t6a_pact_throttled_throughout() {
+    for limit in ["pact_rate", "pact_busy"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = ours_after(usize::MAX, pq_limited(limit), json!({}), calls.clone());
+        let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+        assert_eq!(
+            o.class,
+            crate::graphql::A_THROTTLED,
+            "{limit}: {}",
+            note(&o)
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            4,
+            "{limit}: one try and three retries"
+        );
+    }
+}
+
+/// Any other error stays ours' fault: a fixed cap (`pact_items`), an error with no
+/// `extensions.limit`, or a throttle error next to another error. None is retried.
+#[tokio::test]
+async fn t6a_pact_other_errors_stay_a_error() {
+    let mut mixed = pq_limited("pact_rate");
+    mixed["errors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"message": "boom", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}));
+    let no_limit = json!({"data": {"pactQuery": null}, "errors": [{"message": "boom",
+        "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]});
+    for (what, body) in [
+        ("cap", pq_limited("pact_items")),
+        ("no-limit", no_limit),
+        ("mixed", mixed),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = ours_after(usize::MAX, body, json!({}), calls.clone());
+        let o = case(Some(pq_node()), a, PQ_DOC, pq_vars(PREC)).await;
+        assert_eq!(o.class, "a-error", "{what}: {}", note(&o));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{what}: not retried");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shapes the node does not check
 

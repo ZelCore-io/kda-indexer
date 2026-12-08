@@ -702,7 +702,9 @@ class ChainFollowResampleTest(unittest.TestCase):
 
         def post(url, body, accept="application/json", timeout=20):
             posts.append((url, body))
-            return {"items": [{"height": 100, "hash": branch_hash}] if branch_hash else []}
+            # `branch_hash` by the branch's upper cut hash (a dict), or one for every branch.
+            h = branch_hash.get(body["upper"][0]) if isinstance(branch_hash, dict) else branch_hash
+            return {"items": [{"height": 100, "hash": h}] if h else []}
 
         with mock.patch.object(H, "get_json", get), mock.patch.object(H, "post_json", post):
             return H.chain_follow(self.CFG), posts
@@ -719,14 +721,76 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
 
     def test_still_off_branch_fails(self):
-        res, _ = self.run_follow(
-            [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "NEW_CUT"}], "SIBLING")
+        # Off the node's branch on the next block and on every deeper one up to the settle
+        # depth (3): a real divergence.
+        res, posts = self.run_follow(
+            [{"height": 100, "hash": "SIBLING"}] + [{"height": h, "hash": "C%d" % h} for h in (101, 102, 103)],
+            "SIBLING")
         row = res["chains"]["11"]
         self.assertIs(row["hash_ok"], False)
+        self.assertEqual(row["depth"], 3)
+        self.assertEqual([b["upper"] for _, b in posts], [["C101"], ["C102"], ["C103"]])
         rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
         why = [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
         self.assertEqual(len(why), 1)
-        self.assertIn("after the node's next block", why[0][1])
+        self.assertIn("once the node's chain was 3 block(s) past it", why[0][1])
+
+    def test_node_reorg_inside_the_window_passes(self):
+        # The live shape (2026-12-08): the node's tip at our height was a sibling, its next
+        # block built on that sibling, then the node reorged onto ours. Judged again on the
+        # deeper block, ours is on the node's branch.
+        cuts = [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "CHILD_OF_SIBLING"},
+                {"height": 102, "hash": "ON_OURS"}]
+        res, posts = self.run_follow(cuts, {"CHILD_OF_SIBLING": "SIBLING", "ON_OURS": "OURS_HASH"})
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], True)
+        self.assertEqual(row["depth"], 2)
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(res["errors"], [])
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
+
+    def test_lag_path_reorg_inside_the_window_passes(self):
+        # Ours one behind; the node's branch at our height switches onto ours a block later.
+        cuts = [{"height": 101, "hash": "ON_SIBLING"}, {"height": 102, "hash": "ON_OURS"}]
+        res, posts = self.run_follow(cuts, {"ON_SIBLING": "SIBLING", "ON_OURS": "OURS_HASH"})
+        self.assertIs(res["chains"]["11"]["hash_ok"], True)
+        self.assertEqual([b["upper"] for _, b in posts], [["ON_SIBLING"], ["ON_OURS"]])
+
+    def test_lag_path_mismatch_already_settled_fails_at_once(self):
+        # The node is already the settle depth past our height: no wait, no further cut read.
+        res, posts = self.run_follow([{"height": 103, "hash": "DEEP"}], "CANON")
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], False)
+        self.assertEqual(row["depth"], 3)
+        self.assertNotIn("resampled", row)
+        self.assertEqual(len(posts), 1)
+
+    def test_settle_depth_is_configurable(self):
+        # depth 1: the old rule, judged on the node's next block only.
+        with mock.patch.object(self, "CFG", dict(self.CFG, fork_settle_depth=1)):
+            res, posts = self.run_follow(
+                [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "NEW_CUT"}], "SIBLING")
+        self.assertIs(res["chains"]["11"]["hash_ok"], False)
+        self.assertEqual(len(posts), 1)
+
+    def test_window_not_reached_within_budget_fails_unsettled(self):
+        # A mismatch on the next block, then no deeper block within the budget: still FAIL,
+        # with how deep the node got.
+        cuts = [{"height": 100, "hash": "SIBLING"}, {"height": 101, "hash": "C101"}] + \
+            [{"height": 101, "hash": "C101"}] * 20
+        res, posts, sleeps = self.run_follow_slept(
+            cuts, "SIBLING", {"fork_settle_s": 30, "fork_settle_poll_s": 10})
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], False)
+        self.assertIs(row["unsettled"], True)
+        self.assertEqual(row["depth"], 1)
+        self.assertEqual(len(posts), 1)
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        why = [w for w in H.failures(rep, {"ready_max_lag": 5, "fork_settle_s": 30}, {}) if w[0] == "hash"]
+        self.assertEqual(len(why), 1)
+        self.assertIn("with the node 1 block(s) past it, and the node's chain did not reach 3 blocks "
+                      "past it within 30s", why[0][1])
 
     def run_follow_slept(self, cuts, branch_hash, cfg=None):
         # A fake clock: only the sleeps move it.
@@ -760,8 +824,10 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
 
     def test_tip_fork_child_on_the_sibling_fails(self):
-        # A real divergence: the node's next block builds on the sibling, not on ours.
-        cuts = [{"height": 100, "hash": "SIBLING"}] * 2 + [{"height": 101, "hash": "CHILD"}]
+        # A real divergence: the node's next block builds on the sibling, not on ours, and
+        # so do the blocks after it.
+        cuts = [{"height": 100, "hash": "SIBLING"}] * 2 + [{"height": 101, "hash": "CHILD"}] + \
+            [{"height": 103, "hash": "DEEP"}]
         res, posts, _ = self.run_follow_slept(cuts, "SIBLING")
         row = res["chains"]["11"]
         self.assertIs(row["hash_ok"], False)
@@ -769,7 +835,8 @@ class ChainFollowResampleTest(unittest.TestCase):
         rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
         why = [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
         self.assertEqual(len(why), 1)
-        self.assertIn("canonical branch at height 100", why[0][1])
+        self.assertIn("canonical branch at height 100 once the node's chain was 3 block(s) past it",
+                      why[0][1])
 
     def test_tip_fork_that_never_settles_fails(self):
         # No child within the budget: nothing proves ours, so it fails (no branch read at the
@@ -863,7 +930,8 @@ class ChainFollowResampleTest(unittest.TestCase):
 
     def test_lag_path_uses_branch_not_range(self):
         # Ours behind by one: the orphan sibling at our height must not pass.
-        res, posts = self.run_follow([{"height": 101, "hash": "CUT"}], "CANON")
+        res, posts = self.run_follow(
+            [{"height": 101, "hash": "CUT"}, {"height": 102, "hash": "C2"}, {"height": 103, "hash": "C3"}], "CANON")
         self.assertIs(res["chains"]["11"]["hash_ok"], False)
         self.assertEqual(posts[0][1]["upper"], ["CUT"])
 
