@@ -83,8 +83,10 @@ class Hour:
     `answer(i, again)` gives the pairs of item i (`again`: the re-check)."""
 
     def __init__(self, n, answer, compare=COMPARE, dry=False, drop=(), probe=None, cfg=None, extra=(),
-                 golden=None):
+                 golden=None, cut_again=()):
         self.n, self.answer, self.compare, self.dry, self.drop = n, answer, compare, dry, set(drop)
+        # Items the re-check never answers: the deadline cuts it (kda-compare times out).
+        self.cut_again = set(cut_again)
         self.extra = list(extra)  # more request log lines
         # `probe(cmd)`: the stdout of a `probe-batch` run; default 20 clean blocks.
         self.probe, self.cfg = probe or good_probes, cfg or {}
@@ -118,14 +120,19 @@ class Hour:
                 return subprocess.CompletedProcess(cmd, 0, self.probe(cmd), "")
             again = bool(self.calls)
             self.calls.append(1)
-            out = ""
+            out, cut = "", False
             for x in input.splitlines():
                 it = json.loads(x)
                 i = int(it["path"].rsplit("k", 1)[1])
                 if i in self.drop:
                     continue
+                if again and i in self.cut_again:
+                    cut = True
+                    continue
                 line = self.answer(i, again)
                 out += json.dumps(dict(line, id=it["id"])) + "\n"
+            if cut:
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out)
             return subprocess.CompletedProcess(cmd, 0, out, "")
 
         self.patches = [mock.patch.object(H.subprocess, "run", fake_run),
@@ -383,6 +390,131 @@ class V2Outcomes(unittest.TestCase):
         with Hour(250, ans) as rep:
             self.assertEqual(rep["v2"]["status"], "FAIL")
             self.assertIn("ours-error", codes(rep))
+
+    def test_ours_throttled_is_its_own_class_not_ours_error(self):
+        # kda-compare's `a-throttled`: ours' per-client Pact throttle still on after the
+        # retries. Not compared and not a pass of the request, never ours-error; counted on
+        # the summary line. On a stock pair it stays visible too.
+        # Transient: throttled on the first pass only (the re-check answers), so it stays
+        # throttled, and two items are under the cover cap.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i == 0 and not again else "match"),
+                          ("compat/cwd", "a-throttled" if i == 1 and not again else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 2, rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", codes(rep))
+            self.assertIn(" throttled=2 ", H.v2_line(rep))
+        self.assertEqual(H.outcome_class({"class": "a-throttled"}), "throttled")
+        self.assertNotIn("throttled", H.COMPARED)
+        self.assertNotIn("throttled", H.V2_COMPARED)
+        # A difference elsewhere in the item still wins.
+        line = tagged(0, ("compat/peer", "replica-diff"), ("compat/node", "a-throttled"))
+        self.assertEqual(H.v2_item_class(line, ROLES), "unexplained")
+        line = tagged(0, ("compat/peer", "match"), ("compat/node", "a-throttled"))
+        self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
+        self.assertEqual(H.item_class(line), "throttled")
+
+    def test_ours_still_throttled_on_the_recheck_is_ours_error(self):
+        # A bucket that never refills (or a rate key every client shares, or a burst below a
+        # full request): ours still throttled ~30 s later on the re-check is a real fault.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i == 0 else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertIn("ours-error", codes(rep))
+            self.assertEqual(rep["v2"]["classes"].get("ours-error"), 1, rep["v2"]["classes"])
+            self.assertNotIn("throttled", rep["v2"]["classes"])
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(rep["replay"]["classes"].get("ours-error"), 1)
+
+    def test_throttled_then_a_difference_on_the_recheck_fails(self):
+        # The re-check is the only comparison a throttled item got: its difference is never
+        # dropped as throttled, in v1 or v2, and the example comes from the re-check.
+        def ans(i, again):
+            if i != 0:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+            if not again:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "a-throttled"))
+            line = tagged(i, ("compat/peer", "match"), ("compat/node", "diff"))
+            line["outcomes"][1]["record"] = {"diff": [{"path": "/result/height", "kind": "value"}]}
+            return line
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
+            self.assertEqual(rep["replay"]["classes"].get("unexplained"), 1, rep["replay"]["classes"])
+            self.assertNotIn("throttled", rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "FAIL")
+            self.assertEqual(rep["v2"]["classes"].get("unexplained"), 1, rep["v2"]["classes"])
+            self.assertNotIn("throttled", rep["v2"]["classes"])
+            ex = rep["replay"]["examples"]
+            self.assertEqual(len(ex), 1)
+            self.assertIn("/result/height value", ex[0]["signature"])
+        # On a stock pair: v1 takes the difference, v2 ignores the stock pair (stays throttled).
+        def ans2(i, again):
+            cwd = "match" if i != 0 else "diff" if again else "a-throttled"
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"), ("compat/cwd", cwd))
+        with Hour(250, ans2) as rep:
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(rep["replay"]["classes"].get("unexplained"), 1, rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 1, rep["v2"]["classes"])
+
+    def test_throttled_items_the_deadline_kept_from_the_recheck_never_pass(self):
+        # Under the cover cap and above the floors, but never asked again: a limiter that never
+        # refills looks the same. v1 is INCONCLUSIVE like v2 (`deadline`).
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "a-throttled" if i < 2 else "match"))
+        with Hour(250, ans, cut_again={0, 1}) as rep:
+            self.assertTrue(rep["replay"]["deadline_hit"])
+            self.assertEqual(rep["replay"]["classes"].get("throttled"), 2, rep["replay"]["classes"])
+            self.assertEqual(rep["replay"]["throttled_unchecked"], 2)
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+            self.assertTrue(any("2 throttled item(s) not re-checked" in r for r in rep["reasons"]), rep["reasons"])
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE")
+            self.assertIn("deadline", codes(rep))
+        # Re-checked one of the two: only the other counts.
+        with Hour(250, ans, cut_again={1}) as rep:
+            self.assertEqual(rep["replay"]["throttled_unchecked"], 1)
+            self.assertEqual(rep["replay"]["classes"].get("ours-error"), 1)
+            self.assertEqual(rep["status"], "FAIL")
+
+    def test_many_throttled_items_are_inconclusive(self):
+        # Transient each time, but more than the cap: too much of the hour went uncompared.
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i < 6 and not again else "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 6)
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(codes(rep), {"throttle-cover"})
+            self.assertEqual(rep["status"], "INCONCLUSIVE")
+        self.assertIn("throttle-cover", H.V2_INCONCLUSIVE_CODES)
+
+    def test_a_route_with_every_item_throttled_is_inconclusive(self):
+        # One route wholly throttled (transiently, under the cap) while the global floors pass.
+        extra = [rest("/txs/events?search=k%05d" % (900 + i), "/txs/events") for i in range(3)]
+
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i >= 900 and not again else "match"))
+        with Hour(250, ans, extra=extra) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 3, rep["v2"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(codes(rep), {"throttle-cover"})
+            self.assertTrue(any("every sampled item throttled on" in r and "/txs/events" in r
+                                for r in rep["v2"]["reasons"]), rep["v2"]["reasons"])
+            self.assertEqual(rep["status"], "INCONCLUSIVE")
+        # Items not compared for another reason do not hide a wholly throttled route.
+        for other in ("not-compared", "ignored"):
+            why = H.throttle_cover({"throttled": 2, other: 3, "equal": 250},
+                                   {"compat:/txs/events": {"throttled": 2, other: 3}}, 255)
+            self.assertIn("every sampled item throttled on compat:/txs/events", why or "", other)
+        # A route with one item compared is not wholly throttled.
+        self.assertIsNone(H.throttle_cover({"throttled": 3, "equal": 250},
+                                           {"compat:/txs/events": {"throttled": 3, "equal": 1}}, 253))
 
     def test_peer_error_and_lagging_are_counted_and_many_are_inconclusive(self):
         def ans(k_err, k_lag):

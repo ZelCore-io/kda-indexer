@@ -10418,6 +10418,10 @@ async fn pact_b_error_only_where_ours_answered_well() {
                     Json(json!({"errors": [{"message": "x"}], "data": null})).into_response()
                 }
                 "null-root" => Json(json!({"data": {"pactQuery": null}})).into_response(),
+                "limited" => Json(json!({"data": {"pactQuery": null}, "errors": [{
+                    "message": "[ERROR][RAW_QUERY][RATE_LIMIT] Too many Pact queries",
+                    "extensions": {"code": "INTERNAL_SERVER_ERROR", "limit": "pact_rate"}}]}))
+                .into_response(),
                 "no-data" => Json(json!({})).into_response(),
                 "bad-input" => (
                     StatusCode::BAD_REQUEST,
@@ -10454,6 +10458,8 @@ async fn pact_b_error_only_where_ours_answered_well() {
         ("errors", "diff"),
         ("null-root", "diff"),
         ("no-data", "diff"),
+        // Ours' per-client Pact throttle, still on after the retries: not compared.
+        ("limited", crate::graphql::A_THROTTLED),
         // Ours' 4xx is ours' own error before the oracle is read.
         ("bad-input", "a-error"),
     ] {
@@ -10468,6 +10474,69 @@ async fn pact_b_error_only_where_ours_answered_well() {
             assert_eq!(rec.diff[0].path, ORACLE_FAULT_OURS_UNCHECKED_PATH, "{mode}");
         }
     }
+}
+
+/// The oracle lane (`gql_vs_oracle`): ours still throttled after the retries is
+/// `a-throttled`, judged before the oracle is read (the oracle is never asked), and ours was
+/// asked once plus once per retry.
+#[tokio::test]
+async fn oracle_lane_ours_throttled_is_a_throttled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let (na, nb) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (ca, cb) = (na.clone(), nb.clone());
+    let ours = Router::new().route(
+        "/graphql",
+        post(move |Json(_): Json<Value>| {
+            ca.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Json(json!({"data": {"transfers": null}, "errors": [{
+                    "message": "[ERROR][RAW_QUERY][RATE_LIMIT] Too many Pact queries",
+                    "extensions": {"code": "INTERNAL_SERVER_ERROR", "limit": "pact_busy"}}]}))
+            }
+        }),
+    );
+    let stock = Router::new().route(
+        "/graphql",
+        post(move |Json(_): Json<Value>| {
+            cb.fetch_add(1, Ordering::Relaxed);
+            async move { Json(json!({"data": {"transfers": {"edges": []}}})) }
+        }),
+    );
+    let au = format!("{}graphql", serve(ours).await);
+    let bu = format!("{}graphql", serve(stock).await);
+    let ctx = gql_ctx_ab(NodeMock::default(), dir.path(), &au, &bu).await;
+    let op = crate::graphql::parse_op(
+        "T",
+        "query T($accountName: String!) { transfers(accountName: $accountName) \
+         { edges { node { amount } } } }",
+        false,
+    )
+    .unwrap();
+    let vars = h7_vars(&[("accountName", json!("k:abc"))]);
+    let o = ctx
+        .gql_vs_oracle(&ctx.targets["a"], &ctx.targets["b"], &op, &vars, 7_000_000)
+        .await;
+    assert_eq!(o.class, crate::graphql::A_THROTTLED, "{o:?}");
+    assert_eq!(na.load(Ordering::Relaxed), 4, "one try and three retries");
+    assert_eq!(nb.load(Ordering::Relaxed), 0, "the oracle is not read");
+}
+
+/// The throttle back-off's jitter: within [base, 1.5 base], the same for the same request
+/// (reproducible), and spread across requests so throttled workers do not retry in lockstep.
+#[test]
+fn throttle_pause_jitter_is_bounded_and_reproducible() {
+    use crate::graphql::throttle_pause;
+    let op = crate::graphql::parse_op("P", "query P($n: Int) { a(n: $n) }", false).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 0..50 {
+        let vars = h7_vars(&[("n", json!(n))]);
+        let p = throttle_pause(2_000, "a", &op, &vars, 0);
+        assert!((2_000..=3_000).contains(&p), "{p}");
+        assert_eq!(p, throttle_pause(2_000, "a", &op, &vars, 0));
+        seen.insert(p);
+    }
+    assert!(seen.len() > 10, "jitter spreads requests: {seen:?}");
 }
 
 /// The document of the hourly coinbase count FAIL: one chain, one height, `isCoinbase: true`.

@@ -619,6 +619,25 @@ impl Ctx {
                 ));
             }
         };
+        if a.throttled() {
+            return done(self.gql_a_throttled(op, vars, ta, &tb.name, &a));
+        }
+        if b.throttled() {
+            // The peer (our build) throttled the checker's client: no answer to compare.
+            return done(self.gql_record(
+                op,
+                vars,
+                ta,
+                &tb.name,
+                Some(&a),
+                Some(b.status),
+                &b.raw,
+                Vec::new(),
+                PEER_ERROR,
+                &[],
+                Some("peer throttled this client after retries".into()),
+            ));
+        }
         Round::Both(Box::new((a, b)))
     }
 

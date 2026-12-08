@@ -113,11 +113,15 @@ DEFAULTS = {
     "deadline_minutes": 50,
     "recheck_delay_s": 30,
     "ready_max_lag": 20,
-    # Follow check: how long a lag-0 tip whose hash is not the cut's waits for the node's next
-    # block on that chain (a tip fork settles when a child lands; blocks are ~30 s apart),
-    # re-reading the cut every `fork_settle_poll_s`.
-    "fork_settle_s": 150,
+    # Follow check: how long a hash that is not on the node's branch waits for the node's
+    # chain to settle (blocks are ~30 s apart), re-reading the cut every `fork_settle_poll_s`.
+    # A lag-0 tip waits for the node's next block; a mismatch fewer than `fork_settle_depth`
+    # blocks below the node's tip (the reorg window: the node's own branch at our height can
+    # still switch, seen live 2026-12-08) is judged again on each deeper block until the node
+    # is that many blocks past our height. One budget for every chain.
+    "fork_settle_s": 300,
     "fork_settle_poll_s": 10,
+    "fork_settle_depth": 3,
     "max_5xx_share": 0.005,
     "min_5xx": 2,
     "min_compared_share": 0.6,
@@ -221,12 +225,27 @@ CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
 OURS = {"a-error"}
+# kda-compare's `a-throttled`: ours answered with its own per-client throttle (a GraphQL error
+# whose `extensions.limit` is `pact_rate` or `pact_busy`, docs/graphql.md), still on after
+# kda-compare backed off and retried. The replay sends many Pact items from one client, so it
+# can drain ours' bucket. Not compared, so never a pass of that request: its own class,
+# `throttled`, counted on the summary lines. Any other error stays `a-error`. A throttled item
+# is asked again after `recheck_delay_s` (the bucket has refilled by then); still throttled on
+# that re-check, it is ours-error (a limiter that never lets the client through is a real
+# fault: a bucket that never refills, a rate key shared by every client, a burst below a full
+# request). Many throttled items, or a route with every item throttled, make the hour
+# INCONCLUSIVE (`throttle_cover`).
+THROTTLED = {"a-throttled"}
+# The throttle cover gate: INCONCLUSIVE when more items than max(THROTTLE_MAX,
+# ceil(THROTTLE_SHARE * sampled)) end throttled, or when every sampled item of a route does.
+THROTTLE_MAX = 5
+THROTTLE_SHARE = 0.02
 # kda-compare's `legacy-cmd`: the node serves a re-encoded cmd for an old tx (it does not hash
 # to the request key), so the outcome is flagged even when every projected field agrees. With
 # no difference recorded it is `legacy-equal`; with any difference it stays unexplained.
 LEGACY = {"legacy-cmd"}
 # Worst first: an item takes the worst class of its pairs.
-ORDER = ["config-error", "ours-error", "unexplained", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
+ORDER = ["config-error", "ours-error", "unexplained", "throttled", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
          "stock-unavailable", "not-compared"]
 LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b?"}
 # Classes of an item whose answers were compared (a difference was compared too).
@@ -260,7 +279,7 @@ OUR_KINDS = OUR_PEER_KINDS | {"kda_indexer_native"}
 # config is `unattributed`: a difference there is unexplained, anything else makes the hour
 # INCONCLUSIVE. Worst first, as ORDER.
 V2_ROLES = ("node", "replica", "internal")
-V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "timing", "known-gap",
+V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "throttled", "timing", "known-gap",
             "allowlisted", "legacy-equal", "equal", "peer-lagging", "peer-error", "not-compared",
             "ignored"]
 V2_COMPARED = set(COMPARED)
@@ -288,12 +307,12 @@ V2_GOLDEN_MIN = 50
 # follow-incomplete, served-lag, restart, 5xx, no-lines. INCONCLUSIVE: dry-run, roles,
 # unattributed, deadline, floor-differential, floor-node, floor-total, peer-unavailable,
 # floor-probe, floor-golden, golden-replay-error (the golden replay did not run, with its
-# reason).
+# reason), throttle-cover (`throttle_cover`).
 V2_FAIL_CODES = ("unexplained", "ours-error", "config-error", "replay-error", "lag", "hash",
                  "halted", "follow-incomplete", "served-lag", "restart", "5xx", "no-lines")
 V2_INCONCLUSIVE_CODES = ("dry-run", "roles", "unattributed", "deadline", "floor-differential",
                          "floor-node", "floor-total", "peer-unavailable", "floor-probe",
-                         "floor-golden", "golden-replay-error")
+                         "floor-golden", "golden-replay-error", "throttle-cover")
 
 
 def write_private(path, text):
@@ -522,6 +541,8 @@ def outcome_class(o):
         return "stock-unavailable"
     if c in NOT_COMPARED:
         return "not-compared"
+    if c in THROTTLED:
+        return "throttled"
     if c in OURS:
         return "ours-error"
     if c in LEGACY and no_difference(o):
@@ -637,7 +658,7 @@ def stock_recheck_unconfirmed(first, again, roles):
 def v2_outcome_class(o, roles):
     """The v2 class of one pair's outcome (see V2_ORDER)."""
     c = outcome_class(o)
-    if c in ("config-error", "ours-error"):
+    if c in ("config-error", "ours-error", "throttled"):
         return c
     role = role_of(o, roles)
     if role is None:
@@ -678,12 +699,30 @@ def v2_views(first, again, roles):
     return view(first), view(again)
 
 
+def has_throttled(line):
+    """True when an outcome of the verdict line is ours throttled (`a-throttled`)."""
+    return not line.get("skip") and any(outcome_class(o) == "throttled" for o in line.get("outcomes") or [])
+
+
 def with_recheck(first, again, roles):
-    """`first` with what its re-check `again` says, for v1 and v2."""
-    return dict(first, recheck=item_class(again), recheck_clears=recheck_clears(first, again),
+    """`first` with what its re-check `again` says, for v1 and v2. Only an unexplained item can
+    clear to timing; `recheck_throttled`: ours was throttled on both passes (ours-error).
+    `recheck_outcomes` keeps the re-check's outcomes: a throttled item takes a worse re-check
+    class (`worse_than_throttled`), and its example and signature come from them."""
+    return dict(first, recheck=item_class(again), recheck_outcomes=again.get("outcomes") or [],
+                recheck_clears=item_class(first) == "unexplained" and recheck_clears(first, again),
+                recheck_throttled=has_throttled(first) and has_throttled(again),
                 recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
                 recheck_v2=v2_item_class(again, roles),
                 recheck_v2_clears=recheck_clears(*v2_views(first, again, roles)))
+
+
+def worse_than_throttled(c, order):
+    """True when class `c` ranks worse than `throttled` in `order` (ORDER or V2_ORDER). An item
+    throttled on the first pass was compared only by its re-check, so a re-check class worse
+    than throttled (a difference, ours or config failing) is the item's class; a clean re-check
+    leaves it throttled, so the throttle cover still counts it."""
+    return c in order and order.index(c) < order.index("throttled")
 
 
 def v2_final_class(v, roles):
@@ -694,6 +733,11 @@ def v2_final_class(v, roles):
     if v is None:
         return "not-run"
     c2 = v2_item_class(v, roles)
+    if v.get("recheck_throttled") is True and c2 != "config-error":
+        # Ours still throttled ~30 s later, its bucket refilled: not throttling but a fault.
+        return "ours-error"
+    if c2 == "throttled" and worse_than_throttled(v.get("recheck_v2"), V2_ORDER):
+        return v["recheck_v2"]
     if c2 == "unexplained" and v.get("recheck_v2_clears") is True:
         # The differences become timing; the item's other outcomes keep their class, so an
         # unattributed outcome still makes the hour INCONCLUSIVE.
@@ -1078,10 +1122,10 @@ def canonical_hash(cfg, ch, height, upper):
     return hashes[0] if len(hashes) == 1 else None
 
 
-def settled_cut(cfg, ch, height, ours_hash, wait):
+def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
     """The node's cut entry for chain `ch` once its tip fork at `height` is settled: re-read
-    the cut until the chain is past `height` (a child landed, so the branch below it is the one
-    the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
+    the cut until the chain reaches `min_height` (default `height + 1`: a child landed, so the
+    branch below it is the one the node built on) or its tip at `height` is `ours_hash`. `wait` = {"left": seconds} is
     the follow check's one waiting budget (`fork_settle_s`), shared by every chain. It is
     wall-clock: the cut reads count as well as the sleeps (its end is kept in `wait["until"]`
     from the first call), and each read's timeout is cut to what is left (at least 1 s), so
@@ -1090,13 +1134,15 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
     if "until" not in wait:
         wait["until"] = time.monotonic() + wait["left"]
     url = "%s/chainweb/0.0/%s/cut" % (cfg["node_url"], cfg["network"])
+    if min_height is None:
+        min_height = height + 1
     f = {}
     while True:
         left = wait["until"] - time.monotonic()
         cut = get_json(url, timeout=max(1.0, min(20.0, left)))
         f = {str(k): v for k, v in (cut.get("hashes") or {}).items()}.get(ch) or {}
         fh = f.get("height")
-        if fh is not None and f.get("hash") and (fh > height or (fh == height and f["hash"] == ours_hash)):
+        if fh is not None and f.get("hash") and (fh >= min_height or (fh == height and f["hash"] == ours_hash)):
             return f, True
         left = wait["until"] - time.monotonic()
         wait["left"] = max(0.0, left)
@@ -1105,6 +1151,37 @@ def settled_cut(cfg, ch, height, ours_hash, wait):
         # A poll interval of 0 or less would busy-loop until the budget ends: at least 1 s.
         poll = max(1.0, cfg.get("fork_settle_poll_s", DEFAULTS["fork_settle_poll_s"]))
         time.sleep(min(poll, left))
+
+
+def settle_hash(cfg, ch, height, ours_hash, wait, f, row):
+    """Judges ours' `ours_hash` at `height` against the node's canonical branch, starting from
+    the cut entry `f` (None: wait for the node's next block first), inside the reorg window.
+    A match on the node's branch passes at once. A mismatch fewer than `fork_settle_depth`
+    blocks below the node's tip is not final: the node's own branch at that height can still
+    switch (it held a sibling there and built on it, then reorged onto ours), so it is judged
+    again on each deeper block ([`settled_cut`], the shared `fork_settle_s` budget) until the
+    node's chain is `fork_settle_depth` blocks past `height`. Sets `row["hash_ok"]`, and
+    `row["depth"]` (how far past `height` the node's chain was at the last judgement);
+    `row["unsettled"]` when the budget ran out first, which fails (nothing proves ours)."""
+    depth = max(1, int(cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"])))
+    target = height + 1
+    while True:
+        if f is None:
+            f, settled = settled_cut(cfg, ch, height, ours_hash, wait, target)
+            row["resampled"] = True
+            if not settled:
+                row["hash_ok"] = False
+                row["unsettled"] = True
+                return
+        if f["height"] == height and f.get("hash") == ours_hash:
+            row["hash_ok"] = True  # the node's tip is now ours
+            return
+        row["depth"] = f["height"] - height
+        row["hash_ok"] = canonical_hash(cfg, ch, height, f["hash"]) == ours_hash
+        if row["hash_ok"] or row["depth"] >= depth:
+            return
+        # Within the reorg window: judge again once the node has a deeper block.
+        target, f = f["height"] + 1, None
 
 
 def chain_follow(cfg):
@@ -1118,7 +1195,9 @@ def chain_follow(cfg):
     height is the one the node's next block built on. `hash_ok` is False when ours' hash is
     off that branch, or when the node's chain does not move past our height within
     `fork_settle_s` (`unsettled`: nothing proves ours); `resampled` records that the re-sample
-    ran."""
+    ran. Every mismatch, at lag 0 or behind, is judged inside the reorg window
+    ([`settle_hash`]): it fails only once the node's chain is `fork_settle_depth` blocks past
+    our height and ours is still off its branch."""
     res = {"chains": {}, "errors": []}
     try:
         st = get_json(cfg["native_url"] + "/status")
@@ -1139,14 +1218,7 @@ def chain_follow(cfg):
                 if ours_hash and n["height"] == ours_h:
                     row["hash_ok"] = ours_hash == n.get("hash")
                     if not row["hash_ok"]:
-                        f, settled = settled_cut(cfg, ch, ours_h, ours_hash, wait)
-                        row["resampled"] = True
-                        if not settled:
-                            row["unsettled"] = True
-                        elif f["height"] == ours_h:
-                            row["hash_ok"] = True  # the node's tip is now ours
-                        else:
-                            row["hash_ok"] = canonical_hash(cfg, ch, ours_h, f["hash"]) == ours_hash
+                        settle_hash(cfg, ch, ours_h, ours_hash, wait, None, row)
                 elif ours_hash and n["height"] > ours_h:
                     if not n.get("hash"):
                         # The branch is judged from the cut's hash: without one there is no
@@ -1154,7 +1226,7 @@ def chain_follow(cfg):
                         row["hash_ok"] = False
                         res["errors"].append("cut %s has no hash at height %s" % (ch, n["height"]))
                     else:
-                        row["hash_ok"] = canonical_hash(cfg, ch, ours_h, n["hash"]) == ours_hash
+                        settle_hash(cfg, ch, ours_h, ours_hash, wait, n, row)
             except Exception as ex:  # noqa: BLE001
                 res["errors"].append("header %s@%s: %s" % (ch, ours_h, ex))
         res["chains"][ch] = row
@@ -1211,12 +1283,22 @@ def failures(rep, cfg, c):
         if r.get("lag") is not None and r["lag"] > lim:
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
-            if r.get("unsettled"):
+            budget = cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"])
+            if r.get("unsettled") and r.get("depth") is None:
                 why.append(("hash", "chain %s hash differs from the node's tip at height %s, and the node's "
-                            "chain did not move past it within %ss" % (ch, r["ours"], cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"]))))
+                            "chain did not move past it within %ss" % (ch, r["ours"], budget)))
+            elif r.get("unsettled"):
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s "
+                            "with the node %d block(s) past it, and the node's chain did not reach %d "
+                            "blocks past it within %ss" % (
+                                ch, r["ours"], r["depth"],
+                                cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"]), budget)))
+            elif r.get("depth") is not None:
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s "
+                            "once the node's chain was %d block(s) past it" % (ch, r["ours"], r["depth"])))
             else:
-                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s%s"
-                            % (ch, r["ours"], " after the node's next block" if r.get("resampled") else "")))
+                why.append(("hash", "chain %s hash differs from the node's canonical branch at height %s"
+                            % (ch, r["ours"])))
         if r.get("halted"):
             why.append(("halted", "chain %s halted" % ch))
     if rep["follow"]["errors"]:
@@ -1252,10 +1334,33 @@ def verdict(rep, cfg):
                 c.get("not-compared", 0), c.get("not-run", 0),
                 ", deadline hit" if rep["replay"].get("deadline_hit") else "")
             + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
+    cover = throttle_cover(c, rep["replay"].get("per_route") or {}, rep.get("sampled", 0))
+    if cover:
+        why.append(cover)
+    if rep["replay"].get("throttled_unchecked"):
+        # v2 is INCONCLUSIVE `deadline` here too.
+        why.append("%d throttled item(s) not re-checked, deadline hit" % rep["replay"]["throttled_unchecked"])
     if c.get(UNCONFIRMED):
         why.append("%d difference(s) against stock not re-confirmed: stock failed on the re-check "
                    "(%s)" % (c[UNCONFIRMED], UNCONFIRMED))
     return ("INCONCLUSIVE", why) if why else ("PASS", why)
+
+
+def throttle_cover(classes, per_route, sampled):
+    """Why throttling hides too much of the hour (None: it does not): more items throttled than
+    max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
+    throttled (a whole route family uncompared while the global floors still pass). Items not
+    compared for another reason (`not-compared`, v2 `ignored`) do not stop a route counting as
+    wholly throttled."""
+    why = []
+    n, cap = classes.get("throttled", 0), max(THROTTLE_MAX, math.ceil(THROTTLE_SHARE * sampled))
+    if n > cap:
+        why.append("%d of %d sampled items throttled by ours after retries, cap %d" % (n, sampled, cap))
+    whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(
+        k for c, k in pc.items() if c not in ("not-compared", "ignored")))
+    if whole:
+        why.append("every sampled item throttled on %s" % ", ".join(whole))
+    return "; ".join(why) or None
 
 
 def v2_verdict(rep, cfg):
@@ -1285,6 +1390,9 @@ def v2_verdict(rep, cfg):
         inc.append(("roles", "the compare config's pairs could not be read"))
     if c.get("unattributed"):
         inc.append(("unattributed", "%d item(s) with an outcome of no known pair" % c["unattributed"]))
+    cover = throttle_cover(c, v2.get("per_route") or {}, rep.get("sampled", 0))
+    if cover:
+        inc.append(("throttle-cover", cover))
     if rep["replay"].get("deadline_hit") or c.get("not-run"):
         inc.append(("deadline", "deadline hit, %d item(s) not run" % c.get("not-run", 0)))
     fam = v2["families"]
@@ -1351,10 +1459,11 @@ def v2_line(rep):
     fam = v2.get("families") or {}
     d, n = fam.get("differential") or {}, fam.get("node") or {}
     codes = sorted({r.split(":", 1)[0] for r in v2.get("reasons") or []})
-    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d peer-error=%d "
-            "peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
+    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d "
+            "peer-error=%d peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
                 v2.get("status", "NONE"), c.get("unexplained", 0), c.get("ours-error", 0),
-                c.get("config-error", 0), c.get("unattributed", 0), d.get("peer_error", 0),
+                c.get("config-error", 0), c.get("unattributed", 0), c.get("throttled", 0),
+                d.get("peer_error", 0),
                 d.get("peer_lagging", 0), (v2.get("total") or {}).get("compared", 0), rep.get("sampled", 0),
                 d.get("compared", 0), d.get("sampled", 0), n.get("compared", 0), n.get("attempted", 0),
                 ",".join(codes) or "-"))
@@ -1430,7 +1539,9 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
         rep["replay"]["dry_run"] = True
     if not dry and items:
         got, err = replay(cfg, items, deadline)
-        diffs = [it for it in items if it["id"] in got and item_class(got[it["id"]]) == "unexplained"]
+        # Asked again: every unexplained item, and every item where ours was throttled.
+        diffs = [it for it in items if it["id"] in got and (item_class(got[it["id"]]) == "unexplained"
+                                                            or has_throttled(got[it["id"]]))]
         if diffs:
             time.sleep(max(0.0, min(cfg["recheck_delay_s"], deadline - time.monotonic())))
             again, err2 = replay(cfg, diffs, deadline)
@@ -1445,12 +1556,23 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
             v = got.get(it["id"])
             c = "not-run" if v is None else item_class(v)
             r = v.get("recheck") if v is not None else None
-            if v is not None and v.get("recheck_clears") is True:
+            from_recheck = False
+            if v is not None and v.get("recheck_throttled") is True and c != "config-error":
+                c = "ours-error"
+            elif v is not None and v.get("recheck_clears") is True:
                 c = "timing"
             elif r == "ours-error":
                 c = "ours-error"
+            elif c == "throttled" and worse_than_throttled(r, ORDER):
+                # Throttled first, then a real answer on the re-check: the re-check is the only
+                # comparison the item got, so its difference (or failure) is the item's class.
+                c, from_recheck = r, True
             elif v is not None and v.get("recheck_unconfirmed") is True:
                 c = UNCONFIRMED
+            if c == "throttled" and "recheck" not in v:
+                # Never asked again (the deadline cut the re-check): a limiter that never
+                # refills would look the same, so v1 cannot pass on it (`verdict`).
+                rep["replay"]["throttled_unchecked"] = rep["replay"].get("throttled_unchecked", 0) + 1
             cls[c] += 1
             per[it["route"]][c] += 1
             # v2 (shadow): the same re-check, read on the v2 pairs only.
@@ -1471,7 +1593,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                         acc = node_rows.setdefault(it["route"], dict.fromkeys(ROW_COUNTS, 0))
                         add_row_stats(acc, o["rows"])
             if c in ("unexplained", UNCONFIRMED):
-                sig = signature(it["route"], v)
+                src = {"outcomes": v["recheck_outcomes"]} if from_recheck else v
+                sig = signature(it["route"], src)
                 sigs, examples, cap = ((seen, rep["replay"]["examples"], EXAMPLES_KEPT) if c == "unexplained"
                                        else (seen_unconfirmed, rep["replay"]["unconfirmed_examples"],
                                              UNCONFIRMED_EXAMPLES_KEPT))
@@ -1479,7 +1602,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 sigs.pop(sig, None)
                 sigs[sig] = True
                 if len(examples) < cap:
-                    rec = next((o.get("record") for o in v.get("outcomes") or [] if o.get("record")), {}) or {}
+                    rec = next((o.get("record") for o in src.get("outcomes") or [] if o.get("record")), {}) or {}
                     examples.append({
                         "route": it["route"], "new": new, "signature": sig, "class": c,
                         "request": it.get("path") or (it.get("query", "")[:200] + " " + json.dumps(it.get("variables"))[:200]),

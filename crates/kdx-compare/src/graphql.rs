@@ -1455,6 +1455,44 @@ pub(crate) fn malformed_input_both_refuse(
 /// node lane; every other code is a fault of ours (`a-error`).
 pub(crate) const OWN_ERROR_CODES: &[&str] = &["NOT_AVAILABLE", "TIMEOUT"];
 
+/// Ours' designed refusals of one client that a later retry can pass (`extensions.limit`,
+/// docs/graphql.md "Errors"): the per-client Pact rate bucket and the Pact passthrough's busy
+/// slot. A replay sends many Pact items from one client, so it can drain the bucket. Every
+/// other limit is a fixed cap that a retry answers the same way.
+pub(crate) const THROTTLE_LIMITS: &[&str] = &["pact_rate", "pact_busy"];
+
+/// The class of an answer of ours that was still throttled ([`Answer::throttled`]) after the
+/// retries of [`Ctx::gql_fetch`]: not compared, and not a pass of the request.
+pub const A_THROTTLED: &str = "a-throttled";
+
+/// Pauses before each retry of a throttled answer (doubling; ours' Pact bucket refills
+/// `per_ip_rps` = 5 items a second, so a 20-item request fits again after 4 s).
+const THROTTLE_BACKOFF_MS: &[u64] = if cfg!(test) {
+    &[5, 10, 20]
+} else {
+    &[2_000, 4_000, 8_000]
+};
+
+/// The pause before retry `attempt` of a throttled answer: `base_ms` plus a jitter of up to
+/// half of it. Workers throttled together would otherwise retry in lockstep and drain ours'
+/// bucket again each time. The jitter is a hash of the target, the operation, its variables
+/// and the attempt, so it differs between requests but the same request always waits the
+/// same (a seeded or repeated run stays reproducible: no generator state).
+pub(crate) fn throttle_pause(
+    base_ms: u64,
+    target: &str,
+    op: &GqlOp,
+    vars: &Map<String, Value>,
+    attempt: usize,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // DefaultHasher::new() has fixed keys: the same input hashes the same in every run.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (target, &op.stem, attempt).hash(&mut h);
+    serde_json::to_string(vars).unwrap_or_default().hash(&mut h);
+    base_ms + h.finish() % (base_ms / 2 + 1)
+}
+
 /// An answer's own errors ([`Answer::only_own_errors`]): why, and the errors (their `path`s name
 /// the nulled fields).
 pub(crate) struct OwnErrors {
@@ -1476,6 +1514,24 @@ impl Answer {
             && n > 0
             && codes.len() == n
             && codes.iter().all(|c| OWN_ERROR_CODES.contains(&c.as_str()))
+    }
+
+    /// A 2xx with a non-empty `errors` list where every error names one of
+    /// [`THROTTLE_LIMITS`] in `extensions.limit`. Any other error in the answer makes it not
+    /// throttled (ours failing stays `a-error`).
+    pub(crate) fn throttled(&self) -> bool {
+        let errors = self
+            .body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        (200..300).contains(&self.status)
+            && !errors.is_empty()
+            && errors.iter().all(|e| {
+                e.pointer("/extensions/limit")
+                    .and_then(Value::as_str)
+                    .is_some_and(|l| THROTTLE_LIMITS.contains(&l))
+            })
     }
 
     pub(crate) fn error_codes(&self) -> Vec<String> {
@@ -1985,9 +2041,47 @@ impl Ctx {
         depth: u32,
         ours: bool,
     ) -> anyhow::Result<Answer> {
-        let a = fetch_pages(t, op, vars, depth, ours).await?;
+        let mut a = fetch_pages(t, op, vars, depth, ours).await?;
         self.gql_count(&op.route(), &t.name, &a.ms);
+        // Ours' per-client throttle (or a peer's, our build): back off and ask again. Still
+        // throttled after the last retry, the caller classes it `a-throttled`.
+        for (i, ms) in THROTTLE_BACKOFF_MS.iter().enumerate() {
+            if !a.throttled() {
+                break;
+            }
+            let pause = throttle_pause(*ms, &t.name, op, vars, i);
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            a = fetch_pages(t, op, vars, depth, ours).await?;
+            self.gql_count(&op.route(), &t.name, &a.ms);
+        }
         Ok(a)
+    }
+
+    /// The outcome of an answer of ours still throttled after [`Ctx::gql_fetch`]'s retries.
+    pub(crate) fn gql_a_throttled(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        a: &Target,
+        b: &str,
+        ans: &Answer,
+    ) -> Outcome {
+        self.gql_record(
+            op,
+            vars,
+            a,
+            b,
+            Some(ans),
+            None,
+            "",
+            Vec::new(),
+            A_THROTTLED,
+            &[],
+            Some(format!(
+                "ours throttled this client after {} retries: not compared",
+                THROTTLE_BACKOFF_MS.len()
+            )),
+        )
     }
 
     /// Whether the newest posting of `account` on A is at or below `max_height` (an
@@ -2272,6 +2366,9 @@ impl Ctx {
         };
         if a.status >= 500 {
             return self.gql_a_error(op, vars, ta, &tb.name, &format!("HTTP {}", a.status));
+        }
+        if a.throttled() {
+            return self.gql_a_throttled(op, vars, ta, &tb.name, &a);
         }
         let mut b = match self.gql_fetch(tb, op, vars, depth, false).await {
             Ok(b) => {
@@ -3643,6 +3740,9 @@ impl Ctx {
         if a.status >= 500 {
             return self.gql_a_error(op, vars, ta, &tb.name, &format!("HTTP {}", a.status));
         }
+        if a.throttled() {
+            return self.gql_a_throttled(op, vars, ta, &tb.name, &a);
+        }
         let mut b = match self.gql_fetch(tb, op, vars, 0, false).await {
             Ok(b) => b,
             Err(e) => {
@@ -3760,6 +3860,7 @@ impl Ctx {
                 );
                 Ok((a.body["data"].clone(), Some(OwnErrors { note, errors })))
             }
+            Ok(a) if a.throttled() => Err(self.gql_a_throttled(op, vars, ta, "node", &a)),
             Ok(a) => Err(self.gql_record(
                 op,
                 vars,
