@@ -462,6 +462,46 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["replay"]["classes"].get("unexplained"), 1, rep["replay"]["classes"])
             self.assertEqual(rep["v2"]["classes"].get("throttled"), 1, rep["v2"]["classes"])
 
+    def test_throttled_then_a_config_error_on_the_recheck_fails(self):
+        # The worse re-check class wins, as for an unexplained one: a replica peer that cannot
+        # be told apart from ours, seen only on the re-check, is the item's class in v1 and in
+        # v2, never `throttled`.
+        def ans(i, again):
+            if i != 0:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+            if not again:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "a-throttled"))
+            return tagged(i, ("compat/peer", "replica-same-instance"), ("compat/node", "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
+            self.assertEqual(rep["replay"]["classes"].get("config-error"), 1, rep["replay"]["classes"])
+            self.assertNotIn("throttled", rep["replay"]["classes"])
+            self.assertNotIn("ours-error", rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
+            self.assertEqual(rep["v2"]["classes"].get("config-error"), 1, rep["v2"]["classes"])
+            self.assertNotIn("throttled", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertIn("config-error", codes(rep))
+            self.assertNotIn("throttle-cover", codes(rep))
+
+    def test_throttled_then_an_unattributed_outcome_on_the_recheck_is_inconclusive_in_v2(self):
+        # v2 only: an outcome of a pair with no role, seen only on the re-check, ranks above
+        # throttled, so the item is unattributed (INCONCLUSIVE), not a clean throttled item.
+        # v1 reads no role: the re-check there is equal, so the item stays throttled and passes.
+        def ans(i, again):
+            if i != 0:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+            if not again:
+                return tagged(i, ("compat/peer", "match"), ("compat/node", "a-throttled"))
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"), ("cwd/node", "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(rep["v2"]["classes"].get("unattributed"), 1, rep["v2"]["classes"])
+            self.assertNotIn("throttled", rep["v2"]["classes"])
+            self.assertEqual(codes(rep), {"unattributed"})
+            self.assertEqual(rep["replay"]["classes"].get("throttled"), 1, rep["replay"]["classes"])
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+
     def test_throttled_items_the_deadline_kept_from_the_recheck_never_pass(self):
         # Under the cover cap and above the floors, but never asked again: a limiter that never
         # refills looks the same. v1 is INCONCLUSIVE like v2 (`deadline`).

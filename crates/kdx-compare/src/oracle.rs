@@ -322,3 +322,44 @@ pub fn rehash_from_a(tx: &DecodedTx, cw: &Value) -> (bool, bool) {
     let text = serde_json::to_string(&c).unwrap_or_default();
     (blake2b_256(text.as_bytes()) == tx.hash, template_ok)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kdx_decode::TxFlags;
+
+    fn tx_of(cmd: &str, hash: kdx_types::Hash32) -> DecodedTx {
+        DecodedTx {
+            hash,
+            sigs: Vec::new(),
+            cmd: cmd.to_string(),
+            cmd_parsed: serde_json::from_str(cmd).ok(),
+            output: Value::Null,
+            out_req_key: None,
+            tx_bytes: Vec::new(),
+            output_bytes: Vec::new(),
+            flags: TxFlags::default(),
+        }
+    }
+
+    /// A continuation whose node cmd serves `"exec": null` next to the `cont` object: the null
+    /// `exec` is absent, so the cmd is rebuilt from A's `pactId/step/rollback/proof/data`
+    /// (the `exec/code` and `exec/data` of a null member cannot be set).
+    #[test]
+    fn f_rehash_from_a_rebuilds_a_continuation_whose_exec_is_null() {
+        let node_cmd = r#"{"payload":{"exec":null,"cont":{"pactId":"stale","step":0,"rollback":true,"proof":null,"data":{"old":1}}},"nonce":"n"}"#;
+        let a_row = json!({
+            "pactId": "p-1", "step": 2, "rollback": false, "proof": "pf", "data": {"k": "v"},
+        });
+        let rebuilt = r#"{"payload":{"exec":null,"cont":{"pactId":"p-1","step":2,"rollback":false,"proof":"pf","data":{"k":"v"}}},"nonce":"n"}"#;
+        let tx = tx_of(node_cmd, blake2b_256(rebuilt.as_bytes()));
+        assert_eq!(
+            rehash_from_a(&tx, &a_row),
+            (true, true),
+            "the cmd is rebuilt from A's cont fields and hashes to the request key"
+        );
+        // The same row against a hash of the node's own stale cmd does not match.
+        let stale = tx_of(node_cmd, blake2b_256(b"other"));
+        assert_eq!(rehash_from_a(&stale, &a_row), (false, true));
+    }
+}
