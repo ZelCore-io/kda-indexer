@@ -308,15 +308,16 @@ pub(crate) fn obligations(p: &ShiftPages) -> Obligations {
 /// carries only fields the node proof covers (its identity and `orphan_rows::EVENT_PROVEN`).
 /// The node proof shows a row is a true event, not that the query selects it, so the row
 /// must be selected under stock's semantics (chainweb-data `eventSearchCond`, kdx-api
-/// `compat/events.rs`), read only where that reading is exact: `requestkey` and `chain`
-/// exact, the height bounds inclusive, `modulename` the row's module (its qualified name
+/// `compat/events.rs`), read only where that reading is exact: the height bounds
+/// inclusive, `modulename` the row's module (its qualified name
 /// less the last segment) exactly; `name` (a `LIKE '%name%'` on the qualified name) a plain
 /// term (no `%`, `_` or `\`) the row's name holds; `param` (a `LIKE` on the params' JSON
 /// text) a term of letters, digits, `:`, `.` and `-` only that one of the row's string
 /// params holds (such a term is unchanged by JSON escaping, so it is then in the text);
 /// `search` (either of those) a plain term the name holds, or a `param` term a string param
-/// holds; `blockhash` the row's `blockHash` exactly (selected whether or not stock reads
-/// it); `limit`, `offset` and `next` select no row. Any other parameter, a parameter given
+/// holds; `chain`, `requestkey` and `blockhash` select every row, whatever their value (the
+/// route reads none of them: stock and ours both answer the newest events of all chains for
+/// `?chain=1`); `limit`, `offset` and `next` select no row. Any other parameter, a parameter given
 /// twice, or a `+` in the query (form decoding reads it as a space, which stock's server
 /// need not) refuses.
 pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
@@ -331,8 +332,7 @@ pub(crate) fn event_row_fits_query(path_and_query: &str, r: &Value) -> bool {
 
 /// [`Selection`] of an event row by the `/txs/events` query `path_and_query`, with the
 /// readings of [`event_row_fits_query`]. `Excluded` (the row provably fails a filter):
-/// `requestkey`, `chain`, `modulename` or `blockhash` not the row's; a height bound
-/// violated; a plain `name` term the row's name does not hold. `NotProvable`: a `name` with
+/// `modulename` not the row's; a height bound violated; a plain `name` term the row's name does not hold. `NotProvable`: a `name` with
 /// LIKE syntax, a `param` or `search` term not found as described (it may still match the
 /// params' JSON text), any other parameter, one given twice, a value that does not parse,
 /// or a `+` in the query (for the text filters).
@@ -375,13 +375,8 @@ pub(crate) fn event_selection(path_and_query: &str, r: &Value) -> Selection {
             return NotProvable(format!("{k} given twice"));
         }
         let one = match k.as_ref() {
-            "requestkey" => text("requestkey", Some(v.as_ref()) == Some(rk)),
-            "chain" => match (v.parse::<u8>(), row_chain(r)) {
-                (Ok(q), Some(c)) if q == c && c.to_string() == v => Selected,
-                (Ok(q), Some(c)) if q == c => NotProvable(format!("chain={v}")),
-                (Ok(q), Some(c)) => Excluded(format!("ours' row {rk} is on chain {c}, not {q}")),
-                _ => NotProvable(format!("chain={v}")),
-            },
+            // The route reads none of these three, so each selects every row.
+            "requestkey" | "chain" | "blockhash" => Selected,
             "minheight" | "maxheight" => super::height_bound(&k, &v, h, rk),
             "name" if plain(&v) => text("name", name.contains(v.as_ref())),
             "name" => NotProvable("a LIKE pattern in name".into()),
@@ -398,10 +393,6 @@ pub(crate) fn event_selection(path_and_query: &str, r: &Value) -> Selection {
                 Selected
             }
             "search" => NotProvable("search".into()),
-            "blockhash" => text(
-                "blockhash",
-                r.get("blockHash").and_then(Value::as_str) == Some(v.as_ref()),
-            ),
             "limit" | "offset" | "next" => Selected,
             _ => NotProvable(format!("parameter {k}")),
         };
@@ -1230,5 +1221,60 @@ mod tests {
         assert!(!block_time_is(None, Some(us)));
         assert!(!block_time_is(Some("2024-01-01T00:00:00.5Z"), None));
         assert!(!block_time_is(Some("yesterday"), Some(us)));
+    }
+
+    /// `/txs/events` ignores `chain`, `requestkey` and `blockhash` (chainweb-data's
+    /// `eventSearchCond` and kdx-api `compat/events.rs` read neither), so they select every
+    /// row, one on another chain, another request key or another block included.
+    #[test]
+    fn events_ignores_chain_requestkey_and_blockhash() {
+        let mut row = ev("rk1", 0, 7_286_804, "bh1");
+        row["chain"] = json!(2);
+        for q in [
+            "/txs/events?chain=1&limit=50",
+            "/txs/events?chain=1",
+            "/txs/events?chain=x",
+            "/txs/events?chain=01",
+            "/txs/events?requestkey=bogus",
+            "/txs/events?blockhash=bogus",
+            "/txs/events?chain=1&requestkey=bogus&blockhash=bogus&modulename=m",
+        ] {
+            assert_eq!(event_selection(q, &row), Selection::Selected, "{q}");
+        }
+        assert!(event_row_fits_query("/txs/events?chain=1", &row));
+        // `height` is not a parameter the route reads, so it is unprovable, as before.
+        assert!(matches!(
+            event_selection("/txs/events?chain=1&height=7286804&limit=50", &row),
+            Selection::NotProvable(_)
+        ));
+        // A parameter given twice stays unprovable.
+        assert!(matches!(
+            event_selection("/txs/events?chain=1&chain=2", &row),
+            Selection::NotProvable(_)
+        ));
+    }
+
+    /// The filters the route does read still exclude a row.
+    #[test]
+    fn events_height_bounds_and_modulename_still_exclude() {
+        let row = ev("rk1", 0, 100, "bh1");
+        for q in [
+            "/txs/events?minheight=101",
+            "/txs/events?maxheight=99",
+            "/txs/events?modulename=other",
+            "/txs/events?chain=0&modulename=other",
+            "/txs/events?name=NOPE",
+        ] {
+            assert!(
+                matches!(event_selection(q, &row), Selection::Excluded(_)),
+                "{q}"
+            );
+        }
+        for q in [
+            "/txs/events?minheight=100&maxheight=100",
+            "/txs/events?modulename=m",
+        ] {
+            assert_eq!(event_selection(q, &row), Selection::Selected, "{q}");
+        }
     }
 }
