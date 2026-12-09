@@ -9972,6 +9972,92 @@ async fn cont_payload_data_stays_when_the_node_read_fails() {
     }
 }
 
+/// A payload member the node serves as an explicit null is absent, in the class switch too:
+/// an exec whose `cont` is null is an exec (`exec.data`, explained against any oracle value),
+/// not a continuation (which only the oracle's `"{}"` explains); and a continuation whose
+/// `exec` is null is read from its `cont`.
+#[tokio::test]
+async fn payload_data_class_follows_the_non_null_member() {
+    use crate::graphql_window::{CONT_PAYLOAD_DATA_PATH, EXEC_PAYLOAD_DATA_PATH};
+    use kdx_types::hash::b64url_encode;
+    let data = json!({"buyer": "k:40"});
+    let exec = json!({"exec": {"code": "(+ 1 2)", "data": data}, "cont": null});
+    let cont = json!({"exec": null,
+        "cont": {"pactId": "p", "step": 1, "rollback": false, "data": data, "proof": null}});
+    let ours_data = r#"{"buyer":"k:40"}"#;
+    // (node payload, oracle's data, the hit path expected, or None: the difference stays)
+    let cases = [
+        (
+            "exec, cont null, oracle {}",
+            &exec,
+            "{}",
+            Some(EXEC_PAYLOAD_DATA_PATH),
+        ),
+        (
+            "exec, cont null, other oracle value",
+            &exec,
+            r#"{"x":1}"#,
+            Some(EXEC_PAYLOAD_DATA_PATH),
+        ),
+        (
+            "cont, exec null, oracle {}",
+            &cont,
+            "{}",
+            Some(CONT_PAYLOAD_DATA_PATH),
+        ),
+        (
+            "cont, exec null, other oracle value",
+            &cont,
+            r#"{"x":1}"#,
+            None,
+        ),
+    ];
+    for (case, payload, oracle, hit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = NodeMock::default();
+        let c = json!({"payload": payload, "meta": {"chainId": "0"}}).to_string();
+        let w = json!({"hash": "c3", "sigs": [], "cmd": c}).to_string();
+        node.payloads.insert(
+            "PP".into(),
+            json!({"transactions": [json!([b64url_encode(w.as_bytes()), b64url_encode(b"{}")])]}),
+        );
+        node.headers.insert(
+            (0, 50),
+            vec![json!({"hash": "BP", "height": 50, "payloadHash": "PP"})],
+        );
+        let (k, v) = h7_poll("c3", "BP", 50, json!([]));
+        node.polls.insert(k, v);
+        let ctx = gql_ctx(node, dir.path()).await;
+        let tx = |data: &str| crate::graphql::Answer {
+            body: json!({"data": {"transaction": {"hash": "c3",
+                "cmd": {"meta": {"chainId": "0"}, "payload": {"data": data}}}}}),
+            status: 200,
+            raw: String::new(),
+            ms: Vec::new(),
+        };
+        let vars = serde_json::Map::new();
+        let (mut a, mut b) = (tx(ours_data), tx(oracle));
+        let (d, _) = ctx
+            .gql_settle(&ctx.targets["a"], &vars, &mut a, &mut b, 7_000_000, false)
+            .await;
+        let hits: Vec<&str> = d
+            .iter()
+            .filter(|e| e.path.starts_with("/~"))
+            .map(|e| e.path.as_str())
+            .collect();
+        match hit {
+            Some(p) => {
+                assert_eq!(hits, vec![p], "{case}: {d:?}");
+                assert!(d.iter().all(|e| e.path.starts_with("/~")), "{case}: {d:?}");
+            }
+            None => {
+                assert!(hits.is_empty(), "{case}: {d:?}");
+                assert!(d.iter().any(|e| !e.path.starts_with("/~")), "{case}: {d:?}");
+            }
+        }
+    }
+}
+
 /// One compare of `path` against a mock ours (`kda_indexer_compat`) and a mock stock
 /// (`chainweb_data`) answering the given status and body: the record's class.
 async fn rest_compare_class(
