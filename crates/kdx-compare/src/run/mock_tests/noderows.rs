@@ -410,10 +410,7 @@ async fn rows_the_query_does_not_select_are_mismatches() {
     assert_eq!(o.class, "node-diff");
     for path in [
         "/txs/events?name=WITHDRAW",
-        "/txs/events?chain=7&name=TRANSFER",
         "/txs/events?modulename=free.other",
-        "/txs/events?requestkey=other",
-        "/txs/events?blockhash=other&name=TRANSFER",
         "/txs/events?name=TRANSFER&minheight=7006547",
     ] {
         let (o, line) = check(node_with(&[&t]), path, json!([event_row(&t)]), None).await;
@@ -424,6 +421,10 @@ async fn rows_the_query_does_not_select_are_mismatches() {
     for path in [
         "/txs/account/k:5fd26d23?token=coin&chain=0",
         "/txs/events?chain=0&name=TRANSFER&modulename=coin",
+        // `/txs/events` ignores `chain`, `requestkey` and `blockhash`: they select every row.
+        "/txs/events?chain=7&name=TRANSFER",
+        "/txs/events?requestkey=other",
+        "/txs/events?blockhash=other&name=TRANSFER",
     ] {
         let body = if path.starts_with("/txs/events") {
             json!([event_row(&t)])

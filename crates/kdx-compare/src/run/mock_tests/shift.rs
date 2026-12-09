@@ -588,7 +588,8 @@ async fn gap_a_row_the_query_does_not_select_stays_a_diff() {
 /// cwd-events-missing-node. The rule refuses each now, as any parameter the filter does
 /// not know: a diff (`event-search-window` is narrowed to stock-only rows below a declared
 /// `X-Search-Truncated` cut, so a `search=` page's remaining difference stays a plain diff).
-/// A term the row provably holds still settles. RED (the gap rule hit) with the default arm
+/// A term the row provably holds still settles, and `blockhash` selects any row (the route
+/// does not read it). RED (the gap rule hit) with the default arm
 /// back to `true`.
 #[tokio::test]
 async fn gap_unread_filters_refuse_the_row() {
@@ -597,7 +598,6 @@ async fn gap_unread_filters_refuse_the_row() {
     for q in [
         "search=zzzz",
         "param=zzzz",
-        "blockhash=OTHER",
         "unknown=1",
         "name=DISPATCH_ID",
         "param=h%25",
@@ -609,8 +609,9 @@ async fn gap_unread_filters_refuse_the_row() {
         assert!(!fired(&paths), "{q}: {ids:?} {paths:?}");
         assert_eq!(class, "diff", "{q}: {ids:?} {paths:?}");
     }
+    // `blockhash` (like `chain` and `requestkey`) is not read by the route: any value selects.
     let b7 = format!("blockhash={}", fullrow::key("B7"));
-    for q in ["search=DISPATCH", "param=h", b7.as_str()] {
+    for q in ["search=DISPATCH", "param=h", b7.as_str(), "blockhash=OTHER"] {
         let path = format!("/txs/events?name=DISPATCH-ID&{q}&limit=4");
         let (class, ids, paths, _) =
             run_node(gap_ours(|_| {}), node(&["h"]), &path, gap_stock()).await;
