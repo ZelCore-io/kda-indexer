@@ -187,6 +187,8 @@ STOCK = {"b-error", "oracle-fault"}
 # `peer-lagging` share in v1; v2 does (the peer-unavailable gate, V2_PEER_UNAVAILABLE_SHARE,
 # and the differential floor, which counts neither as compared). Gates on dirty rows, the drain
 # and not ready are not built yet.
+# A peer answer flagged `extensions.nodeReadIncomplete` (a degraded node read) with data equal
+# to ours' is `peer-error`; ours flagged is `a-error` (ours-error). Different data stays a diff.
 # `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
 # or the peer is ours reached by another address) are config errors: they FAIL the hour.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or

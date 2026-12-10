@@ -311,6 +311,81 @@ async fn t2_peer_throttled_is_peer_error() {
     assert_eq!(b.requests(), 4, "one try and three retries");
 }
 
+/// A missing account (`null`), flagged `extensions.nodeReadIncomplete` when `flag`.
+fn missing_account(flag: bool) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    move |_| {
+        let mut v = json!({"data": {"fungibleAccount": null}});
+        if flag {
+            v["extensions"] = json!({"nodeReadIncomplete": true});
+        }
+        Some(v)
+    }
+}
+
+/// The peer's answer carries `nodeReadIncomplete` (a node read of its failed, documented in
+/// docs/graphql.md) and the data equal ours': the peer's read error, `peer-error` (not
+/// compared, counted by the peer-unavailable gate), never an unexplained `/extensions` diff.
+#[tokio::test]
+async fn t2_peer_node_read_incomplete_with_equal_data_is_peer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], missing_account(false));
+    let b = Side::new(&[100], missing_account(true));
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].class, PEER_ERROR, "{:?}", out[0].record);
+}
+
+/// Ours flagged with the data equal: ours' own node-read problem, `a-error` (ours-error in the
+/// hourly check), never `match` and never unexplained.
+#[tokio::test]
+async fn t2_ours_node_read_incomplete_with_equal_data_is_a_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], missing_account(true));
+    let b = Side::new(&[100], missing_account(false));
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].class, "a-error", "{:?}", out[0].record);
+    assert!(
+        out[0].record.is_some(),
+        "ours' flag stays visible in the log"
+    );
+}
+
+/// Both sides flagged with equal data: ours' flag wins, `a-error`.
+#[tokio::test]
+async fn t2_both_node_read_incomplete_is_a_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], missing_account(true));
+    let b = Side::new(&[100], missing_account(true));
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, "a-error", "{:?}", out[0].record);
+}
+
+/// A flag never hides a real difference: the peer flagged and its data differ from ours', so
+/// the item is still a difference (not `peer-error`, not `match`).
+#[tokio::test]
+async fn t2_node_read_incomplete_with_a_data_difference_is_still_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let b = Side::new(&[100], |_| {
+        Some(json!({"data": {"fungibleAccount": null},
+            "extensions": {"nodeReadIncomplete": true}}))
+    });
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    let class = out[0].class.as_str();
+    assert!(
+        class != PEER_ERROR && class != "match" && class != "a-error",
+        "{class}: {:?}",
+        out[0].record
+    );
+    assert!(out[0].record.is_some());
+}
+
 /// Root list rows above the clamp (the lower tip less the margin) are not compared: ours
 /// shows a row the peer has not indexed yet, both at stable tips, and the pages match below.
 #[tokio::test]

@@ -35,6 +35,11 @@
 //!   same body. When both answer a server fault ([`server_fault`]) the item is
 //!   [`REPLICA_BOTH_FAULT`]: never equal (the hourly check fails it as unexplained). A fault
 //!   on one side only is a difference.
+//! - **A degraded read.** A side whose answer carries `extensions.nodeReadIncomplete: true`
+//!   (docs/graphql.md) served what it had after a node read failed. The flag is set aside and
+//!   the data compared. Equal data: ours flagged (alone or with the peer) is `a-error`, ours'
+//!   own node-read problem, never a pass; only the peer flagged is [`PEER_ERROR`], a read it
+//!   could not make (not compared). Different data stays a difference, the flag only noted.
 //! - **Another build.** A difference while the two sides report different
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
@@ -247,6 +252,22 @@ pub fn server_fault(a: &Answer, op: &GqlOp) -> bool {
         _ => false,
     };
     !roots_hold_data || codes.len() < errors || codes.iter().any(|c| c == "INTERNAL_SERVER_ERROR")
+}
+
+/// Removes a `true` `extensions.nodeReadIncomplete` from an answer body (and `extensions`
+/// when that leaves it empty) and says whether it was set. Other extension members stay.
+fn take_node_read_incomplete(body: &mut Value) -> bool {
+    let Some(ext) = body.get_mut("extensions").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let flagged = ext.get("nodeReadIncomplete") == Some(&Value::Bool(true));
+    if flagged {
+        ext.remove("nodeReadIncomplete");
+        if ext.is_empty() {
+            body.as_object_mut().map(|o| o.remove("extensions"));
+        }
+    }
+    flagged
 }
 
 /// Every reading of both sides before and after the fetch is the same cut.
@@ -738,6 +759,17 @@ impl Ctx {
                 };
                 return self.replica_record(op, vars, ta, tb, c, REPLICA_BOTH_FAULT);
             }
+            // A side that flagged `extensions.nodeReadIncomplete` served a degraded read; the
+            // flag is set aside for the data compare and acted on below.
+            let (a_flag, b_flag) = (
+                take_node_read_incomplete(&mut a.body),
+                take_node_read_incomplete(&mut b.body),
+            );
+            for (flag, who) in [(a_flag, "ours"), (b_flag, "peer")] {
+                if flag {
+                    note.push_str(&format!("; {who} answered nodeReadIncomplete"));
+                }
+            }
             let clamp = clamp_of(&pre, &post);
             let (d, dropped) = replica_compare(&mut a.body, &mut b.body, clamp);
             if let Some(c) = clamp.filter(|_| dropped > 0) {
@@ -745,6 +777,20 @@ impl Ctx {
             }
             let a_tip = post.a.as_ref().map(|t| t.height);
             if d.is_empty() {
+                // Equal data from a degraded read is not a pass: ours' is ours' node-read
+                // problem (`a-error`, ours-error hourly), the peer's a read it could not make
+                // (`peer-error`, not compared).
+                if a_flag || b_flag {
+                    let class = if a_flag { "a-error" } else { PEER_ERROR };
+                    let c = Compared {
+                        a,
+                        b,
+                        d,
+                        note,
+                        a_tip,
+                    };
+                    return self.replica_record(op, vars, ta, tb, c, class);
+                }
                 if let Some(mut c) = first.take() {
                     // Equal at a stable common tip after a first difference: the tip's.
                     c.note = format!("settled: {note}; first: {}", c.note);
@@ -1016,6 +1062,26 @@ mod tests {
             status: 200,
             raw: String::new(),
             ms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn node_read_incomplete_is_taken_off_the_body() {
+        let mut v = json!({"data": null, "extensions": {"nodeReadIncomplete": true}});
+        assert!(take_node_read_incomplete(&mut v));
+        assert_eq!(v, json!({"data": null}));
+        let mut v =
+            json!({"extensions": {"nodeReadIncomplete": true, "totalCountLowerBound": true}});
+        assert!(take_node_read_incomplete(&mut v));
+        assert_eq!(v, json!({"extensions": {"totalCountLowerBound": true}}));
+        for mut v in [
+            json!({"extensions": {"nodeReadIncomplete": false}}),
+            json!({"extensions": {"other": true}}),
+            json!({"data": null}),
+        ] {
+            let before = v.clone();
+            assert!(!take_node_read_incomplete(&mut v));
+            assert_eq!(v, before);
         }
     }
 
