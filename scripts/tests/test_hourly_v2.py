@@ -441,6 +441,34 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
             self.assertEqual(rep["v2"]["classes"].get("ours-error"), 1, rep["v2"]["classes"])
 
+    def test_reasons_name_the_cause_of_a_throttle_cover_gate(self):
+        # The same gate, the same verdicts: only the words follow the class the items ended with.
+        # No cause known (or `a-throttled`) reads as a throttle, as before.
+        self.assertEqual(H.throttle_words(None), "throttled")
+        self.assertEqual(H.throttle_words({"a-throttled": 2}), "throttled")
+        self.assertEqual(H.throttle_words({"a-node-incomplete": 2}), "node-read-incomplete")
+        self.assertEqual(H.throttle_words({"a-throttled": 1, "a-node-incomplete": 1}),
+                         "node-read-incomplete or throttled")
+        classes = {"throttled": 8, "equal": 250}
+        self.assertIn("8 of 258 sampled items throttled by ours after retries, cap 6",
+                      H.throttle_cover(classes, {}, 258) or "")
+        why = H.throttle_cover(classes, {}, 258, {"a-node-incomplete": 8})
+        self.assertIn("8 of 258 sampled items answered by ours with the node read still incomplete "
+                      "after retries, cap 6", why or "")
+        self.assertNotIn("throttled", why)
+        why = H.throttle_cover({"throttled": 2}, {"compat:/txs/events": {"throttled": 2}}, 2,
+                               {"a-node-incomplete": 2})
+        self.assertIn("every sampled item node-read-incomplete on compat:/txs/events", why or "")
+
+        def ans(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-node-incomplete" if i < 2 and not again else "match"))
+        with Hour(250, ans, cut_again={0, 1}) as rep:
+            self.assertEqual(rep["replay"]["throttle_causes"], {"a-node-incomplete": 2})
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+            self.assertTrue(any("2 node-read-incomplete item(s) not re-checked" in r for r in rep["reasons"]),
+                            rep["reasons"])
+
     def test_ours_still_throttled_on_the_recheck_is_ours_error(self):
         # A bucket that never refills (or a rate key every client shares, or a burst below a
         # full request): ours still throttled ~30 s later on the re-check is a real fault.

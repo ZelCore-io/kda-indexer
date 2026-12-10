@@ -399,6 +399,50 @@ async fn t2_node_read_incomplete_with_a_data_difference_is_still_caught() {
     assert!(out[0].record.is_some());
 }
 
+/// Ours flagged in round 0 with data equal to the peer's, then clean in round 1 but with data
+/// that differs: the clean round is a real difference at a stable tip, not a settle and not
+/// `a-node-incomplete`. It is the normal difference outcome (here the referee's
+/// `node-undecided`, as for any difference on this root), with the diff on the record.
+#[tokio::test]
+async fn t2_node_read_incomplete_cleared_by_a_round_with_a_data_difference_is_a_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    let a = Side::new(&[100], move |h| {
+        let first = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        let mut v = json!({"data": {"fungibleAccount": {
+            "totalBalance": if first { "1.5" } else { "2.5" },
+            "transactions": {"totalCount": h}}}});
+        if first {
+            v["extensions"] = json!({"nodeReadIncomplete": true});
+        }
+        Some(v)
+    });
+    let b = Side::new(&[100], account("1.5"));
+    let ctx = replica_ctx(a.clone(), b, dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out.len(), 1);
+    let class = out[0].class.as_str();
+    assert!(
+        class != REPLICA_SETTLED
+            && class != A_NODE_INCOMPLETE
+            && class != PEER_ERROR
+            && class != "match",
+        "{class}: {:?}",
+        out[0].record
+    );
+    assert_eq!(class, NODE_UNDECIDED, "{:?}", out[0].record);
+    let rec = out[0]
+        .record
+        .as_ref()
+        .expect("the difference is on the record");
+    assert_eq!(rec.diff[0].path, "/data/fungibleAccount/totalBalance");
+    assert_eq!(
+        a.requests(),
+        2,
+        "round 0 flagged, round 1 clean and different"
+    );
+}
+
 /// Root list rows above the clamp (the lower tip less the margin) are not compared: ours
 /// shows a row the peer has not indexed yet, both at stable tips, and the pages match below.
 #[tokio::test]

@@ -242,6 +242,12 @@ OURS = {"a-error"}
 # round, data equal to the peer's) takes the same path: not a pass, asked again after
 # `recheck_delay_s`, ours-error when still flagged then, and counted by the cover gate.
 THROTTLED = {"a-throttled", "a-node-incomplete"}
+# What each THROTTLED class says about ours, for the reasons text: the class an item ended
+# `throttled` with names the cause (`throttle_causes` counts them), so a node read that stayed
+# incomplete is not reported as a throttle. `short` fills "every sampled item <short> on ..",
+# `long` fills "N of M sampled items <long> after retries".
+THROTTLE_TEXT = {"a-throttled": ("throttled", "throttled by ours"),
+                 "a-node-incomplete": ("node-read-incomplete", "answered by ours with the node read still incomplete")}
 # The throttle cover gate: INCONCLUSIVE when more items than max(THROTTLE_MAX,
 # ceil(THROTTLE_SHARE * sampled)) end throttled, or when every sampled item of a route does.
 THROTTLE_MAX = 5
@@ -705,6 +711,18 @@ def v2_views(first, again, roles):
     return view(first), view(again)
 
 
+def throttle_causes_of(line):
+    """The THROTTLED classes (`a-throttled`, `a-node-incomplete`) among the outcomes of a verdict line."""
+    return {o.get("class") for o in line.get("outcomes") or []} & THROTTLED
+
+
+def throttle_words(causes, which=0):
+    """The reasons-text words for the THROTTLED classes in `causes` (a class -> count dict, or
+    None): `which` 0 is the short form, 1 the long one. No cause known reads as a throttle."""
+    named = sorted(c for c, n in (causes or {}).items() if n and c in THROTTLE_TEXT) or ["a-throttled"]
+    return " or ".join(THROTTLE_TEXT[c][which] for c in named)
+
+
 def has_throttled(line):
     """True when an outcome of the verdict line is ours throttled (`a-throttled`)."""
     return not line.get("skip") and any(outcome_class(o) == "throttled" for o in line.get("outcomes") or [])
@@ -740,7 +758,9 @@ def v2_final_class(v, roles):
         return "not-run"
     c2 = v2_item_class(v, roles)
     if v.get("recheck_throttled") is True and c2 != "config-error":
-        # Ours still throttled ~30 s later, its bucket refilled: not throttling but a fault.
+        # Ours still throttled (`a-throttled`) or still flagged nodeReadIncomplete
+        # (`a-node-incomplete`) ~30 s later, its bucket refilled or its node read had time to
+        # settle: not a transient but a fault.
         return "ours-error"
     if c2 == "throttled" and worse_than_throttled(v.get("recheck_v2"), V2_ORDER):
         return v["recheck_v2"]
@@ -1340,32 +1360,36 @@ def verdict(rep, cfg):
                 c.get("not-compared", 0), c.get("not-run", 0),
                 ", deadline hit" if rep["replay"].get("deadline_hit") else "")
             + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
-    cover = throttle_cover(c, rep["replay"].get("per_route") or {}, rep.get("sampled", 0))
+    causes = rep["replay"].get("throttle_causes")
+    cover = throttle_cover(c, rep["replay"].get("per_route") or {}, rep.get("sampled", 0), causes)
     if cover:
         why.append(cover)
     if rep["replay"].get("throttled_unchecked"):
         # v2 is INCONCLUSIVE `deadline` here too.
-        why.append("%d throttled item(s) not re-checked, deadline hit" % rep["replay"]["throttled_unchecked"])
+        why.append("%d %s item(s) not re-checked, deadline hit" % (
+            rep["replay"]["throttled_unchecked"], throttle_words(causes)))
     if c.get(UNCONFIRMED):
         why.append("%d difference(s) against stock not re-confirmed: stock failed on the re-check "
                    "(%s)" % (c[UNCONFIRMED], UNCONFIRMED))
     return ("INCONCLUSIVE", why) if why else ("PASS", why)
 
 
-def throttle_cover(classes, per_route, sampled):
+def throttle_cover(classes, per_route, sampled, causes=None):
     """Why throttling hides too much of the hour (None: it does not): more items throttled than
     max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
     throttled (a whole route family uncompared while the global floors still pass). Items not
     compared for another reason (`not-compared`, v2 `ignored`) do not stop a route counting as
-    wholly throttled."""
+    wholly throttled. `causes` (THROTTLED class -> items, as `throttle_causes`) names what the
+    items were: throttled by ours, or ours' node read still incomplete."""
     why = []
     n, cap = classes.get("throttled", 0), max(THROTTLE_MAX, math.ceil(THROTTLE_SHARE * sampled))
     if n > cap:
-        why.append("%d of %d sampled items throttled by ours after retries, cap %d" % (n, sampled, cap))
+        why.append("%d of %d sampled items %s after retries, cap %d" % (
+            n, sampled, throttle_words(causes, 1), cap))
     whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(
         k for c, k in pc.items() if c not in ("not-compared", "ignored")))
     if whole:
-        why.append("every sampled item throttled on %s" % ", ".join(whole))
+        why.append("every sampled item %s on %s" % (throttle_words(causes), ", ".join(whole)))
     return "; ".join(why) or None
 
 
@@ -1396,7 +1420,8 @@ def v2_verdict(rep, cfg):
         inc.append(("roles", "the compare config's pairs could not be read"))
     if c.get("unattributed"):
         inc.append(("unattributed", "%d item(s) with an outcome of no known pair" % c["unattributed"]))
-    cover = throttle_cover(c, v2.get("per_route") or {}, rep.get("sampled", 0))
+    cover = throttle_cover(c, v2.get("per_route") or {}, rep.get("sampled", 0),
+                           rep["replay"].get("throttle_causes"))
     if cover:
         inc.append(("throttle-cover", cover))
     if rep["replay"].get("deadline_hit") or c.get("not-run"):
@@ -1579,6 +1604,10 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                 # Never asked again (the deadline cut the re-check): a limiter that never
                 # refills would look the same, so v1 cannot pass on it (`verdict`).
                 rep["replay"]["throttled_unchecked"] = rep["replay"].get("throttled_unchecked", 0) + 1
+            if c == "throttled":
+                tc = rep["replay"].setdefault("throttle_causes", {})
+                for k in throttle_causes_of(v):
+                    tc[k] = tc.get(k, 0) + 1
             cls[c] += 1
             per[it["route"]][c] += 1
             # v2 (shadow): the same re-check, read on the v2 pairs only.
