@@ -418,6 +418,29 @@ class V2Outcomes(unittest.TestCase):
         self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
         self.assertEqual(H.item_class(line), "throttled")
 
+    def test_ours_node_read_incomplete_takes_the_throttled_recheck_path(self):
+        # kda-compare's `a-node-incomplete`: ours still flagged nodeReadIncomplete on the last
+        # round, data equal to the peer's. Not a pass, never a final ours-error on the first
+        # pass: asked again, and only a flag still there on the re-check is ours-error.
+        self.assertEqual(H.outcome_class({"class": "a-node-incomplete"}), "throttled")
+        line = tagged(0, ("compat/peer", "match"), ("compat/node", "a-node-incomplete"))
+        self.assertTrue(H.has_throttled(line))
+        self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
+
+        def transient(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-node-incomplete" if i == 0 and not again else "match"))
+        with Hour(250, transient) as rep:
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+
+        def persistent(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-node-incomplete" if i == 0 else "match"))
+        with Hour(250, persistent) as rep:
+            self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["classes"].get("ours-error"), 1, rep["v2"]["classes"])
+
     def test_ours_still_throttled_on_the_recheck_is_ours_error(self):
         # A bucket that never refills (or a rate key every client shares, or a burst below a
         # full request): ours still throttled ~30 s later on the re-check is a real fault.

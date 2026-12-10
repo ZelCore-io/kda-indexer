@@ -187,6 +187,9 @@ STOCK = {"b-error", "oracle-fault"}
 # `peer-lagging` share in v1; v2 does (the peer-unavailable gate, V2_PEER_UNAVAILABLE_SHARE,
 # and the differential floor, which counts neither as compared). Gates on dirty rows, the drain
 # and not ready are not built yet.
+# A peer answer flagged `extensions.nodeReadIncomplete` (a degraded node read) with data equal
+# to ours' on every round is `peer-error`; a flag that clears on a later round settles. Ours
+# still flagged is `a-node-incomplete` (see THROTTLED). Different data stays a diff.
 # `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
 # or the peer is ours reached by another address) are config errors: they FAIL the hour.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
@@ -235,7 +238,10 @@ OURS = {"a-error"}
 # fault: a bucket that never refills, a rate key shared by every client, a burst below a full
 # request). Many throttled items, or a route with every item throttled, make the hour
 # INCONCLUSIVE (`throttle_cover`).
-THROTTLED = {"a-throttled"}
+# `a-node-incomplete` (ours' answer still flagged `extensions.nodeReadIncomplete` on the last
+# round, data equal to the peer's) takes the same path: not a pass, asked again after
+# `recheck_delay_s`, ours-error when still flagged then, and counted by the cover gate.
+THROTTLED = {"a-throttled", "a-node-incomplete"}
 # The throttle cover gate: INCONCLUSIVE when more items than max(THROTTLE_MAX,
 # ceil(THROTTLE_SHARE * sampled)) end throttled, or when every sampled item of a route does.
 THROTTLE_MAX = 5

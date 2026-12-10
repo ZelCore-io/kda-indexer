@@ -35,6 +35,17 @@
 //!   same body. When both answer a server fault ([`server_fault`]) the item is
 //!   [`REPLICA_BOTH_FAULT`]: never equal (the hourly check fails it as unexplained). A fault
 //!   on one side only is a difference.
+//! - **A degraded read.** A side whose answer carries `extensions.nodeReadIncomplete: true`
+//!   (docs/graphql.md) served what it had after a node read failed. The flag is set aside and
+//!   the data compared. Equal data with the flag is never accepted as equal in a round: it is
+//!   kept like a difference, so the re-check rounds fetch again, and equal data with no flag
+//!   in a later round is [`REPLICA_SETTLED`] (the read was transient). Still flagged after the
+//!   last round: only the peer flagged is [`PEER_ERROR`] (a read it could not make, not
+//!   compared); ours flagged, alone or with the peer, is [`A_NODE_INCOMPLETE`], never a pass,
+//!   which the hourly check asks again after its delay (as for `a-throttled`) and fails as
+//!   ours-error only when ours is still flagged then. Different data stays a difference, the
+//!   flag only noted. A peer-only flag whose data equal ours' says nothing about a gap both
+//!   share, so it is shown but not judged.
 //! - **Another build.** A difference while the two sides report different
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
@@ -65,6 +76,9 @@ pub const REPLICA_DIFF: &str = "replica-diff";
 /// A difference while the tips kept moving: no stable common tip was seen in
 /// [`RECHECKS`] re-checks (unexplained; not shown to be a tip effect).
 pub const REPLICA_TIP_UNSETTLED: &str = "replica-tip-unsettled";
+/// Ours still answered `extensions.nodeReadIncomplete` (a node read of its own failed) on the
+/// last round, the data equal to the peer's. Not a pass; the hourly check asks again.
+pub const A_NODE_INCOMPLETE: &str = "a-node-incomplete";
 /// The peer did not answer (transport error, timeout, 5xx, 408 or 429): no compare.
 pub const PEER_ERROR: &str = "peer-error";
 /// A first difference that a re-check at a stable common tip found equal: the tip's. The
@@ -247,6 +261,22 @@ pub fn server_fault(a: &Answer, op: &GqlOp) -> bool {
         _ => false,
     };
     !roots_hold_data || codes.len() < errors || codes.iter().any(|c| c == "INTERNAL_SERVER_ERROR")
+}
+
+/// Removes a `true` `extensions.nodeReadIncomplete` from an answer body (and `extensions`
+/// when that leaves it empty) and says whether it was set. Other extension members stay.
+fn take_node_read_incomplete(body: &mut Value) -> bool {
+    let Some(ext) = body.get_mut("extensions").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let flagged = ext.get("nodeReadIncomplete") == Some(&Value::Bool(true));
+    if flagged {
+        ext.remove("nodeReadIncomplete");
+        if ext.is_empty() {
+            body.as_object_mut().map(|o| o.remove("extensions"));
+        }
+    }
+    flagged
 }
 
 /// Every reading of both sides before and after the fetch is the same cut.
@@ -675,6 +705,8 @@ impl Ctx {
         };
         let mut last: Option<Compared> = None;
         let mut first: Option<Compared> = None;
+        // Which sides flagged `nodeReadIncomplete` in the round held in `last` (equal data).
+        let mut last_flag = (false, false);
         for round in 0..=RECHECKS {
             let pre = if round == 0 {
                 let t = self.replica_tips(ta, tb).await;
@@ -738,6 +770,17 @@ impl Ctx {
                 };
                 return self.replica_record(op, vars, ta, tb, c, REPLICA_BOTH_FAULT);
             }
+            // A side that flagged `extensions.nodeReadIncomplete` served a degraded read; the
+            // flag is set aside for the data compare and acted on below.
+            let (a_flag, b_flag) = (
+                take_node_read_incomplete(&mut a.body),
+                take_node_read_incomplete(&mut b.body),
+            );
+            for (flag, who) in [(a_flag, "ours"), (b_flag, "peer")] {
+                if flag {
+                    note.push_str(&format!("; {who} answered nodeReadIncomplete"));
+                }
+            }
             let clamp = clamp_of(&pre, &post);
             let (d, dropped) = replica_compare(&mut a.body, &mut b.body, clamp);
             if let Some(c) = clamp.filter(|_| dropped > 0) {
@@ -745,6 +788,26 @@ impl Ctx {
             }
             let a_tip = post.a.as_ref().map(|t| t.height);
             if d.is_empty() {
+                // Equal data from a degraded read is not a pass, in no round: it is kept as
+                // `first`/`last` and fetched again; a later clean round settles it.
+                if a_flag || b_flag {
+                    if let Some(f) = &first {
+                        note.push_str(&format!("; first: {}", f.note));
+                    }
+                    let c = Compared {
+                        a,
+                        b,
+                        d,
+                        note,
+                        a_tip,
+                    };
+                    if first.is_none() {
+                        first = Some(c.clone());
+                    }
+                    last = Some(c);
+                    last_flag = (a_flag, b_flag);
+                    continue;
+                }
                 if let Some(mut c) = first.take() {
                     // Equal at a stable common tip after a first difference: the tip's.
                     c.note = format!("settled: {note}; first: {}", c.note);
@@ -808,9 +871,14 @@ impl Ctx {
                 first = Some(c.clone());
             }
             last = Some(c);
+            last_flag = (false, false);
         }
         let c = last.expect("a round ran");
-        let class = if c.note.contains("; builds differ: ") {
+        let class = if last_flag.0 {
+            A_NODE_INCOMPLETE
+        } else if last_flag.1 {
+            PEER_ERROR
+        } else if c.note.contains("; builds differ: ") {
             PEER_NOT_OUR_BUILD
         } else {
             REPLICA_TIP_UNSETTLED
@@ -1016,6 +1084,26 @@ mod tests {
             status: 200,
             raw: String::new(),
             ms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn node_read_incomplete_is_taken_off_the_body() {
+        let mut v = json!({"data": null, "extensions": {"nodeReadIncomplete": true}});
+        assert!(take_node_read_incomplete(&mut v));
+        assert_eq!(v, json!({"data": null}));
+        let mut v =
+            json!({"extensions": {"nodeReadIncomplete": true, "totalCountLowerBound": true}});
+        assert!(take_node_read_incomplete(&mut v));
+        assert_eq!(v, json!({"extensions": {"totalCountLowerBound": true}}));
+        for mut v in [
+            json!({"extensions": {"nodeReadIncomplete": false}}),
+            json!({"extensions": {"other": true}}),
+            json!({"data": null}),
+        ] {
+            let before = v.clone();
+            assert!(!take_node_read_incomplete(&mut v));
+            assert_eq!(v, before);
         }
     }
 
