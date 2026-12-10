@@ -6,8 +6,9 @@
 
 use super::*;
 use crate::graphql_replica::{
-    INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD,
-    REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW, REPLICA_TIP_UNSETTLED, TIP_QUERY,
+    A_NODE_INCOMPLETE, INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, RECHECKS,
+    REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD, REPLICA_SAME_INSTANCE, REPLICA_SETTLED,
+    REPLICA_TIP_SKEW, REPLICA_TIP_UNSETTLED, TIP_QUERY,
 };
 use crate::run::replica_referee::NODE_UNDECIDED;
 
@@ -311,57 +312,69 @@ async fn t2_peer_throttled_is_peer_error() {
     assert_eq!(b.requests(), 4, "one try and three retries");
 }
 
-/// A missing account (`null`), flagged `extensions.nodeReadIncomplete` when `flag`.
-fn missing_account(flag: bool) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+/// A missing account (`null`), flagged `extensions.nodeReadIncomplete` on its first `flagged`
+/// requests (one per round here) and clean after: `usize::MAX` flags every one.
+fn missing_account(flagged: usize) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    let n = std::sync::atomic::AtomicUsize::new(0);
     move |_| {
         let mut v = json!({"data": {"fungibleAccount": null}});
-        if flag {
+        if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < flagged {
             v["extensions"] = json!({"nodeReadIncomplete": true});
         }
         Some(v)
     }
 }
 
-/// The peer's answer carries `nodeReadIncomplete` (a node read of its failed, documented in
-/// docs/graphql.md) and the data equal ours': the peer's read error, `peer-error` (not
-/// compared, counted by the peer-unavailable gate), never an unexplained `/extensions` diff.
-#[tokio::test]
-async fn t2_peer_node_read_incomplete_with_equal_data_is_peer_error() {
+async fn flagged_class(a_flagged: usize, b_flagged: usize) -> (String, usize) {
     let dir = tempfile::tempdir().unwrap();
-    let a = Side::new(&[100], missing_account(false));
-    let b = Side::new(&[100], missing_account(true));
-    let ctx = replica_ctx(a, b, dir.path()).await;
+    let a = Side::new(&[100], missing_account(a_flagged));
+    let b = Side::new(&[100], missing_account(b_flagged));
+    let ctx = replica_ctx(a.clone(), b, dir.path()).await;
     let (_, out) = replay(&ctx).await;
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].class, PEER_ERROR, "{:?}", out[0].record);
+    (out[0].class.clone(), a.requests())
 }
 
-/// Ours flagged with the data equal: ours' own node-read problem, `a-error` (ours-error in the
-/// hourly check), never `match` and never unexplained.
+/// A flag set in round 0 and clear in round 1, the data equal: the flagged answer is never
+/// accepted as equal, the re-fetch runs, and the clean round settles it (`replica-settled`),
+/// whichever side (or both) flagged. This is most of the production rows.
 #[tokio::test]
-async fn t2_ours_node_read_incomplete_with_equal_data_is_a_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = Side::new(&[100], missing_account(true));
-    let b = Side::new(&[100], missing_account(false));
-    let ctx = replica_ctx(a, b, dir.path()).await;
-    let (_, out) = replay(&ctx).await;
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].class, "a-error", "{:?}", out[0].record);
-    assert!(
-        out[0].record.is_some(),
-        "ours' flag stays visible in the log"
-    );
+async fn t2_node_read_incomplete_cleared_by_the_next_round_is_settled() {
+    for (a, b) in [(0, 1), (1, 0), (1, 1)] {
+        let (class, requests) = flagged_class(a, b).await;
+        assert_eq!(class, REPLICA_SETTLED, "ours flagged {a}, peer {b}");
+        assert_eq!(requests, 2, "round 0 flagged, round 1 clean");
+    }
 }
 
-/// Both sides flagged with equal data: ours' flag wins, `a-error`.
+/// The peer's flag persists on every round with the data equal ours': the peer's read error,
+/// `peer-error` (not compared, counted by the peer-unavailable gate), never an unexplained
+/// `/extensions` diff, and only after the whole round loop.
 #[tokio::test]
-async fn t2_both_node_read_incomplete_is_a_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = Side::new(&[100], missing_account(true));
-    let b = Side::new(&[100], missing_account(true));
-    let ctx = replica_ctx(a, b, dir.path()).await;
-    let (_, out) = replay(&ctx).await;
-    assert_eq!(out[0].class, "a-error", "{:?}", out[0].record);
+async fn t2_peer_node_read_incomplete_persisting_is_peer_error() {
+    let (class, requests) = flagged_class(0, usize::MAX).await;
+    assert_eq!(class, PEER_ERROR);
+    assert_eq!(requests, RECHECKS + 1, "every round fetched again");
+}
+
+/// Ours' flag persists (alone or with the peer's): not a pass and not a final `a-error`, its
+/// own class that the hourly check asks again (as for `a-throttled`).
+#[tokio::test]
+async fn t2_ours_node_read_incomplete_persisting_is_a_node_incomplete() {
+    for b in [0, usize::MAX] {
+        let (class, requests) = flagged_class(usize::MAX, b).await;
+        assert_eq!(class, A_NODE_INCOMPLETE, "peer flagged {b}");
+        assert_eq!(requests, RECHECKS + 1);
+    }
+}
+
+/// Ours' flag clears only on the last round: still settled. One round later: not.
+#[tokio::test]
+async fn t2_node_read_incomplete_clearing_on_the_last_round_is_settled() {
+    let (class, _) = flagged_class(RECHECKS, 0).await;
+    assert_eq!(class, REPLICA_SETTLED);
+    let (class, _) = flagged_class(RECHECKS + 1, 0).await;
+    assert_eq!(class, A_NODE_INCOMPLETE);
 }
 
 /// A flag never hides a real difference: the peer flagged and its data differ from ours', so
@@ -379,7 +392,7 @@ async fn t2_node_read_incomplete_with_a_data_difference_is_still_caught() {
     assert_eq!(out.len(), 1);
     let class = out[0].class.as_str();
     assert!(
-        class != PEER_ERROR && class != "match" && class != "a-error",
+        class != PEER_ERROR && class != "match" && class != A_NODE_INCOMPLETE,
         "{class}: {:?}",
         out[0].record
     );
