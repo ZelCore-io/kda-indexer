@@ -692,12 +692,70 @@ pub(super) fn exec_cmd(tx: &DecodedTx) -> Result<(&Value, &Value), String> {
 }
 
 /// The signed command's `meta.creationTime` as chainweb-data shows it (whole seconds,
-/// `YYYY-MM-DDTHH:MM:SSZ`); `None` unless it is a whole number (a fractional or text one
-/// refuses: its rounding is not pinned here).
+/// `YYYY-MM-DDTHH:MM:SSZ`). It is a Pact `ParsedInteger`: a JSON number, a string holding
+/// one, or `{"int": ...}`; a fraction rounds like Haskell `round`, nearest with ties to
+/// even (the creationTime-fraction rule: 1745562950.608 shows as `...:51Z`), as ours' REST
+/// API does (kdx-api `compat::shapes::parsed_integer`). `None` for any other form or a
+/// negative time.
 fn cmd_creation_time(meta: &Value) -> Option<String> {
-    meta.get("creationTime")
-        .and_then(Value::as_u64)
-        .map(crate::report::iso_secs)
+    parsed_secs(meta.get("creationTime")?).map(crate::report::iso_secs)
+}
+
+/// A Pact `ParsedInteger` that is not negative, rounded half to even to whole units, read
+/// from the decimal text (no f64 step).
+fn parsed_secs(v: &Value) -> Option<u64> {
+    let text = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(t) => t.trim().to_owned(),
+        Value::Object(o) => {
+            return match o.get("int") {
+                Some(i @ (Value::Number(_) | Value::String(_))) => parsed_secs(i),
+                _ => None,
+            }
+        }
+        _ => return None,
+    };
+    let (neg, digits, exp) = kdx_decode::rows::parse_decimal(&text)?;
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if neg {
+        return None;
+    }
+    let (int, frac): (String, &str) = if exp >= 0 {
+        if digits.len() as i64 + exp > 20 {
+            return None;
+        }
+        let mut d = digits.clone();
+        d.extend(std::iter::repeat_n('0', exp as usize));
+        (d, "")
+    } else {
+        let cut = digits.len() as i64 + exp;
+        if cut < 0 {
+            // value = 0.0…ddd, below one half.
+            ("0".into(), "0")
+        } else {
+            let cut = cut as usize;
+            let int = if cut == 0 {
+                "0".into()
+            } else {
+                digits[..cut].to_owned()
+            };
+            (int, &digits[cut..])
+        }
+    };
+    let n: u64 = int.parse().ok()?;
+    let mut f = frac.bytes();
+    let up = match f.next() {
+        Some(d) if d > b'5' => true,
+        Some(b'5') => f.any(|d| d != b'0') || n % 2 == 1,
+        _ => false,
+    };
+    if up {
+        n.checked_add(1)
+    } else {
+        Some(n)
+    }
 }
 
 /// A `meta` integer (`gasLimit`, `ttl`) written as a JSON integer or a decimal integer
@@ -1222,6 +1280,64 @@ fn transfer_is(r: &Value, ev: &Value, evs: &[Value], idx: usize) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_creation_time_rounds_a_fraction_half_to_even() {
+        let t = |v: Value| cmd_creation_time(&json!({ "creationTime": v }));
+        // Live 2026-12-12: /txs/search?search=babena, chain 1 height 5769809.
+        let live: Value = serde_json::from_str("1745562950.608").unwrap();
+        assert_eq!(t(live).as_deref(), Some("2025-04-25T06:35:51Z"));
+        assert_eq!(
+            t(json!(1745562950)).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        let n = |x: &str| serde_json::from_str::<Value>(x).unwrap();
+        assert_eq!(
+            t(n("1745562950.4")).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        // Ties go to the even second: ...50.5 stays at 50, ...51.5 goes to 52.
+        assert_eq!(
+            t(n("1745562950.5")).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        assert_eq!(
+            t(n("1745562951.5")).as_deref(),
+            Some("2025-04-25T06:35:52Z")
+        );
+        assert_eq!(
+            t(n("1745562950.50001")).as_deref(),
+            Some("2025-04-25T06:35:51Z")
+        );
+        assert_eq!(
+            t(json!("1745562950")).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        assert_eq!(
+            t(json!(" 1745562950.608 ")).as_deref(),
+            Some("2025-04-25T06:35:51Z")
+        );
+        assert_eq!(
+            t(json!({"int": 1745562950})).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        assert_eq!(
+            t(json!({"int": "1745562950"})).as_deref(),
+            Some("2025-04-25T06:35:50Z")
+        );
+        assert_eq!(
+            t(n("1.745562950608e9")).as_deref(),
+            Some("2025-04-25T06:35:51Z")
+        );
+        assert_eq!(t(n("0.4")).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(t(n("0.6")).as_deref(), Some("1970-01-01T00:00:01Z"));
+        assert_eq!(t(n("0.0004")).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(t(n("-5")), None);
+        assert_eq!(t(json!("soon")), None);
+        assert_eq!(t(json!(null)), None);
+        assert_eq!(t(json!({"decimal": "1"})), None);
+        assert_eq!(cmd_creation_time(&json!({})), None);
+    }
 
     #[test]
     fn exact_decimal_reads_every_form_exactly() {
