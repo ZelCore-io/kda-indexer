@@ -420,8 +420,8 @@ class V2Outcomes(unittest.TestCase):
 
     def test_ours_node_read_incomplete_takes_the_throttled_recheck_path(self):
         # kda-compare's `a-node-incomplete`: ours still flagged nodeReadIncomplete on the last
-        # round, data equal to the peer's. Not a pass, never a final ours-error on the first
-        # pass: asked again, and only a flag still there on the re-check is ours-error.
+        # round, data equal to the peer's. Not a pass and asked again, but never ours-error,
+        # even when still flagged on the re-check: it stays throttled for the cover gate.
         self.assertEqual(H.outcome_class({"class": "a-node-incomplete"}), "throttled")
         line = tagged(0, ("compat/peer", "match"), ("compat/node", "a-node-incomplete"))
         self.assertTrue(H.has_throttled(line))
@@ -438,8 +438,35 @@ class V2Outcomes(unittest.TestCase):
             return tagged(i, ("compat/peer", "match"),
                           ("compat/node", "a-node-incomplete" if i == 0 else "match"))
         with Hour(250, persistent) as rep:
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 1, rep["v2"]["classes"])
+
+        def many(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-node-incomplete" if i < 8 else "match"))
+        with Hour(250, many) as rep:
+            # Still counted by the cover gate: 8 > max(5, 2% of 258).
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+
+    def test_own_throttle_on_both_passes_is_still_ours_error(self):
+        def throttled(i, again):
+            return tagged(i, ("compat/peer", "match"),
+                          ("compat/node", "a-throttled" if i == 0 else "match"))
+        with Hour(250, throttled) as rep:
             self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
             self.assertEqual(rep["v2"]["classes"].get("ours-error"), 1, rep["v2"]["classes"])
+
+        def mixed(i, again):
+            # Node read incomplete first, then ours' own throttle on the re-check: not the same
+            # throttle twice, so not ours-error; the item stays throttled.
+            c = ("a-throttled" if again else "a-node-incomplete") if i == 0 else "match"
+            return tagged(i, ("compat/peer", "match"), ("compat/node", c))
+        with Hour(250, mixed) as rep:
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
 
     def test_reasons_name_the_cause_of_a_throttle_cover_gate(self):
         # The same gate, the same verdicts: only the words follow the class the items ended with.

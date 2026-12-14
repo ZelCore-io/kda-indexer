@@ -239,8 +239,11 @@ OURS = {"a-error"}
 # request). Many throttled items, or a route with every item throttled, make the hour
 # INCONCLUSIVE (`throttle_cover`).
 # `a-node-incomplete` (ours' answer still flagged `extensions.nodeReadIncomplete` on the last
-# round, data equal to the peer's) takes the same path: not a pass, asked again after
-# `recheck_delay_s`, ours-error when still flagged then, and counted by the cover gate.
+# round, data equal to the peer's) is not a pass and is asked again after `recheck_delay_s`,
+# but a flag still there on the re-check is not ours-error: ours told the client its node read
+# was incomplete and gave the same data as the peer, which is the designed answer while a read
+# node is briefly on another branch. It stays `throttled`, so the cover gate still counts it
+# and many of them make the hour INCONCLUSIVE. Only `a-throttled` on both passes is ours-error.
 THROTTLED = {"a-throttled", "a-node-incomplete"}
 # What each THROTTLED class says about ours, for the reasons text: the class an item ended
 # `throttled` with names the cause (`throttle_causes` counts them), so a node read that stayed
@@ -724,18 +727,26 @@ def throttle_words(causes, which=0):
 
 
 def has_throttled(line):
-    """True when an outcome of the verdict line is ours throttled (`a-throttled`)."""
+    """True when an outcome of the verdict line is in the `throttled` class (`a-throttled` or
+    `a-node-incomplete`): the item is asked again."""
     return not line.get("skip") and any(outcome_class(o) == "throttled" for o in line.get("outcomes") or [])
+
+
+def has_own_throttle(line):
+    """True when an outcome of the verdict line is ours' own throttle (`a-throttled`), not a
+    node read still incomplete: only this, on both passes, is ours-error."""
+    return not line.get("skip") and any(o.get("class") == "a-throttled" for o in line.get("outcomes") or [])
 
 
 def with_recheck(first, again, roles):
     """`first` with what its re-check `again` says, for v1 and v2. Only an unexplained item can
-    clear to timing; `recheck_throttled`: ours was throttled on both passes (ours-error).
+    clear to timing; `recheck_throttled`: ours' own throttle (`a-throttled`) on both passes
+    (ours-error; a node read still incomplete on both passes is not).
     `recheck_outcomes` keeps the re-check's outcomes: a throttled item takes a worse re-check
     class (`worse_than_throttled`), and its example and signature come from them."""
     return dict(first, recheck=item_class(again), recheck_outcomes=again.get("outcomes") or [],
                 recheck_clears=item_class(first) == "unexplained" and recheck_clears(first, again),
-                recheck_throttled=has_throttled(first) and has_throttled(again),
+                recheck_throttled=has_own_throttle(first) and has_own_throttle(again),
                 recheck_unconfirmed=stock_recheck_unconfirmed(first, again, roles),
                 recheck_v2=v2_item_class(again, roles),
                 recheck_v2_clears=recheck_clears(*v2_views(first, again, roles)))
@@ -758,9 +769,8 @@ def v2_final_class(v, roles):
         return "not-run"
     c2 = v2_item_class(v, roles)
     if v.get("recheck_throttled") is True and c2 != "config-error":
-        # Ours still throttled (`a-throttled`) or still flagged nodeReadIncomplete
-        # (`a-node-incomplete`) ~30 s later, its bucket refilled or its node read had time to
-        # settle: not a transient but a fault.
+        # Ours still throttled (`a-throttled`) ~30 s later, its bucket refilled: not a
+        # transient but a fault. A node read still incomplete then is not (`has_own_throttle`).
         return "ours-error"
     if c2 == "throttled" and worse_than_throttled(v.get("recheck_v2"), V2_ORDER):
         return v["recheck_v2"]
