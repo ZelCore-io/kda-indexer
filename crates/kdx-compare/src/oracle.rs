@@ -248,11 +248,20 @@ pub fn from_poll(poll: &Value, header: &Value, tx: Option<&DecodedTx>) -> Value 
     Value::Object(m)
 }
 
+/// The JSON fields of Pact's `Signer`: chainweb-data (and ours, kdx-api `shapes::signer`)
+/// show only these.
+const PACT_SIGNER_FIELDS: [&str; 4] = ["scheme", "pubKey", "addr", "clist"];
+
 /// chainweb-data reports a signer without capabilities as `clist: []`; the cmd omits the key.
+/// A key of the cmd's signer that is not a Pact `Signer` field is dropped: chainweb-data
+/// decodes the signer into Pact's type, which has no such key (seen live: `"clue": ""`,
+/// aHX7osy1... chain 1 height 7490766; `"address": "k:.."`,
+/// YvghxhYzPmHnmOt8XlsIrdkUUgUp0tzaPRBLF9_cUo0 chain 1 height 7448204).
 pub(crate) fn signers_with_clist(mut signers: Value) -> Value {
     if let Value::Array(xs) = &mut signers {
         for s in xs {
             if let Value::Object(m) = s {
+                m.retain(|k, _| PACT_SIGNER_FIELDS.contains(&k.as_str()));
                 if !m.contains_key("clist") {
                     m.insert("clist".into(), Value::Array(Vec::new()));
                 }
@@ -361,5 +370,25 @@ mod tests {
         // The same row against a hash of the node's own stale cmd does not match.
         let stale = tx_of(node_cmd, blake2b_256(b"other"));
         assert_eq!(rehash_from_a(&stale, &a_row), (false, true));
+    }
+
+    /// `signers_with_clist` keeps a signer's Pact Signer fields (`scheme`, `pubKey`, `addr`,
+    /// `clist`) and drops every other key, as chainweb-data and ours do; the Pact fields are
+    /// kept as they are.
+    #[test]
+    fn signers_keep_only_pacts_signer_fields() {
+        let got = signers_with_clist(json!([
+            {"pubKey": "aa", "clue": ""},
+            {"pubKey": "bb", "address": "k:bb", "addr": "k:bb", "scheme": "ED25519",
+             "clist": [{"name": "coin.GAS", "args": []}], "extra": {"x": 1}},
+        ]));
+        assert_eq!(
+            got,
+            json!([
+                {"pubKey": "aa", "clist": []},
+                {"pubKey": "bb", "addr": "k:bb", "scheme": "ED25519",
+                 "clist": [{"name": "coin.GAS", "args": []}]},
+            ])
+        );
     }
 }
