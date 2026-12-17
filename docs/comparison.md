@@ -892,7 +892,11 @@ as proven.
   Hitting either is `node-unprovable`, never equal, also when some of the item's rows were
   checked before the budget ran out.
 - **Ours not 2xx.** A 5xx from ours (or a failed fetch) is `a-error`, ours' error, before
-  any row check. A 1xx, 3xx or 4xx is `node-unprovable`, counted as `ours_not_2xx`. A 4xx
+  any row check, on every pair. One exception: a `/txs/account`, `/txs/events` or
+  `/txs/search` request whose single `limit` is a negative integer, answered 500 with the
+  body exactly `Something went wrong`, is chainweb-data's own answer, which ours copies on
+  purpose; it is `allowlisted` (`stock-negative-limit-500`). Any other 5xx, body or `limit`
+  stays `a-error`. A 1xx, 3xx or 4xx is `node-unprovable`, counted as `ours_not_2xx`. A 4xx
   from ours on a request the access log recorded as 2xx is therefore only counted as
   `ours_not_2xx`, not failed; comparing the replay's status against the access-log status
   (2xx then, 4xx now: ours' error) is a follow-up.

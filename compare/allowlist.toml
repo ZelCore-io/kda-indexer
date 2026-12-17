@@ -245,6 +245,16 @@ owner_note = "Tolerance from the harness design."
 # --- From the live comparison on the full store ---
 
 [[entry]]
+id = "stock-negative-limit-500"
+route = "*"
+json_path_glob = "/~stock-negative-limit-500"
+condition = "changed"
+reason = "A compat list request (/txs/account, /txs/events, /txs/search) whose single limit is a negative integer: ours answers 500 with the body exactly 'Something went wrong', as chainweb-data does (it passes the value to SQL LIMIT, which Postgres rejects). Ours copies that answer on purpose (kdx-api compat/schemas.rs). The harness reports this visible hit instead of an a-error; any other 5xx, body or limit stays an a-error."
+status = "PROPOSED"
+ruling = "Added after review (hourly replay 2026-12-17 17Z: limit=-1 on /txs/account, /txs/events, /txs/search)."
+owner_note = "Requested by the owner; only this exact stock-identical answer is allowlisted."
+
+[[entry]]
 id = "cwd-throttled-page"
 route = "*"
 json_path_glob = "/~page-cut"

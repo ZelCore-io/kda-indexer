@@ -71,6 +71,10 @@ const SEARCH_TIE_ORDER_PATH: &str = "/~search-tie-order";
 /// (`X-Search-Truncated` with `Chainweb-Next`): stock's rows below the cut leave the compare
 /// (allowlist id `search-page-cut`).
 const SEARCH_PAGE_CUT_PATH: &str = "/~search-page-cut";
+/// Path of the visible hit for a compat list request with a negative `limit` that ours
+/// answers `500 Something went wrong`, as chainweb-data does (allowlist id
+/// `stock-negative-limit-500`).
+const STOCK_NEGATIVE_LIMIT_PATH: &str = "/~stock-negative-limit-500";
 
 /// JSON path of the visible allowlist hit for [`events_as_multiset`].
 const EVENT_ORDER_PATH: &str = "/~event-order";
@@ -2658,6 +2662,43 @@ impl Ctx {
         pa: Option<&Paged>,
         msg: &str,
     ) -> Outcome {
+        // chainweb-data's own answer to a negative `limit` (its Postgres rejects `LIMIT -1`),
+        // which ours copies on purpose: allowlisted when the allowlist carries the entry,
+        // else still ours' error.
+        if let Some(pa) = pa.filter(|pa| is_stock_negative_limit_500(req, pa)) {
+            let hit = DiffEntry {
+                path: STOCK_NEGATIVE_LIMIT_PATH.into(),
+                kind: crate::report::DiffKind::Changed,
+                a: Some(Value::String(STOCK_FAULT_TEXT.into())),
+                b: None,
+            };
+            let (unexplained, ids) = self.allow.classify_request(
+                &req.route,
+                &req.path_and_query,
+                &[],
+                std::slice::from_ref(&hit),
+            );
+            if unexplained.is_empty() && !ids.is_empty() {
+                let rec = self.record(
+                    req,
+                    ta,
+                    b_name,
+                    Some(pa),
+                    None,
+                    String::new(),
+                    vec![hit],
+                    "allowlisted",
+                    &ids,
+                    String::new(),
+                    Some(msg.to_string()),
+                );
+                return Outcome {
+                    allowlist_ids: ids,
+                    class: "allowlisted".into(),
+                    record: Some(rec),
+                };
+            }
+        }
         let rec = self.record(
             req,
             ta,
@@ -4687,6 +4728,42 @@ fn json_has_data(body: &[u8]) -> bool {
         Ok(Value::Object(o)) => !o.is_empty(),
         _ => false,
     }
+}
+
+/// chainweb-data's body for a server fault (a failed SQL query among them).
+const STOCK_FAULT_TEXT: &str = "Something went wrong";
+
+/// True when ours answered a compat list route (`/txs/account`, `/txs/events`,
+/// `/txs/search`) whose single `limit` is a negative integer with exactly chainweb-data's
+/// answer to it: status 500, body `Something went wrong` (kdx-api `compat/schemas.rs`).
+fn is_stock_negative_limit_500(req: &Request, pa: &Paged) -> bool {
+    let Some(p) = pa.pages.first() else {
+        return false;
+    };
+    p.status == 500
+        && p.body.as_ref() == STOCK_FAULT_TEXT.as_bytes()
+        && matches!(
+            req.route,
+            RouteKind::Account | RouteKind::Events | RouteKind::Search
+        )
+        && has_negative_limit(&req.path_and_query)
+}
+
+/// Whether the query has exactly one `limit` and it is a negative integer (servant's
+/// `Integer`: `-` then digits, not all zero).
+fn has_negative_limit(path_and_query: &str) -> bool {
+    let Some((_, q)) = path_and_query.split_once('?') else {
+        return false;
+    };
+    let mut limits = url::form_urlencoded::parse(q.as_bytes())
+        .filter(|(k, _)| k == "limit")
+        .map(|(_, v)| v);
+    let (Some(v), None) = (limits.next(), limits.next()) else {
+        return false;
+    };
+    v.strip_prefix('-').is_some_and(|d| {
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) && d.bytes().any(|b| b != b'0')
+    })
 }
 
 /// Class of a replay with ours' `next` cursor that chainweb-data answers 500 with exactly
