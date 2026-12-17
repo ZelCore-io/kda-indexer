@@ -1398,7 +1398,20 @@ mod tests {
     /// tx, every field consistent; `out_result` is the payload output's `result`, `poll_result`
     /// the `/poll` one, and ours' `success`/`result` are the payload output's.
     fn v1tx_fixture(out_result: Value, poll_result: Value) -> (Value, Value, Value, DecodedTx) {
-        let cmd = r#"{"networkId":"testnet04","payload":{"exec":{"data":{},"code":"(coin.transfer \"k:a\" \"k:b\" 1.0)"}},"signers":[{"pubKey":"aa"}],"meta":{"creationTime":1700000000,"ttl":600,"gasLimit":1000,"chainId":"3","gasPrice":1.0e-8,"sender":"k:a"},"nonce":"n-1"}"#;
+        v1tx_fixture_signed(out_result, poll_result, r#"[{"pubKey":"aa"}]"#)
+    }
+
+    /// [`v1tx_fixture`] whose signed command carries `signers` (JSON text); ours' row keeps
+    /// `[{"pubKey": "aa", "clist": []}]`.
+    fn v1tx_fixture_signed(
+        out_result: Value,
+        poll_result: Value,
+        signers: &str,
+    ) -> (Value, Value, Value, DecodedTx) {
+        let cmd = format!(
+            r#"{{"networkId":"testnet04","payload":{{"exec":{{"data":{{}},"code":"(coin.transfer \"k:a\" \"k:b\" 1.0)"}}}},"signers":{signers},"meta":{{"creationTime":1700000000,"ttl":600,"gasLimit":1000,"chainId":"3","gasPrice":1.0e-8,"sender":"k:a"}},"nonce":"n-1"}}"#
+        );
+        let cmd = cmd.as_str();
         let hash = kdx_types::blake2b_256(cmd.as_bytes());
         let rk = hash.to_b64url();
         let events = json!([{"name": "TRANSFER", "module": {"name": "coin", "namespace": null},
@@ -1780,6 +1793,44 @@ mod tests {
             let mut b = f.1.clone();
             b[k] = v;
             assert!(pair(&f.0, &b, &f).is_err(), "{k}");
+        }
+    }
+
+    /// A signer key that is not a Pact Signer field (`scheme`, `pubKey`, `addr`, `clist`) in
+    /// the node's signed command is not a diff: chainweb-data and ours keep only those fields.
+    /// Seen live: `"clue": ""` (aHX7osy1..., chain 1 height 7490766) and `"address": "k:.."`
+    /// (YvghxhYzPmHnmOt8XlsIrdkUUgUp0tzaPRBLF9_cUo0, chain 1 height 7448204).
+    #[test]
+    fn v1tx_signer_keys_outside_pacts_signer_are_not_a_diff() {
+        let ok = json!({"status": "success", "data": "ok"});
+        for signers in [
+            r#"[{"pubKey":"aa","clue":""}]"#,
+            r#"[{"pubKey":"aa","address":"k:aa"}]"#,
+            r#"[{"clue":"","pubKey":"aa","address":"k:aa","clist":[]}]"#,
+        ] {
+            let (r, p, hd, tx) = v1tx_fixture_signed(ok.clone(), ok.clone(), signers);
+            assert_eq!(
+                v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin"),
+                Ok(()),
+                "{signers}"
+            );
+        }
+    }
+
+    /// A real difference in a Pact Signer field (`scheme`, `pubKey`, `addr`, `clist`) is still
+    /// a diff, also when the signer carries a non-Pact key as well.
+    #[test]
+    fn v1tx_signer_pact_field_differences_still_differ() {
+        let ok = json!({"status": "success", "data": "ok"});
+        for signers in [
+            r#"[{"pubKey":"bb","clue":""}]"#,
+            r#"[{"pubKey":"aa","addr":"k:aa","address":"k:aa"}]"#,
+            r#"[{"pubKey":"aa","scheme":"WebAuthn","clue":""}]"#,
+            r#"[{"pubKey":"aa","clist":[{"name":"coin.GAS","args":[]}],"clue":""}]"#,
+        ] {
+            let (r, p, hd, tx) = v1tx_fixture_signed(ok.clone(), ok.clone(), signers);
+            let e = v1tx_row_proof(&r, &p, &hd, &tx, "k:a", "coin").unwrap_err();
+            assert!(e.contains("signers"), "{signers}: {e}");
         }
     }
 }

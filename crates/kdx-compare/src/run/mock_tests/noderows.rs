@@ -1006,3 +1006,121 @@ async fn tx_pair_compares_the_continuation_exactly_against_the_payload() {
     let (o, _) = check_kind(node, &tx_path(&t), row, None, "", "chainweb_data").await;
     assert_eq!(o.class, "match", "stock keeps the set rule: {:?}", o.record);
 }
+
+/// The `replay-batch` outcomes of `path` on `pair` when ours (`a`, and the peer `b` when the
+/// pair names it) answers every request `status` with `body`.
+async fn ours_answering(status: u16, body: &'static str, pair: &str, path: &str) -> Value {
+    let t = NodeTx::exec(0, H, CODE);
+    let dir = tempfile::tempdir().unwrap();
+    let nu = node_server(node_with(&[&t])).await;
+    let code = axum::http::StatusCode::from_u16(status).unwrap();
+    let app = Router::new().fallback(move || async move { (code, body) });
+    let au = serve(app).await.trim_end_matches('/').to_string();
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let out = dir.path();
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+rate_rps = 1000.0
+follow_depth = 0
+pairs = [["a", "{pair}"]]
+allowlist = {allow:?}
+out_dir = {out:?}
+[node]
+url = "{nu}"
+timeout_ms = 20000
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_compat"
+[targets.b]
+url = "{au}"
+kind = "kda_indexer_compat"
+"#
+    ))
+    .unwrap();
+    let ctx = Ctx::new(cfg).await.unwrap();
+    let req = Request::new(path.into(), Origin::Replay, super::super::poll_oracle(path));
+    let o = ctx.process_tagged(&req).await;
+    let line = super::super::batch_line("i", None, &o);
+    let outs = line["outcomes"].as_array().unwrap();
+    assert_eq!(outs.len(), 1, "{line}");
+    outs[0].clone()
+}
+
+/// Ours answers a compat request whose `limit` is a negative integer `500 Something went
+/// wrong`, exactly as stock chainweb-data does (its Postgres rejects `LIMIT -1`): expected,
+/// allowlisted as `stock-negative-limit-500`, never ours-error. Seen live in the hourly
+/// replay (2026-12-17 hour 17Z) on `/txs/account`, `/txs/events` and `/txs/search`.
+#[tokio::test]
+async fn stock_identical_500_on_a_negative_limit_is_allowlisted() {
+    let cases = [
+        ("node", "/txs/account/k:5fd26d23?token=coin&limit=-1"),
+        ("b", "/txs/account/k:5fd26d23?token=coin&limit=-1"),
+        ("b", "/txs/events?search=coin.TRANSFER&limit=-1"),
+        ("b", "/txs/search?search=k:5fd26d23&limit=-5&offset=0"),
+        ("b", "/txs/search?pactid=abc&limit=-1"),
+    ];
+    for (pair, path) in cases {
+        let o = ours_answering(500, "Something went wrong", pair, path).await;
+        assert_eq!(o["class"], json!("allowlisted"), "{pair} {path}: {o}");
+        assert_eq!(
+            o["allowlist"],
+            json!(["stock-negative-limit-500"]),
+            "{pair} {path}: {o}"
+        );
+    }
+}
+
+/// Only that exact case is expected: another body, another 5xx, a limit that is not a
+/// negative integer, or a route that is not a compat list route stays ours' error.
+#[tokio::test]
+async fn other_500s_stay_ours_error() {
+    let cases = [
+        (500, "boom", "/txs/account/k:5fd26d23?token=coin&limit=-1"),
+        (
+            500,
+            "Something went wrong.",
+            "/txs/events?search=x&limit=-1",
+        ),
+        (500, "something went wrong", "/txs/events?search=x&limit=-1"),
+        (503, "Something went wrong", "/txs/events?search=x&limit=-1"),
+        (502, "Something went wrong", "/txs/events?search=x&limit=-1"),
+        (500, "Something went wrong", "/txs/events?search=x&limit=10"),
+        (500, "Something went wrong", "/txs/events?search=x&limit=0"),
+        (500, "Something went wrong", "/txs/events?search=x&limit=-0"),
+        (
+            500,
+            "Something went wrong",
+            "/txs/events?search=x&limit=-1.5",
+        ),
+        (500, "Something went wrong", "/txs/events?search=x&limit=-x"),
+        (500, "Something went wrong", "/txs/events?search=x"),
+        (
+            500,
+            "Something went wrong",
+            "/txs/events?search=x&nolimit=-1",
+        ),
+        (
+            500,
+            "Something went wrong",
+            "/txs/events?search=x&limit=-1&limit=-2",
+        ),
+        (500, "Something went wrong", "/txs/recent?limit=-1"),
+        (
+            500,
+            "Something went wrong",
+            "/txs/txs?requestkey=abc&limit=-1",
+        ),
+        (500, "Something went wrong", "/stats?limit=-1"),
+    ];
+    for (status, body, path) in cases {
+        let o = ours_answering(status, body, "b", path).await;
+        assert_eq!(
+            o["class"],
+            json!("a-error"),
+            "{status} {body:?} {path}: {o}"
+        );
+        assert!(o["allowlist"].as_array().unwrap().is_empty(), "{path}: {o}");
+    }
+}
