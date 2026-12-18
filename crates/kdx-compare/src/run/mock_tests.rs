@@ -24,6 +24,7 @@ mod fullrow;
 mod g;
 mod h;
 mod h2;
+mod invalid_query;
 mod keysetref;
 mod node_gql;
 mod noderows;

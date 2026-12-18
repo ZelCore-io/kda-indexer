@@ -824,6 +824,15 @@ differences were classified), the results and what was not covered. In short:
 - **Not covered by either:** pages after the first (each side's cursors are private), the
   pages of a large block list after the first, routes and argument shapes no client called in
   the window, and subscriptions.
+- **Client documents stock refuses too.** Ours' first GraphQL page answered with a 4xx is
+  the unexplained `/~graphql-first-page-fault`, with one exception: every error is coded
+  `GRAPHQL_VALIDATION_FAILED` and the checker proves the document invalid against the
+  vendored stock schema (`crates/kdx-graphql/schema/kadena-graph.graphql`), e.g.
+  `{ networkInfo { version } }`, where stock has only `apiVersion`. That is `allowlisted`
+  (`graphql-stock-invalid-query`). The checker only proves rules it can settle from the
+  schema's types (unknown field, argument, type or fragment, a leaf or composite selection
+  mismatch, a missing root type). Any other 4xx, mixed or missing codes, or a document valid
+  against the stock schema stays unexplained.
 
 ## Replica pairs
 
