@@ -255,6 +255,17 @@ ruling = "Added after review (hourly replay 2026-12-17 17Z: limit=-1 on /txs/acc
 owner_note = "Requested by the owner; only this exact stock-identical answer is allowlisted."
 
 [[entry]]
+id = "graphql-stock-invalid-query"
+route = "other"
+json_path_glob = "/~graphql-stock-invalid-query"
+condition = "changed"
+request_contains = "graphql:"
+reason = "A client GraphQL document that is invalid against the stock schema (the vendored crates/kdx-graphql/schema/kadena-graph.graphql), e.g. { networkInfo { version } } where stock has only apiVersion. Ours refuses it with a 4xx whose errors are all GRAPHQL_VALIDATION_FAILED, as stock would refuse it at validation. The harness proves the document invalid against the stock schema itself (unknown field, argument, type or fragment, a leaf/composite selection mismatch, a missing root) and reports this visible hit instead of /~graphql-first-page-fault. Any other 4xx, a mixed or missing error code, or a document valid against the stock schema stays the unexplained /~graphql-first-page-fault."
+status = "PROPOSED"
+ruling = "Added after review (hourly replay, gql/node: a client query { networkInfo { version } } answered 400 GRAPHQL_VALIDATION_FAILED)."
+owner_note = "Requested by the owner; only a validation refusal of a document the stock schema also refuses is allowlisted."
+
+[[entry]]
 id = "cwd-throttled-page"
 route = "*"
 json_path_glob = "/~page-cut"

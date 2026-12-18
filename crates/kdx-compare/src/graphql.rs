@@ -73,6 +73,10 @@ pub const FOLLOW_PAGE_FAULT_PATH: &str = "/~graphql-follow-page-fault";
 /// Ours' first page answered HTTP 200 with a body that is not JSON, or a 4xx
 /// other than 408/429. No allowlist entry matches it.
 pub const FIRST_PAGE_FAULT_PATH: &str = "/~graphql-first-page-fault";
+/// Visible hit (allowlist id `graphql-stock-invalid-query`): ours' first page is a 4xx whose
+/// errors are all `GRAPHQL_VALIDATION_FAILED`, and the document is invalid against the
+/// vendored stock schema too ([`stock_invalid_query`]).
+pub const STOCK_INVALID_QUERY_PATH: &str = "/~graphql-stock-invalid-query";
 /// One side's merged pages passed [`MERGED_BYTES_CAP`]. No allowlist entry
 /// matches it.
 pub const MERGED_BYTES_PATH: &str = "/~harness-limit/graphql-merged-bytes";
@@ -1784,6 +1788,8 @@ pub struct FirstPageFault {
     pub target: String,
     pub status: u16,
     pub why: String,
+    /// The body, when it is JSON.
+    pub body: Option<Value>,
 }
 
 impl std::fmt::Display for FirstPageFault {
@@ -1855,6 +1861,44 @@ pub fn first_page_error_fault(a: &Value, status: u16, b: &Value, d: &mut Vec<Dif
         a: Some(json!({"page": 1, "status": status, "why": why})),
         b: None,
     });
+}
+
+/// Ours' first-page fault that is a refusal stock makes too: a 4xx whose JSON body has
+/// `errors`, every one coded `GRAPHQL_VALIDATION_FAILED`, and no data, for a document that
+/// [`crate::stock_schema::stock_violation`] proves invalid against the vendored stock schema.
+/// Returns the [`STOCK_INVALID_QUERY_PATH`] hit, with ours' messages and the stock rule
+/// broken. Any other 4xx, a mixed or missing code, or a document valid against the stock
+/// schema returns `None` (the fault stays [`FIRST_PAGE_FAULT_PATH`]).
+pub fn stock_invalid_query(op: &GqlOp, e: &anyhow::Error) -> Option<DiffEntry> {
+    let f = e.downcast_ref::<FirstPageFault>()?;
+    if !(400..500).contains(&f.status) {
+        return None;
+    }
+    let body = f.body.as_ref()?;
+    if body.get("data").is_some_and(|d| !d.is_null()) {
+        return None;
+    }
+    let errs = body.get("errors")?.as_array()?;
+    let validation = |e: &Value| {
+        e.pointer("/extensions/code")
+            .or_else(|| e.get("code"))
+            .and_then(Value::as_str)
+            == Some("GRAPHQL_VALIDATION_FAILED")
+    };
+    if errs.is_empty() || !errs.iter().all(validation) {
+        return None;
+    }
+    let stock = crate::stock_schema::stock_violation(&op.query)?;
+    let ours: Vec<Value> = errs
+        .iter()
+        .filter_map(|e| e.get("message").cloned())
+        .collect();
+    Some(DiffEntry {
+        path: STOCK_INVALID_QUERY_PATH.into(),
+        kind: DiffKind::Changed,
+        a: Some(json!({"page": 1, "status": f.status, "ours": ours, "stock": stock})),
+        b: None,
+    })
 }
 
 /// The diff entry of a fetch that stopped at a first- or follow-page fault of ours or the
@@ -1936,6 +1980,7 @@ pub async fn fetch_pages(
             target,
             status,
             why,
+            body: parsed.ok(),
         }
         .into());
     }
@@ -2608,6 +2653,8 @@ impl Ctx {
         entry: DiffEntry,
         e: &anyhow::Error,
     ) -> Outcome {
+        // A client document stock refuses too is that hit, not ours' fault.
+        let entry = stock_invalid_query(op, e).unwrap_or(entry);
         let d = vec![entry];
         let c = self
             .allow

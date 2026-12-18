@@ -24,6 +24,7 @@ pub mod referee;
 pub mod report;
 pub mod rewards;
 pub mod run;
+pub mod stock_schema;
 pub mod streamed;
 pub mod summary;
 pub mod target;
