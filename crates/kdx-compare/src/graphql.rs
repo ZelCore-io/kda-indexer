@@ -213,7 +213,7 @@ pub fn parse_op(stem: &str, text: &str, captured: bool) -> anyhow::Result<GqlOp>
         }
     }
     let roots = root_fields(&query);
-    let kind = op_kind(stem, directive.as_deref(), is_sub, &roots, &vars)?;
+    let kind = op_kind(stem, directive.as_deref(), is_sub, &roots, &vars, &[])?;
     Ok(GqlOp {
         stem: stem.to_string(),
         query,
@@ -227,13 +227,16 @@ pub fn parse_op(stem: &str, text: &str, captured: bool) -> anyhow::Result<GqlOp>
 }
 
 /// The kind of an operation from its `# kdx:` directive (captured documents only), whether it
-/// is a subscription, its root fields and its variables.
+/// is a subscription, its root fields, its variables and the names of the root-field arguments
+/// written inline as literal values (`publicKey: "..."`; [`replay_op`] only). An inline argument
+/// bounds the answer as a variable of that name does.
 fn op_kind(
     stem: &str,
     directive: Option<&str>,
     is_sub: bool,
     roots: &[String],
     vars: &[VarDef],
+    literal_args: &[String],
 ) -> anyhow::Result<OpKind> {
     Ok(match directive {
         Some("oracle") => OpKind::Oracle,
@@ -252,8 +255,8 @@ fn op_kind(
         }
         None if roots.iter().any(|r| PACT_ROOTS.contains(&r.as_str())) => OpKind::Pact,
         None => {
-            let bounded = vars.iter().any(|v| {
-                let n = v.name.to_ascii_lowercase();
+            let bounded = vars.iter().map(|v| &v.name).chain(literal_args).any(|n| {
+                let n = n.to_ascii_lowercase();
                 [
                     "height",
                     "hash",
@@ -347,8 +350,30 @@ pub(crate) fn replay_op(query: &str, operation_name: Option<&str>) -> Result<Gql
             _ => None,
         })
         .collect();
-    let kind =
-        op_kind("replay", None, false, &roots, &vars).map_err(|_| ReplayReject::NotParsed)?;
+    // Root-field arguments given as literals (not `$variables`, not `null`): a client that
+    // writes `{ a0: fungibleAccountsByPublicKey(publicKey: "...") ... }` asks a bounded question.
+    let literal_args: Vec<String> = op
+        .node
+        .selection_set
+        .node
+        .items
+        .iter()
+        .filter_map(|s| match &s.node {
+            Selection::Field(f) => Some(&f.node.arguments),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(_, v)| {
+            v.node
+                .clone()
+                .into_const()
+                .and_then(|c| c.into_json().ok())
+                .is_some_and(|j| !j.is_null())
+        })
+        .map(|(n, _)| n.node.to_string())
+        .collect();
+    let kind = op_kind("replay", None, false, &roots, &vars, &literal_args)
+        .map_err(|_| ReplayReject::NotParsed)?;
     Ok(GqlOp {
         stem: "replay".to_string(),
         query: query.trim().to_string(),
@@ -5099,6 +5124,27 @@ mod tests {
         assert!(body_of(&plain, &serde_json::Map::new())
             .get("operationName")
             .is_none());
+        // Inline literal arguments bound the answer as variables do, through aliases too.
+        let aliased = r#"{ a0: fungibleAccountsByPublicKey(publicKey:"00aa", fungibleName:"coin"){ accountName } a1: fungibleAccountsByPublicKey(publicKey:"00ab", fungibleName:"coin"){ accountName } }"#;
+        let op = replay_op(aliased, None).unwrap();
+        assert_eq!(op.kind, OpKind::Oracle);
+        assert_eq!(op.roots, ["fungibleAccountsByPublicKey"; 2]);
+        assert!(op.vars.is_empty());
+        assert_eq!(
+            replay_op(r#"{ block(height: 5) { hash } }"#, None)
+                .unwrap()
+                .kind,
+            OpKind::Oracle
+        );
+        for doc in [
+            // A null literal bounds nothing; an unbounded argument name neither.
+            "{ fungibleAccountsByPublicKey(publicKey: null) { accountName } }",
+            r#"{ transactions(first: 5) { totalCount } }"#,
+            // A tip root stays tip-only with a bounding literal.
+            r#"{ a: block(height: 5) { hash } lastBlockHeight }"#,
+        ] {
+            assert_eq!(replay_op(doc, None).unwrap().kind, OpKind::Tip, "{doc}");
+        }
     }
 
     /// The count-walk fix: `data` when there is some; else the `errors` text, and whether one is a

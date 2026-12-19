@@ -729,3 +729,41 @@ async fn graphql_replay_records_are_kept_in_the_diff_log() {
     assert_eq!(out[0].class, "match");
     assert!(diff_log_lines(dir.path()).is_empty());
 }
+
+/// A client document with inline arguments under aliases (`a0:`, `a1:`, ... of
+/// `fungibleAccountsByPublicKey`, no variables) is a bounded question: the peer pair compares
+/// it as sent (equal: `match`; different: a record at the alias's path), where it was
+/// skipped as `tip-only` before.
+#[tokio::test]
+async fn t2_an_aliased_literal_document_is_compared_on_the_peer_pair() {
+    const ALIASED: &str = r#"{ a0: fungibleAccountsByPublicKey(publicKey:"00aa", fungibleName:"coin"){ accountName } a1: fungibleAccountsByPublicKey(publicKey:"cc01", fungibleName:"coin"){ accountName } }"#;
+    let rows = |second: &'static str| {
+        move |_h: u64| {
+            Some(
+                json!({"data": {"a0": [], "a1": [{"accountName": "k:cc01"}, {"accountName": second}]}}),
+            )
+        }
+    };
+    for (b_second, class) in [("named", "match"), ("other", NODE_UNDECIDED)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Side::new(&[100], rows("named")),
+            Side::new(&[100], rows(b_second)),
+        );
+        let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+        let (skip, out) =
+            crate::graphql::replay_one(&ctx, ALIASED, None, serde_json::Map::new()).await;
+        assert_eq!(skip, None, "{out:?}");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].class, class, "{:?}", out[0].record);
+        assert_eq!((a.requests(), b.requests()), (1, 1));
+        if class != "match" {
+            let r = out[0].record.as_ref().unwrap();
+            assert!(
+                r.diff.iter().all(|e| e.path.starts_with("/data/a1/")),
+                "{:?}",
+                r.diff
+            );
+        }
+    }
+}
