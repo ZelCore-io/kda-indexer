@@ -804,6 +804,11 @@ up their stock rates. `--dry-run` samples and runs the chain checks without repl
    in the document is skipped (`not-query`), here and again in `kda-compare`. The client's
    `operationName` is replayed with the document. The document is parsed as GraphQL, so a
    comment in it (a `# kdx:` directive of the compare harness included) changes nothing.
+   A GraphQL route is the first root field past its alias (`a0: fungibleAccountsByPublicKey`
+   is `graphql:fungibleAccountsByPublicKey`), and string and number literals do not split a
+   shape. A document bounded only by inline literal arguments (no bounding variable) is
+   compared on the peer and node pairs, never against the stock GraphQL indexer
+   (`literal-peer-only`): stock's account guard and rules read the variables.
 2. **Replay.** `kda-compare replay-batch` sends each request to kda-indexer and to the stock
    side the compare config pairs it with (chainweb-data, kda-txs, the GraphQL indexer), and to
    the node where a node check applies (transaction existence by `/poll`, block hashes,

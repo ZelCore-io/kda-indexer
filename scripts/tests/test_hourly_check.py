@@ -106,6 +106,50 @@ class Shapes(unittest.TestCase):
                    uri="/graphql?query=%7B%20lastBlockHeight%20%7D")
         self.assertEqual(H.route_of(get)[2], {"query": "{ lastBlockHeight }", "variables": {}})
 
+    def test_aliased_literal_documents_are_one_shape_of_their_field(self):
+        # A client that inlines its arguments and aliases each root field (`a0:`, `a1:`, ...):
+        # the route is the field, not the alias, and documents that differ only in the inline
+        # values are one shape, so they do not each take a first-pass slot of the budget.
+        def doc(*keys):
+            return "{ %s }" % " ".join(
+                'a%d: fungibleAccountsByPublicKey(publicKey:"%s", fungibleName:"coin"){ accountName }'
+                % (i, k) for i, k in enumerate(keys))
+        a = H.route_of(gql(doc("00aa", "00ab")))
+        b = H.route_of(gql(doc("00ff", "cc01")))
+        self.assertEqual(a[0], "graphql:fungibleAccountsByPublicKey")
+        self.assertEqual(a[1], b[1])
+        self.assertNotEqual(a[2], b[2], "each request is still replayed as sent")
+        self.assertNotEqual(a[1], H.route_of(gql(doc("00aa", "00ab", "00ac")))[1],
+                            "one more alias is another document")
+        self.assertEqual(H.route_of(gql("{ lastBlockHeight }"))[0], "graphql:lastBlockHeight")
+        # Numbers, negative numbers and block strings are values too; names keep their digits.
+        self.assertEqual(H.doc_skeleton('{ a1: b(h: -12, f: 1.5e3, s: """x"y""") { c2 } }'),
+                         "{ a1: b(h: $, f: $, s: $) { c2 } }")
+        self.assertEqual(H.doc_skeleton('{ b(s: "a\\"b") } # "c"'), "{ b(s: $) }  ")
+        # The route is read past what only looks like a selection: braces in a string default,
+        # a comment, an object default, a directive argument and leading fragment definitions.
+        for q in [
+            'query Q($s: String = "{ x: y") { block(height: 5) { hash } }',
+            '# { foo: bar\n{ block(height: 5) { hash } }',
+            'query Q($f: F = {a: b}) { b0: block(height: 5) { hash } }',
+            'fragment F on Block { hash } query { block(height: 5) { ...F } }',
+            'fragment F on Block { hash } fragment G on Block { height } { block { ...F ...G } }',
+            'query Q @dir(o: {x: y}) { block(height: 5) { hash } }',
+            '"""{ x: y }""" query { block(height: 5) { hash } }',
+        ]:
+            self.assertEqual(H.root_field(q), "block", q)
+        self.assertEqual(H.root_field("query fragment { block { hash } }"), "block",
+                         "an operation named fragment is not a fragment definition")
+        self.assertEqual(H.root_field("{ ...F } fragment F on Query { block { hash } }"), "?")
+        self.assertEqual(H.root_field("fragment F on Block { hash }"), "?")
+        es = [gql(doc("%04x" % i, "cc01")) for i in range(500)]
+        es += [gql("query Q($h: Int!) { block(height: $h) { hash } }", {"h": i}, "Q") for i in range(5)]
+        items, routes, _ = H.sample(es, budget=60, per_route=50, seed="h")
+        per = H.collections.Counter(i["route"] for i in items)
+        self.assertEqual(per["graphql:fungibleAccountsByPublicKey"], 50)
+        self.assertEqual(per["graphql:block"], 5)
+        self.assertEqual(routes["graphql:fungibleAccountsByPublicKey"], 500)
+
     def test_only_query_documents_are_replayed(self):
         q = "query Q($h: Int!) { block(height: $h) { hash } }"
         for doc in ("mutation M { transfer { ok } }",

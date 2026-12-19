@@ -15,8 +15,8 @@ Steps:
      client, or a peer in the node's `internal_clients`: replays of this script or its peers)
      are skipped and counted as `skipped_local`.
   2. Sample: one request of every distinct query shape (route, query-parameter names; for
-     GraphQL the operation's document and variable names), then up to `per_route` per route,
-     at most `budget` in all. Identical requests are replayed once. Only GET/HEAD compat
+     GraphQL the operation's document with its string and number literals blanked, and
+     variable names), then up to `per_route` per route, at most `budget` in all. Identical requests are replayed once. Only GET/HEAD compat
      requests and GraphQL documents whose every operation is a query are replayed (a mutation
      or subscription anywhere in the document is skipped); `operationName` is kept.
   3. Replay the sample through `kda-compare replay-batch`: every configured pair (ours against
@@ -450,8 +450,91 @@ def operation_types(query):
     return out
 
 
+def doc_skeleton(query):
+    """The document with comments dropped and every string and number literal replaced by
+    `$`, for the shape key: two documents that differ only in inline argument values (a
+    client that writes `publicKey: "..."` into the document instead of a variable) are one
+    shape, as two REST requests that differ only in parameter values are. Identifiers keep
+    their digits (`a0`, `a1` aliases stay apart)."""
+    out, i, n = [], 0, len(query)
+    while i < n:
+        c = query[i]
+        if c == "#":
+            j = query.find("\n", i)
+            i = n if j < 0 else j + 1
+            out.append(" ")
+            continue
+        if c == '"':
+            if query.startswith('"""', i):
+                j = query.find('"""', i + 3)
+                while j > 0 and query[j - 1] == "\\":
+                    j = query.find('"""', j + 3)
+                i = n if j < 0 else j + 3
+            else:
+                j = i + 1
+                while j < n and query[j] not in '"\n':
+                    j += 2 if query[j] == "\\" else 1
+                i = j + 1
+            out.append("$")
+            continue
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (query[j].isalnum() or query[j] == "_"):
+                j += 1
+            out.append(query[i:j])
+            i = j
+            continue
+        if c.isdigit() or (c == "-" and i + 1 < n and query[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (query[j].isalnum() or query[j] in ".+-"):
+                j += 1
+            out.append("$")
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def doc_key(query):
-    return hashlib.sha1(" ".join(query.split()).encode()).hexdigest()[:10]
+    return hashlib.sha1(" ".join(doc_skeleton(query).split()).encode()).hexdigest()[:10]
+
+
+def root_field(query):
+    """Name of the first field of the document's first operation, past an alias
+    (`{ a0: fungibleAccountsByPublicKey(...) ... }` is `fungibleAccountsByPublicKey`), or `?`.
+    Read on the skeleton (no comments, no string literals), outside parentheses (variable
+    defaults such as `= {a: b}`, directive arguments), and past leading fragment definitions."""
+    s = doc_skeleton(query)
+    i, n, paren, first, frag = 0, len(s), 0, True, False
+    while i < n:
+        c = s[i]
+        if c == "(":
+            paren += 1
+        elif c == ")":
+            paren -= 1
+        elif paren == 0 and c == "{":
+            if not frag:
+                m = re.match(r"\{\s*([A-Za-z_]\w*)(\s*:\s*([A-Za-z_]\w*))?", s[i:])
+                return (m.group(3) or m.group(1)) if m else "?"
+            depth = 0
+            while i < n:
+                depth += {"{": 1, "}": -1}.get(s[i], 0)
+                if depth == 0:
+                    break
+                i += 1
+            first, frag = True, False
+        elif paren == 0 and (c.isalpha() or c == "_"):
+            j = i
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            if first:
+                frag = s[i:j] == "fragment"
+                first = False
+            i = j
+            continue
+        i += 1
+    return "?"
 
 
 def route_of(e):
@@ -464,8 +547,7 @@ def route_of(e):
         query, variables, op = r
         if any(t not in ("query", "fragment") for t in operation_types(query)):
             return "graphql", None, "not-query"
-        root = re.search(r"\{\s*([A-Za-z_]\w*)", query)
-        rkey = "graphql:" + (root.group(1) if root else "?")
+        rkey = "graphql:" + root_field(query)
         shape = "%s|%s|%s|%s" % (rkey, op or "", doc_key(query), ",".join(sorted(variables)))
         it = {"query": query, "variables": variables}
         if op:
