@@ -126,6 +126,22 @@ class Shapes(unittest.TestCase):
         self.assertEqual(H.doc_skeleton('{ a1: b(h: -12, f: 1.5e3, s: """x"y""") { c2 } }'),
                          "{ a1: b(h: $, f: $, s: $) { c2 } }")
         self.assertEqual(H.doc_skeleton('{ b(s: "a\\"b") } # "c"'), "{ b(s: $) }  ")
+        # The route is read past what only looks like a selection: braces in a string default,
+        # a comment, an object default, a directive argument and leading fragment definitions.
+        for q in [
+            'query Q($s: String = "{ x: y") { block(height: 5) { hash } }',
+            '# { foo: bar\n{ block(height: 5) { hash } }',
+            'query Q($f: F = {a: b}) { b0: block(height: 5) { hash } }',
+            'fragment F on Block { hash } query { block(height: 5) { ...F } }',
+            'fragment F on Block { hash } fragment G on Block { height } { block { ...F ...G } }',
+            'query Q @dir(o: {x: y}) { block(height: 5) { hash } }',
+            '"""{ x: y }""" query { block(height: 5) { hash } }',
+        ]:
+            self.assertEqual(H.root_field(q), "block", q)
+        self.assertEqual(H.root_field("query fragment { block { hash } }"), "block",
+                         "an operation named fragment is not a fragment definition")
+        self.assertEqual(H.root_field("{ ...F } fragment F on Query { block { hash } }"), "?")
+        self.assertEqual(H.root_field("fragment F on Block { hash }"), "?")
         es = [gql(doc("%04x" % i, "cc01")) for i in range(500)]
         es += [gql("query Q($h: Int!) { block(height: $h) { hash } }", {"h": i}, "Q") for i in range(5)]
         items, routes, _ = H.sample(es, budget=60, per_route=50, seed="h")

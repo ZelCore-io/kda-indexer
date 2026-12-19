@@ -145,6 +145,10 @@ pub struct GqlOp {
     pub captured: bool,
     /// `operationName` sent with the document (a replayed multi-operation document).
     pub operation_name: Option<String>,
+    /// A replayed document bounded only by inline literal root arguments (`publicKey: "..."`),
+    /// none of its variables: it is compared on the peer and node pairs, never against the
+    /// stock oracle, whose account guard and settle rules read only the variables.
+    pub bounded_by_literal: bool,
 }
 
 impl GqlOp {
@@ -223,6 +227,7 @@ pub fn parse_op(stem: &str, text: &str, captured: bool) -> anyhow::Result<GqlOp>
         roots,
         captured,
         operation_name: None,
+        bounded_by_literal: false,
     })
 }
 
@@ -372,8 +377,12 @@ pub(crate) fn replay_op(query: &str, operation_name: Option<&str>) -> Result<Gql
         })
         .map(|(n, _)| n.node.to_string())
         .collect();
-    let kind = op_kind("replay", None, false, &roots, &vars, &literal_args)
-        .map_err(|_| ReplayReject::NotParsed)?;
+    let kind_of = |lits: &[String]| {
+        op_kind("replay", None, false, &roots, &vars, lits).map_err(|_| ReplayReject::NotParsed)
+    };
+    let kind = kind_of(&literal_args)?;
+    let bounded_by_literal =
+        !literal_args.is_empty() && kind != OpKind::Tip && kind_of(&[])? == OpKind::Tip;
     Ok(GqlOp {
         stem: "replay".to_string(),
         query: query.trim().to_string(),
@@ -383,6 +392,7 @@ pub(crate) fn replay_op(query: &str, operation_name: Option<&str>) -> Result<Gql
         roots,
         captured: true,
         operation_name: operation_name.map(str::to_string),
+        bounded_by_literal,
     })
 }
 
@@ -4669,7 +4679,8 @@ pub(crate) fn once_route(kind: OpKind, b: Option<TargetKind>) -> OnceRoute {
 /// ([`Ctx::gql_vs_oracle`] and its rules) or a peer of our own build ([`Ctx::gql_vs_replica`]:
 /// exact, tip clamp and re-check, no allowlist); B `node` runs the node checks of the shapes
 /// [`crate::graphql_node`] knows (tip-only ones included); other kinds of B are not replayed. An account
-/// newer than the oracle's ceiling skips only the oracle pair. The operation keeps the stem of
+/// newer than the oracle's ceiling skips only the oracle pair, as does a document bounded only
+/// by inline literals ([`GqlOp::bounded_by_literal`], `literal-peer-only`). The operation keeps the stem of
 /// the captured document with the same root fields, so the allowlist entries scoped to that
 /// document apply; other documents get the stem `replay`. Returns `(class, outcomes)`:
 /// `class` is set (and `outcomes` empty) when the request is not compared, with the reason.
@@ -4727,6 +4738,12 @@ pub(crate) async fn replay_one_tagged(
         };
         let o = match (tb.kind, op.kind) {
             (_, OpKind::Tip | OpKind::Subscription) => continue,
+            // Bounded only by inline literals: the oracle's account guard and settle rules key
+            // on the variables, and stock may sit at another tip, so only peers compare it.
+            (TargetKind::GraphqlOracle, _) if op.bounded_by_literal => {
+                skipped = Some("literal-peer-only");
+                continue;
+            }
             // A peer: our build on another host, compared exactly at a common tip.
             (TargetKind::KdaIndexerGraphql, _) => ctx.gql_vs_replica(ta, tb, &op, &vars).await,
             (TargetKind::GraphqlOracle, OpKind::NotSupported) => {
@@ -5144,6 +5161,51 @@ mod tests {
             r#"{ a: block(height: 5) { hash } lastBlockHeight }"#,
         ] {
             assert_eq!(replay_op(doc, None).unwrap().kind, OpKind::Tip, "{doc}");
+        }
+        // Bounded only by literals: marked, so the stock oracle pair skips it.
+        assert!(op.bounded_by_literal);
+        assert!(!plain.bounded_by_literal);
+        // Variables mixed with literals: a bounding variable makes it a variable-bounded
+        // document; a non-bounding variable next to a bounding literal does not.
+        let mixed = |doc: &str| {
+            let op = replay_op(doc, None).unwrap();
+            (op.kind, op.bounded_by_literal)
+        };
+        assert_eq!(
+            mixed(
+                r#"query($height: Int!) { block(height: $height) { hash } b: block(hash: "x") { height } }"#
+            ),
+            (OpKind::Oracle, false)
+        );
+        assert_eq!(
+            mixed(
+                r#"query($fungibleName: String) { fungibleAccountsByPublicKey(publicKey: "00aa", fungibleName: $fungibleName) { accountName } }"#
+            ),
+            (OpKind::Oracle, true)
+        );
+        assert_eq!(
+            mixed("query($first: Int) { transactions(first: $first) { totalCount } }"),
+            (OpKind::Tip, false)
+        );
+        // A named operation of a multi-operation document, chosen by `operationName`: only its
+        // own literals count.
+        let multi_lit = r#"query A { lastBlockHeight } query B { block(height: 5) { hash } }"#;
+        let b = replay_op(multi_lit, Some("B")).unwrap();
+        assert_eq!((b.kind, b.bounded_by_literal), (OpKind::Oracle, true));
+        assert_eq!(b.operation_name.as_deref(), Some("B"));
+        let a = replay_op(multi_lit, Some("A")).unwrap();
+        assert_eq!((a.kind, a.bounded_by_literal), (OpKind::Tip, false));
+        // Literals behind a root fragment spread or an inline fragment are not counted (tip).
+        for doc in [
+            r#"{ ...F } fragment F on Query { block(height: 5) { hash } }"#,
+            r#"{ ... on Query { block(height: 5) { hash } } }"#,
+        ] {
+            let op = replay_op(doc, None).unwrap();
+            assert_eq!(
+                (op.kind, op.bounded_by_literal),
+                (OpKind::Tip, false),
+                "{doc}"
+            );
         }
     }
 

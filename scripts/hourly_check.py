@@ -501,12 +501,40 @@ def doc_key(query):
 
 
 def root_field(query):
-    """Name of the first field of the document's first selection set, past an alias
-    (`{ a0: fungibleAccountsByPublicKey(...) ... }` is `fungibleAccountsByPublicKey`), or `?`."""
-    m = re.search(r"\{\s*([A-Za-z_]\w*)(\s*:\s*([A-Za-z_]\w*))?", query)
-    if not m:
-        return "?"
-    return m.group(3) or m.group(1)
+    """Name of the first field of the document's first operation, past an alias
+    (`{ a0: fungibleAccountsByPublicKey(...) ... }` is `fungibleAccountsByPublicKey`), or `?`.
+    Read on the skeleton (no comments, no string literals), outside parentheses (variable
+    defaults such as `= {a: b}`, directive arguments), and past leading fragment definitions."""
+    s = doc_skeleton(query)
+    i, n, paren, first, frag = 0, len(s), 0, True, False
+    while i < n:
+        c = s[i]
+        if c == "(":
+            paren += 1
+        elif c == ")":
+            paren -= 1
+        elif paren == 0 and c == "{":
+            if not frag:
+                m = re.match(r"\{\s*([A-Za-z_]\w*)(\s*:\s*([A-Za-z_]\w*))?", s[i:])
+                return (m.group(3) or m.group(1)) if m else "?"
+            depth = 0
+            while i < n:
+                depth += {"{": 1, "}": -1}.get(s[i], 0)
+                if depth == 0:
+                    break
+                i += 1
+            first, frag = True, False
+        elif paren == 0 and (c.isalpha() or c == "_"):
+            j = i
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            if first:
+                frag = s[i:j] == "fragment"
+                first = False
+            i = j
+            continue
+        i += 1
+    return "?"
 
 
 def route_of(e):

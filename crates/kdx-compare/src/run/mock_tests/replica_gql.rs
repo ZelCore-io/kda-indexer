@@ -767,3 +767,111 @@ async fn t2_an_aliased_literal_document_is_compared_on_the_peer_pair() {
         }
     }
 }
+
+/// A replay config with ours (`a`), a peer and a stock oracle (`stock`), all mocks, compared on
+/// the `pairs` given.
+async fn stock_ctx(a: Side, peer: Side, stock: Side, pairs: &str, dir: &std::path::Path) -> Ctx {
+    let nu = node_server(NodeMock::default()).await;
+    let (au, pu, su) = (
+        side_gql(a).await,
+        side_gql(peer).await,
+        side_gql(stock).await,
+    );
+    let allow =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compare/allowlist.toml");
+    let cfg: CompareConfig = toml::from_str(&format!(
+        r#"
+network = "mainnet01"
+pairs = {pairs}
+follow_depth = 0
+allowlist = {allow:?}
+out_dir = {dir:?}
+[node]
+url = "{nu}"
+timeout_ms = 5000
+[graphql]
+own_ops_dir = "no-such-dir"
+[targets.a]
+url = "{au}"
+kind = "kda_indexer_graphql"
+rate_rps = 1000.0
+[targets.peer]
+url = "{pu}"
+kind = "kda_indexer_graphql"
+rate_rps = 1000.0
+[targets.stock]
+url = "{su}"
+kind = "graphql_oracle"
+rate_rps = 1000.0
+"#
+    ))
+    .unwrap();
+    Ctx::new(cfg).await.unwrap()
+}
+
+/// A document bounded only by inline literals never goes to the stock oracle: the oracle's
+/// account guard and settle rules read only the variables, and stock may sit at another tip.
+/// With a peer and a stock pair it is compared on the peer pair alone; with only the stock pair
+/// it is not compared (`literal-peer-only`). The same question asked with a variable still
+/// reaches stock.
+#[tokio::test]
+async fn t2_a_literal_document_skips_the_stock_pair_and_is_compared_on_the_peer() {
+    const LITERAL: &str = r#"{ a0: fungibleAccountsByPublicKey(publicKey:"00aa", fungibleName:"coin"){ accountName } }"#;
+    let body = |_h: u64| Some(json!({"data": {"a0": [{"accountName": "k:00aa"}]}}));
+    let seen = |s: &Side| s.requests() + s.tip_reads();
+
+    // Peer and stock pairs: only the peer pair compares it.
+    let dir = tempfile::tempdir().unwrap();
+    let (a, peer, stock) = (
+        Side::new(&[100], body),
+        Side::new(&[100], body),
+        Side::new(&[100], body),
+    );
+    let both = r#"[["a", "peer"], ["a", "stock"]]"#;
+    let ctx = stock_ctx(a.clone(), peer.clone(), stock.clone(), both, dir.path()).await;
+    let (skip, out) =
+        crate::graphql::replay_one_tagged(&ctx, LITERAL, None, serde_json::Map::new()).await;
+    assert_eq!(skip, None, "{out:?}");
+    let pairs: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(pairs, ["a/peer"]);
+    assert_eq!(out[0].1.class, "match");
+    assert_eq!(peer.requests(), 1);
+    assert_eq!(seen(&stock), 0, "stock was asked a literal document");
+
+    // Only the stock pair: not compared, and stock is not asked.
+    let dir = tempfile::tempdir().unwrap();
+    let (a, peer, stock) = (
+        Side::new(&[100], body),
+        Side::new(&[100], body),
+        Side::new(&[100], body),
+    );
+    let only = r#"[["a", "stock"]]"#;
+    let ctx = stock_ctx(a.clone(), peer.clone(), stock.clone(), only, dir.path()).await;
+    let (skip, out) = crate::graphql::replay_one(&ctx, LITERAL, None, serde_json::Map::new()).await;
+    assert_eq!(skip, Some("literal-peer-only"), "{out:?}");
+    assert!(out.is_empty());
+    assert_eq!(seen(&stock), 0, "stock was asked a literal document");
+    assert_eq!(seen(&a), 0);
+
+    // The variable form of a bounded question still reaches stock on the same pair.
+    let dir = tempfile::tempdir().unwrap();
+    let block = |_h: u64| Some(json!({"data": {"block": {"hash": "h5"}}}));
+    let (a, peer, stock) = (
+        Side::new(&[100], block),
+        Side::new(&[100], block),
+        Side::new(&[100], block),
+    );
+    let ctx = stock_ctx(a.clone(), peer.clone(), stock.clone(), only, dir.path()).await;
+    let mut vars = serde_json::Map::new();
+    vars.insert("height".into(), json!(5));
+    let (skip, out) = crate::graphql::replay_one(
+        &ctx,
+        "query Q($height: Int!) { block(height: $height) { hash } }",
+        None,
+        vars,
+    )
+    .await;
+    assert_eq!(skip, None, "{out:?}");
+    assert_eq!(out.len(), 1);
+    assert!(seen(&stock) > 0, "stock was not asked the variable form");
+}
