@@ -29,8 +29,14 @@
 //!   sides. The first reading of an item must show two ids that differ; a peer that shows
 //!   ours' id is ours reached by another address (its private IP, its DNS name, a balancer),
 //!   so the pair is refused for the rest of the run ([`REPLICA_SAME_INSTANCE`], one error
-//!   line in the log). An id that cannot be read refuses the item
-//!   ([`REPLICA_IDENTITY_UNREAD`]; a peer that does not answer is [`PEER_ERROR`]).
+//!   line in the log). An id that cannot be read refuses the item, by side: a tip answered
+//!   without the id header is [`REPLICA_IDENTITY_UNREAD`] (a setup fault: a proxy that drops
+//!   the header, or not our build); ours' tip answered but unread on an item's first reading
+//!   (no `lastBlockHeight`, e.g. ours' own read cut by its deadline during a storage stall)
+//!   is [`REPLICA_IDENTITY_UNREAD_OURS`] (timing in the hourly check: not compared, never a
+//!   pass); the peer's tip unread is [`REPLICA_IDENTITY_UNREAD_PEER`] (peer-error in the
+//!   hourly check). Ours not answering its tip at all is `a-error`; a peer that does not
+//!   answer is [`PEER_ERROR`].
 //! - **A fault on both sides.** Two hosts of one build answer a store or read fault with the
 //!   same body. When both answer a server fault ([`server_fault`]) the item is
 //!   [`REPLICA_BOTH_FAULT`]: never equal (the hourly check fails it as unexplained). A fault
@@ -95,8 +101,14 @@ pub const REPLICA_TIP_SKEW: &str = "replica-tip-skew";
 pub const PEER_NOT_OUR_BUILD: &str = "peer-not-our-build";
 /// The peer answered with ours' instance id: the pair is refused for the rest of the run.
 pub const REPLICA_SAME_INSTANCE: &str = "replica-same-instance";
-/// A side's instance id could not be read: the item is refused, never compared.
+/// A side answered its tip without its instance id: the item is refused, never compared.
 pub const REPLICA_IDENTITY_UNREAD: &str = "replica-identity-unread";
+/// Ours answered its tip but no tip could be read from it, on an item's first reading: the
+/// item is refused, never compared (a passing stall of ours, not a setup fault).
+pub const REPLICA_IDENTITY_UNREAD_OURS: &str = "replica-identity-unread-ours";
+/// The peer answered its tip but no tip could be read from it, on an item's first reading:
+/// the item is refused, never compared (a coverage loss on the peer, as [`PEER_ERROR`]).
+pub const REPLICA_IDENTITY_UNREAD_PEER: &str = "replica-identity-unread-peer";
 
 /// The response header with the process's instance id (`kdx_api::server::INSTANCE`).
 pub const INSTANCE_HEADER: &str = "x-kdx-instance";
@@ -189,8 +201,12 @@ pub enum Identity {
     Distinct,
     /// The same id on both sides: the peer is ours.
     Same(String),
-    /// An id that could not be read, and why.
+    /// A side answered its tip without an id, and why.
     Unread(String),
+    /// Ours' tip was not read (strict readings only), and why.
+    OursUnread(String),
+    /// The peer's tip was not read (strict readings only), and why.
+    PeerUnread(String),
 }
 
 impl PairTips {
@@ -218,8 +234,10 @@ impl PairTips {
                 "the peer answered its tip without {INSTANCE_HEADER}"
             )),
             _ if !strict => Identity::Distinct,
-            (None, _) => Identity::Unread(format!("ours' tip unread{}", miss(&self.a_miss))),
-            (_, None) => Identity::Unread(format!("the peer's tip unread{}", miss(&self.b_miss))),
+            (None, _) => Identity::OursUnread(format!("ours' tip unread{}", miss(&self.a_miss))),
+            (_, None) => {
+                Identity::PeerUnread(format!("the peer's tip unread{}", miss(&self.b_miss)))
+            }
         }
     }
 
@@ -533,6 +551,22 @@ impl Ctx {
                 ta,
                 tb,
                 REPLICA_IDENTITY_UNREAD,
+                format!("instance not verified, not compared: {why}"),
+            )),
+            Identity::OursUnread(why) => Some(self.replica_refusal(
+                op,
+                vars,
+                ta,
+                tb,
+                REPLICA_IDENTITY_UNREAD_OURS,
+                format!("instance not verified, not compared: {why}"),
+            )),
+            Identity::PeerUnread(why) => Some(self.replica_refusal(
+                op,
+                vars,
+                ta,
+                tb,
+                REPLICA_IDENTITY_UNREAD_PEER,
                 format!("instance not verified, not compared: {why}"),
             )),
         }
@@ -1067,11 +1101,19 @@ mod tests {
                 Identity::Unread(_)
             ));
         }
-        // A side not read: refused on an item's first reading, no evidence later.
+        // A side not read: refused on an item's first reading, by side; no evidence later.
         assert!(matches!(
             r(id_tip(Some("x")), None).identity(true),
-            Identity::Unread(_)
+            Identity::PeerUnread(_)
         ));
+        assert!(matches!(
+            r(None, id_tip(Some("y"))).identity(true),
+            Identity::OursUnread(_)
+        ));
+        assert_eq!(
+            r(None, id_tip(Some("y"))).identity(false),
+            Identity::Distinct
+        );
         assert_eq!(
             r(id_tip(Some("x")), None).identity(false),
             Identity::Distinct

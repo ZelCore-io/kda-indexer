@@ -1247,6 +1247,9 @@ impl Ctx {
         };
         let sa = pa.pages[0].status;
         let sb = pb.pages[0].status;
+        if is_search_gate_refusal(req, &pa) {
+            return self.a_search_busy(req, ta, &tb.name, &pa);
+        }
         if sa >= 500 {
             return self.a_error(req, ta, &tb.name, Some(&pa), "5xx");
         }
@@ -2719,6 +2722,34 @@ impl Ctx {
         }
     }
 
+    /// Ours' search gate refused the replayed search ([`is_search_gate_refusal`]): class
+    /// [`crate::graphql::A_SEARCH_BUSY`], not compared and not `a-error`.
+    fn a_search_busy(&self, req: &Request, ta: &Target, b_name: &str, pa: &Paged) -> Outcome {
+        let class = crate::graphql::A_SEARCH_BUSY;
+        let note = format!(
+            "ours' search gate refused this client (HTTP {}): not compared",
+            pa.pages[0].status
+        );
+        let rec = self.record(
+            req,
+            ta,
+            b_name,
+            Some(pa),
+            None,
+            String::new(),
+            Vec::new(),
+            class,
+            &[],
+            String::new(),
+            Some(note),
+        );
+        Outcome {
+            allowlist_ids: Vec::new(),
+            class: class.into(),
+            record: Some(rec),
+        }
+    }
+
     fn b_error(
         &self,
         req: &Request,
@@ -2878,6 +2909,9 @@ impl Ctx {
             Err(e) => return self.a_error(req, ta, "node", None, &format!("{e:#}")),
         };
         let sa = pa.pages[0].status;
+        if is_search_gate_refusal(req, &pa) {
+            return self.a_search_busy(req, ta, "node", &pa);
+        }
         if sa >= 500 {
             return self.a_error(req, ta, "node", Some(&pa), &format!("status {sa}"));
         }
@@ -4728,6 +4762,46 @@ fn json_has_data(body: &[u8]) -> bool {
         Ok(Value::Object(o)) => !o.is_empty(),
         _ => false,
     }
+}
+
+/// Ours' search gate refusals on REST (`kdx-api` `search.rs`, `refusal`): (status, exact
+/// body). kdx-compare does not depend on kdx-api, so the texts are copied; they must match
+/// `CLIENT_BUSY`, `GLOBAL_BUSY` and `WAIT_TIMEOUT` there.
+const SEARCH_GATE_REFUSALS: &[(u16, &str)] = &[
+    (
+        429,
+        "this client already runs searches and has others waiting: retry when they are done",
+    ),
+    (503, "too many searches in flight: retry shortly"),
+    (
+        504,
+        "request deadline exceeded while waiting for this client's earlier searches",
+    ),
+];
+
+/// True when ours answered a search route with exactly its search gate's refusal (status and
+/// body, [`SEARCH_GATE_REFUSALS`]): `/txs/search`, `/txs/events` with `search=`, or native
+/// `/api/v1/search/code` and `/api/v1/search/events`. Designed load shedding while the
+/// gate's slots are taken (the replay sends its items from one address, and the hosts'
+/// checkers replay against each other), not a fault: [`crate::graphql::A_SEARCH_BUSY`]. Any
+/// other status or body, or another route, stays `a-error`.
+pub(crate) fn is_search_gate_refusal(req: &Request, pa: &Paged) -> bool {
+    let Some(p) = pa.pages.first() else {
+        return false;
+    };
+    let path = req.path_and_query.split('?').next().unwrap_or("");
+    let path = path.trim_end_matches('/');
+    let search_route = match req.route {
+        RouteKind::Search => true,
+        RouteKind::Events => req.path_and_query.split_once('?').is_some_and(|(_, q)| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "search")
+        }),
+        _ => matches!(path, "/api/v1/search/code" | "/api/v1/search/events"),
+    };
+    search_route
+        && SEARCH_GATE_REFUSALS
+            .iter()
+            .any(|(s, b)| p.status == *s && p.body.as_ref() == b.as_bytes())
 }
 
 /// chainweb-data's body for a server fault (a failed SQL query among them).

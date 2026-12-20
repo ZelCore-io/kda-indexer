@@ -249,6 +249,17 @@ class Classes(unittest.TestCase):
             self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "config-error", c)
         self.assertEqual(H.ORDER[0], "config-error")
         self.assertNotIn("config-error", H.COMPARED)
+        # The unread tip split by side: ours' is timing, the peer's a coverage loss; ours
+        # failing beside either still fails.
+        self.assertEqual(H.item_class(verdict_line(1, "replica-identity-unread-ours")), "timing")
+        self.assertEqual(H.item_class(verdict_line(1, "replica-identity-unread-peer")), "not-compared")
+        self.assertEqual(H.item_class(verdict_line(1, "match", "replica-identity-unread-peer")), "equal")
+        for c in ("replica-identity-unread-ours", "replica-identity-unread-peer"):
+            self.assertNotIn(c, H.CONFIG)
+            self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "ours-error", c)
+        # Ours' search gate refusing the replay is throttled; a plain 5xx of ours is not.
+        self.assertEqual(H.item_class(verdict_line(1, "a-search-busy")), "throttled")
+        self.assertEqual(H.item_class(verdict_line(1, "a-search-busy", "a-error")), "ours-error")
 
     def test_graphql_node_check_classes(self):
         # T6a: the node refuting ours is unexplained, even beside an equal pair; a node that
