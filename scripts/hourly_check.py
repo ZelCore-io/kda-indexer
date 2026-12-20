@@ -68,8 +68,8 @@ node, replica and internal pairs (roles from the compare config's `pairs` and ta
 stock-pair outcomes are ignored, ours' `a-error` on any pair is ours-error, and an outcome of
 no known pair is unattributed (a difference there is unexplained). FAIL = any unexplained
 (incl. host-divergence, node-undecided, replica-both-fault), ours-error or config-error
-(replica-identity-unread, replica-same-instance; ours' tip unread is timing and the peer's
-peer-error) after the same re-check rule read on the v2
+(replica-identity-unread, replica-same-instance; ours' tip unread is not-compared and the
+peer's peer-error) after the same re-check rule read on the v2
 pairs, or any of v1's follow, restart, 5xx and log failures. INCONCLUSIVE, never PASS = a dry
 run, unknown roles, any unattributed outcome, the deadline hit, a coverage floor missed
 (V2_DIFF_SHARE, V2_NODE_MIN, V2_TOTAL_MIN), or many peer-error/peer-lagging items
@@ -175,12 +175,7 @@ GAP = {"known-gap"}
 # kda-compare's GraphQL replica pair: `replica-settled` (a difference a re-check at a stable
 # common tip found equal) and `replica-tip-skew` (equal only after the clamp dropped rows while
 # the hosts' tips stood far apart) are timing, never equal.
-# `replica-identity-unread-ours` (ours answered its tip but no tip could be read from it on an
-# item's first reading, e.g. ours' own read cut by its request deadline during a storage stall)
-# is timing too: nothing compared, the item does not FAIL the hour. Ours not answering its tip
-# at all stays `a-error`.
-TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew",
-          "replica-identity-unread-ours"}
+TIMING = {"skew", "reorg", "oracle-tip", "replica-settled", "replica-tip-skew"}
 # kda-compare's `oracle-fault`: stock answered a server fault (GraphQL 5xx or
 # INTERNAL_SERVER_ERROR; chainweb-data 5xx on a `next` cursor in our format, which it cannot
 # read) while ours answered well (a 2xx with data; kda-compare reports ours failing too as a
@@ -200,8 +195,8 @@ STOCK = {"b-error", "oracle-fault"}
 # the header, or not our build) and `replica-same-instance` (the peer is ours reached by another
 # address) are config errors: they FAIL the hour. Since the split by side, the peer's tip unread
 # is `replica-identity-unread-peer` (peer-error: PEER_UNREAD) and ours' is
-# `replica-identity-unread-ours` (timing); a verdict line of an older kda-compare that still
-# says `replica-identity-unread` for either stays a config error, as before.
+# `replica-identity-unread-ours` (not compared: OURS_UNREAD); a verdict line of an older
+# kda-compare that still says `replica-identity-unread` for either stays a config error.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
 # `host-divergence:peer` (the named host disagrees with the node, the other matches it), or
 # cannot settle, `node-undecided`; `replica-both-fault` (ours and the peer both answered a
@@ -233,8 +228,17 @@ NODE_CHECK_NOT_COMPARED = {"node-unreachable", "node-unprovable"}
 # drops and not-compared rises by the same number.
 CURSOR = {"cursor-unreadable"}
 PEER_UNREAD = {"replica-identity-unread-peer"}
+# `replica-identity-unread-ours` (ours answered its tip but no tip could be read from it on an
+# item's first reading, e.g. ours' own read cut by its request deadline during a storage stall)
+# is not compared, never timing: timing counts toward the coverage floors, and the same class
+# also covers a lasting fault of ours' tip read (a 200 whose errors carry another fault, a
+# dropped `lastBlockHeight`, a 4xx from a moved route). A single one only costs that item's
+# replica comparison; a lasting one drops the differential floor and makes the hour
+# INCONCLUSIVE instead of passing with no replica comparisons. Ours not answering its tip at
+# all stays `a-error`.
+OURS_UNREAD = {"replica-identity-unread-ours"}
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
-                "golden-shed"} | NODE_CHECK_NOT_COMPARED | CURSOR | PEER_UNREAD
+                "golden-shed"} | NODE_CHECK_NOT_COMPARED | CURSOR | PEER_UNREAD | OURS_UNREAD
 CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"

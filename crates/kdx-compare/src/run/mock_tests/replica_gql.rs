@@ -647,7 +647,7 @@ async fn t2_an_unread_instance_is_refused() {
 }
 
 /// Ours answered its tip but no tip could be read from it (its own read cut by the request
-/// deadline during a storage stall): `replica-identity-unread-ours` (timing in the hourly
+/// deadline during a storage stall): `replica-identity-unread-ours` (not compared in the hourly
 /// check), not the setup fault `replica-identity-unread`; nothing compared.
 #[tokio::test]
 async fn t2_ours_tip_unread_is_its_own_class() {

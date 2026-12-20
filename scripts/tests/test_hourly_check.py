@@ -249,9 +249,10 @@ class Classes(unittest.TestCase):
             self.assertEqual(H.item_class(verdict_line(1, "a-error", c)), "config-error", c)
         self.assertEqual(H.ORDER[0], "config-error")
         self.assertNotIn("config-error", H.COMPARED)
-        # The unread tip split by side: ours' is timing, the peer's a coverage loss; ours
-        # failing beside either still fails.
-        self.assertEqual(H.item_class(verdict_line(1, "replica-identity-unread-ours")), "timing")
+        # The unread tip split by side: both are a coverage loss (ours' never timing, which
+        # would count it as compared); ours failing beside either still fails.
+        self.assertEqual(H.item_class(verdict_line(1, "replica-identity-unread-ours")), "not-compared")
+        self.assertNotIn("replica-identity-unread-ours", H.TIMING)
         self.assertEqual(H.item_class(verdict_line(1, "replica-identity-unread-peer")), "not-compared")
         self.assertEqual(H.item_class(verdict_line(1, "match", "replica-identity-unread-peer")), "equal")
         for c in ("replica-identity-unread-ours", "replica-identity-unread-peer"):

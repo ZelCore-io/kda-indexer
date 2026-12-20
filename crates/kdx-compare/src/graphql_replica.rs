@@ -33,7 +33,7 @@
 //!   without the id header is [`REPLICA_IDENTITY_UNREAD`] (a setup fault: a proxy that drops
 //!   the header, or not our build); ours' tip answered but unread on an item's first reading
 //!   (no `lastBlockHeight`, e.g. ours' own read cut by its deadline during a storage stall)
-//!   is [`REPLICA_IDENTITY_UNREAD_OURS`] (timing in the hourly check: not compared, never a
+//!   is [`REPLICA_IDENTITY_UNREAD_OURS`] (not compared in the hourly check, never a
 //!   pass); the peer's tip unread is [`REPLICA_IDENTITY_UNREAD_PEER`] (peer-error in the
 //!   hourly check). Ours not answering its tip at all is `a-error`; a peer that does not
 //!   answer is [`PEER_ERROR`].
