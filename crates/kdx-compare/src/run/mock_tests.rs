@@ -113,6 +113,17 @@ pub(super) struct SideMock {
     pub events: Value,
     /// `/txs/txs?requestkey=` answers: the rows of `txs` whose requestKey is the query's.
     pub txs: Value,
+    /// `/txs/search` and `/txs/events` answer this status and plain-text body instead.
+    pub refuse: Option<(u16, &'static str)>,
+}
+
+/// [`SideMock::refuse`] as an answer.
+fn refused(s: &SideMock) -> Option<Response> {
+    s.refuse.map(|(code, body)| {
+        let mut r = body.into_response();
+        *r.status_mut() = axum::http::StatusCode::from_u16(code).unwrap();
+        r
+    })
 }
 
 async fn serve(app: Router) -> String {
@@ -379,6 +390,9 @@ async fn side_server(s: SideMock) -> String {
         .route(
             "/txs/search",
             get(|State(s): State<SideMock>| async move {
+                if let Some(r) = refused(&s) {
+                    return r;
+                }
                 let mut r: Response = Json(s.search.clone()).into_response();
                 if s.truncated {
                     r.headers_mut().insert(
@@ -405,7 +419,9 @@ async fn side_server(s: SideMock) -> String {
         )
         .route(
             "/txs/events",
-            get(|State(s): State<SideMock>| async move { Json(s.events.clone()) }),
+            get(|State(s): State<SideMock>| async move {
+                refused(&s).unwrap_or_else(|| Json(s.events.clone()).into_response())
+            }),
         )
         .route(
             "/txs/txs",
@@ -11980,4 +11996,97 @@ async fn events_cursor_unreadable_only_on_exact_500_text_with_our_cursor() {
     )
     .await;
     assert!(c != super::CURSOR_UNREADABLE && c != "oracle-fault", "{c}");
+}
+
+/// Ours' search gate refusing the replayed search (exact status and body, `kdx-api`
+/// `search.rs`) is `a-search-busy` on a search route, on the stock and the replica pair: not
+/// `a-error`, not a diff. A 503 or 500 with another body, a gate text under another status, or
+/// the gate's text on `/txs/events` without `search=` stays `a-error` (5xx) or a compare.
+#[tokio::test]
+async fn ours_search_gate_refusal_is_search_busy_not_an_error() {
+    const GLOBAL: &str = "too many searches in flight: retry shortly";
+    const CLIENT: &str =
+        "this client already runs searches and has others waiting: retry when they are done";
+    const WAIT: &str = "request deadline exceeded while waiting for this client's earlier searches";
+    let dir = tempfile::tempdir().unwrap();
+    let node = NodeMock {
+        tip: 7_000_000,
+        ..NodeMock::default()
+    };
+    let search = "/txs/search?search=discord&limit=250";
+    let events = "/txs/events?search=coin.TRANSFER&limit=10";
+    for (b_kind, refuse, path, class) in [
+        ("chainweb_data", (503, GLOBAL), search, "a-search-busy"),
+        ("kda_indexer_compat", (503, GLOBAL), search, "a-search-busy"),
+        ("chainweb_data", (429, CLIENT), search, "a-search-busy"),
+        ("chainweb_data", (504, WAIT), search, "a-search-busy"),
+        ("chainweb_data", (503, GLOBAL), events, "a-search-busy"),
+        ("kda_indexer_compat", (504, WAIT), events, "a-search-busy"),
+        // Not the gate: any other 5xx of ours stays ours' error.
+        ("chainweb_data", (503, "busy"), search, "a-error"),
+        (
+            "kda_indexer_compat",
+            (500, "Something went wrong"),
+            search,
+            "a-error",
+        ),
+        ("chainweb_data", (500, GLOBAL), search, "a-error"),
+        // Not a search: /txs/events without `search=` does not take the gate.
+        (
+            "chainweb_data",
+            (503, GLOBAL),
+            "/txs/events?param=x&limit=10",
+            "a-error",
+        ),
+    ] {
+        let ours = SideMock {
+            refuse: Some(refuse),
+            ..SideMock::default()
+        };
+        let (ctx, _) =
+            setup_with(node.clone(), ours, SideMock::default(), dir.path(), b_kind).await;
+        let (got, _, _) = compare(&ctx, path).await;
+        assert_eq!(got, class, "{b_kind} {refuse:?} {path}");
+    }
+}
+
+/// [`crate::run::is_search_gate_refusal`] by route: the compat search routes and the native
+/// search routes only.
+#[test]
+fn search_gate_refusal_routes() {
+    use crate::diff::Paged;
+    use crate::run::is_search_gate_refusal;
+    use crate::target::HttpCapture;
+    let paged = |status: u16, body: &'static str| Paged {
+        pages: vec![HttpCapture {
+            status,
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(body.as_bytes()),
+            ms: 1,
+        }],
+        items: Value::Null,
+        truncated: false,
+        boundary_dups: 0,
+    };
+    let busy = paged(503, "too many searches in flight: retry shortly");
+    let req = |p: &str| Request::new(p.to_string(), Origin::Seed, None);
+    for (p, want) in [
+        ("/txs/search?search=x", true),
+        ("/txs/events?search=x&limit=5", true),
+        ("/txs/events?limit=5", false),
+        ("/api/v1/search/code?q=x", true),
+        ("/api/v1/search/events?q=x", true),
+        ("/txs/account/k:abc", false),
+        ("/txs/recent", false),
+    ] {
+        assert_eq!(is_search_gate_refusal(&req(p), &busy), want, "{p}");
+    }
+    assert!(!is_search_gate_refusal(
+        &req("/txs/search?search=x"),
+        &paged(503, "busy")
+    ));
+    assert!(!is_search_gate_refusal(
+        &req("/txs/search?search=x"),
+        &paged(502, "too many searches in flight: retry shortly")
+    ));
 }

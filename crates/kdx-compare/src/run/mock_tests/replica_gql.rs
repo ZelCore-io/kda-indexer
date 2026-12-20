@@ -7,8 +7,9 @@
 use super::*;
 use crate::graphql_replica::{
     A_NODE_INCOMPLETE, INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, RECHECKS,
-    REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD, REPLICA_SAME_INSTANCE, REPLICA_SETTLED,
-    REPLICA_TIP_SKEW, REPLICA_TIP_UNSETTLED, TIP_QUERY,
+    REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD, REPLICA_IDENTITY_UNREAD_OURS,
+    REPLICA_IDENTITY_UNREAD_PEER, REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW,
+    REPLICA_TIP_UNSETTLED, TIP_QUERY,
 };
 use crate::run::replica_referee::NODE_UNDECIDED;
 
@@ -19,6 +20,9 @@ pub(super) struct Side {
     version: &'static str,
     /// The `x-kdx-instance` it answers (`None`: no header).
     instance: Option<String>,
+    /// Answers the tip reading 200 with no `lastBlockHeight` (its own read cut by the
+    /// request deadline), still with its `x-kdx-instance`.
+    no_tip: bool,
     body: Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>,
     /// (tip readings, other requests) so far.
     seen: Arc<Mutex<(usize, usize)>>,
@@ -35,6 +39,7 @@ impl Side {
             tips: tips.to_vec(),
             version: "0.1.0",
             instance: Some(format!("{n:032x}")),
+            no_tip: false,
             body: Arc::new(body),
             seen: Arc::default(),
         }
@@ -60,9 +65,14 @@ pub(super) async fn side_gql(s: Side) -> String {
                 if req["query"].as_str() == Some(TIP_QUERY) {
                     let h = tip_at(seen.0);
                     seen.0 += 1;
-                    let v = json!({"data": {"lastBlockHeight": h,
+                    let v = if s.no_tip {
+                        json!({"data": null, "errors": [{"message": "request deadline exceeded",
+                            "extensions": {"code": "TIMEOUT"}}]})
+                    } else {
+                        json!({"data": {"lastBlockHeight": h,
                         "networkInfo": {"totalDifficulty": h * 7},
-                        "graphConfiguration": {"version": s.version}}});
+                        "graphConfiguration": {"version": s.version}}})
+                    };
                     let mut r = Json(v).into_response();
                     if let Some(id) = &s.instance {
                         r.headers_mut().insert(INSTANCE_HEADER, id.parse().unwrap());
@@ -310,6 +320,55 @@ async fn t2_peer_throttled_is_peer_error() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].class, PEER_ERROR);
     assert_eq!(b.requests(), 4, "one try and three retries");
+}
+
+/// Ours' search gate refusing the client on GraphQL (`transactionsByPactCode`: code and
+/// exact message of `kdx-graphql` `search_permit`), or an error that only looks like it.
+fn gate_answer(
+    code: &'static str,
+    msg: &'static str,
+) -> impl Fn(u64) -> Option<Value> + Send + Sync {
+    move |_| {
+        Some(
+            json!({"data": null, "errors": [{"message": msg, "path": ["transactionsByPactCode"],
+            "extensions": {"code": code}}]}),
+        )
+    }
+}
+
+/// Ours' search gate still refusing after the retries: `a-search-busy` (not compared, not
+/// `a-error`), asked once plus once per retry; the peer's: `peer-error`. The same code with
+/// another message is not the gate: `a-error` (ours) as before.
+#[tokio::test]
+async fn t2_search_gate_refusal_is_search_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    for (code, msg) in [
+        ("LIMIT", "too many searches in flight: try again shortly"),
+        (
+            "LIMIT",
+            "this client already runs searches and has others waiting: retry when they are done",
+        ),
+        (
+            "TIMEOUT",
+            "request deadline exceeded while waiting for this client's earlier searches",
+        ),
+    ] {
+        let a = Side::new(&[100], gate_answer(code, msg));
+        let ctx = replica_ctx(a.clone(), Side::new(&[100], account("1.5")), dir.path()).await;
+        let (_, out) = replay(&ctx).await;
+        assert_eq!(out[0].class, crate::graphql::A_SEARCH_BUSY, "{msg}");
+        let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+        assert!(note.contains("search gate"), "{note}");
+        assert_eq!(a.requests(), 4, "one try and three retries");
+        let b = Side::new(&[100], gate_answer(code, msg));
+        let ctx = replica_ctx(Side::new(&[100], account("1.5")), b, dir.path()).await;
+        assert_eq!(replay(&ctx).await.1[0].class, PEER_ERROR, "{msg}");
+    }
+    let a = Side::new(&[100], gate_answer("LIMIT", "too many searches"));
+    let ctx = replica_ctx(a, Side::new(&[100], account("1.5")), dir.path()).await;
+    let class = replay(&ctx).await.1[0].class.clone();
+    assert_ne!(class, crate::graphql::A_SEARCH_BUSY);
+    assert_ne!(class, crate::graphql::A_THROTTLED);
 }
 
 /// A missing account (`null`), flagged `extensions.nodeReadIncomplete` on its first `flagged`
@@ -584,6 +643,40 @@ async fn t2_an_unread_instance_is_refused() {
     let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
     let (_, out) = replay(&ctx).await;
     assert_eq!(out[0].class, REPLICA_IDENTITY_UNREAD);
+    assert_eq!((a.requests(), b.requests()), (0, 0));
+}
+
+/// Ours answered its tip but no tip could be read from it (its own read cut by the request
+/// deadline during a storage stall): `replica-identity-unread-ours` (not compared in the hourly
+/// check), not the setup fault `replica-identity-unread`; nothing compared.
+#[tokio::test]
+async fn t2_ours_tip_unread_is_its_own_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Side::new(&[100], account("1.5"));
+    let b = Side::new(&[100], account("1.5"));
+    a.no_tip = true;
+    let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, REPLICA_IDENTITY_UNREAD_OURS);
+    let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+    assert!(note.contains("ours' tip unread"), "{note}");
+    assert!(note.contains("no lastBlockHeight"), "{note}");
+    assert_eq!((a.requests(), b.requests()), (0, 0));
+}
+
+/// The peer answered its tip but no tip could be read from it: `replica-identity-unread-peer`
+/// (peer-error in the hourly check), nothing compared.
+#[tokio::test]
+async fn t2_peer_tip_unread_is_its_own_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let mut b = Side::new(&[100], account("1.5"));
+    b.no_tip = true;
+    let ctx = replica_ctx(a.clone(), b.clone(), dir.path()).await;
+    let (_, out) = replay(&ctx).await;
+    assert_eq!(out[0].class, REPLICA_IDENTITY_UNREAD_PEER);
+    let note = out[0].record.as_ref().unwrap().note.clone().unwrap();
+    assert!(note.contains("the peer's tip unread"), "{note}");
     assert_eq!((a.requests(), b.requests()), (0, 0));
 }
 

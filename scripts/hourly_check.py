@@ -68,7 +68,8 @@ node, replica and internal pairs (roles from the compare config's `pairs` and ta
 stock-pair outcomes are ignored, ours' `a-error` on any pair is ours-error, and an outcome of
 no known pair is unattributed (a difference there is unexplained). FAIL = any unexplained
 (incl. host-divergence, node-undecided, replica-both-fault), ours-error or config-error
-(replica-identity-unread, replica-same-instance) after the same re-check rule read on the v2
+(replica-identity-unread, replica-same-instance; ours' tip unread is not-compared and the
+peer's peer-error) after the same re-check rule read on the v2
 pairs, or any of v1's follow, restart, 5xx and log failures. INCONCLUSIVE, never PASS = a dry
 run, unknown roles, any unattributed outcome, the deadline hit, a coverage floor missed
 (V2_DIFF_SHARE, V2_NODE_MIN, V2_TOTAL_MIN), or many peer-error/peer-lagging items
@@ -190,8 +191,12 @@ STOCK = {"b-error", "oracle-fault"}
 # A peer answer flagged `extensions.nodeReadIncomplete` (a degraded node read) with data equal
 # to ours' on every round is `peer-error`; a flag that clears on a later round settles. Ours
 # still flagged is `a-node-incomplete` (see THROTTLED). Different data stays a diff.
-# `replica-identity-unread` and `replica-same-instance` (the peer's instance id is unreadable,
-# or the peer is ours reached by another address) are config errors: they FAIL the hour.
+# `replica-identity-unread` (a side answered its tip without its instance id: a proxy that drops
+# the header, or not our build) and `replica-same-instance` (the peer is ours reached by another
+# address) are config errors: they FAIL the hour. Since the split by side, the peer's tip unread
+# is `replica-identity-unread-peer` (peer-error: PEER_UNREAD) and ours' is
+# `replica-identity-unread-ours` (not compared: OURS_UNREAD); a verdict line of an older
+# kda-compare that still says `replica-identity-unread` for either stays a config error.
 # Unexplained (FAIL): a difference the node referee settles, `host-divergence:a` or
 # `host-divergence:peer` (the named host disagrees with the node, the other matches it), or
 # cannot settle, `node-undecided`; `replica-both-fault` (ours and the peer both answered a
@@ -222,8 +227,18 @@ NODE_CHECK_NOT_COMPARED = {"node-unreachable", "node-unprovable"}
 # coverage floors count compared items only, so they do not move; the stock-unavailable count
 # drops and not-compared rises by the same number.
 CURSOR = {"cursor-unreadable"}
+PEER_UNREAD = {"replica-identity-unread-peer"}
+# `replica-identity-unread-ours` (ours answered its tip but no tip could be read from it on an
+# item's first reading, e.g. ours' own read cut by its request deadline during a storage stall)
+# is not compared, never timing: timing counts toward the coverage floors, and the same class
+# also covers a lasting fault of ours' tip read (a 200 whose errors carry another fault, a
+# dropped `lastBlockHeight`, a 4xx from a moved route). A single one only costs that item's
+# replica comparison; a lasting one drops the differential floor and makes the hour
+# INCONCLUSIVE instead of passing with no replica comparisons. Ours not answering its tip at
+# all stays `a-error`.
+OURS_UNREAD = {"replica-identity-unread-ours"}
 NOT_COMPARED = {"no-oracle", "bad-request", "a-paused", "gen-error", "peer-error", "peer-lagging",
-                "golden-shed"} | NODE_CHECK_NOT_COMPARED | CURSOR
+                "golden-shed"} | NODE_CHECK_NOT_COMPARED | CURSOR | PEER_UNREAD | OURS_UNREAD
 CONFIG = {"replica-identity-unread", "replica-same-instance", "golden-config"}
 REFEREE = {"node-undecided"}
 REFEREE_PREFIX = "host-divergence:"
@@ -244,13 +259,22 @@ OURS = {"a-error"}
 # was incomplete and gave the same data as the peer, which is the designed answer while a read
 # node is briefly on another branch. It stays `throttled`, so the cover gate still counts it
 # and many of them make the hour INCONCLUSIVE. Only `a-throttled` on both passes is ours-error.
-THROTTLED = {"a-throttled", "a-node-incomplete"}
+# `a-search-busy` (ours' search gate refused the replayed search: REST 503 "too many searches in
+# flight", 429 for a client whose search queue is full, 504 for a queued search whose turn did
+# not come, each with its exact body, on `/txs/search`, `/txs/events?search=` and the native
+# `/search/*`; GraphQL's `transactionsByPactCode` with the gate's code and message after
+# retries) is designed load shedding, not a fault: the replay sends its items from one address
+# against `search.per_client`, and the hosts' checkers replay against each other. Like
+# `a-node-incomplete` it is asked again and never becomes ours-error, but stays `throttled` for
+# the cover gate. Any other 5xx of ours, or the gate's text under another status, is `a-error`.
+THROTTLED = {"a-throttled", "a-node-incomplete", "a-search-busy"}
 # What each THROTTLED class says about ours, for the reasons text: the class an item ended
 # `throttled` with names the cause (`throttle_causes` counts them), so a node read that stayed
 # incomplete is not reported as a throttle. `short` fills "every sampled item <short> on ..",
 # `long` fills "N of M sampled items <long> after retries".
 THROTTLE_TEXT = {"a-throttled": ("throttled", "throttled by ours"),
-                 "a-node-incomplete": ("node-read-incomplete", "answered by ours with the node read still incomplete")}
+                 "a-node-incomplete": ("node-read-incomplete", "answered by ours with the node read still incomplete"),
+                 "a-search-busy": ("search-busy", "refused by ours' search gate")}
 # The throttle cover gate: INCONCLUSIVE when more items than max(THROTTLE_MAX,
 # ceil(THROTTLE_SHARE * sampled)) end throttled, or when every sampled item of a route does.
 THROTTLE_MAX = 5
@@ -764,6 +788,8 @@ def v2_outcome_class(o, roles):
         return "ignored"
     if o.get("class") in ("peer-error", "peer-lagging"):
         return o["class"]
+    if o.get("class") in PEER_UNREAD:
+        return "peer-error" if role == "replica" else "not-compared"
     if c == "stock-unavailable":
         # B failed: on a replica pair the peer did not answer (REST `b-error`,
         # `oracle-fault`), counted by the peer-unavailable gate; on a node or internal pair
@@ -797,7 +823,8 @@ def v2_views(first, again, roles):
 
 
 def throttle_causes_of(line):
-    """The THROTTLED classes (`a-throttled`, `a-node-incomplete`) among the outcomes of a verdict line."""
+    """The THROTTLED classes (`a-throttled`, `a-node-incomplete`, `a-search-busy`) among the
+    outcomes of a verdict line."""
     return {o.get("class") for o in line.get("outcomes") or []} & THROTTLED
 
 
@@ -809,8 +836,8 @@ def throttle_words(causes, which=0):
 
 
 def has_throttled(line):
-    """True when an outcome of the verdict line is in the `throttled` class (`a-throttled` or
-    `a-node-incomplete`): the item is asked again."""
+    """True when an outcome of the verdict line is in the `throttled` class (`a-throttled`,
+    `a-node-incomplete` or `a-search-busy`): the item is asked again."""
     return not line.get("skip") and any(outcome_class(o) == "throttled" for o in line.get("outcomes") or [])
 
 

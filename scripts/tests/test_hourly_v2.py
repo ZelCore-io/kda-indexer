@@ -452,6 +452,106 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
             self.assertNotIn("ours-error", rep["v2"]["classes"])
 
+    def test_search_gate_refusal_is_throttled_never_ours_error(self):
+        # kda-compare's `a-search-busy`: ours' search gate refused the replayed search (503
+        # "too many searches in flight", 429, 504 with their exact bodies). Load shedding, not
+        # a fault: throttled, asked again, and never ours-error, even still refused on the
+        # re-check. Any other 5xx of ours (`a-error`) still FAILs.
+        self.assertEqual(H.outcome_class({"class": "a-search-busy"}), "throttled")
+        line = tagged(0, ("compat/peer", "a-search-busy"), ("compat/node", "a-search-busy"))
+        self.assertTrue(H.has_throttled(line))
+        self.assertFalse(H.has_own_throttle(line))
+        self.assertEqual(H.v2_item_class(line, ROLES), "throttled")
+        self.assertEqual(H.item_class(line), "throttled")
+        self.assertEqual(H.throttle_words({"a-search-busy": 2}), "search-busy")
+
+        def busy(i, again):
+            c = "a-search-busy" if i == 0 else "match"
+            return tagged(i, ("compat/peer", c), ("compat/node", c))
+        with Hour(250, busy) as rep:
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertNotIn("ours-error", rep["replay"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 1, rep["v2"]["classes"])
+
+        def real_5xx(i, again):
+            c = "a-error" if i == 0 else "match"
+            return tagged(i, ("compat/peer", c), ("compat/node", c))
+        with Hour(250, real_5xx) as rep:
+            self.assertEqual(rep["status"], "FAIL", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
+            self.assertIn("ours-error", codes(rep))
+
+    def test_replica_identity_unread_is_split_by_side(self):
+        # Ours' tip unread (its own read cut during a storage stall) is not compared, never
+        # timing (timing counts as compared); the peer's is peer-error (v1: not compared);
+        # neither FAILs the hour. The old class, and the same instance, stay config errors
+        # (test_config_errors_fail).
+        ours = tagged(0, ("gql/gpeer", "replica-identity-unread-ours"))
+        self.assertEqual(H.outcome_class({"class": "replica-identity-unread-ours"}), "not-compared")
+        self.assertEqual(H.item_class(ours), "not-compared")
+        self.assertEqual(H.v2_item_class(ours, ROLES), "not-compared")
+        peer = tagged(0, ("gql/gpeer", "replica-identity-unread-peer"))
+        self.assertEqual(H.item_class(peer), "not-compared")
+        self.assertEqual(H.v2_item_class(peer, ROLES), "peer-error")
+        self.assertEqual(H.item_class(tagged(0, ("gql/gpeer", "replica-identity-unread"))),
+                         "config-error")
+        for cls in ("replica-identity-unread-ours", "replica-identity-unread-peer"):
+            def ans(i, again, cls=cls):
+                return tagged(i, ("compat/peer", cls if i == 0 else "match"), ("compat/node", "match"))
+            with Hour(250, ans) as rep:
+                self.assertEqual(rep["status"], "PASS", (cls, rep.get("reasons")))
+                self.assertEqual(rep["v2"]["status"], "PASS", (cls, rep["v2"]["reasons"]))
+                self.assertNotIn("config-error", rep["v2"]["classes"], cls)
+
+    def test_many_ours_unread_tips_are_not_compared_and_never_pass(self):
+        # A lasting fault of ours' tip read (a 200 with another error, a dropped
+        # `lastBlockHeight`, a 4xx from a moved route) gives every replica item
+        # `replica-identity-unread-ours`. Counted as compared, the hour would pass with no
+        # replica comparison at all; not compared, it misses the differential floor.
+        def ans(i, again):
+            return tagged(i, ("gql/gpeer", "replica-identity-unread-ours"), ("compat/node", "match"))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["families"]["differential"]["compared"], 0)
+            self.assertNotIn("timing", rep["v2"]["classes"])
+            self.assertNotIn("timing", rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertIn("floor-differential", codes(rep))
+            self.assertNotIn("config-error", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            # v1 has no replica floor: the node pair compared each item, as with a peer down.
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+        # The replica pair the only comparison: v1 misses its compared floor too.
+        def only(i, again):
+            return tagged(i, ("gql/gpeer", "replica-identity-unread-ours"))
+        with Hour(250, only) as rep:
+            self.assertEqual(rep["replay"]["classes"].get("not-compared"), 250, rep["replay"]["classes"])
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+        # A single one only costs that item's replica comparison.
+        def one(i, again):
+            return tagged(i, ("gql/gpeer", "replica-identity-unread-ours" if i == 0 else "match"),
+                          ("compat/node", "match"))
+        with Hour(250, one) as rep:
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["v2"]["families"]["differential"]["compared"], 249)
+
+    def test_many_search_gate_refusals_are_inconclusive_never_ours_error(self):
+        # Ours' search gate refusing many replayed searches on both passes: load shedding,
+        # never ours-error, but too much of the hour went uncompared to PASS.
+        def ans(i, again):
+            c = "a-search-busy" if i < 8 else "match"
+            return tagged(i, ("compat/peer", c), ("compat/node", c))
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["v2"]["classes"].get("throttled"), 8, rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["v2"]["classes"])
+            self.assertNotIn("ours-error", rep["replay"]["classes"])
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertEqual(codes(rep), {"throttle-cover"})
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+
     def test_own_throttle_on_both_passes_is_still_ours_error(self):
         def throttled(i, again):
             return tagged(i, ("compat/peer", "match"),

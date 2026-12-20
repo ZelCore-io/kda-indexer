@@ -1504,6 +1504,31 @@ pub(crate) const THROTTLE_LIMITS: &[&str] = &["pact_rate", "pact_busy"];
 /// retries of [`Ctx::gql_fetch`]: not compared, and not a pass of the request.
 pub const A_THROTTLED: &str = "a-throttled";
 
+/// The class of an answer of ours refused by its search gate (`kdx-api` `search.rs`: every
+/// search route, and GraphQL's `transactionsByPactCode`, takes one of `search.concurrency`
+/// slots and one of the client's `search.per_client`), on GraphQL after the retries of
+/// [`Ctx::gql_fetch`] ([`Answer::search_busy`]) and on REST at once
+/// ([`crate::run::is_search_gate_refusal`]). Designed load shedding while other clients (or
+/// the replay's own concurrent requests from one address) hold the slots: not compared, not a
+/// pass, and not ours-error (the hourly check's `throttled`). Any other error stays `a-error`.
+pub const A_SEARCH_BUSY: &str = "a-search-busy";
+
+/// The search gate's refusal texts as GraphQL answers them (`kdx-graphql` `search_permit`):
+/// (`extensions.code`, message). They must match `kdx-api` `search.rs` (`CLIENT_BUSY`,
+/// `WAIT_TIMEOUT`) and `search_permit`'s own text for a full gate; kdx-compare does not
+/// depend on those crates, so they are copied here.
+pub(crate) const GQL_SEARCH_REFUSALS: &[(&str, &str)] = &[
+    (
+        "LIMIT",
+        "this client already runs searches and has others waiting: retry when they are done",
+    ),
+    ("LIMIT", "too many searches in flight: try again shortly"),
+    (
+        "TIMEOUT",
+        "request deadline exceeded while waiting for this client's earlier searches",
+    ),
+];
+
 /// Pauses before each retry of a throttled answer (doubling; ours' Pact bucket refills
 /// `per_ip_rps` = 5 items a second, so a 20-item request fits again after 4 s).
 const THROTTLE_BACKOFF_MS: &[u64] = if cfg!(test) {
@@ -1570,7 +1595,21 @@ impl Answer {
                 e.pointer("/extensions/limit")
                     .and_then(Value::as_str)
                     .is_some_and(|l| THROTTLE_LIMITS.contains(&l))
+                    || search_refusal(e)
             })
+    }
+
+    /// A 2xx with a non-empty `errors` list where every error is ours' search gate refusing
+    /// this client ([`GQL_SEARCH_REFUSALS`], code and exact message). Also
+    /// [`Answer::throttled`], so it is retried; still so after the retries it is
+    /// [`A_SEARCH_BUSY`], not [`A_THROTTLED`].
+    pub(crate) fn search_busy(&self) -> bool {
+        let errors = self
+            .body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        (200..300).contains(&self.status) && !errors.is_empty() && errors.iter().all(search_refusal)
     }
 
     pub(crate) fn error_codes(&self) -> Vec<String> {
@@ -1587,6 +1626,18 @@ impl Answer {
             })
             .collect()
     }
+}
+
+/// One GraphQL error that is ours' search gate refusing the client ([`GQL_SEARCH_REFUSALS`]).
+fn search_refusal(e: &Value) -> bool {
+    let code = e
+        .pointer("/extensions/code")
+        .or_else(|| e.get("code"))
+        .and_then(Value::as_str);
+    let msg = e.get("message").and_then(Value::as_str);
+    GQL_SEARCH_REFUSALS
+        .iter()
+        .any(|(c, m)| code == Some(*c) && msg == Some(*m))
 }
 
 fn body_of(op: &GqlOp, vars: &Map<String, Value>) -> Value {
@@ -2146,6 +2197,11 @@ impl Ctx {
         b: &str,
         ans: &Answer,
     ) -> Outcome {
+        let (class, what) = if ans.search_busy() {
+            (A_SEARCH_BUSY, "ours' search gate refused this client")
+        } else {
+            (A_THROTTLED, "ours throttled this client")
+        };
         self.gql_record(
             op,
             vars,
@@ -2155,10 +2211,10 @@ impl Ctx {
             None,
             "",
             Vec::new(),
-            A_THROTTLED,
+            class,
             &[],
             Some(format!(
-                "ours throttled this client after {} retries: not compared",
+                "{what} after {} retries: not compared",
                 THROTTLE_BACKOFF_MS.len()
             )),
         )
