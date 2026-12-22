@@ -833,6 +833,20 @@ differences were classified), the results and what was not covered. In short:
   schema's types (unknown field, argument, type or fragment, a leaf or composite selection
   mismatch, a missing root type). Any other 4xx, mixed or missing codes, or a document valid
   against the stock schema stays unexplained.
+- **A document over stock's complexity limit.** Stock refuses a document that costs more than
+  4000 with HTTP 500, `INTERNAL_SERVER_ERROR` and a fixed message, and ours does the same on
+  purpose ([graphql.md](graphql.md)). A 5xx of ours is `a-error`, with one exception: the
+  answer is exactly that refusal (its only error, no data), and the checker's own cost of the
+  document with the request's variables is over the limit. That is `allowlisted`
+  (`graphql-stock-complexity-refusal`, `/~graphql-stock-complexity-refusal`). On a replica
+  pair the peer must refuse it the same way; on a stock pair stock must not have answered
+  anything else (stock down says nothing); the node pair has only the cost. A cost of 4000 or
+  less, or one that is not stock's own (a document that breaks the stock schema, or that ours
+  prices differently on purpose, such as `last: 0` beside a `first`), stays `a-error`. No data
+  is compared, so the hourly check counts it as `refused-as-stock`, not as compared. The cost
+  code is the server's (`crates/kdx-graphql/src/stock_limits.rs`), so an error in the port
+  itself would show in neither; its cases are checked against stock's own libraries
+  (`scripts/stock-schema/oracle.js`).
 
 ## Replica pairs
 

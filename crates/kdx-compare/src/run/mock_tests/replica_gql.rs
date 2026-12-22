@@ -863,7 +863,13 @@ async fn t2_an_aliased_literal_document_is_compared_on_the_peer_pair() {
 
 /// A replay config with ours (`a`), a peer and a stock oracle (`stock`), all mocks, compared on
 /// the `pairs` given.
-async fn stock_ctx(a: Side, peer: Side, stock: Side, pairs: &str, dir: &std::path::Path) -> Ctx {
+pub(super) async fn stock_ctx(
+    a: Side,
+    peer: Side,
+    stock: Side,
+    pairs: &str,
+    dir: &std::path::Path,
+) -> Ctx {
     let nu = node_server(NodeMock::default()).await;
     let (au, pu, su) = (
         side_gql(a).await,

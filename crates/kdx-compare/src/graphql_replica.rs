@@ -2,9 +2,10 @@
 //! (B), another host running our own build (`kda_indexer_graphql` as B; the config refuses a
 //! peer on A's own host by its URL, and every run checks the instance id below).
 //!
-//! Two copies of the same build must give the same answer, so the pair has no allowlist, no
-//! field rules and no normalisers: the bodies compare exactly, cursors included (our cursors
-//! are portable across instances). The only effects it removes are the tip's:
+//! Two copies of the same build must give the same answer, so the pair has no allowlist (but
+//! for one refusal, below), no field rules and no normalisers: the bodies compare exactly,
+//! cursors included (our cursors are portable across instances). The only effects it removes
+//! are the tip's:
 //!
 //! - **Tip clamp.** Root list rows above `min(tip A, tip B) - REPLICA_TIP_MARGIN` are dropped
 //!   on both sides, as in the REST replica pair, and the pages are cut to their common prefix
@@ -55,6 +56,12 @@
 //! - **Another build.** A difference while the two sides report different
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
+//!
+//! The one allowlisted answer is a refusal, not a difference: both sides refuse the document as
+//! stock refuses one over its complexity limit (HTTP 500), and the checker's own cost of it is
+//! over that limit (`Ctx::gql_refused_as_stock`). Nothing is compared then, and the hourly check
+//! does not count it as compared. Such a refusal of ours stays `a-error` when the cost is not
+//! over the limit or the peer answers anything else or nothing.
 //!
 //! Who of the two is wrong: a `replica-diff` (a difference at one stable tip) goes to the node
 //! referee (`run::replica_referee`), which names the host the node shows wrong
@@ -612,13 +619,15 @@ impl Ctx {
         let done = |o: Outcome| Round::Done(Box::new(o));
         let a = match ra {
             Ok(a) if unanswered(a.status) => {
-                return done(self.gql_a_error(
-                    op,
-                    vars,
-                    ta,
-                    &tb.name,
-                    &format!("HTTP {}", a.status),
-                ))
+                // Stock's complexity refusal from both sides, the cost checked here, is no
+                // fault (module notes). A peer that did not answer confirms nothing.
+                let refused = match &rb {
+                    Ok(b) => self.gql_refused_as_stock(op, vars, ta, &tb.name, &a, Some(b)),
+                    Err(e) => Err(format!("HTTP {}; peer: {e:#}", a.status)),
+                };
+                return done(
+                    refused.unwrap_or_else(|why| self.gql_a_error(op, vars, ta, &tb.name, &why)),
+                );
             }
             Ok(a) => a,
             // Ours' follow-page fault, first-page fault or the merged-bytes cap: ours' diff.

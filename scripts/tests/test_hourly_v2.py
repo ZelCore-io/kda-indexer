@@ -483,6 +483,62 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["v2"]["status"], "FAIL", rep["v2"]["reasons"])
             self.assertIn("ours-error", codes(rep))
 
+    @staticmethod
+    def refused(i, *pairs):
+        """A verdict line whose `pairs` all hold kda-compare's complexity refusal hit."""
+        line = tagged(i, *((p, "allowlisted") for p in pairs))
+        for o in line["outcomes"]:
+            o["allowlist"] = ["graphql-stock-complexity-refusal"]
+        return line
+
+    def test_a_refusal_as_stock_passes_but_is_not_compared(self):
+        line = self.refused(0, "gql/gpeer", "gql/oracle")
+        self.assertEqual(H.item_class(line), "refused-as-stock")
+        self.assertEqual(H.v2_item_class(line, ROLES), "refused-as-stock")
+        self.assertNotIn("refused-as-stock", H.COMPARED)
+        self.assertNotIn("refused-as-stock", H.V2_COMPARED)
+        # Another allowlist id, alone or beside it, is an allowlisted compare as before.
+        for ids in ([], ["x"], ["graphql-stock-complexity-refusal", "x"]):
+            self.assertEqual(H.outcome_class({"class": "allowlisted", "allowlist": ids}), "allowlisted")
+        # The id explains only the allowlisted class.
+        for cls, want in (("a-error", "ours-error"), ("diff", "unexplained")):
+            o = {"class": cls, "allowlist": ["graphql-stock-complexity-refusal"]}
+            self.assertEqual(H.outcome_class(o), want)
+        # It never hides another pair's failure, nor clears a difference on the re-check.
+        for cls, want in (("a-error", "ours-error"), ("node-undecided", "unexplained")):
+            worse = self.refused(0, "gql/gpeer")
+            worse["outcomes"] += tagged(0, ("gql/nl", cls))["outcomes"]
+            self.assertEqual(H.item_class(worse), want)
+            self.assertEqual(H.v2_item_class(worse, ROLES), want)
+        first = tagged(0, ("gql/gpeer", "node-undecided"))
+        self.assertFalse(H.recheck_clears(first, self.refused(0, "gql/gpeer")))
+
+        def two(i, again):
+            if i < 2:
+                return self.refused(i, "gql/gpeer")
+            return tagged(i, ("gql/gpeer", "match"), ("gql/nl", "match"))
+        with Hour(250, two) as rep:
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["replay"]["classes"].get("refused-as-stock"), 2)
+            self.assertEqual(rep["v2"]["classes"].get("refused-as-stock"), 2)
+            d = rep["v2"]["families"]["differential"]
+            self.assertEqual((d["attempted"], d["compared"]), (250, 248))
+            fam = rep["v2"]["families"]
+            self.assertEqual(rep["v2"]["total"]["compared"],
+                             248 + fam["probe"]["compared"] + fam["golden"]["compared"])
+            self.assertEqual((rep["coverage"]["compared"], rep["coverage"]["not_compared"]), (248, 2))
+            self.assertIn("refused-as-stock=2", H.summary_text(rep))
+
+    def test_an_hour_of_refusals_never_passes(self):
+        def ans(i, again):
+            return self.refused(i, "gql/gpeer")
+        with Hour(250, ans) as rep:
+            self.assertEqual(rep["status"], "INCONCLUSIVE", rep.get("reasons"))
+            self.assertIn("refused-as-stock 250", " ".join(rep["reasons"]))
+            self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
+            self.assertIn("floor-differential", codes(rep))
+
     def test_replica_identity_unread_is_split_by_side(self):
         # Ours' tip unread (its own read cut during a storage stall) is not compared, never
         # timing (timing counts as compared); the peer's is peer-error (v1: not compared);

@@ -42,6 +42,8 @@ item equal or allowlisted overall); a re-check that answers ours-error counts as
 and any other re-check (the differing pair failed, lagged or was not compared, or it still
 differs) keeps the difference unexplained; stock-unavailable (the stock side failed, or
 answered a server fault where ours answered well: not counted against us and not compared);
+refused-as-stock (ours refused a GraphQL document over stock's complexity limit as stock does,
+the cost checked by kda-compare: not a failure, and not compared);
 ours-error; config-error (a replica peer that cannot be told apart from ours: FAIL);
 unexplained (open, the (b) candidates; a replica difference the node referee names,
 host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the
@@ -58,7 +60,7 @@ share reads the request log's non-`local` lines: this script's replays and probe
 when they reach ours as client traffic, so run it on the indexer host against loopback, or from
 a host in that indexer's `internal_clients`, straight to its listeners (operations.md).
 Inconclusive = no failure, but fewer requests compared (every class but stock-unavailable,
-not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
+refused-as-stock, not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
 is higher: stock down all hour, or the deadline hit before the answers came back; or any
 stock-unconfirmed item.
 
@@ -171,6 +173,13 @@ ROW_COUNTS = ROW_STATS + tuple("window_" + w for w in WINDOW_OUTCOMES) + ("windo
 # Harness outcome classes (kda-compare) -> hourly classes. Anything else is a difference.
 EQUAL = {"match"}
 ALLOWED = {"allowlisted"}
+# Allowlist ids of a refusal ours makes on purpose, as stock does, with no data on either side:
+# `graphql-stock-complexity-refusal` (a GraphQL document over stock's complexity limit;
+# kda-compare checks the cost itself). An allowlisted outcome with only these ids is
+# `refused-as-stock`: it does not fail the hour, but nothing was compared, so it stays out of
+# COMPARED and every coverage floor, and does not clear a difference on a re-check.
+REFUSED_IDS = {"graphql-stock-complexity-refusal"}
+REFUSED = "refused-as-stock"
 GAP = {"known-gap"}
 # kda-compare's GraphQL replica pair: `replica-settled` (a difference a re-check at a stable
 # common tip found equal) and `replica-tip-skew` (equal only after the clamp dropped rows while
@@ -285,7 +294,7 @@ THROTTLE_SHARE = 0.02
 LEGACY = {"legacy-cmd"}
 # Worst first: an item takes the worst class of its pairs.
 ORDER = ["config-error", "ours-error", "unexplained", "throttled", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
-         "stock-unavailable", "not-compared"]
+         REFUSED, "stock-unavailable", "not-compared"]
 LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b?"}
 # Classes of an item whose answers were compared (a difference was compared too).
 COMPARED = ("equal", "legacy-equal", "allowlisted", "known-gap", "timing", "unexplained",
@@ -319,7 +328,7 @@ OUR_KINDS = OUR_PEER_KINDS | {"kda_indexer_native"}
 # INCONCLUSIVE. Worst first, as ORDER.
 V2_ROLES = ("node", "replica", "internal")
 V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "throttled", "timing", "known-gap",
-            "allowlisted", "legacy-equal", "equal", "peer-lagging", "peer-error", "not-compared",
+            "allowlisted", "legacy-equal", "equal", REFUSED, "peer-lagging", "peer-error", "not-compared",
             "ignored"]
 V2_COMPARED = set(COMPARED)
 # Coverage floors (design 3.2). Differential: items where a replica pair compared, at least
@@ -653,7 +662,8 @@ def outcome_class(o):
     if c in EQUAL:
         return "equal"
     if c in ALLOWED:
-        return "allowlisted"
+        ids = o.get("allowlist")
+        return REFUSED if ids and set(ids) <= REFUSED_IDS else "allowlisted"
     if c in GAP:
         return "known-gap"
     if c in TIMING:
@@ -1474,9 +1484,10 @@ def verdict(rep, cfg):
     if compared < need:
         why.append(
             "%d of %d sampled requests compared, below the floor of %d (stock-unavailable %d, "
-            "not-compared %d, not-run %d%s)" % (
+            "not-compared %d, %snot-run %d%s)" % (
                 compared, rep.get("sampled", 0), need, c.get("stock-unavailable", 0),
-                c.get("not-compared", 0), c.get("not-run", 0),
+                c.get("not-compared", 0), "%s %d, " % (REFUSED, c[REFUSED]) if c.get(REFUSED) else "",
+                c.get("not-run", 0),
                 ", deadline hit" if rep["replay"].get("deadline_hit") else "")
             + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
     causes = rep["replay"].get("throttle_causes")
@@ -1497,7 +1508,7 @@ def throttle_cover(classes, per_route, sampled, causes=None):
     """Why throttling hides too much of the hour (None: it does not): more items throttled than
     max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
     throttled (a whole route family uncompared while the global floors still pass). Items not
-    compared for another reason (`not-compared`, v2 `ignored`) do not stop a route counting as
+    compared for another reason (`not-compared`, `refused-as-stock`, v2 `ignored`) do not stop a route counting as
     wholly throttled. `causes` (THROTTLED class -> items, as `throttle_causes`) names what the
     items were: throttled by ours, or ours' node read still incomplete."""
     why = []
@@ -1506,7 +1517,7 @@ def throttle_cover(classes, per_route, sampled, causes=None):
         why.append("%d of %d sampled items %s after retries, cap %d" % (
             n, sampled, throttle_words(causes, 1), cap))
     whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(
-        k for c, k in pc.items() if c not in ("not-compared", "ignored")))
+        k for c, k in pc.items() if c not in ("not-compared", "ignored", REFUSED)))
     if whole:
         why.append("every sampled item %s on %s" % (throttle_words(causes), ", ".join(whole)))
     return "; ".join(why) or None
@@ -1630,7 +1641,7 @@ def coverage(items, per_route, deadline_hit=False):
     """Per-family coverage of the sample: {"families": {fam: {sampled, compared, not_compared,
     not_run}}, "sampled", "compared", "not_compared", "not_run", "deadline_hit"}. compared =
     the classes in COMPARED; not_compared = asked but nothing compared (stock-unavailable,
-    not-compared); not_run = no answer (deadline). A family that has sampled items but
+    refused-as-stock, not-compared); not_run = no answer (deadline). A family that has sampled items but
     compared none is not covered, whatever the other families compared. `per_route` is
     replay.per_route ({} for a dry run: everything counts as sampled only)."""
     fams = {}

@@ -77,6 +77,9 @@ pub const FIRST_PAGE_FAULT_PATH: &str = "/~graphql-first-page-fault";
 /// errors are all `GRAPHQL_VALIDATION_FAILED`, and the document is invalid against the
 /// vendored stock schema too ([`stock_invalid_query`]).
 pub const STOCK_INVALID_QUERY_PATH: &str = "/~graphql-stock-invalid-query";
+/// Visible hit (allowlist id `graphql-stock-complexity-refusal`): ours refused a document over
+/// stock's complexity limit exactly as stock does ([`Ctx::gql_refused_as_stock`]).
+pub const STOCK_COMPLEXITY_PATH: &str = "/~graphql-stock-complexity-refusal";
 /// One side's merged pages passed [`MERGED_BYTES_CAP`]. No allowlist entry
 /// matches it.
 pub const MERGED_BYTES_PATH: &str = "/~harness-limit/graphql-merged-bytes";
@@ -1515,8 +1518,8 @@ pub const A_SEARCH_BUSY: &str = "a-search-busy";
 
 /// The search gate's refusal texts as GraphQL answers them (`kdx-graphql` `search_permit`):
 /// (`extensions.code`, message). They must match `kdx-api` `search.rs` (`CLIENT_BUSY`,
-/// `WAIT_TIMEOUT`) and `search_permit`'s own text for a full gate; kdx-compare does not
-/// depend on those crates, so they are copied here.
+/// `WAIT_TIMEOUT`) and `search_permit`'s own text for a full gate. They are copied here:
+/// kdx-compare has no direct dependency on `kdx-api`, and `search_permit`'s text is no constant.
 pub(crate) const GQL_SEARCH_REFUSALS: &[(&str, &str)] = &[
     (
         "LIMIT",
@@ -1597,6 +1600,31 @@ impl Answer {
                     .is_some_and(|l| THROTTLE_LIMITS.contains(&l))
                     || search_refusal(e)
             })
+    }
+
+    /// Exactly stock's refusal of a document over its complexity limit: HTTP 500, no data, and
+    /// one error with stock's message, coded `INTERNAL_SERVER_ERROR` wherever it carries a code
+    /// (stock at the top level; `extensions.code` is read too). It says what the server
+    /// claimed, not that the claim is right ([`Ctx::gql_refused_as_stock`]).
+    pub(crate) fn complexity_refusal(&self) -> bool {
+        let Some([e]) = self
+            .body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let codes: Vec<&Value> = [e.get("code"), e.pointer("/extensions/code")]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.status == 500
+            && self.body.get("data").is_none_or(Value::is_null)
+            && e.get("message").and_then(Value::as_str)
+                == Some(kdx_graphql::stock_limits::COMPLEXITY_MESSAGE)
+            && !codes.is_empty()
+            && codes.iter().all(|c| *c == "INTERNAL_SERVER_ERROR")
     }
 
     /// A 2xx with a non-empty `errors` list where every error is ours' search gate refusing
@@ -2153,6 +2181,14 @@ pub async fn fetch_pages(
     })
 }
 
+/// Whether a fetch failed on a timeout.
+fn timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
 impl Ctx {
     pub(crate) fn gql_count(&self, route: &str, target: &str, ms: &[u64]) {
         let mut s = self.summary.lock().expect("summary");
@@ -2472,6 +2508,103 @@ impl Ctx {
         )
     }
 
+    /// Ours answered a server error `a`. The allowlisted hit [`STOCK_COMPLEXITY_PATH`] when it
+    /// is stock's complexity refusal ([`Answer::complexity_refusal`]) and right: the checker
+    /// prices the document with its variables ([`crate::stock_cost`]) above stock's limit, and
+    /// the other side `b`, where there is one that answered, refuses it the same way. Else
+    /// `Err` with why, for the caller's `a-error`. Nothing was compared, so the hourly check
+    /// counts the hit as `refused-as-stock`, outside its coverage floors.
+    pub(crate) fn gql_refused_as_stock(
+        &self,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        ta: &Target,
+        b_name: &str,
+        a: &Answer,
+        b: Option<&Answer>,
+    ) -> Result<Outcome, String> {
+        if !a.complexity_refusal() {
+            return Err(format!("HTTP {}", a.status));
+        }
+        let max = crate::stock_cost::MAX;
+        let cost = match crate::stock_cost::stock_cost(op, vars) {
+            Some(c) if c > max => c,
+            Some(c) => {
+                return Err(format!(
+                    "HTTP {}: refused as too complex, but the document costs {c} (limit {max})",
+                    a.status
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "HTTP {}: refused as too complex, but stock's cost of the document cannot be \
+                     told",
+                    a.status
+                ))
+            }
+        };
+        if let Some(b) = b.filter(|b| !b.complexity_refusal()) {
+            return Err(format!(
+                "HTTP {}: refused as too complex (cost {cost}, limit {max}), but {b_name} \
+                 answered HTTP {} without that refusal",
+                a.status, b.status
+            ));
+        }
+        let other = if b.is_some() {
+            "refused it the same way"
+        } else {
+            "gave no answer to hold against it"
+        };
+        Ok(self.gql_one_entry(
+            STOCK_COMPLEXITY_PATH,
+            op,
+            vars,
+            ta,
+            b_name,
+            a,
+            b.map(|b| b.status),
+            b.map_or("", |b| b.raw.as_str()),
+            format!(
+                "refused as stock refuses it: the document costs {cost}, over the limit {max}; \
+                 {b_name} {other}; not compared"
+            ),
+        ))
+    }
+
+    /// Ours answered a server error on a stock pair (`gql_vs_oracle`, `gql_pact`). Stock is
+    /// asked only when ours' answer is a complexity refusal the checker's cost confirms. Stock
+    /// answering anything else contradicts it (`a-error`); stock not answering (a transport
+    /// error, or a body that is not JSON) says nothing, and the cost stands alone.
+    async fn gql_a_5xx_vs_stock(
+        &self,
+        ta: &Target,
+        tb: &Target,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        a: &Answer,
+    ) -> Outcome {
+        let alone = match self.gql_refused_as_stock(op, vars, ta, &tb.name, a, None) {
+            Ok(o) => o,
+            Err(why) => return self.gql_a_error(op, vars, ta, &tb.name, &why),
+        };
+        match self.gql_fetch(tb, op, vars, 0, false).await {
+            Ok(b) => {
+                self.gql.note_oracle(false);
+                self.gql_refused_as_stock(op, vars, ta, &tb.name, a, Some(&b))
+                    .unwrap_or_else(|why| self.gql_a_error(op, vars, ta, &tb.name, &why))
+            }
+            // Stock answered more than the harness reads: it did not refuse.
+            Err(e) if fetch_stop_entry(&e, false).is_some() => {
+                self.gql.note_oracle(false);
+                self.gql_a_error(op, vars, ta, &tb.name, &format!("stock served it: {e:#}"))
+            }
+            Err(e) => {
+                self.gql.note_oracle(timed_out(&e));
+                alone
+            }
+        }
+    }
+
     /// GraphQL vs the reference server (oracle) at heights up to `max`.
     pub(crate) async fn gql_vs_oracle(
         &self,
@@ -2501,7 +2634,7 @@ impl Ctx {
             },
         };
         if a.status >= 500 {
-            return self.gql_a_error(op, vars, ta, &tb.name, &format!("HTTP {}", a.status));
+            return self.gql_a_5xx_vs_stock(ta, tb, op, vars, &a).await;
         }
         if a.throttled() {
             return self.gql_a_throttled(op, vars, ta, &tb.name, &a);
@@ -2517,11 +2650,7 @@ impl Ctx {
                 return self.gql_fetch_stop(op, vars, ta, &tb.name, Some(&a), d, &e);
             }
             Err(e) => {
-                let timed_out = e.chain().any(|c| {
-                    c.downcast_ref::<reqwest::Error>()
-                        .is_some_and(reqwest::Error::is_timeout)
-                });
-                self.gql.note_oracle(timed_out);
+                self.gql.note_oracle(timed_out(&e));
                 // The oracle did not answer (transport error, timeout, or a 5xx that is not
                 // JSON): `b-error` (the hourly check's stock-unavailable) only where ours
                 // answered well, as for `oracle-fault` below; else the visible diff.
@@ -3876,7 +4005,7 @@ impl Ctx {
             Err(e) => return self.gql_a_error(op, vars, ta, &tb.name, &format!("{e:#}")),
         };
         if a.status >= 500 {
-            return self.gql_a_error(op, vars, ta, &tb.name, &format!("HTTP {}", a.status));
+            return self.gql_a_5xx_vs_stock(ta, tb, op, vars, &a).await;
         }
         if a.throttled() {
             return self.gql_a_throttled(op, vars, ta, &tb.name, &a);
@@ -3999,19 +4128,25 @@ impl Ctx {
                 Ok((a.body["data"].clone(), Some(OwnErrors { note, errors })))
             }
             Ok(a) if a.throttled() => Err(self.gql_a_throttled(op, vars, ta, "node", &a)),
-            Ok(a) => Err(self.gql_record(
-                op,
-                vars,
-                ta,
-                "node",
-                Some(&a),
-                None,
-                "",
-                Vec::new(),
-                "a-error",
-                &[],
-                Some(format!("HTTP {} errors {:?}", a.status, a.error_codes())),
-            )),
+            Ok(a) => {
+                // The node answers no GraphQL, so the checker's cost alone judges a refusal.
+                let refused = self.gql_refused_as_stock(op, vars, ta, "node", &a, None);
+                Err(refused.unwrap_or_else(|why| {
+                    self.gql_record(
+                        op,
+                        vars,
+                        ta,
+                        "node",
+                        Some(&a),
+                        None,
+                        "",
+                        Vec::new(),
+                        "a-error",
+                        &[],
+                        Some(format!("{why} errors {:?}", a.error_codes())),
+                    )
+                }))
+            }
             // Ours' first-page fault is a diff in every node lane.
             Err(e) if e.downcast_ref::<FirstPageFault>().is_some() => {
                 let d = fetch_stop_entry(&e, true).expect("entry");
