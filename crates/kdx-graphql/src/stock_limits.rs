@@ -110,6 +110,9 @@ struct Cx<'a> {
     defaults: HashMap<Name, Value>,
     /// Fragments being expanded (validation refuses cycles; this only keeps the walk finite).
     stack: Vec<&'a str>,
+    /// Set where a field is priced differently from stock on purpose: a negative or ignored
+    /// zero multiplier, or a field stock does not have.
+    own_price: bool,
 }
 
 impl<'a> Cx<'a> {
@@ -151,7 +154,13 @@ impl<'a> Cx<'a> {
     }
 
     /// The directive estimator; `None` when it gives no number (then `simpleEstimator`).
-    fn directive(&self, d: &CxDirective, f: &Field, sf: Option<&StockField>, child: f64) -> f64 {
+    fn directive(
+        &mut self,
+        d: &CxDirective,
+        f: &Field,
+        sf: Option<&StockField>,
+        child: f64,
+    ) -> f64 {
         // A negative multiplier counts as 0 and the field's cost is never
         // below 0, so a negative `first` cannot cancel an expensive sibling (stock's library
         // multiplies the negative in). A number that is not finite falls back to the
@@ -160,16 +169,22 @@ impl<'a> Cx<'a> {
         // A zero multiplier is ignored when a sibling multiplier of
         // the same directive is non-zero, so `first: 1000, last: 0` is priced as the 1000
         // rows it serves (stock gives 0). Zero alone, or all zero, still gives 0, as stock.
+        let mut negative = false;
         let factors: Vec<f64> = d
             .multipliers
             .iter()
             .filter_map(|m| match self.arg(f, m, sf) {
-                Some(Value::Number(n)) => Some(n.as_f64().unwrap_or(f64::NAN).max(0.0)),
+                Some(Value::Number(n)) => {
+                    let n = n.as_f64().unwrap_or(f64::NAN);
+                    negative |= n < 0.0;
+                    Some(n.max(0.0))
+                }
                 Some(Value::List(l)) => Some(l.len() as f64),
                 _ => None,
             })
             .collect();
         let any_non_zero = factors.iter().any(|x| *x != 0.0);
+        self.own_price |= negative || sf.is_none() || (any_non_zero && factors.contains(&0.0));
         let mult: f64 = factors
             .iter()
             .filter(|x| !any_non_zero || **x != 0.0)
@@ -335,15 +350,42 @@ pub fn complexity(
     operation_name: Option<&str>,
     vars: &Variables,
 ) -> f64 {
-    let Some(op) = selected_operation(doc, operation_name) else {
-        return 0.0;
-    };
+    price(reg, doc, operation_name, vars).map_or(0.0, |(cost, _)| cost)
+}
+
+/// [`complexity`] only where it is exactly the number stock computes: `None` when no operation
+/// is selected, when stock skips the check ([`INTROSPECTION_QUERY`]), or when a field is priced
+/// differently on purpose (a negative or ignored zero multiplier, a field stock does not have).
+/// The gate does not use it; kda-compare does, to check a refusal of ours.
+pub fn stock_complexity(
+    reg: &Registry,
+    doc: &ExecutableDocument,
+    operation_name: Option<&str>,
+    vars: &Variables,
+) -> Option<f64> {
+    if operation_name == Some(INTROSPECTION_QUERY) {
+        return None;
+    }
+    price(reg, doc, operation_name, vars)
+        .filter(|(_, own_price)| !own_price)
+        .map(|(cost, _)| cost)
+}
+
+/// The selected operation's cost, and whether it departs from stock's (`Cx::own_price`).
+fn price(
+    reg: &Registry,
+    doc: &ExecutableDocument,
+    operation_name: Option<&str>,
+    vars: &Variables,
+) -> Option<(f64, bool)> {
+    let op = selected_operation(doc, operation_name)?;
     let mut cx = Cx {
         reg,
         doc,
         vars,
         defaults: HashMap::new(),
         stack: Vec::new(),
+        own_price: false,
     };
     cx.defaults = op
         .node
@@ -356,10 +398,11 @@ pub fn complexity(
                 .map(|v| (d.node.name.node.clone(), v.node.clone()))
         })
         .collect();
-    match reg.types.get(root(op.node.ty)) {
+    let cost = match reg.types.get(root(op.node.ty)) {
         Some(t) => cx.node(&op.node.selection_set.node, t),
         None => 0.0,
-    }
+    };
+    Some((cost, cx.own_price))
 }
 
 /// Whether stock refuses `doc` on complexity.

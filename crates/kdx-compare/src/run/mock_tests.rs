@@ -34,6 +34,7 @@ mod probe;
 mod referee;
 mod replica_gql;
 mod shift;
+mod stock_complexity;
 
 /// The node: every chain's cut at `tip`, the canonical hash per (chain, height) and the block
 /// `/poll` puts each request key in. Every path asked is logged.

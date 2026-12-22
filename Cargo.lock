@@ -1778,6 +1778,7 @@ dependencies = [
  "futures",
  "hex",
  "kdx-decode",
+ "kdx-graphql",
  "kdx-node",
  "kdx-types",
  "prometheus-client",

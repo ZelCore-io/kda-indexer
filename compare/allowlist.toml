@@ -266,6 +266,17 @@ ruling = "Added after review (hourly replay, gql/node: a client query { networkI
 owner_note = "Requested by the owner; only a validation refusal of a document the stock schema also refuses is allowlisted."
 
 [[entry]]
+id = "graphql-stock-complexity-refusal"
+route = "other"
+json_path_glob = "/~graphql-stock-complexity-refusal"
+condition = "changed"
+request_contains = "graphql:"
+reason = "A client GraphQL document over stock's complexity limit (4000), e.g. transfers by account with first: 5000. Ours refuses it as stock does: HTTP 500, no data, one error coded INTERNAL_SERVER_ERROR with stock's exact message. The harness reports this visible hit instead of an a-error only when its own cost of the document, with the request's variables, is above 4000 under stock's rules, and the other side refuses it the same way (a replica peer must; a stock server that does not answer, and the node, say nothing). A cost at or below 4000 or not computable, another status, code or message, a second error, data beside it, or another answer from the other side stays an a-error. Nothing is compared: the hourly check counts it as refused-as-stock, outside the coverage floors."
+status = "PROPOSED"
+ruling = "Added after review (hourly replay: transfers by account with first: 5000, refused by ours and the peer alike)."
+owner_note = "Requested by the owner; only a refusal the checker's own cost confirms is allowlisted."
+
+[[entry]]
 id = "cwd-throttled-page"
 route = "*"
 json_path_glob = "/~page-cut"
