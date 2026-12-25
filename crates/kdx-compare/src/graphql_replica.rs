@@ -3,7 +3,7 @@
 //! peer on A's own host by its URL, and every run checks the instance id below).
 //!
 //! Two copies of the same build must give the same answer, so the pair has no allowlist (but
-//! for one refusal, below), no field rules and no normalisers: the bodies compare exactly,
+//! for two refusals, below), no field rules and no normalisers: the bodies compare exactly,
 //! cursors included (our cursors are portable across instances). The only effects it removes
 //! are the tip's:
 //!
@@ -16,9 +16,11 @@
 //! - **Re-check.** A tip is `lastBlockHeight` with `networkInfo.totalDifficulty` (the sum of
 //!   the 20 chain tips' weights, so a new block on any chain changes it). Each side's tip is
 //!   read before and after the fetch. A difference with all four readings equal is a
-//!   difference at one stable tip: `replica-diff`, never re-checked. Otherwise the tips moved
-//!   or the sides stood at different tips: the compare waits for both sides to show the same
-//!   tip and runs again (at most [`RECHECKS`] times). Equal answers then are
+//!   difference at one stable tip: `replica-diff`, not re-checked (but for balances, below).
+//!   Otherwise the tips moved or the sides stood at different tips: the compare waits for both sides to show the same
+//!   tip and runs again (at most [`RECHECKS`] times). A difference of balances alone at one
+//!   stable tip runs again too, [`BALANCE_RECHECKS`] times with a pause: a host may count a
+//!   block's reward a few seconds after its peer. Equal answers then are
 //!   [`REPLICA_SETTLED`] (the first round's difference kept on the record); a difference at a
 //!   stable common tip is `replica-diff`; tips that never settle leave
 //!   `replica-tip-unsettled` with the last difference. Both classes are unexplained.
@@ -57,8 +59,10 @@
 //!   `graphConfiguration.version` strings is [`PEER_NOT_OUR_BUILD`] (unexplained), so a peer
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
 //!
-//! The one allowlisted answer is a refusal, not a difference: both sides refuse the document as
-//! stock refuses one over its complexity limit (HTTP 500), and the checker's own cost of it is
+//! The allowlisted answers are refusals, not differences. One: both sides refuse a document at
+//! validation that the stock schema refuses too (`graphql::stock_invalid_query`); it stays
+//! ours' `diff` when the peer answers anything else or nothing. The other: both sides refuse
+//! the document as stock refuses one over its complexity limit (HTTP 500), and the checker's own cost of it is
 //! over that limit (`Ctx::gql_refused_as_stock`). Nothing is compared then, and the hourly check
 //! does not count it as compared. Such a refusal of ours stays `a-error` when the cost is not
 //! over the limit or the peer answers anything else or nothing.
@@ -77,7 +81,7 @@ use serde_json::{json, Map, Value};
 
 use crate::graphql::{
     drop_above, edges_len, fetch_stop_entry, has_next, root_connection, root_response_keys,
-    truncate_edges, Answer, GqlOp,
+    stock_invalid_query, truncate_edges, Answer, GqlOp,
 };
 use crate::report::{DiffEntry, DiffKind};
 use crate::run::replica_referee::PEER_LAGGING;
@@ -127,11 +131,22 @@ pub const MAX_TIP_SKEW: u64 = 20;
 pub const RECHECKS: usize = 4;
 /// Tip readings per re-check while waiting for both sides to show the same tip.
 pub const TIP_POLLS: usize = 20;
+/// Times a pair whose balances alone differ at one stable tip is compared again, each after
+/// [`BALANCE_PAUSE`], before the difference stands.
+pub const BALANCE_RECHECKS: usize = 3;
 /// Pause between two tip readings of that wait.
 const TIP_POLL_PAUSE: Duration = if cfg!(test) {
     Duration::from_millis(5)
 } else {
     Duration::from_millis(500)
+};
+
+/// Pause before a balance re-check ([`BALANCE_RECHECKS`]): a host counts a block's reward
+/// within a few seconds of its peer.
+const BALANCE_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(3)
 };
 
 /// The tip reading: one small document, the same on both sides.
@@ -302,6 +317,15 @@ fn take_node_read_incomplete(body: &mut Value) -> bool {
         }
     }
     flagged
+}
+
+/// Whether every entry of a difference is a balance (`balance`, `totalBalance`).
+fn balances_only(d: &[DiffEntry]) -> bool {
+    let balance = |e: &DiffEntry| {
+        let field = e.path.rsplit('/').next();
+        e.path.starts_with("/data/") && matches!(field, Some("balance" | "totalBalance"))
+    };
+    !d.is_empty() && d.iter().all(balance)
 }
 
 /// Every reading of both sides before and after the fetch is the same cut.
@@ -630,8 +654,15 @@ impl Ctx {
                 );
             }
             Ok(a) => a,
-            // Ours' follow-page fault, first-page fault or the merged-bytes cap: ours' diff.
+            // Ours' follow-page fault, first-page fault or the merged-bytes cap: ours' diff,
+            // but for a document both sides refuse at validation and stock would too.
             Err(e) => {
+                let peer_refused = rb
+                    .as_ref()
+                    .is_err_and(|p| stock_invalid_query(op, p).is_some());
+                if let Some(d) = stock_invalid_query(op, &e).filter(|_| peer_refused) {
+                    return done(self.gql_fetch_stop(op, vars, ta, &tb.name, None, d, &e));
+                }
                 return done(match fetch_stop_entry(&e, true) {
                     Some(d) => self.gql_record(
                         op,
@@ -647,7 +678,7 @@ impl Ctx {
                         Some(format!("{e:#}")),
                     ),
                     None => self.gql_a_error(op, vars, ta, &tb.name, &format!("{e:#}")),
-                })
+                });
             }
         };
         let b = match rb {
@@ -750,6 +781,7 @@ impl Ctx {
         let mut first: Option<Compared> = None;
         // Which sides flagged `nodeReadIncomplete` in the round held in `last` (equal data).
         let mut last_flag = (false, false);
+        let mut balance_rechecks = 0;
         for round in 0..=RECHECKS {
             let pre = if round == 0 {
                 let t = self.replica_tips(ta, tb).await;
@@ -896,7 +928,20 @@ impl Ctx {
                 note,
                 a_tip,
             };
-            if stable(&pre, &post) {
+            let stable = stable(&pre, &post);
+            // The tip says a block is indexed, not that its reward is in the balances: a host
+            // may count it seconds after its peer. Balances get that time, a bounded number
+            // of times; a difference that is still there stands.
+            let recheck = stable
+                && !builds_differ
+                && balances_only(&c.d)
+                && balance_rechecks < BALANCE_RECHECKS
+                && round < RECHECKS;
+            if recheck {
+                balance_rechecks += 1;
+                c.note.push_str("; balances differ: compared again");
+                tokio::time::sleep(BALANCE_PAUSE).await;
+            } else if stable {
                 // A difference at one stable tip: the node names the wrong host, or says
                 // it cannot (`run::replica_referee`).
                 let class = if builds_differ {

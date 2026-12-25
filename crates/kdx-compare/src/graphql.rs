@@ -2863,7 +2863,7 @@ impl Ctx {
     /// A fetch that stopped at a follow-page fault of ours or the merged-bytes cap:
     /// a record with its one entry, which no allowlist entry matches.
     #[allow(clippy::too_many_arguments)]
-    fn gql_fetch_stop(
+    pub(crate) fn gql_fetch_stop(
         &self,
         op: &GqlOp,
         vars: &Map<String, Value>,

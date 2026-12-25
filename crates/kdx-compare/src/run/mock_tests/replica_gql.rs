@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::graphql_replica::{
-    A_NODE_INCOMPLETE, INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, RECHECKS,
+    A_NODE_INCOMPLETE, BALANCE_RECHECKS, INSTANCE_HEADER, PEER_ERROR, PEER_NOT_OUR_BUILD, RECHECKS,
     REPLICA_BOTH_FAULT, REPLICA_IDENTITY_UNREAD, REPLICA_IDENTITY_UNREAD_OURS,
     REPLICA_IDENTITY_UNREAD_PEER, REPLICA_SAME_INSTANCE, REPLICA_SETTLED, REPLICA_TIP_SKEW,
     REPLICA_TIP_UNSETTLED, TIP_QUERY,
@@ -175,8 +175,8 @@ async fn t2_equal_answers_match() {
     assert_eq!((a.requests(), b.requests()), (1, 1));
 }
 
-/// A difference with both sides on one stable tip: unexplained, no allowlist id, not
-/// re-checked. The node referee cannot prove a balance (not a connection row):
+/// A balance difference with both sides on one stable tip that no re-check clears:
+/// unexplained, no allowlist id, asked again [`BALANCE_RECHECKS`] times. The node referee cannot prove a balance (not a connection row):
 /// `node-undecided`.
 #[tokio::test]
 async fn t2_a_real_difference_stays_unexplained() {
@@ -210,9 +210,134 @@ async fn t2_a_real_difference_stays_unexplained() {
     assert_eq!(r.a_tip_height, Some(100));
     assert_eq!(
         (a.requests(), b.requests()),
-        (1, 1),
-        "a stable diff is not re-checked"
+        (BALANCE_RECHECKS + 1, BALANCE_RECHECKS + 1),
+        "a balance is given time, then the difference stands"
     );
+}
+
+/// An account as [`account`], its balance `before` on the first `n` requests, then `after`.
+fn counted_later(
+    n: usize,
+    before: &'static str,
+    after: &'static str,
+) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    move |h| {
+        let k = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        account(if k < n { before } else { after })(h)
+    }
+}
+
+/// One host has counted a miner's reward and the other not yet, both on one tip: the
+/// balances are compared again after a pause, and equal then is `replica-settled` with the
+/// first difference on the record, whichever side was behind and up to the last re-check.
+#[tokio::test]
+async fn t2_a_balance_counted_later_on_one_host_settles() {
+    for (a_late, b_late) in [(0, 1), (1, 0), (0, BALANCE_RECHECKS)] {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Side::new(&[100], counted_later(a_late, "1.5", "2.5"));
+        let b = Side::new(&[100], counted_later(b_late, "1.5", "2.5"));
+        let ctx = replica_ctx(a.clone(), b, dir.path()).await;
+        let (_, out) = replay(&ctx).await;
+        let o = &out[0];
+        assert_eq!(
+            o.class, REPLICA_SETTLED,
+            "{a_late} {b_late}: {:?}",
+            o.record
+        );
+        let r = o.record.as_ref().expect("record");
+        assert_eq!(r.diff[0].path, "/data/fungibleAccount/totalBalance");
+        assert_eq!(a.requests(), a_late.max(b_late) + 1);
+    }
+    // One re-check too late: the difference stands.
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("2.5"));
+    let b = Side::new(&[100], counted_later(BALANCE_RECHECKS + 1, "1.5", "2.5"));
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, NODE_UNDECIDED);
+}
+
+/// Only balances are given time: a difference at one stable tip that also holds another
+/// field goes to the referee at once.
+#[tokio::test]
+async fn t2_a_difference_beside_the_balance_is_not_rechecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[100], account("1.5"));
+    let b = Side::new(&[100], |h| {
+        let mut v = account("2.5")(h)?;
+        v["data"]["fungibleAccount"]["transactions"]["totalCount"] = json!(h + 1);
+        Some(v)
+    });
+    let ctx = replica_ctx(a.clone(), b, dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, NODE_UNDECIDED);
+    assert_eq!(a.requests(), 1);
+}
+
+/// A side refusing the document at HTTP `status` with one error coded `code`, no data.
+fn refusal(status: u16, code: &'static str) -> impl Fn(u64) -> Option<Value> + Send + Sync {
+    move |_| {
+        Some(
+            json!({"__status": status, "errors": [{"message": "Unknown field",
+            "extensions": {"code": code}, "code": code}]}),
+        )
+    }
+}
+
+/// The documents clients sent that the stock schema refuses too (hourly replay 2026-12-25).
+const STOCK_INVALID: [&str; 3] = [
+    r#"{fungibleAccount(accountName:"k:59c7ec5b"){totalBalance transfers(first:100){edges{node{amount senderAccount receiverAccount chainId requestKey blockHeight creationTime}}}}}"#,
+    r#"{transfers(requestKey:"_SVh0baI6wcfxSSZ4tGdzI_XrgMgEIwv1v6w660fzrE",first:20){edges{node{amount blockHeight}}}}"#,
+    r#"{transaction(requestKey:"_SVh0baI6wcfxSSZ4tGdzI_XrgMgEIwv1v6w660fzrE"){hash chainId transfers(first:20){edges{node{amount}}}}}"#,
+];
+
+/// The replica pair's outcome of `query`.
+async fn replay_doc(a: Side, b: Side, query: &str) -> crate::run::Outcome {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    let op = crate::graphql::parse_op("client", query, true).unwrap();
+    ctx.gql_vs_replica(
+        &ctx.targets["a"],
+        &ctx.targets["peer"],
+        &op,
+        &serde_json::Map::new(),
+    )
+    .await
+}
+
+/// Both hosts refuse a document at validation that the stock schema refuses too: the
+/// allowlisted `graphql-stock-invalid-query`, on the replica pair as on the others.
+#[tokio::test]
+async fn t2_a_document_stock_refuses_too_is_allowlisted() {
+    for q in STOCK_INVALID {
+        let side = || Side::new(&[100], refusal(400, "GRAPHQL_VALIDATION_FAILED"));
+        let o = replay_doc(side(), side(), q).await;
+        assert_eq!(o.class, "allowlisted", "{q}: {:?}", o.record);
+        assert_eq!(o.allowlist_ids, ["graphql-stock-invalid-query"], "{q}");
+    }
+}
+
+/// The refusal stays an unexplained difference when the document is valid on stock, when a
+/// side's code is another, or when the peer answers the document or not at all.
+#[tokio::test]
+async fn t2_other_validation_refusals_stay_unexplained() {
+    let refused = |code| Side::new(&[100], refusal(400, code));
+    let invalid = || refused("GRAPHQL_VALIDATION_FAILED");
+    let valid = r#"{transfers(requestKey:"x",first:20){edges{node{amount height}}}}"#;
+    for (a, b, q) in [
+        (invalid(), invalid(), valid),
+        (refused("BAD_USER_INPUT"), invalid(), STOCK_INVALID[0]),
+        (invalid(), refused("BAD_USER_INPUT"), STOCK_INVALID[0]),
+        (
+            invalid(),
+            Side::new(&[100], account("1.5")),
+            STOCK_INVALID[0],
+        ),
+        (invalid(), Side::new(&[100], |_| None), STOCK_INVALID[0]),
+    ] {
+        let o = replay_doc(a, b, q).await;
+        assert_eq!(o.class, "diff", "{q}: {:?}", o.record);
+        assert!(o.allowlist_ids.is_empty(), "{q}");
+    }
 }
 
 /// The peer one block behind when the request reached it, caught up right after: the count
@@ -497,8 +622,8 @@ async fn t2_node_read_incomplete_cleared_by_a_round_with_a_data_difference_is_a_
     assert_eq!(rec.diff[0].path, "/data/fungibleAccount/totalBalance");
     assert_eq!(
         a.requests(),
-        2,
-        "round 0 flagged, round 1 clean and different"
+        2 + BALANCE_RECHECKS,
+        "round 0 flagged, round 1 clean and different, then the balance re-checks"
     );
 }
 

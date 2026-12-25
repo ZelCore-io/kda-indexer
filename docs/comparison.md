@@ -829,7 +829,8 @@ differences were classified), the results and what was not covered. In short:
   `GRAPHQL_VALIDATION_FAILED` and the checker proves the document invalid against the
   vendored stock schema (`crates/kdx-graphql/schema/kadena-graph.graphql`), e.g.
   `{ networkInfo { version } }`, where stock has only `apiVersion`. That is `allowlisted`
-  (`graphql-stock-invalid-query`). The checker only proves rules it can settle from the
+  (`graphql-stock-invalid-query`). On a replica pair the peer must refuse the document the
+  same way. The checker only proves rules it can settle from the
   schema's types (unknown field, argument, type or fragment, a leaf or composite selection
   mismatch, a missing root type). Any other 4xx, mixed or missing codes, or a document valid
   against the stock schema stays unexplained.
@@ -856,6 +857,11 @@ is wrong (`host-divergence:a` or `host-divergence:peer`), or says it cannot
 (`node-undecided`). Every one of these classes is an unexplained difference: the referee
 can name a host, never clear a difference.
 
+- **Balances get a few seconds.** Two hosts on one tip can count a block's reward some
+  seconds apart. When the two answers differ in balances alone (`balance`, `totalBalance`) at
+  one stable tip, they are read and compared again up to 3 times, 3 seconds apart. Equal then
+  is `replica-settled` (timing, with the first difference on the record); a difference that is
+  still there goes to the referee and stays unexplained.
 - **Row-level proof does not prove the list is complete.** For a GraphQL list the referee
   proves that each listed row is the node's, with the same checks as the window referee. It
   does not prove that the list holds every row, is in order or keeps its `first:`/`last:`
