@@ -1,5 +1,6 @@
 //! Read side over every range listed in the manifest (spec §3.5–§3.7).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -637,6 +638,21 @@ impl Segments {
                 };
                 res
             })
+    }
+
+    /// The entities of `f` in `[lo, hi]` with a list in any range, ascending, each once, or
+    /// `None` when there are more than `max`. Reads the ranges' entity directories only.
+    pub fn entities_in(&self, f: Family, lo: u64, hi: u64, max: usize) -> Option<BTreeSet<u64>> {
+        let mut out = BTreeSet::new();
+        for p in self.ranges.iter().filter_map(|r| r.family(f)) {
+            for e in p.entities_in(lo, hi) {
+                out.insert(e);
+                if out.len() > max {
+                    return None;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The bulk intersection of one range ([`crate::postings::and_any`]): the TxNums of

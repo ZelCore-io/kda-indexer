@@ -674,6 +674,48 @@ fn nft_narrowed(view: &View, src: Src, rows: &Rows) -> Src {
     Src::AndAny((Family::Acct, *a), evs)
 }
 
+/// Tokens of one account whose transfer postings a walk merges ([`xfer_narrowed`]).
+pub const MAX_XFER_LISTS: usize = 64;
+
+/// An account's fungible transfers of every token (`transfers(accountName)` without
+/// `fungibleName`) read only the account's txs that also hold a transfer of the account's:
+/// the account postings intersected with its `xfer` postings of each token it has any of.
+/// Every row of such a tx is one of those transfers, so the keys that give rows, their order
+/// and their cursors are the same. The txs without one are skipped before any is loaded: a
+/// miner's coinbases without events (mainnet01 has them long after the events fork) sit
+/// below its oldest transfer in the hundreds of thousands, and `last: 1`, or the
+/// `first`/`after` page that reaches that transfer, loaded each of them. An account with
+/// transfers of more than [`MAX_XFER_LISTS`] tokens keeps its account postings.
+fn xfer_narrowed(view: &View, src: Src, rows: &Rows) -> ApiResult<Src> {
+    let (
+        Rows::Transfers {
+            nft: false,
+            module: None,
+            account: Some(_),
+        },
+        &Src::Post(Family::Acct, a),
+    ) = (rows, &src)
+    else {
+        return Ok(src);
+    };
+    #[cfg(feature = "test-hooks")]
+    if !test_hooks::XFER_NARROWING.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(src);
+    }
+    let Ok(acct) = u32::try_from(a) else {
+        return Ok(src);
+    };
+    let (lo, hi) = (xfer_entity(acct, 0), xfer_entity(acct, u32::MAX));
+    let Some(lists) = view.entities_in(Family::Xfer, lo, hi, MAX_XFER_LISTS)? else {
+        return Ok(src);
+    };
+    if lists.is_empty() {
+        return Ok(Src::Empty);
+    }
+    let lists = lists.into_iter().map(|e| (Family::Xfer, e)).collect();
+    Ok(Src::AndAny((Family::Acct, a), lists))
+}
+
 /// The record pre-check of an account's narrowed NFT walk ([`nft_narrowed`]): a key of the
 /// intersection is a tx where the account is named somewhere and a trusted ledger's
 /// `TRANSFER` is emitted, but most such txs move another account's NFT (a busy account that
@@ -1123,9 +1165,9 @@ fn oldest_keys<'v>(
     let (min_h, max_h, keep) = key_rule(f, caps, b);
     let start = TxKey::new(min_h.unwrap_or(0), 0, 0).max(from.unwrap_or_default());
     let walk: KeyIter<'v> = match src {
-        // An account's NFT transfers: the same narrowed source as the newest-first walk
-        // (the account's keys that a trusted ledger's `TRANSFER` postings also hold),
-        // intersected oldest first (the frozen ranges in bulk, the hot part with seeks), so
+        // An account's NFT or fungible transfers: the same narrowed source as the
+        // newest-first walk (the account's keys that a trusted ledger's `TRANSFER` postings,
+        // or the account's own transfer postings, also hold), intersected oldest first (the frozen ranges in bulk, the hot part with seeks), so
         // the txs without one are neither read one by one nor loaded.
         Src::AndAny((fa, ea), others) => {
             // The frozen ranges in bulk, then the hot part from its floor with seeks.
@@ -1763,6 +1805,7 @@ fn run_page_desc(
         c.encode()
     };
     let (src, rows) = plan(view, spec)?;
+    let src = xfer_narrowed(view, src, &rows)?;
     let caps = Caps::of(view, &spec.filter)?;
     let filter = events_floor(view, &rows, spec.filter);
     let nft = NftCheck::of(&src, &rows);
@@ -1995,6 +2038,7 @@ pub fn count(
         return Ok(None);
     }
     let until = count_until(until, Instant::now(), window);
+    let src = xfer_narrowed(view, src, &rows)?;
     let caps = Caps::of(view, &spec.filter)?;
     // The stored counts above read the request's own filter; the walk starts at the
     // events fork like the page walks (exact for the same reason: no row below it).
@@ -2688,6 +2732,7 @@ pub mod test_hooks {
 
     pub(super) static LOADS: AtomicU64 = AtomicU64::new(0);
     pub(super) static NARROWING: AtomicBool = AtomicBool::new(true);
+    pub(super) static XFER_NARROWING: AtomicBool = AtomicBool::new(true);
     pub(super) static KEY_STEPS: AtomicU64 = AtomicU64::new(0);
     pub(super) static BULK: AtomicBool = AtomicBool::new(true);
     pub(super) static PRECHECK: AtomicBool = AtomicBool::new(true);
@@ -2725,6 +2770,11 @@ pub mod test_hooks {
     /// Whether `transfers(accountName, isNFT: true)` reads the narrowed plan (the default).
     pub fn set_nft_narrowing(on: bool) {
         NARROWING.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether `transfers(accountName)` reads the narrowed plan (the default).
+    pub fn set_xfer_narrowing(on: bool) {
+        XFER_NARROWING.store(on, Ordering::Relaxed);
     }
 
     /// Whether the narrowed plan intersects the frozen ranges in bulk (the default); off,

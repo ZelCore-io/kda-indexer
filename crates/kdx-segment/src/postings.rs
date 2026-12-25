@@ -417,6 +417,22 @@ impl Postings {
         None
     }
 
+    /// The entities in `[lo, hi]` that have a list, ascending (the directory is sorted).
+    pub fn entities_in(&self, lo: u64, hi: u64) -> impl Iterator<Item = u64> + '_ {
+        let (mut a, mut b) = (0usize, self.n);
+        while a < b {
+            let mid = (a + b) / 2;
+            if self.entity_at(mid) < lo {
+                a = mid + 1;
+            } else {
+                b = mid;
+            }
+        }
+        (a..self.n)
+            .map(|i| self.entity_at(i))
+            .take_while(move |e| *e <= hi)
+    }
+
     /// Relative values of the list at directory position `i`.
     pub fn list_at(&self, i: usize) -> Result<Vec<u32>> {
         decode_list(self.list_bytes(i)?)

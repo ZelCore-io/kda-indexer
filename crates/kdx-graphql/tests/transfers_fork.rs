@@ -17,7 +17,7 @@ use kdx_decode::Family;
 use kdx_decode::{decode_block, index_block, DecodedBlock, VerifyReport};
 use kdx_graphql::txlist::test_hooks::{
     key_steps, nft_skips, set_nft_bulk, set_nft_narrowing, set_nft_precheck, set_nft_read_ahead,
-    tx_loads,
+    set_xfer_narrowing, tx_loads,
 };
 use kdx_graphql::{build_schema, GraphqlSettings, KdxSchema};
 use kdx_hot::HotDict;
@@ -76,6 +76,16 @@ const IVY_TXS: u32 = 4;
 /// Ivy's chain-5 blocks: `EVENTS_FORK + 2 ..` (frozen up to `FROZEN[2]`, then hot).
 const IVY_BLOCKS: u32 = 21;
 
+/// The miner of every block: its account postings hold each coinbase, and no coinbase of the
+/// fixture has a transfer (as mainnet01's have none for a long time after the events fork).
+/// It has [`MINER_ROWS`] transfers of two tokens, on chain 6: one tx in the middle of the
+/// frozen history and two in the hot tail, with coinbases before, between and after.
+const MINER: &str = "k:miner";
+const MINER_ROWS: usize = 4;
+/// An account with transfers of more tokens than the walk merges lists for, one tx each.
+const ZOE: &str = "k:zoe";
+const ZOE_TOKENS: usize = kdx_graphql::txlist::MAX_XFER_LISTS + 1;
+
 /// The trusted ledgers: the two defaults and a configured one.
 const V1: &str = "marmalade.ledger";
 const V2: &str = "marmalade-v2.ledger";
@@ -90,6 +100,7 @@ fn reset_hooks() {
     set_nft_bulk(true);
     set_nft_precheck(true);
     set_nft_read_ahead(true);
+    set_xfer_narrowing(true);
     reset_and_chunk();
 }
 
@@ -356,6 +367,21 @@ fn blocks() -> Vec<(u8, u32, Vec<Tx>)> {
         }
         v.push((5, h, txs));
     }
+    let kdx = |from: &str, to: &str| ev("kaddex.kdx", "TRANSFER", json!([from, to, 3.5]));
+    v.push((
+        6,
+        f + 12,
+        vec![tx(SINK, vec![coin(SINK, MINER, 1.0), kdx(SINK, MINER)])],
+    ));
+    v.push((6, f + 30, vec![tx(SINK, vec![kdx(MINER, SINK)])]));
+    v.push((6, f + 31, vec![tx(SINK, vec![coin(SINK, MINER, 2.0)])]));
+    let zoe = (0..ZOE_TOKENS)
+        .map(|i| {
+            let token = format!("n_zoe.token-{i}");
+            tx(ZOE, vec![ev(&token, "TRANSFER", json!([ZOE, SINK, 1.0]))])
+        })
+        .collect();
+    v.push((7, f + 13, zoe));
     v.push(erin(1, f + 1));
     v.push(erin(1, f + 3));
     for i in 1..=4 {
@@ -634,7 +660,8 @@ async fn transfer_walks_from_the_events_fork_answer_as_before() {
 }
 
 /// The pages that read a long pre-events history before the floor and the narrowing load a
-/// few txs now: `last: 1` of an account whose oldest txs have no events, and `isNFT` of an
+/// few txs now: `last: 1` of an account whose oldest txs have no events (checked against the
+/// account postings, without their own narrowing), and `isNFT` of an
 /// account with many coin transfers and no NFT. The old plans load far more.
 #[tokio::test]
 async fn pages_over_a_pre_events_history_load_a_few_txs() {
@@ -653,8 +680,10 @@ async fn pages_over_a_pre_events_history_load_a_few_txs() {
         assert!(loads <= MAX_LOADS, "{args}: loaded {loads} txs");
     }
     // Without the floor `last: 1` loads Alice's whole pre-events history first.
+    set_xfer_narrowing(false);
     let (_, loads) = page(&old, &format!("accountName: \"{ALICE}\", last: 1"), false).await;
     assert!(loads >= u64::from(PRE), "no floor: loaded {loads} txs");
+    set_xfer_narrowing(true);
     // Without the narrowing an NFT-less account's `isNFT` page loads each of its txs:
     // from the fork on with the floor, its whole history without.
     set_nft_narrowing(false);
@@ -670,6 +699,55 @@ async fn pages_over_a_pre_events_history_load_a_few_txs() {
         "no narrowing, no floor: loaded {loads} txs"
     );
     set_nft_narrowing(true);
+}
+
+/// The fungible pages of an account read its transfer postings of every token: the same
+/// edges, order, cursors, page info and `totalCount` as its account postings give, for every
+/// page shape, hot only and over frozen ranges.
+#[tokio::test]
+async fn account_transfer_pages_narrowed_answer_as_unnarrowed() {
+    let _g = lock().await;
+    for frozen in [true, false] {
+        let fx = fixture_at(Some("mainnet01"), frozen);
+        let mut n = 0;
+        for acct in [ALICE, CAROL, NOBODY, MINER] {
+            n += compare(&fx, &fx, acct, "", Some(set_xfer_narrowing)).await;
+        }
+        assert!(n > 100, "the fixture gives rows to resume from: {n}");
+        // One account with more tokens than the walk merges: its account postings, as before.
+        for p in ["first: 3", "last: 3", "first: 100", "last: 100"] {
+            let args = format!("accountName: \"{ZOE}\", {p}");
+            let (x, y) = both(&fx, &fx, &args, Some(set_xfer_narrowing)).await;
+            assert_eq!(x, y, "{args}");
+            assert_eq!(x["totalCount"], json!(ZOE_TOKENS), "{args}");
+        }
+    }
+}
+
+/// A miner's account postings hold a coinbase per block that gives no transfer row. The
+/// pages at either end of its transfers load only its transfers: `last: 1` does not read the
+/// coinbases below the oldest one, and neither does the `first`/`after` page that reaches
+/// it (which has to see that no row is left).
+#[tokio::test]
+async fn transfer_pages_skip_a_miners_coinbases_without_transfers() {
+    let _g = lock().await;
+    for frozen in [true, false] {
+        let fx = fixture_at(Some("mainnet01"), frozen);
+        let (all, loads) = page(&fx, &format!("accountName: \"{MINER}\", first: 100"), false).await;
+        assert_eq!(edges(&all).len(), MINER_ROWS, "{all}");
+        assert_eq!(all["pageInfo"]["hasNextPage"], json!(false), "{all}");
+        assert!(loads <= MAX_LOADS, "first: 100 loaded {loads} txs");
+        let last = &edges(&all)[MINER_ROWS - 1];
+        let (c, loads) = page(&fx, &format!("accountName: \"{MINER}\", last: 1"), false).await;
+        assert_eq!(edges(&c), std::slice::from_ref(last), "{c}");
+        assert!(loads <= MAX_LOADS, "last: 1 loaded {loads} txs");
+        // The old plan reads every coinbase from the fork up.
+        set_xfer_narrowing(false);
+        let (d, loads) = page(&fx, &format!("accountName: \"{MINER}\", last: 1"), false).await;
+        set_xfer_narrowing(true);
+        assert_eq!(c, d);
+        assert!(loads > 4 * MAX_LOADS, "not narrowed: loaded {loads} txs");
+    }
 }
 
 /// A `totalCount` the stored counts cannot answer walks from the fork too: an account's
