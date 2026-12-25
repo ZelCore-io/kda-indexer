@@ -75,7 +75,7 @@ pub const FOLLOW_PAGE_FAULT_PATH: &str = "/~graphql-follow-page-fault";
 pub const FIRST_PAGE_FAULT_PATH: &str = "/~graphql-first-page-fault";
 /// Visible hit (allowlist id `graphql-stock-invalid-query`): ours' first page is a 4xx whose
 /// errors are all `GRAPHQL_VALIDATION_FAILED`, and the document is invalid against the
-/// vendored stock schema too ([`stock_invalid_query`]).
+/// vendored stock schema and against our own ([`stock_invalid_query`]).
 pub const STOCK_INVALID_QUERY_PATH: &str = "/~graphql-stock-invalid-query";
 /// Visible hit (allowlist id `graphql-stock-complexity-refusal`): ours refused a document over
 /// stock's complexity limit exactly as stock does ([`Ctx::gql_refused_as_stock`]).
@@ -1979,9 +1979,11 @@ pub fn first_page_error_fault(a: &Value, status: u16, b: &Value, d: &mut Vec<Dif
 
 /// Ours' first-page fault that is a refusal stock makes too: a 4xx whose JSON body has
 /// `errors`, every one coded `GRAPHQL_VALIDATION_FAILED`, and no data, for a document that
-/// [`crate::stock_schema::stock_violation`] proves invalid against the vendored stock schema.
+/// [`crate::stock_schema::stock_violation`] proves invalid against the vendored stock schema
+/// and [`crate::stock_schema::own_violation`] against our own (a refused document of one of
+/// our extensions is a broken build, though stock refuses it too).
 /// Returns the [`STOCK_INVALID_QUERY_PATH`] hit, with ours' messages and the stock rule
-/// broken. Any other 4xx, a mixed or missing code, or a document valid against the stock
+/// broken. Any other 4xx, a mixed or missing code, or a document valid against either
 /// schema returns `None` (the fault stays [`FIRST_PAGE_FAULT_PATH`]).
 pub fn stock_invalid_query(op: &GqlOp, e: &anyhow::Error) -> Option<DiffEntry> {
     let f = e.downcast_ref::<FirstPageFault>()?;
@@ -2003,6 +2005,7 @@ pub fn stock_invalid_query(op: &GqlOp, e: &anyhow::Error) -> Option<DiffEntry> {
         return None;
     }
     let stock = crate::stock_schema::stock_violation(&op.query)?;
+    crate::stock_schema::own_violation(&op.query)?;
     let ours: Vec<Value> = errs
         .iter()
         .filter_map(|e| e.get("message").cloned())

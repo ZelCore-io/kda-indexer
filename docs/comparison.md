@@ -828,12 +828,14 @@ differences were classified), the results and what was not covered. In short:
   the unexplained `/~graphql-first-page-fault`, with one exception: every error is coded
   `GRAPHQL_VALIDATION_FAILED` and the checker proves the document invalid against the
   vendored stock schema (`crates/kdx-graphql/schema/kadena-graph.graphql`), e.g.
-  `{ networkInfo { version } }`, where stock has only `apiVersion`. That is `allowlisted`
+  `{ networkInfo { version } }`, where stock has only `apiVersion`, and against our own
+  schema by the same rules. That is `allowlisted`
   (`graphql-stock-invalid-query`). On a replica pair the peer must refuse the document the
-  same way. The checker only proves rules it can settle from the
+  same way. A refused document of one of our extensions, e.g. `transactions(isCoinbase: true)`,
+  is valid on our schema and stays unexplained: stock refuses it, but ours should not. The checker only proves rules it can settle from the
   schema's types (unknown field, argument, type or fragment, a leaf or composite selection
   mismatch, a missing root type). Any other 4xx, mixed or missing codes, or a document valid
-  against the stock schema stays unexplained.
+  against either schema stays unexplained.
 - **A document over stock's complexity limit.** Stock refuses a document that costs more than
   4000 with HTTP 500, `INTERNAL_SERVER_ERROR` and a fixed message, and ours does the same on
   purpose ([graphql.md](graphql.md)). A 5xx of ours is `a-error`, with one exception: the
@@ -861,7 +863,9 @@ can name a host, never clear a difference.
   seconds apart. When the two answers differ in balances alone (`balance`, `totalBalance`) at
   one stable tip, they are read and compared again up to 3 times, 3 seconds apart. Equal then
   is `replica-settled` (timing, with the first difference on the record); a difference that is
-  still there goes to the referee and stays unexplained.
+  still there goes to the referee and stays unexplained. So does the first difference when no
+  re-check completes: a side fails, times out or throttles, a node read stays incomplete, or
+  the tips keep moving. The record then holds that first difference and how the re-check ended.
 - **Row-level proof does not prove the list is complete.** For a GraphQL list the referee
   proves that each listed row is the node's, with the same checks as the window referee. It
   does not prove that the list holds every row, is in order or keeps its `first:`/`last:`

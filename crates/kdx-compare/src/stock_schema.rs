@@ -1,5 +1,6 @@
 //! Whether a GraphQL document is invalid against the vendored stock schema
-//! (`crates/kdx-graphql/schema/kadena-graph.graphql`).
+//! (`crates/kdx-graphql/schema/kadena-graph.graphql`), or against our own schema (stock's plus
+//! our extensions, as this build's `kdx-graphql` prints it).
 //!
 //! The workspace has a GraphQL parser for documents and SDL (`async-graphql-parser`) but no
 //! validator over an SDL schema, so this checks only rules whose failure is certain from the
@@ -45,6 +46,10 @@ struct Schema {
 }
 
 static STOCK: LazyLock<Option<Schema>> = LazyLock::new(|| Schema::parse(STOCK_SDL));
+
+/// Our own schema, from the server's code this checker is built with.
+static OWN: LazyLock<Option<Schema>> =
+    LazyLock::new(|| Schema::parse(&kdx_graphql::build_schema_detached(Default::default()).sdl()));
 
 fn named(t: &Type) -> &str {
     match &t.base {
@@ -260,6 +265,11 @@ pub fn stock_violation(query: &str) -> Option<String> {
     STOCK.as_ref()?.violation(query)
 }
 
+/// [`stock_violation`] against our own schema: `None` for a document of our extensions.
+pub fn own_violation(query: &str) -> Option<String> {
+    OWN.as_ref()?.violation(query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +281,27 @@ mod tests {
         assert!(
             matches!(s.types.get("NetworkInfo"), Some(Def::Fields(f)) if f.contains_key("apiVersion"))
         );
+    }
+
+    /// A document of our extensions breaks stock's schema and not ours; one with a field that
+    /// neither has breaks both, also beside an extension.
+    #[test]
+    fn our_own_schema_holds_the_extensions() {
+        for q in [
+            "{ transfers(accountName: \"k:abc\", isNFT: true, first: 5) { edges { node { amount } } } }",
+            "{ transactions(isCoinbase: true) { edges { node { hash } } } }",
+            "{ networkInfo { numberOfChains } }",
+        ] {
+            assert!(stock_violation(q).is_some(), "{q}");
+            assert_eq!(own_violation(q), None, "{q}");
+        }
+        for q in [
+            "{ networkInfo { version } }",
+            "{ transactions(isCoinbase: true) { edges { node { nope } } } }",
+        ] {
+            assert!(stock_violation(q).is_some(), "{q}");
+            assert!(own_violation(q).is_some(), "{q}");
+        }
     }
 
     #[test]

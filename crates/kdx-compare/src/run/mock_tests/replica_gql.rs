@@ -23,6 +23,8 @@ pub(super) struct Side {
     /// Answers the tip reading 200 with no `lastBlockHeight` (its own read cut by the
     /// request deadline), still with its `x-kdx-instance`.
     no_tip: bool,
+    /// Never answers a request (tip readings aside) once it has answered this many.
+    hang_after: Option<usize>,
     body: Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>,
     /// (tip readings, other requests) so far.
     seen: Arc<Mutex<(usize, usize)>>,
@@ -40,6 +42,7 @@ impl Side {
             version: "0.1.0",
             instance: Some(format!("{n:032x}")),
             no_tip: false,
+            hang_after: None,
             body: Arc::new(body),
             seen: Arc::default(),
         }
@@ -60,6 +63,11 @@ pub(super) async fn side_gql(s: Side) -> String {
         post(move |Json(req): Json<Value>| {
             let s = s.clone();
             async move {
+                if s.hang_after
+                    .is_some_and(|n| req["query"].as_str() != Some(TIP_QUERY) && s.requests() >= n)
+                {
+                    std::future::pending::<()>().await;
+                }
                 let mut seen = s.seen.lock().unwrap();
                 let tip_at = |k: usize| s.tips[k.min(s.tips.len() - 1)];
                 if req["query"].as_str() == Some(TIP_QUERY) {
@@ -257,6 +265,140 @@ async fn t2_a_balance_counted_later_on_one_host_settles() {
     assert_eq!(replay(&ctx).await.1[0].class, NODE_UNDECIDED);
 }
 
+/// [`account`] at `balance` on the first request, then `after`.
+fn then(
+    balance: &'static str,
+    after: impl Fn(u64) -> Option<Value> + Send + Sync + 'static,
+) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    move |h| match seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+        0 => account(balance)(h),
+        _ => after(h),
+    }
+}
+
+/// HTTP `status` with an empty JSON object.
+fn status(status: u16) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'static {
+    move |_| Some(json!({ "__status": status }))
+}
+
+/// The pair's outcome is the first balance difference (ours 1.5, the peer 2.5), refereed and
+/// unexplained, its note naming the re-check's own ending.
+async fn assert_first_difference_stands(ending: &str, a: Side, b: Side) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = replica_ctx(a, b, dir.path()).await;
+    for t in ["a", "peer"] {
+        let t = ctx.targets.get_mut(t).unwrap();
+        *t = crate::target::Target::new(
+            &t.name,
+            t.url.clone(),
+            t.kind,
+            std::time::Duration::from_millis(500),
+            crate::target::Limiter::new(1000.0),
+            t.max_body_bytes(),
+        )
+        .unwrap();
+    }
+    let (_, out) = replay(&ctx).await;
+    let o = &out[0];
+    assert_eq!(o.class, NODE_UNDECIDED, "{ending}: {:?}", o.record);
+    assert!(o.allowlist_ids.is_empty(), "{ending}");
+    let r = o.record.as_ref().expect("record");
+    let d: Vec<_> = r
+        .diff
+        .iter()
+        .map(|e| (e.path.as_str(), e.a.clone(), e.b.clone()))
+        .collect();
+    assert_eq!(
+        d,
+        [(
+            "/data/fungibleAccount/totalBalance",
+            Some(json!("1.5")),
+            Some(json!("2.5"))
+        )],
+        "{ending}"
+    );
+    let note = r.note.as_deref().unwrap_or_default();
+    assert!(
+        note.contains("referee: ") && note.contains(&format!("re-check not completed: {ending}")),
+        "{ending}: {note}"
+    );
+}
+
+/// A balance difference at one stable tip stands when its re-check ends without a completed
+/// comparison: a side fails, refuses, times out or throttles.
+#[tokio::test]
+async fn t2_a_balance_difference_survives_a_failed_recheck() {
+    let ours = || Side::new(&[100], account("1.5"));
+    let peer = || Side::new(&[100], account("2.5"));
+    for code in [500, 503] {
+        let b = Side::new(&[100], then("2.5", status(code)));
+        assert_first_difference_stands(PEER_ERROR, ours(), b).await;
+        let a = Side::new(&[100], then("1.5", status(code)));
+        assert_first_difference_stands("a-error", a, peer()).await;
+    }
+    let mut b = peer();
+    b.hang_after = Some(1);
+    assert_first_difference_stands(PEER_ERROR, ours(), b).await;
+    let mut a = ours();
+    a.hang_after = Some(1);
+    assert_first_difference_stands("a-error", a, peer()).await;
+
+    let b = Side::new(&[100], then("2.5", throttled_answer));
+    assert_first_difference_stands(PEER_ERROR, ours(), b).await;
+    let a = Side::new(&[100], then("1.5", throttled_answer));
+    assert_first_difference_stands(crate::graphql::A_THROTTLED, a, peer()).await;
+
+    // Both at once: a shared server fault, and a page fault of one side.
+    let a = Side::new(&[100], then("1.5", fault("INTERNAL_SERVER_ERROR")));
+    let b = Side::new(&[100], then("2.5", fault("INTERNAL_SERVER_ERROR")));
+    assert_first_difference_stands(REPLICA_BOTH_FAULT, a, b).await;
+    let b = Side::new(&[100], then("2.5", refusal(400, "BAD_USER_INPUT")));
+    assert_first_difference_stands("replica-diff", ours(), b).await;
+}
+
+/// The same when the tips never stand still again: never the same on both sides, or the same
+/// but moving during every fetch.
+#[tokio::test]
+async fn t2_a_balance_difference_survives_moving_tips() {
+    // The first round reads 100 twice.
+    let moving: Vec<u64> = [100, 100].into_iter().chain(101..400).collect();
+    let a = Side::new(&[100], account("1.5"));
+    let b = Side::new(&moving, account("2.5"));
+    assert_first_difference_stands(REPLICA_TIP_UNSETTLED, a, b).await;
+    let a = Side::new(&moving, account("1.5"));
+    let b = Side::new(&moving, account("2.5"));
+    assert_first_difference_stands(REPLICA_TIP_UNSETTLED, a, b).await;
+}
+
+/// The same when the re-checks' answers are equal but a side flags its node read incomplete
+/// on every one: equal data of a degraded read settles nothing.
+#[tokio::test]
+async fn t2_a_balance_difference_survives_incomplete_node_reads() {
+    let flagged = |h| {
+        let mut v = account("2.5")(h)?;
+        v["extensions"] = json!({"nodeReadIncomplete": true});
+        Some(v)
+    };
+    let a = Side::new(&[100], then("1.5", account("2.5")));
+    let b = Side::new(&[100], then("2.5", flagged));
+    assert_first_difference_stands(PEER_ERROR, a, b).await;
+    let a = Side::new(&[100], then("1.5", flagged));
+    let b = Side::new(&[100], account("2.5"));
+    assert_first_difference_stands(A_NODE_INCOMPLETE, a, b).await;
+}
+
+/// Only a difference seen at one stable tip is kept: one seen while the tips moved proves
+/// nothing, and a peer that then fails is `peer-error`.
+#[tokio::test]
+async fn t2_an_unproven_difference_does_not_outlive_a_peer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Side::new(&[101], account("1.5"));
+    let b = Side::new(&[100, 101], then("1.5", status(503)));
+    let ctx = replica_ctx(a, b, dir.path()).await;
+    assert_eq!(replay(&ctx).await.1[0].class, PEER_ERROR);
+}
+
 /// Only balances are given time: a difference at one stable tip that also holds another
 /// field goes to the referee at once.
 #[tokio::test]
@@ -313,6 +455,25 @@ async fn t2_a_document_stock_refuses_too_is_allowlisted() {
         let o = replay_doc(side(), side(), q).await;
         assert_eq!(o.class, "allowlisted", "{q}: {:?}", o.record);
         assert_eq!(o.allowlist_ids, ["graphql-stock-invalid-query"], "{q}");
+    }
+}
+
+/// Documents of our extensions: stock's schema refuses them, ours does not.
+const EXTENSION: [&str; 3] = [
+    r#"{transfers(accountName:"k:abc",isNFT:true,first:5){edges{node{amount}}}}"#,
+    r#"{transactions(isCoinbase:true,first:5){edges{node{hash}}}}"#,
+    "{networkInfo{numberOfChains}}",
+];
+
+/// Both hosts refusing a document that our own schema accepts is a broken build, not stock's
+/// refusal: unexplained, though stock refuses the document too.
+#[tokio::test]
+async fn t2_a_refused_extension_document_stays_unexplained() {
+    for q in EXTENSION {
+        let side = || Side::new(&[100], refusal(400, "GRAPHQL_VALIDATION_FAILED"));
+        let o = replay_doc(side(), side(), q).await;
+        assert_eq!(o.class, "diff", "{q}: {:?}", o.record);
+        assert!(o.allowlist_ids.is_empty(), "{q}");
     }
 }
 

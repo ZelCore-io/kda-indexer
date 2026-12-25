@@ -70,6 +70,27 @@ async fn a_valid_query_refused_400_stays_unexplained() {
     assert_eq!(paths, [FIRST_PAGE_FAULT_PATH]);
 }
 
+/// A document of one of our extensions (stock's `NetworkInfo` has no `numberOfChains`) that
+/// ours refuses is a broken build: the unexplained first-page fault, on the node pair and on
+/// the stock pair.
+#[tokio::test]
+async fn a_refused_extension_query_stays_unexplained() {
+    let q = "{ networkInfo { numberOfChains } }";
+    let (class, paths) = replay(q, &["GRAPHQL_VALIDATION_FAILED"]).await;
+    assert_eq!(class, "diff", "{paths:?}");
+    assert_eq!(paths, [FIRST_PAGE_FAULT_PATH]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let au = ours_400(&["GRAPHQL_VALIDATION_FAILED"]).await;
+    let ctx = gql_ctx_at(NodeMock::default(), dir.path(), &au).await;
+    let op = crate::graphql::parse_op("client", q, true).unwrap();
+    let (a, b) = (&ctx.targets["a"], &ctx.targets["b"]);
+    let o = ctx
+        .gql_vs_oracle(a, b, &op, &serde_json::Map::new(), u64::MAX)
+        .await;
+    assert_eq!(o.class, "diff", "{:?}", o.record);
+}
+
 /// An invalid document whose refusal mixes codes (or carries none) stays the unexplained
 /// first-page fault.
 #[tokio::test]

@@ -20,9 +20,11 @@
 //!   Otherwise the tips moved or the sides stood at different tips: the compare waits for both sides to show the same
 //!   tip and runs again (at most [`RECHECKS`] times). A difference of balances alone at one
 //!   stable tip runs again too, [`BALANCE_RECHECKS`] times with a pause: a host may count a
-//!   block's reward a few seconds after its peer. Equal answers then are
-//!   [`REPLICA_SETTLED`] (the first round's difference kept on the record); a difference at a
-//!   stable common tip is `replica-diff`; tips that never settle leave
+//!   block's reward a few seconds after its peer. A re-check that ends without a completed
+//!   comparison (a side fails, times out or throttles, a node read stays incomplete, the tips
+//!   keep moving) settles nothing: the first such difference is kept and refereed. Equal
+//!   answers then are [`REPLICA_SETTLED`] (the first round's difference kept on the record); a
+//!   difference at a stable common tip is `replica-diff`; tips that never settle leave
 //!   `replica-tip-unsettled` with the last difference. Both classes are unexplained.
 //!
 //! What is never `match`:
@@ -60,8 +62,8 @@
 //!   pointed at stock or caught mid-rollout is not read as a data defect.
 //!
 //! The allowlisted answers are refusals, not differences. One: both sides refuse a document at
-//! validation that the stock schema refuses too (`graphql::stock_invalid_query`); it stays
-//! ours' `diff` when the peer answers anything else or nothing. The other: both sides refuse
+//! validation that the stock schema and our own refuse too (`graphql::stock_invalid_query`);
+//! it stays ours' `diff` when the peer answers anything else or nothing. The other: both sides refuse
 //! the document as stock refuses one over its complexity limit (HTTP 500), and the checker's own cost of it is
 //! over that limit (`Ctx::gql_refused_as_stock`). Nothing is compared then, and the hourly check
 //! does not count it as compared. Such a refusal of ours stays `a-error` when the cost is not
@@ -655,7 +657,8 @@ impl Ctx {
             }
             Ok(a) => a,
             // Ours' follow-page fault, first-page fault or the merged-bytes cap: ours' diff,
-            // but for a document both sides refuse at validation and stock would too.
+            // but for a document both sides refuse at validation, invalid on stock's schema
+            // and on ours.
             Err(e) => {
                 let peer_refused = rb
                     .as_ref()
@@ -746,13 +749,41 @@ impl Ctx {
     }
 
     /// GraphQL ours vs a peer of our own build (module notes): exact answers at a common
-    /// tip, with the tip clamp and the re-check, behind the identity check.
+    /// tip, with the tip clamp and the re-check, behind the identity check. A balance
+    /// difference whose re-check was not completed stands, refereed, whatever ended it.
     pub(crate) async fn gql_vs_replica(
         &self,
         ta: &Target,
         tb: &Target,
         op: &GqlOp,
         vars: &Map<String, Value>,
+    ) -> Outcome {
+        let mut open = None;
+        let o = self.replica_rounds(ta, tb, op, vars, &mut open).await;
+        let Some((mut c, tips)) = open else {
+            return o;
+        };
+        let (class, why) = self
+            .gql_replica_referee(ta, tb, op, vars, (&c.a, &c.b), &tips)
+            .await;
+        let end = o.record.and_then(|r| r.note).unwrap_or_default();
+        c.note.push_str(&format!(
+            "; re-check not completed: {}: {end}; referee: {why}",
+            o.class
+        ));
+        self.replica_record(op, vars, ta, tb, c, class)
+    }
+
+    /// The rounds of [`Ctx::gql_vs_replica`]. `open` is left holding the first balance
+    /// difference seen at one stable tip (with that tip) when no later round completed a
+    /// comparison: only equal answers, or a difference at a stable tip, clear it.
+    async fn replica_rounds(
+        &self,
+        ta: &Target,
+        tb: &Target,
+        op: &GqlOp,
+        vars: &Map<String, Value>,
+        open: &mut Option<(Compared, PairTips)>,
     ) -> Outcome {
         let pair = (ta.name.clone(), tb.name.clone());
         if self
@@ -885,6 +916,7 @@ impl Ctx {
                 }
                 if let Some(mut c) = first.take() {
                     // Equal at a stable common tip after a first difference: the tip's.
+                    *open = None;
                     c.note = format!("settled: {note}; first: {}", c.note);
                     return self.replica_record(op, vars, ta, tb, c, REPLICA_SETTLED);
                 }
@@ -940,8 +972,10 @@ impl Ctx {
             if recheck {
                 balance_rechecks += 1;
                 c.note.push_str("; balances differ: compared again");
+                open.get_or_insert_with(|| (c.clone(), post));
                 tokio::time::sleep(BALANCE_PAUSE).await;
             } else if stable {
+                *open = None;
                 // A difference at one stable tip: the node names the wrong host, or says
                 // it cannot (`run::replica_referee`).
                 let class = if builds_differ {
