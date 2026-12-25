@@ -550,6 +550,52 @@ async fn fragment_bomb_over_the_socket_is_refused_fast() {
     assert!(wait_for(|| active_subscriptions(&s.schema) == 1).await);
 }
 
+/// The read budget's ceiling holds over the socket too: a valid subscription over it is
+/// refused, an invalid one gets its validation error.
+#[tokio::test]
+async fn a_subscription_over_the_budget_ceiling_is_refused() {
+    let s = server(GraphqlSettings::default(), 1000).await;
+    let mut a = connect(&s, "graphql-transport-ws").await.unwrap();
+    init(&mut a).await;
+    let dear = |field: &str| {
+        let lists: String = (0..80)
+            .map(|i| {
+                format!(
+                    "a{i}: transactions(first: 0) {{ edges {{ node {{ result {{ ...E }} }} }} }} "
+                )
+            })
+            .collect();
+        format!(
+            "subscription {{ newBlocks {{ {field} {lists} }} }} fragment E on TransactionResult \
+             {{ events(first: 0) {{ edges {{ node {{ name parameters }} }} }} }}"
+        )
+    };
+    for (id, field, limit, code) in [
+        ("1", "hash", Some("budget"), "LIMIT"),
+        ("2", "nope", None, ""),
+    ] {
+        send(
+            &mut a,
+            json!({"id": id, "type": "subscribe", "payload": {"query": dear(field)}}),
+        )
+        .await;
+        let m = recv(&mut a).await.unwrap();
+        assert!(m["payload"]["data"].is_null(), "{m}");
+        let errors = if m["type"] == "error" {
+            &m["payload"]
+        } else {
+            &m["payload"]["errors"]
+        };
+        assert_eq!(errors[0]["extensions"]["limit"].as_str(), limit, "{m}");
+        let got = errors[0]["extensions"]["code"].as_str().unwrap_or("");
+        assert_eq!(got, code, "{m}");
+        if m["type"] == "next" {
+            assert_eq!(recv(&mut a).await.unwrap()["type"], "complete");
+        }
+    }
+    assert_eq!(active_subscriptions(&s.schema), 0);
+}
+
 /// Subscribe `ids` on `ws` (`newBlocks`, which waits for blocks and sends nothing).
 async fn subscribe_all(ws: &mut Ws, ids: std::ops::Range<u32>) {
     for id in ids {

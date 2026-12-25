@@ -13,7 +13,9 @@
 //!   safety ceiling [`BUDGET_CEILING`] (`budget`; a batch counts the sum of its operations,
 //!   see [`request_budget`]).
 //!
-//! The walk runs on the freshly parsed document before any other walk of it. Fragments
+//! The walk runs on the freshly parsed document before any other walk of it. Its bounds
+//! refuse there; the ceiling refuses after validation, so that an invalid document gets its
+//! validation errors ([`price`]). Fragments
 //! are expanded where they are spread, so neither fragments, aliases nor inline fragments get
 //! around it. Every operation of the document is walked; the largest one is the budget.
 //!
@@ -786,6 +788,20 @@ pub fn budget(
     vars: &Variables,
     s: &GraphqlSettings,
 ) -> Result<Cost, ServerError> {
+    let c = price(doc, vars, s)?;
+    over_ceiling(c.complexity)?;
+    Ok(c)
+}
+
+/// [`budget`] without its ceiling: the bounds of the walk refuse, the price is only told. The
+/// request gate prices a document first, validates it and holds the price against
+/// [`BUDGET_CEILING`] then: the fields under one the schema does not have are priced at the
+/// widest page, so an invalid document easily prices over a ceiling it never reads up to.
+fn price(
+    doc: &ExecutableDocument,
+    vars: &Variables,
+    s: &GraphqlSettings,
+) -> Result<Cost, ServerError> {
     walk(doc, vars, s, false)
 }
 
@@ -845,9 +861,6 @@ fn walk(
             Wrap::None,
         )?;
         w.cost.complexity = w.cost.complexity.max(c);
-        if !enforce {
-            over_ceiling(c)?;
-        }
         if enforce && c > s.max_complexity {
             return Err(limit(
                 "complexity",
@@ -899,6 +912,8 @@ struct StockVerdict {
     var_args: Vec<async_graphql::Pos>,
     /// Depth-limit messages (stock's validation rule; over the socket too).
     depth: Vec<String>,
+    /// The read budget's price of the document ([`price`]).
+    budget: u64,
     /// Over stock's complexity; the message to answer.
     complexity: Option<&'static str>,
 }
@@ -931,7 +946,11 @@ impl Extension for LimitsExt {
                 with_code(e, GRAPHQL_PARSE_FAILED)
             }
         })?;
-        budget(doc, &vars, s)?;
+        // The bounds of the walk refuse here, before validation. The ceiling is held after it
+        // (`validation` below): the price depends on the page arguments, the validator's work
+        // only on the document's fields, which the walk has bounded, so a document over the
+        // ceiling costs the validator no more than the same one with small pages.
+        let budget = price(doc, &vars, s)?.complexity;
         // Stock's limits. Over the socket stock words the complexity refusal
         // without its HTTP prefix; over HTTP it skips the complexity check for an operation
         // named `IntrospectionQuery`. Stock runs no depth rule over the socket; this indexer
@@ -961,13 +980,16 @@ impl Extension for LimitsExt {
             ws,
             var_args,
             depth,
+            budget,
             complexity,
         });
         next.run(ctx, request).await
     }
 
     /// Stock's order: the depth rule is one of the validation rules (its errors join the
-    /// others'); the complexity check runs only on a valid document.
+    /// others'); the complexity check runs only on a valid document. So does the read
+    /// budget's ceiling, before the complexity check: an invalid document gets its validation
+    /// errors, and one over the ceiling is refused before anything of it runs.
     async fn validation(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -996,6 +1018,7 @@ impl Extension for LimitsExt {
                         == Some(&Value::String(CHECK_PASSED.to_owned()))
                 });
                 if valid && depth.is_empty() {
+                    over_ceiling(v.budget).map_err(|e| vec![e])?;
                     if let Some(m) = v.complexity {
                         es.push(stock_refusal(INTERNAL_SERVER_ERROR, "complexity", m));
                     }
@@ -1004,12 +1027,13 @@ impl Extension for LimitsExt {
                 Err(es)
             }
             Ok(_) if !depth.is_empty() => Err(depth),
-            Ok(_) if v.complexity.is_some() => Err(vec![stock_refusal(
-                INTERNAL_SERVER_ERROR,
-                "complexity",
-                v.complexity.unwrap_or_default(),
-            )]),
-            ok => ok,
+            Ok(ok) => {
+                over_ceiling(v.budget).map_err(|e| vec![e])?;
+                match v.complexity {
+                    Some(m) => Err(vec![stock_refusal(INTERNAL_SERVER_ERROR, "complexity", m)]),
+                    None => Ok(ok),
+                }
+            }
         }
     }
 }
