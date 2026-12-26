@@ -160,6 +160,63 @@ async fn account_rows_are_proven_on_the_node() {
     assert_eq!(o.class, "node-diff");
 }
 
+/// A genesis tx repeats its request key on several chains: each row is judged on its own
+/// chain's `/poll`, never on another chain's entry for the key (seen live 2026-12-25 on
+/// `/txs/search` at heights 0 and 852054). A row in a wrong block, the key's block on another
+/// chain included, is still a mismatch.
+#[tokio::test]
+async fn a_key_repeated_across_chains_is_judged_on_its_own_chain() {
+    let (t0, t1) = (NodeTx::exec(0, H, CODE), NodeTx::exec(1, H, CODE));
+    let mut twin = t1.poll();
+    twin["reqKey"] = json!(t0.rk);
+    let node = || {
+        let mut n = node_with(&[]);
+        n.polls_on.insert((0, t0.rk.clone()), t0.poll());
+        n.polls_on.insert((1, t0.rk.clone()), twin.clone());
+        n
+    };
+    let on1 = |block: &str| {
+        let mut r = account_row(&t1);
+        r["requestKey"] = json!(t0.rk);
+        r["blockHash"] = json!(block);
+        r
+    };
+    let good = json!([account_row(&t0), on1(&t1.block)]);
+    let (o, line) = check(node(), ACCOUNT, good.clone(), None).await;
+    assert_eq!(o.class, "match", "{line}");
+    assert_eq!(rows(&line)["checked"], json!(2));
+
+    // Chain 1's row in chain 0's block, chain 0's row in chain 1's, or an unknown block.
+    let mut swapped0 = account_row(&t0);
+    swapped0["blockHash"] = json!(t1.block);
+    for bad in [
+        json!([account_row(&t0), on1(&t0.block)]),
+        json!([swapped0, on1(&t1.block)]),
+        json!([account_row(&t0), on1("other")]),
+    ] {
+        let (o, line) = check(node(), ACCOUNT, bad, None).await;
+        assert_eq!(o.class, "node-diff", "{line}");
+        assert_eq!(rows(&line)["mismatched"], json!(1));
+    }
+    // The key unknown on chain 1: chain 0's entry does not stand in for it.
+    let mut n = node();
+    n.polls_on.remove(&(1, t0.rk.clone()));
+    let (o, _) = check(n, ACCOUNT, good.clone(), None).await;
+    assert_eq!(o.class, "node-diff");
+    // A failed read on chain 1 leaves only chain 1's row unread.
+    let mut n = node();
+    n.poll_fail_on = Some(1);
+    let (o, line) = check(n, ACCOUNT, good, None).await;
+    assert_eq!(o.class, "node-unreachable");
+    assert_eq!(
+        (
+            rows(&line)["checked"].clone(),
+            rows(&line)["unavailable"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+}
+
 #[tokio::test]
 async fn unprovable_rows_are_never_equal() {
     let t = NodeTx::exec(0, H, CODE);
@@ -610,6 +667,7 @@ async fn the_live_run_refills_the_rows_budget() {
     assert_eq!(ctx.rows_budget.load(ord), 7);
     assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
     ctx.rows_budget.store(0, ord);
+    ctx.search_cap_pages.store(0, ord);
     let h = tokio::spawn(crate::run::refill_rows_budget(
         ctx.clone(),
         std::time::Duration::from_millis(50),
@@ -617,6 +675,10 @@ async fn the_live_run_refills_the_rows_budget() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     h.abort();
     assert_eq!(ctx.rows_budget.load(ord), 7);
+    assert_eq!(
+        ctx.search_cap_pages.load(ord),
+        crate::run::search_cap::RUN_PAGES
+    );
     assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
 }
 

@@ -459,6 +459,16 @@ impl Ctx {
 
     /// The node pair of a row route (module notes). `pa` is ours' answer (below 500).
     pub(super) async fn rows_vs_node(&self, req: &Request, ta: &Target, pa: &Paged) -> Outcome {
+        self.rows_vs_node_stats(req, ta, pa).await.0
+    }
+
+    /// [`Ctx::rows_vs_node`] and what it saw.
+    pub(super) async fn rows_vs_node_stats(
+        &self,
+        req: &Request,
+        ta: &Target,
+        pa: &Paged,
+    ) -> (Outcome, RowStats) {
         let rows: Vec<Value> = pa.items.as_array().cloned().unwrap_or_default();
         let mut stats = RowStats {
             listed: rows.len(),
@@ -511,9 +521,10 @@ impl Ctx {
                 )),
             }
         }
-        // Batched /poll per chain.
-        let mut polls: HashMap<String, Value> = HashMap::new();
-        let mut failed: HashMap<String, String> = HashMap::new();
+        // Batched /poll per chain, kept by (chain, request key): a genesis tx repeats its key
+        // on several chains, each with its own block.
+        let mut polls: HashMap<(u8, String), Value> = HashMap::new();
+        let mut failed: HashMap<(u8, String), String> = HashMap::new();
         for (c, is) in &by_chain {
             let mut rks: Vec<String> = is
                 .iter()
@@ -534,13 +545,13 @@ impl Ctx {
                     Ok(m) => {
                         for rk in chunk {
                             if let Some(v) = m.get(rk) {
-                                polls.insert(rk.clone(), v.clone());
+                                polls.insert((*c, rk.clone()), v.clone());
                             }
                         }
                     }
                     Err(w) => {
                         for rk in chunk {
-                            failed.insert(rk.clone(), w.clone());
+                            failed.insert((*c, rk.clone()), w.clone());
                         }
                     }
                 }
@@ -550,13 +561,14 @@ impl Ctx {
             for &i in is {
                 let r = &rows[i];
                 let rk = s(r, "requestKey").unwrap_or("");
-                let v = if let Some(w) = failed.get(rk) {
+                let key = (*c, rk.to_string());
+                let v = if let Some(w) = failed.get(&key) {
                     RowVerdict::read_failed(w.clone())
-                } else if let Err(w) = row_in_block(r, polls.get(rk)) {
+                } else if let Err(w) = row_in_block(r, polls.get(&key)) {
                     RowVerdict::Mismatch(w)
                 } else {
                     let (h, bh) = (row_height(r).unwrap_or(0), s(r, "blockHash").unwrap_or(""));
-                    let p = &polls[rk];
+                    let p = &polls[&key];
                     self.rows_route_proof(req, r, p, (*c, h, bh, rk), &account, &ns, &mut st)
                         .await
                 };
@@ -698,11 +710,24 @@ impl Ctx {
         pa: &Paged,
         diff: Vec<DiffEntry>,
         stats: RowStats,
+    ) -> (Outcome, RowStats) {
+        let o = self.rows_outcome_as(req, ta, pa, diff, &stats, rows_class(&stats));
+        (o, stats)
+    }
+
+    /// The outcome of a row check with `stats`, as `class`.
+    pub(super) fn rows_outcome_as(
+        &self,
+        req: &Request,
+        ta: &Target,
+        pa: &Paged,
+        diff: Vec<DiffEntry>,
+        stats: &RowStats,
+        class: &str,
     ) -> Outcome {
-        let class = rows_class(&stats);
         let note = format!(
             "{NODE_ROWS_NOTE}{}",
-            serde_json::to_string(&stats).unwrap_or_default()
+            serde_json::to_string(stats).unwrap_or_default()
         );
         let rec = self.record(
             req,

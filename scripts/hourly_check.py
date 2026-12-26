@@ -43,7 +43,9 @@ and any other re-check (the differing pair failed, lagged or was not compared, o
 differs) keeps the difference unexplained; stock-unavailable (the stock side failed, or
 answered a server fault where ours answered well: not counted against us and not compared);
 refused-as-stock (ours refused a GraphQL document over stock's complexity limit as stock does,
-the cost checked by kda-compare: not a failure, and not compared);
+the cost checked by kda-compare: not a failure, and not compared); refused-over-cap (ours
+refused a /txs/search answer over its 8 MB response cap, the size checked by kda-compare: the
+same);
 ours-error; config-error (a replica peer that cannot be told apart from ours: FAIL);
 unexplained (open, the (b) candidates; a replica difference the node referee names,
 host-divergence:<a|peer>, or cannot settle, node-undecided). The replay happens after the
@@ -60,7 +62,7 @@ share reads the request log's non-`local` lines: this script's replays and probe
 when they reach ours as client traffic, so run it on the indexer host against loopback, or from
 a host in that indexer's `internal_clients`, straight to its listeners (operations.md).
 Inconclusive = no failure, but fewer requests compared (every class but stock-unavailable,
-refused-as-stock, not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
+refused-as-stock, refused-over-cap, not-compared and not-run) than `min_compared_share` of the sample or `min_compared`, whichever
 is higher: stock down all hour, or the deadline hit before the answers came back; or any
 stock-unconfirmed item.
 
@@ -180,6 +182,13 @@ ALLOWED = {"allowlisted"}
 # COMPARED and every coverage floor, and does not clear a difference on a re-check.
 REFUSED_IDS = {"graphql-stock-complexity-refusal"}
 REFUSED = "refused-as-stock"
+# The same for ours' own response cap: `search-response-cap-refusal` (a `/txs/search` answer over
+# 8 MB, 503; kda-compare checks the size itself). Its lines in the hour's request log are not
+# held against the hour's 5xx share either (`cap_refusals_served`).
+OVER_CAP_IDS = {"search-response-cap-refusal"}
+OVER_CAP = "refused-over-cap"
+# The cap refuses an answer only after ours built it, over 8 MB of JSON: a faster 503 is not it.
+OVER_CAP_MIN_MS = 5.0
 GAP = {"known-gap"}
 # kda-compare's GraphQL replica pair: `replica-settled` (a difference a re-check at a stable
 # common tip found equal) and `replica-tip-skew` (equal only after the clamp dropped rows while
@@ -294,7 +303,7 @@ THROTTLE_SHARE = 0.02
 LEGACY = {"legacy-cmd"}
 # Worst first: an item takes the worst class of its pairs.
 ORDER = ["config-error", "ours-error", "unexplained", "throttled", "timing", "known-gap", "allowlisted", "legacy-equal", "equal",
-         REFUSED, "stock-unavailable", "not-compared"]
+         REFUSED, OVER_CAP, "stock-unavailable", "not-compared"]
 LETTER = {"allowlisted": "a", "known-gap": "d", "timing": "c", "unexplained": "b?"}
 # Classes of an item whose answers were compared (a difference was compared too).
 COMPARED = ("equal", "legacy-equal", "allowlisted", "known-gap", "timing", "unexplained",
@@ -328,7 +337,7 @@ OUR_KINDS = OUR_PEER_KINDS | {"kda_indexer_native"}
 # INCONCLUSIVE. Worst first, as ORDER.
 V2_ROLES = ("node", "replica", "internal")
 V2_ORDER = ["config-error", "ours-error", "unexplained", "unattributed", "throttled", "timing", "known-gap",
-            "allowlisted", "legacy-equal", "equal", REFUSED, "peer-lagging", "peer-error", "not-compared",
+            "allowlisted", "legacy-equal", "equal", REFUSED, OVER_CAP, "peer-lagging", "peer-error", "not-compared",
             "ignored"]
 V2_COMPARED = set(COMPARED)
 # Coverage floors (design 3.2). Differential: items where a replica pair compared, at least
@@ -662,8 +671,10 @@ def outcome_class(o):
     if c in EQUAL:
         return "equal"
     if c in ALLOWED:
-        ids = o.get("allowlist")
-        return REFUSED if ids and set(ids) <= REFUSED_IDS else "allowlisted"
+        ids = set(o.get("allowlist") or ())
+        if ids and ids <= REFUSED_IDS:
+            return REFUSED
+        return OVER_CAP if ids and ids <= OVER_CAP_IDS else "allowlisted"
     if c in GAP:
         return "known-gap"
     if c in TIMING:
@@ -1277,6 +1288,27 @@ def canonical_hash(cfg, ch, height, upper):
     return hashes[0] if len(hashes) == 1 else None
 
 
+def ours_hash_at(cfg, ch, height):
+    """Ours' block hash of chain `ch` at `height` now: the block route's (the headers table),
+    but only as far as `/status` (the ingest checkpoint, what the sample read) allows it. A
+    checkpoint still at `height` with another hash is the one returned, so a checkpoint that
+    stays wrong is not hidden by a right table. None when ours has no block there, or its
+    checkpoint is below `height` or missing."""
+    tip = next((c for c in get_json(cfg["native_url"] + "/status").get("chains") or []
+                if str(c.get("chain")) == ch), {})
+    if tip.get("height") is None or tip["height"] < height:
+        return None
+    try:
+        block = get_json("%s/api/v1/chains/%s/blocks/%d" % (cfg["native_url"], ch, height)).get("hash")
+    except urllib.error.HTTPError as ex:
+        if ex.code == 404:
+            return None
+        raise
+    if tip["height"] == height and tip.get("hash") != block:
+        return tip.get("hash")
+    return block
+
+
 def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
     """The node's cut entry for chain `ch` once its tip fork at `height` is settled: re-read
     the cut until the chain reaches `min_height` (default `height + 1`: a child landed, so the
@@ -1311,32 +1343,66 @@ def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
 def settle_hash(cfg, ch, height, ours_hash, wait, f, row):
     """Judges ours' `ours_hash` at `height` against the node's canonical branch, starting from
     the cut entry `f` (None: wait for the node's next block first), inside the reorg window.
-    A match on the node's branch passes at once. A mismatch fewer than `fork_settle_depth`
-    blocks below the node's tip is not final: the node's own branch at that height can still
-    switch (it held a sibling there and built on it, then reorged onto ours), so it is judged
-    again on each deeper block ([`settled_cut`], the shared `fork_settle_s` budget) until the
-    node's chain is `fork_settle_depth` blocks past `height`. Sets `row["hash_ok"]`, and
-    `row["depth"]` (how far past `height` the node's chain was at the last judgement);
-    `row["unsettled"]` when the budget ran out first, which fails (nothing proves ours)."""
+    A match of the sampled hash on the node's branch passes at once. A mismatch fewer than
+    `fork_settle_depth` blocks below the node's tip is not final: the node's own branch at that
+    height can still switch (it held a sibling there and built on it, then reorged onto ours),
+    so it is judged again on each deeper block ([`settled_cut`], the shared `fork_settle_s`
+    budget) until the node's chain is `fork_settle_depth` blocks past `height`.
+    Ours can reorg too, after `/status` was sampled: on each mismatch ours' hash is read again
+    ([`ours_hash_at`]). Once a re-read differs (`row["reread_hash"]`, the last one) ours passes
+    only at the settle depth, with its last two re-reads, on two cuts of the node, both on the
+    node's branch (one block deeper is awaited when only the last one is). Ours going back to a
+    hash it had left fails (`row["flapped"]`), and so does a mismatch the node was already
+    `fork_settle_depth` blocks past when first sampled: that is no reorg around the sample.
+    Sets `row["hash_ok"]`, and `row["depth"]` (how far past `height` the node's chain was at
+    the last judgement); `row["unsettled"]` when the budget ran out first, which fails
+    (nothing proves ours)."""
     depth = max(1, int(cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"])))
-    target = height + 1
+    sampled, target = f is not None, height + 1
+    seen, agree = [ours_hash], 0
     while True:
         if f is None:
-            f, settled = settled_cut(cfg, ch, height, ours_hash, wait, target)
+            # Only the sampled hash may settle on the node's tip at `height` itself.
+            f, settled = settled_cut(cfg, ch, height, ours_hash if len(seen) == 1 else None, wait, target)
             row["resampled"] = True
             if not settled:
                 row["hash_ok"] = False
                 row["unsettled"] = True
                 return
-        if f["height"] == height and f.get("hash") == ours_hash:
+        if len(seen) == 1 and f["height"] == height and f.get("hash") == ours_hash:
             row["hash_ok"] = True  # the node's tip is now ours
             return
         row["depth"] = f["height"] - height
-        row["hash_ok"] = canonical_hash(cfg, ch, height, f["hash"]) == ours_hash
-        if row["hash_ok"] or row["depth"] >= depth:
+        node_hash = canonical_hash(cfg, ch, height, f["hash"])
+        if len(seen) == 1 and node_hash == ours_hash:
+            row["hash_ok"] = True
             return
-        # Within the reorg window: judge again once the node has a deeper block.
+        if sampled and row["depth"] >= depth:
+            row["hash_ok"] = False
+            return
+        sampled = False
+        now = ours_hash_at(cfg, ch, height)
+        if now != seen[-1]:
+            row["reread_hash"] = now
+            if now in seen:
+                row["hash_ok"] = False
+                row["flapped"] = True
+                return
+            seen.append(now)
+            agree = 0
+        agree = agree + 1 if now is not None and now == node_hash else 0
+        if row["depth"] >= depth and agree != 1:
+            row["hash_ok"] = agree > 1
+            return
+        # Judge again once the node has a deeper block.
         target, f = f["height"] + 1, None
+
+
+def reread_text(rep):
+    """The chains whose hash was judged on a re-read of ours, for the verdict lines ("" when
+    none was): `chain 8 at 7521811 (passed)`."""
+    return ", ".join("chain %s at %s (%s)" % (ch, r.get("ours"), "passed" if r.get("hash_ok") else "failed")
+                     for ch, r in rep["follow"]["chains"].items() if "reread_hash" in r)
 
 
 def chain_follow(cfg):
@@ -1421,6 +1487,20 @@ def served_stats(entries):
     return out, lag
 
 
+def cap_refusals_served(entries, paths, served):
+    """Sets `refused_over_cap` on the `served` routes: the hour's compat 503 lines of exactly the
+    requests `paths`, whose replay is OVER_CAP (kda-compare confirmed the refusal). Not counted:
+    a line that carries `reject` (one of ours' own limiters refused it, whatever its name), one
+    answered in under OVER_CAP_MIN_MS, another request's 503, sampled or not, and any other
+    status. The log holds neither the body nor its size, so an unnamed 503 of the same request
+    that took longer is taken for the cap's."""
+    for e in entries:
+        if (e.get("listener") == "compat" and int(e.get("status", 0)) == 503 and e.get("uri") in paths
+                and "reject" not in e and float(e.get("ms", 0)) >= OVER_CAP_MIN_MS):
+            s = served["compat %s" % (e.get("route") or "unmatched")]
+            s["refused_over_cap"] = s.get("refused_over_cap", 0) + 1
+
+
 def failures(rep, cfg, c):
     """[(code, text)]: the reasons the hour FAILs, with `c` the item classes (v1's or v2's)."""
     why = []
@@ -1439,7 +1519,10 @@ def failures(rep, cfg, c):
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
             budget = cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"])
-            if r.get("unsettled") and r.get("depth") is None:
+            if r.get("flapped"):
+                why.append(("hash", "chain %s hash at height %s is not stable: ours went back to a block it had "
+                            "left while it was read again" % (ch, r["ours"])))
+            elif r.get("unsettled") and r.get("depth") is None:
                 why.append(("hash", "chain %s hash differs from the node's tip at height %s, and the node's "
                             "chain did not move past it within %ss" % (ch, r["ours"], budget)))
             elif r.get("unsettled"):
@@ -1463,8 +1546,11 @@ def failures(rep, cfg, c):
     if rep.get("restarts"):
         why.append(("restart", "restart: " + rep["restarts"]))
     for k, s in rep["served"].items():
-        if s["5xx"] >= cfg["min_5xx"] and s["5xx"] > cfg["max_5xx_share"] * s["n"]:
-            why.append(("5xx", "%s: %d of %d answers 5xx" % (k, s["5xx"], s["n"])))
+        over_cap = s.get("refused_over_cap", 0)
+        n = s["5xx"] - over_cap
+        if n >= cfg["min_5xx"] and n > cfg["max_5xx_share"] * s["n"]:
+            why.append(("5xx", "%s: %d of %d answers 5xx%s" % (
+                k, n, s["n"], " (and %d refused over the response cap)" % over_cap if over_cap else "")))
     if rep["lines"] == 0:
         why.append(("no-lines", "no request log lines in the hour (log off, wrong path, or no traffic)"))
     return why
@@ -1486,7 +1572,8 @@ def verdict(rep, cfg):
             "%d of %d sampled requests compared, below the floor of %d (stock-unavailable %d, "
             "not-compared %d, %snot-run %d%s)" % (
                 compared, rep.get("sampled", 0), need, c.get("stock-unavailable", 0),
-                c.get("not-compared", 0), "%s %d, " % (REFUSED, c[REFUSED]) if c.get(REFUSED) else "",
+                c.get("not-compared", 0),
+                "".join("%s %d, " % (k, c[k]) for k in (REFUSED, OVER_CAP) if c.get(k)),
                 c.get("not-run", 0),
                 ", deadline hit" if rep["replay"].get("deadline_hit") else "")
             + ("; by family: " + coverage_text(rep["coverage"]) if rep.get("coverage") else ""))
@@ -1508,7 +1595,7 @@ def throttle_cover(classes, per_route, sampled, causes=None):
     """Why throttling hides too much of the hour (None: it does not): more items throttled than
     max(THROTTLE_MAX, ceil(THROTTLE_SHARE * sampled)), or a route whose every sampled item is
     throttled (a whole route family uncompared while the global floors still pass). Items not
-    compared for another reason (`not-compared`, `refused-as-stock`, v2 `ignored`) do not stop a route counting as
+    compared for another reason (`not-compared`, a refusal, v2 `ignored`) do not stop a route counting as
     wholly throttled. `causes` (THROTTLED class -> items, as `throttle_causes`) names what the
     items were: throttled by ours, or ours' node read still incomplete."""
     why = []
@@ -1517,7 +1604,7 @@ def throttle_cover(classes, per_route, sampled, causes=None):
         why.append("%d of %d sampled items %s after retries, cap %d" % (
             n, sampled, throttle_words(causes, 1), cap))
     whole = sorted(r for r, pc in per_route.items() if pc.get("throttled") and pc["throttled"] == sum(
-        k for c, k in pc.items() if c not in ("not-compared", "ignored", REFUSED)))
+        k for c, k in pc.items() if c not in ("not-compared", "ignored", REFUSED, OVER_CAP)))
     if whole:
         why.append("every sampled item %s on %s" % (throttle_words(causes), ", ".join(whole)))
     return "; ".join(why) or None
@@ -1620,11 +1707,12 @@ def v2_line(rep):
     fam = v2.get("families") or {}
     d, n = fam.get("differential") or {}, fam.get("node") or {}
     codes = sorted({r.split(":", 1)[0] for r in v2.get("reasons") or []})
-    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d "
+    reread = sum("reread_hash" in r for r in ((rep.get("follow") or {}).get("chains") or {}).values())
+    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d %s"
             "peer-error=%d peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
                 v2.get("status", "NONE"), c.get("unexplained", 0), c.get("ours-error", 0),
                 c.get("config-error", 0), c.get("unattributed", 0), c.get("throttled", 0),
-                d.get("peer_error", 0),
+                "hash-reread=%d " % reread if reread else "", d.get("peer_error", 0),
                 d.get("peer_lagging", 0), (v2.get("total") or {}).get("compared", 0), rep.get("sampled", 0),
                 d.get("compared", 0), d.get("sampled", 0), n.get("compared", 0), n.get("attempted", 0),
                 ",".join(codes) or "-"))
@@ -1641,7 +1729,7 @@ def coverage(items, per_route, deadline_hit=False):
     """Per-family coverage of the sample: {"families": {fam: {sampled, compared, not_compared,
     not_run}}, "sampled", "compared", "not_compared", "not_run", "deadline_hit"}. compared =
     the classes in COMPARED; not_compared = asked but nothing compared (stock-unavailable,
-    refused-as-stock, not-compared); not_run = no answer (deadline). A family that has sampled items but
+    refused-as-stock, refused-over-cap, not-compared); not_run = no answer (deadline). A family that has sampled items but
     compared none is not covered, whatever the other families compared. `per_route` is
     replay.per_route ({} for a dry run: everything counts as sampled only)."""
     fams = {}
@@ -1713,6 +1801,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                     got[it["id"]] = with_recheck(got[it["id"]], v, roles)
         cls = collections.Counter()
         per = collections.defaultdict(collections.Counter)
+        over_cap = set()
         for it in items:
             v = got.get(it["id"])
             c = "not-run" if v is None else item_class(v)
@@ -1740,6 +1829,8 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                     tc[k] = tc.get(k, 0) + 1
             cls[c] += 1
             per[it["route"]][c] += 1
+            if c == OVER_CAP:
+                over_cap.add(it["path"])
             # v2 (shadow): the same re-check, read on the v2 pairs only.
             c2 = v2_final_class(v, roles)
             by_role = {}
@@ -1773,6 +1864,7 @@ def run(cfg, label, start_ms, end_ms, dry, deadline=None):
                         "request": it.get("path") or (it.get("query", "")[:200] + " " + json.dumps(it.get("variables"))[:200]),
                         "pair": "%s/%s" % (rec.get("a_target"), rec.get("b_target")),
                         "diff": json.dumps(rec.get("diff"))[:600]})
+        cap_refusals_served(entries, over_cap, served)
         rep["replay"]["classes"] = dict(cls)
         rep["replay"]["per_route"] = {k: dict(v) for k, v in per.items()}
         rep["replay"]["not_run"] = cls.get("not-run", 0)
@@ -1900,6 +1992,8 @@ def summary_text(rep):
         rep["replay"].get("not_run", 0), rep.get("skipped_local", 0))]
     if rep.get("gate") == "v2":
         out[0] += "  gate v2 (v1 shadow %s)" % v1_status(rep)
+    if reread_text(rep):
+        out[0] += "  hash re-read: " + reread_text(rep)
     c = rep["replay"]["classes"]
     out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in PRINT_ORDER if c.get(k))
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")

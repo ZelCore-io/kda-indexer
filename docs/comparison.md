@@ -925,10 +925,25 @@ as proven.
   Hitting either is `node-unprovable`, never equal, also when some of the item's rows were
   checked before the budget ran out.
 - **Ours not 2xx.** A 5xx from ours (or a failed fetch) is `a-error`, ours' error, before
-  any row check, on every pair. One exception: a `/txs/account`, `/txs/events` or
+  any row check, on every pair. Two exceptions. A `/txs/account`, `/txs/events` or
   `/txs/search` request whose single `limit` is a negative integer, answered 500 with the
   body exactly `Something went wrong`, is chainweb-data's own answer, which ours copies on
-  purpose; it is `allowlisted` (`stock-negative-limit-500`). Any other 5xx, body or `limit`
+  purpose; it is `allowlisted` (`stock-negative-limit-500`). A `/txs/search` answer over
+  ours' 8 MB response cap, refused `503 response larger than 8 MB: narrow the query`, is
+  `allowlisted` (`search-response-cap-refusal`, `/~search-response-cap-refusal`) when it is
+  that exact refusal and all of this holds: ours serves the same rows in pages of 25, each
+  row once and none the query provably does not select, and together they are over the cap;
+  on a replica pair the peer refuses the request the same way; on the node pair a sampled
+  part of those rows (evenly spaced, at most 19 with the default `node_rows_item_reads`)
+  passes the row checks above, every sampled row proven. A sampled row the node contradicts is
+  `node-diff`, a failed node read `node-unreachable`, a spent read budget or a row the node
+  cannot prove `node-unprovable`: never accepted. Rows outside the sample are not checked
+  against the node. The size proofs of one run (one `replay-batch`; each hour of `kda-compare
+  run`) read at most 200 pages over all requests and pairs, and a refusal past that stays
+  `a-error`. A small answer refused, a request for 25 rows
+  or fewer, a peer that serves it or fails in another way, and a stock pair stay `a-error`.
+  When ours' search gate refuses a page the item is `a-search-busy`. No answer is compared, so
+  the hourly check counts it as `refused-over-cap`. Any other 5xx, body or `limit`
   stays `a-error`. A 1xx, 3xx or 4xx is `node-unprovable`, counted as `ours_not_2xx`. A 4xx
   from ours on a request the access log recorded as 2xx is therefore only counted as
   `ours_not_2xx`, not failed; comparing the replay's status against the access-log status

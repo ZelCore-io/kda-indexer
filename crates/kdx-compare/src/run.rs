@@ -853,6 +853,9 @@ pub struct Ctx {
     /// Node reads the REST node rows check may still make this hour (`node_rows_reads_per_hour`,
     /// refilled each hour in `run`): its own budget, apart from the GraphQL `node_budget`.
     pub(crate) rows_budget: std::sync::atomic::AtomicUsize,
+    /// Pages the size proofs of refused searches may still read this run
+    /// ([`search_cap::RUN_PAGES`], refilled with `rows_budget` in `run`).
+    pub(crate) search_cap_pages: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
     /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
@@ -948,6 +951,7 @@ impl Ctx {
             replica_refused: Mutex::default(),
             stock_counts_seen: Mutex::default(),
             rows_budget: std::sync::atomic::AtomicUsize::new(cfg.node_rows_reads_per_hour),
+            search_cap_pages: std::sync::atomic::AtomicUsize::new(search_cap::RUN_PAGES),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.
@@ -1230,6 +1234,15 @@ impl Ctx {
         };
         if req.route == RouteKind::V1Txs && (over(&pa) || over(&pb)) {
             return self.v1txs_streamed(req, ta, tb, pa, pb, extra).await;
+        }
+        // Ours' refusal of a search over its response cap, on a pair of two kda-indexers.
+        let ours = crate::config::TargetKind::KdaIndexerCompat;
+        if let Ok(a) = &pa {
+            if ta.kind == ours && tb.kind == ours && search_cap::is_cap_refusal(req, a) {
+                return self
+                    .search_cap_refused(req, ta, &tb.name, a, Some(&pb))
+                    .await;
+            }
         }
         let (mut pa, mut pb) = match (pa, pb) {
             (Ok(a), Ok(b)) => (a, b),
@@ -2668,39 +2681,14 @@ impl Ctx {
         // chainweb-data's own answer to a negative `limit` (its Postgres rejects `LIMIT -1`),
         // which ours copies on purpose: allowlisted when the allowlist carries the entry,
         // else still ours' error.
-        if let Some(pa) = pa.filter(|pa| is_stock_negative_limit_500(req, pa)) {
-            let hit = DiffEntry {
-                path: STOCK_NEGATIVE_LIMIT_PATH.into(),
-                kind: crate::report::DiffKind::Changed,
-                a: Some(Value::String(STOCK_FAULT_TEXT.into())),
-                b: None,
-            };
-            let (unexplained, ids) = self.allow.classify_request(
-                &req.route,
-                &req.path_and_query,
-                &[],
-                std::slice::from_ref(&hit),
-            );
-            if unexplained.is_empty() && !ids.is_empty() {
-                let rec = self.record(
-                    req,
-                    ta,
-                    b_name,
-                    Some(pa),
-                    None,
-                    String::new(),
-                    vec![hit],
-                    "allowlisted",
-                    &ids,
-                    String::new(),
-                    Some(msg.to_string()),
-                );
-                return Outcome {
-                    allowlist_ids: ids,
-                    class: "allowlisted".into(),
-                    record: Some(rec),
-                };
-            }
+        let stock_500 = pa
+            .filter(|pa| is_stock_negative_limit_500(req, pa))
+            .and_then(|pa| {
+                let (path, text) = (STOCK_NEGATIVE_LIMIT_PATH, STOCK_FAULT_TEXT);
+                self.a_refusal_hit(req, ta, b_name, pa, path, text, msg)
+            });
+        if let Some(o) = stock_500 {
+            return o;
         }
         let rec = self.record(
             req,
@@ -2720,6 +2708,54 @@ impl Ctx {
             class: "a-error".into(),
             record: Some(rec),
         }
+    }
+
+    /// Ours' answer `pa`, an error it gives on purpose with the body `text`, as the
+    /// allowlisted hit `path`; `None` when the allowlist does not carry its entry.
+    #[allow(clippy::too_many_arguments)]
+    fn a_refusal_hit(
+        &self,
+        req: &Request,
+        ta: &Target,
+        b_name: &str,
+        pa: &Paged,
+        path: &str,
+        text: &str,
+        msg: &str,
+    ) -> Option<Outcome> {
+        let hit = DiffEntry {
+            path: path.into(),
+            kind: DiffKind::Changed,
+            a: Some(Value::String(text.into())),
+            b: None,
+        };
+        let (unexplained, ids) = self.allow.classify_request(
+            &req.route,
+            &req.path_and_query,
+            &[],
+            std::slice::from_ref(&hit),
+        );
+        if !unexplained.is_empty() || ids.is_empty() {
+            return None;
+        }
+        let rec = self.record(
+            req,
+            ta,
+            b_name,
+            Some(pa),
+            None,
+            String::new(),
+            vec![hit],
+            "allowlisted",
+            &ids,
+            String::new(),
+            Some(msg.to_string()),
+        );
+        Some(Outcome {
+            allowlist_ids: ids,
+            class: "allowlisted".into(),
+            record: Some(rec),
+        })
     }
 
     /// Ours' search gate refused the replayed search ([`is_search_gate_refusal`]): class
@@ -2911,6 +2947,11 @@ impl Ctx {
         let sa = pa.pages[0].status;
         if is_search_gate_refusal(req, &pa) {
             return self.a_search_busy(req, ta, "node", &pa);
+        }
+        if ta.kind == crate::config::TargetKind::KdaIndexerCompat
+            && search_cap::is_cap_refusal(req, &pa)
+        {
+            return self.search_cap_refused(req, ta, "node", &pa, None).await;
         }
         if sa >= 500 {
             return self.a_error(req, ta, "node", Some(&pa), &format!("status {sa}"));
@@ -4570,7 +4611,8 @@ const ROWS_BUDGET_PERIOD: Duration = Duration::from_secs(3_600);
 
 /// The live run's REST node rows budget: `node_rows_reads_per_hour` again at each `every` (a
 /// budget for the whole run would starve the row checks once spent). Unspent reads do not
-/// carry over. The GraphQL `node_budget` is never touched here.
+/// carry over. The size proofs' pages ([`search_cap::RUN_PAGES`]) are refilled with it. The
+/// GraphQL `node_budget` is never touched here.
 pub(crate) async fn refill_rows_budget(ctx: Arc<Ctx>, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4581,6 +4623,8 @@ pub(crate) async fn refill_rows_budget(ctx: Arc<Ctx>, every: Duration) {
             ctx.cfg.node_rows_reads_per_hour,
             std::sync::atomic::Ordering::Relaxed,
         );
+        ctx.search_cap_pages
+            .store(search_cap::RUN_PAGES, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -5008,6 +5052,7 @@ mod orphan_blocks;
 pub(crate) mod orphan_counts;
 pub(crate) mod orphan_rows;
 pub(crate) mod replica_referee;
+mod search_cap;
 
 #[cfg(test)]
 mod mock_tests;

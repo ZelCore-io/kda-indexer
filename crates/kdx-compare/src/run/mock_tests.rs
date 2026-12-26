@@ -33,6 +33,7 @@ mod otc;
 mod probe;
 mod referee;
 mod replica_gql;
+mod search_cap;
 mod shift;
 mod stock_complexity;
 
@@ -59,7 +60,12 @@ pub(super) struct NodeMock {
     /// Whole `/poll` entries by request key (chain, entry), for reads that need the height
     /// and events; `poll_fail`: every `/poll` answers 500.
     pub polls: HashMap<String, (u8, Value)>,
+    /// `/poll` entries by (chain, request key), before `polls`: a key that repeats on several
+    /// chains (genesis txs).
+    pub polls_on: HashMap<(u8, String), Value>,
     pub poll_fail: bool,
+    /// `/poll` answers 500 on this chain only.
+    pub poll_fail_on: Option<u8>,
     /// `header/branch` answers nothing above this height (a height above the node's cut).
     pub branch_top: Option<u64>,
     /// `header/branch` answers this header at (chain, height) before any other rule (a
@@ -310,7 +316,7 @@ async fn node_server(n: NodeMock) -> String {
                     log(&n, &uri);
                     let keys = body["requestKeys"].as_array().map_or(0, Vec::len);
                     n.calls.lock().unwrap().push(format!("poll {c} {keys}"));
-                    if n.poll_fail {
+                    if n.poll_fail || n.poll_fail_on == Some(c) {
                         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                     let mut out = serde_json::Map::new();
@@ -329,6 +335,9 @@ async fn node_server(n: NodeMock) -> String {
                                         "result": {"status": "success"}}),
                                 );
                             }
+                        }
+                        if let Some(v) = n.polls_on.get(&(c, rk.to_string())) {
+                            out.insert(rk.into(), v.clone());
                         }
                     }
                     Json(Value::Object(out)).into_response()
