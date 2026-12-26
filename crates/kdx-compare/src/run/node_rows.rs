@@ -511,9 +511,10 @@ impl Ctx {
                 )),
             }
         }
-        // Batched /poll per chain.
-        let mut polls: HashMap<String, Value> = HashMap::new();
-        let mut failed: HashMap<String, String> = HashMap::new();
+        // Batched /poll per chain, kept by (chain, request key): a genesis tx repeats its key
+        // on several chains, each with its own block.
+        let mut polls: HashMap<(u8, String), Value> = HashMap::new();
+        let mut failed: HashMap<(u8, String), String> = HashMap::new();
         for (c, is) in &by_chain {
             let mut rks: Vec<String> = is
                 .iter()
@@ -534,13 +535,13 @@ impl Ctx {
                     Ok(m) => {
                         for rk in chunk {
                             if let Some(v) = m.get(rk) {
-                                polls.insert(rk.clone(), v.clone());
+                                polls.insert((*c, rk.clone()), v.clone());
                             }
                         }
                     }
                     Err(w) => {
                         for rk in chunk {
-                            failed.insert(rk.clone(), w.clone());
+                            failed.insert((*c, rk.clone()), w.clone());
                         }
                     }
                 }
@@ -550,13 +551,14 @@ impl Ctx {
             for &i in is {
                 let r = &rows[i];
                 let rk = s(r, "requestKey").unwrap_or("");
-                let v = if let Some(w) = failed.get(rk) {
+                let key = (*c, rk.to_string());
+                let v = if let Some(w) = failed.get(&key) {
                     RowVerdict::read_failed(w.clone())
-                } else if let Err(w) = row_in_block(r, polls.get(rk)) {
+                } else if let Err(w) = row_in_block(r, polls.get(&key)) {
                     RowVerdict::Mismatch(w)
                 } else {
                     let (h, bh) = (row_height(r).unwrap_or(0), s(r, "blockHash").unwrap_or(""));
-                    let p = &polls[rk];
+                    let p = &polls[&key];
                     self.rows_route_proof(req, r, p, (*c, h, bh, rk), &account, &ns, &mut st)
                         .await
                 };

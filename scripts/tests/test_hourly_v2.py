@@ -539,6 +539,77 @@ class V2Outcomes(unittest.TestCase):
             self.assertEqual(rep["v2"]["status"], "INCONCLUSIVE", rep["v2"]["reasons"])
             self.assertIn("floor-differential", codes(rep))
 
+    @staticmethod
+    def over_cap(i, *pairs):
+        """A verdict line whose `pairs` all hold kda-compare's response cap refusal hit."""
+        line = tagged(i, *((p, "allowlisted") for p in pairs))
+        for o in line["outcomes"]:
+            o["allowlist"] = ["search-response-cap-refusal"]
+        return line
+
+    def test_a_confirmed_response_cap_refusal_passes_visibly(self):
+        # Live 2026-12-25 hour 21Z: `/txs/search` answered 503 over ours' 8 MB cap. The class
+        # and the hour's own 503 lines both failed the hour.
+        line = self.over_cap(0, "compat/peer", "compat/node")
+        self.assertEqual(H.item_class(line), "refused-over-cap")
+        self.assertEqual(H.v2_item_class(line, ROLES), "refused-over-cap")
+        self.assertNotIn("refused-over-cap", H.COMPARED)
+        self.assertNotIn("refused-over-cap", H.V2_COMPARED)
+        for cls in ("a-error", "diff"):
+            o = {"class": cls, "allowlist": ["search-response-cap-refusal"]}
+            self.assertIn(H.outcome_class(o), ("ours-error", "unexplained"))
+        first = tagged(0, ("compat/peer", "node-undecided"))
+        self.assertFalse(H.recheck_clears(first, self.over_cap(0, "compat/peer")))
+        self.assertIn("refused-over-cap", H.V2_ORDER)
+
+        path = "/txs/search?search=k00250"
+        lines = [dict(rest(path, "/txs/search"), status=503) for _ in range(3)]
+
+        def ans(i, again):
+            if i == 250:
+                return self.over_cap(i, "compat/peer", "compat/node")
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+        with Hour(250, ans, extra=lines) as rep:
+            self.assertEqual(rep["status"], "PASS", rep.get("reasons"))
+            self.assertEqual(rep["v2"]["status"], "PASS", rep["v2"]["reasons"])
+            self.assertEqual(rep["replay"]["classes"].get("refused-over-cap"), 1)
+            self.assertEqual(rep["v2"]["classes"].get("refused-over-cap"), 1)
+            s = rep["served"]["compat /txs/search"]
+            self.assertEqual((s["5xx"], s["refused_over_cap"]), (3, 3), "still counted, visibly")
+            self.assertIn("refused-over-cap=1", H.summary_text(rep))
+
+    def test_other_served_5xx_still_fail_beside_a_cap_refusal(self):
+        path = "/txs/search?search=k00250"
+        other = "/txs/search?search=k00251"
+
+        def ans(i, again):
+            if i == 250:
+                return self.over_cap(i, "compat/peer", "compat/node")
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+
+        def line(p, status):
+            return dict(rest(p, "/txs/search"), status=status)
+        for extra in (
+                # Another request's 503s; the same request's other 5xx.
+                [line(path, 503)] + [line(other, 503)] * 2,
+                [line(path, 503)] + [line(path, 500)] * 2,
+        ):
+            with Hour(250, ans, extra=extra) as rep:
+                self.assertEqual(rep["status"], "FAIL")
+                self.assertIn("5xx", codes(rep))
+                self.assertIn("compat /txs/search: 2 of 3 answers 5xx", " ".join(rep["reasons"]))
+
+        # One pair not confirming the refusal: ours-error, and its 503s count.
+        def half(i, again):
+            if i == 250:
+                line = self.over_cap(i, "compat/node")
+                line["outcomes"] += tagged(i, ("compat/peer", "a-error"))["outcomes"]
+                return line
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+        with Hour(250, half, extra=[line(path, 503)] * 2) as rep:
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertTrue({"5xx", "ours-error"} <= set(codes(rep)))
+
     def test_replica_identity_unread_is_split_by_side(self):
         # Ours' tip unread (its own read cut during a storage stall) is not compared, never
         # timing (timing counts as compared); the peer's is peer-error (v1: not compared);

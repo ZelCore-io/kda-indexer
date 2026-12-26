@@ -745,8 +745,10 @@ class ChainFollowResampleTest(unittest.TestCase):
 
     CFG = {"native_url": "http://ours", "node_url": "http://node", "network": "mainnet01"}
 
-    def run_follow(self, cuts, branch_hash):
-        cuts = list(cuts)
+    def run_follow(self, cuts, branch_hash, ours=()):
+        # `ours`: what ours' own block read at height 100 answers in turn, the last one again
+        # and again (None: 404); by default the hash `/status` gave.
+        cuts, ours = list(cuts), list(ours) or ["OURS_HASH"]
         posts = []
 
         def get(url, accept="application/json", timeout=20):
@@ -754,6 +756,11 @@ class ChainFollowResampleTest(unittest.TestCase):
                 return {"chains": [{"chain": 11, "height": 100, "hash": "OURS_HASH"}]}
             if url.endswith("/cut"):
                 return {"hashes": {"11": cuts.pop(0)}}
+            if url == "http://ours/api/v1/chains/11/blocks/100":
+                h = ours.pop(0) if len(ours) > 1 else ours[0]
+                if h is None:
+                    raise H.urllib.error.HTTPError(url, 404, "no block at that height", {}, None)
+                return {"chain": 11, "height": 100, "hash": h}
             raise AssertionError(url)
 
         def post(url, body, accept="application/json", timeout=20):
@@ -805,6 +812,52 @@ class ChainFollowResampleTest(unittest.TestCase):
         self.assertEqual(res["errors"], [])
         rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
         self.assertFalse([w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"])
+
+    @staticmethod
+    def hash_failures(res):
+        rep = {"follow": res, "replay": {}, "served_lag_max": None, "served": {}, "lines": 1}
+        return [w for w in H.failures(rep, {"ready_max_lag": 5}, {}) if w[0] == "hash"]
+
+    def test_ours_reorged_after_the_status_read_passes(self):
+        # Live 2026-12-25, chain 8 at 7521811: `/status` still gave the block a depth-1 reorg
+        # replaced a moment later on ours and the node alike. Ours' block is read again.
+        cuts = [{"height": 100, "hash": "NEW"}, {"height": 101, "hash": "C101"}]
+        res, posts = self.run_follow(cuts, "NEW", ["NEW"])
+        row = res["chains"]["11"]
+        self.assertIs(row["hash_ok"], True)
+        self.assertEqual(row["reread_hash"], "NEW")
+        self.assertEqual((res["errors"], self.hash_failures(res)), ([], []))
+        # Ours follows the node a block or two later, or has no block there meanwhile.
+        cuts = [{"height": 100, "hash": "NEW"}] + [{"height": h, "hash": "C%d" % h} for h in (101, 102, 103)]
+        res, _ = self.run_follow(cuts, "NEW", ["OURS_HASH", None, "NEW"])
+        self.assertIs(res["chains"]["11"]["hash_ok"], True)
+        self.assertEqual((res["errors"], self.hash_failures(res)), ([], []))
+
+    def test_ours_reorged_with_the_node_already_settled_passes(self):
+        res, _ = self.run_follow([{"height": 103, "hash": "DEEP"}], "NEW", ["NEW"])
+        self.assertIs(res["chains"]["11"]["hash_ok"], True)
+
+    def test_ours_reread_on_a_wrong_branch_still_fails(self):
+        # Ours stays on its block, moves to a third one, or has none: never the node's.
+        for ours in (["OURS_HASH"], ["OTHER"], [None], ["OURS_HASH", "OTHER"]):
+            cuts = [{"height": 100, "hash": "NEW"}] + \
+                [{"height": h, "hash": "C%d" % h} for h in (101, 102, 103)]
+            res, _ = self.run_follow(cuts, "NEW", ours)
+            self.assertIs(res["chains"]["11"]["hash_ok"], False, ours)
+            self.assertEqual(len(self.hash_failures(res)), 1, ours)
+
+    def test_ours_without_a_block_never_matches_a_node_without_one(self):
+        # Neither side names a block at the height: nothing proves ours.
+        res, _ = self.run_follow([{"height": 103, "hash": "DEEP"}], None, [None])
+        self.assertIs(res["chains"]["11"]["hash_ok"], False)
+
+    def test_ours_reread_that_fails_is_a_follow_error(self):
+        def boom(cfg, ch, height):
+            raise OSError("refused")
+
+        with mock.patch.object(H, "ours_hash_at", boom):
+            res, _ = self.run_follow([{"height": 103, "hash": "DEEP"}], "NEW")
+        self.assertIn("refused", " ".join(res["errors"]))
 
     def test_lag_path_reorg_inside_the_window_passes(self):
         # Ours one behind; the node's branch at our height switches onto ours a block later.
