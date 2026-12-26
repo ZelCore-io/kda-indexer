@@ -226,7 +226,8 @@ fn balance(b: &'static str) -> impl Fn(u64) -> Option<Value> + Send + Sync + 'st
 
 /// A balance-bearing operation while the peer lags the node by more than the lag tolerance:
 /// not compared (`peer-lagging`), the peer is not asked for the answer. Within the tolerance
-/// it is compared, and a balance the node cannot prove is `node-undecided`.
+/// it is compared (and again, for a balance), and one the node cannot prove is
+/// `node-undecided`.
 #[tokio::test]
 async fn t3_gql_a_lagging_peer_is_gated_for_balances() {
     let node = || NodeMock {
@@ -247,7 +248,8 @@ async fn t3_gql_a_lagging_peer_is_gated_for_balances() {
     );
     let o = gql_case(node(), a.clone(), b.clone(), BALANCE_DOC).await;
     assert_eq!(o.class, NODE_UNDECIDED, "{}", note(&o));
-    assert_eq!((a.requests(), b.requests()), (1, 1));
+    let asked = 1 + crate::graphql_replica::BALANCE_RECHECKS;
+    assert_eq!((a.requests(), b.requests()), (asked, asked));
 }
 
 // ---------------------------------------------------------------------------------------------

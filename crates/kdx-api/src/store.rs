@@ -1236,6 +1236,46 @@ impl View {
         })
     }
 
+    /// The entities of `f` in `[lo, hi]` with a posting in this view, ascending, or `None`
+    /// when there are more than `max`: the frozen ranges' entity directories, and in the hot
+    /// table one seek per entity. No posting list is read.
+    pub fn entities_in(
+        &self,
+        f: Family,
+        lo: u64,
+        hi: u64,
+        max: usize,
+    ) -> ApiResult<Option<Vec<u64>>> {
+        let Some(mut out) = self.seg.entities_in(f, lo, hi, max) else {
+            return Ok(None);
+        };
+        let mut next = Some(lo);
+        while let Some(e) = next.filter(|e| *e <= hi) {
+            self.check_deadline()?;
+            let from = posting_key(f as u8, e, TxKey::new(0, 0, 0));
+            let rows = self
+                .txn
+                .scan_limit(Table::TailPostings, &from, 1, |k| k[0] == f as u8)?;
+            let Some((k, _)) = rows.first() else {
+                break;
+            };
+            let found = u64::from_be_bytes(
+                k.get(1..9)
+                    .and_then(|b| b.try_into().ok())
+                    .context("posting key")?,
+            );
+            if found > hi {
+                break;
+            }
+            out.insert(found);
+            if out.len() > max {
+                return Ok(None);
+            }
+            next = found.checked_add(1);
+        }
+        Ok(Some(out.into_iter().collect()))
+    }
+
     /// The `(f, entity)` postings at `min_height` or above, **oldest first** (frozen, then
     /// hot), read lazily: the frozen ranges one list at a time, the hot part in chunks of
     /// [`HOT_CHUNK`] keys. Same keys as [`View::postings`] with that `min_height`, reversed;

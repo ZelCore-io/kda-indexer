@@ -209,6 +209,12 @@ it twice) is refused in about a millisecond, over HTTP and over the websocket. S
 such bound (its complexity walk expands every spread), nor the directive cap nor the
 introspection cost cap.
 
+These bounds refuse before validation. The read budget's ceiling is held after it, before
+anything runs: an invalid document gets its validation error (as stock answers it), not
+`budget`, also when the fields under an unknown one price it over the ceiling. The validator's
+work depends on the document's fields, which the walk has bounded, not on its page sizes. In a
+batch, an operation over the ceiling alone answers its own error and is not in the sum.
+
 These refusals are safety, not parity: each is a document stock answers slowly, times out on,
 runs out of memory on, or that only an attack sends. Stock has none of them:
 - 20,000 fields after fragment expansion, 8 directives, the introspection cost of 100,000, the
@@ -291,6 +297,11 @@ the page walk reads and the txs it loads, not the rows it skips by key:
   skipped unread, in both directions. `last: N` without a cursor reads from the fork up and
   stops at the page. On a network this build has no fork heights for, the walks read every
   key, as before.
+- `transfers(accountName)` without `fungibleName` reads only the account's txs that also hold
+  one of its transfers: its account postings intersected with its transfer postings of every
+  token (up to 64 tokens; an account with more reads its account postings alone). A miner's
+  coinbases without events, which mainnet01 has long after the fork, are skipped unread, so
+  `last: 1` and the `first`/`after` page that reaches the oldest transfer load about a page.
 - `transfers(accountName, isNFT: true)` reads only the account's txs that also hold a
   trusted ledger's `TRANSFER` event (an intersection of posting lists, keys only): an account
   without NFT transfers answers empty without loading its txs. In the frozen ranges the

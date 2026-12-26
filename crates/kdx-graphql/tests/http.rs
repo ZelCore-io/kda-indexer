@@ -583,6 +583,130 @@ mod budget_ceiling {
         assert!(rs.iter().all(|r| r.get("errors").is_none()), "{}", rs[0]);
     }
 
+    /// An invalid document a client sent: `Transaction` has no `transfers`. The fields under
+    /// the unknown one are priced at the widest page each, far over the ceiling.
+    const INVALID: &str = "{ transaction(requestKey: \"_SVh0baI6wcfxSSZ4tGdzI_XrgMgEIwv1v6w660fzrE\") { hash transfers(first: 20) { edges { node { amount senderAccount receiverAccount chainId requestKey height creationTime } } } } }";
+
+    /// An invalid document over the ceiling gets its validation error, as stock answers it,
+    /// not the budget refusal. A valid one is still refused, also beside an invalid one.
+    #[tokio::test]
+    async fn an_invalid_document_over_the_ceiling_gets_its_validation_error() {
+        let f = fixture();
+        let doc = async_graphql::parser::parse_query(INVALID).unwrap();
+        let priced = kdx_graphql::limits::budget(
+            &doc,
+            &async_graphql::Variables::default(),
+            &GraphqlSettings::default(),
+        );
+        assert!(priced.is_err(), "the document is over the ceiling");
+        let (s, v, _) = query(&f, INVALID).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let es = v["errors"].as_array().unwrap();
+        assert!(!es.is_empty());
+        for e in es {
+            assert_eq!(e["extensions"]["code"], "GRAPHQL_VALIDATION_FAILED", "{v}");
+        }
+        assert!(es[0]["message"].as_str().unwrap().contains("transfers"));
+        let n = (BUDGET_CEILING / kdx_graphql::MAX_NFT_HOLDINGS as u64) as usize + 1;
+        let a: String = (0..n)
+            .map(|i| format!("a{i}: nonFungibleAccount(accountName: \"k:x\") {{ accountName }} "))
+            .collect();
+        let valid = format!("{{ {a} }}");
+        let (s, v, _) = query(&f, &valid).await;
+        assert_eq!((s, limit_of(&v)), (StatusCode::OK, Some("budget")), "{v}");
+        assert_eq!(v["errors"].as_array().unwrap().len(), 1, "{v}");
+        let both = json!([{"query": INVALID}, {"query": valid}]).to_string();
+        let (_, v, _) = post(&f, both).await;
+        assert_eq!(
+            v[0]["errors"][0]["extensions"]["code"], "GRAPHQL_VALIDATION_FAILED",
+            "{v}"
+        );
+        assert_eq!(v[1]["errors"][0]["extensions"]["limit"], "budget", "{v}");
+    }
+
+    /// The widest invalid documents the walk passes and only the ceiling used to stop: the
+    /// validator's work on them is bounded by their text and their fields after fragment
+    /// expansion, whatever the pages price.
+    #[tokio::test]
+    async fn validating_a_document_over_the_ceiling_is_cheap() {
+        let f = fixture();
+        let names: String = (0..1800).map(|i| format!("nope{i} ")).collect();
+        let level: String = (0..60).map(|i| format!("nope{i} ")).collect();
+        let nested = format!(
+            "{{ transactions(first: 1000) {{ {} {level} {} }} }}",
+            format!("{level} nope {{ ").repeat(50),
+            "} ".repeat(50)
+        );
+        let spread = format!(
+            "{{ transactions(first: 1000) {{ edges {{ node {{ nope {{ {} }} }} }} }} }} fragment W on Transaction {{ {names}}}",
+            "...W ".repeat(10)
+        );
+        let aliased = format!(
+            "{{ {} }}",
+            (0..300)
+                .map(|i| format!(
+                    "a{i}: transactions(first: 1000) {{ x {{ y {{ z {{ w }} }} }} }} "
+                ))
+                .collect::<String>()
+        );
+        for (name, q) in [("nested", nested), ("spread", spread), ("aliased", aliased)] {
+            let doc = async_graphql::parser::parse_query(&q).unwrap();
+            let e = kdx_graphql::limits::budget(
+                &doc,
+                &async_graphql::Variables::default(),
+                &GraphqlSettings::default(),
+            )
+            .unwrap_err();
+            assert!(
+                e.message.contains("reads too much"),
+                "{name}: {}",
+                e.message
+            );
+            let cpu = thread_cpu();
+            let (s, v, _) = query(&f, &q).await;
+            let cpu = thread_cpu() - cpu;
+            println!(
+                "{name}: {} bytes, {cpu:?} CPU, answer {}",
+                q.len(),
+                v.to_string().len()
+            );
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{name}");
+            assert!(cpu < Duration::from_millis(500), "{name}: {cpu:?} CPU");
+        }
+    }
+
+    /// The bounds of the walk come before validation, for an invalid document too: the
+    /// field, directive and introspection caps answer their own `LIMIT`, never the
+    /// validation error, so the validator only sees documents these bounds passed.
+    #[tokio::test]
+    async fn an_invalid_attack_document_is_refused_before_validation() {
+        let f = fixture();
+        let bomb = bomb(30).replacen('{', "{ nope ", 1);
+        let wide = format!(
+            "{{ {}}} fragment X on Query {{ {}}}",
+            "...X ".repeat(10),
+            "nope ".repeat(2500)
+        );
+        let dirs = format!("{{ nope {} }}", "@include(if: true) ".repeat(9));
+        let intro: String = (0..60)
+            .map(|i| format!("i{i}: __schema {{ types {{ fields {{ args {{ type {{ ofType {{ ofType {{ ofType {{ name }} }} }} }} }} type {{ fields {{ name }} }} }} }} }} "))
+            .collect();
+        let intro = format!("{{ nope {intro} }}");
+        for (q, limit) in [
+            (&bomb, "complexity"),
+            (&wide, "complexity"),
+            (&dirs, "directives"),
+            (&intro, "introspection_complexity"),
+        ] {
+            let cpu = thread_cpu();
+            let (_, v, _) = query(&f, q).await;
+            let cpu = thread_cpu() - cpu;
+            assert_eq!(limit_of(&v), Some(limit), "{v}");
+            assert_eq!(v["errors"].as_array().unwrap().len(), 1, "{v}");
+            assert!(cpu < Duration::from_millis(500), "{limit}: {cpu:?}");
+        }
+    }
+
     /// NFT holdings are priced per row (up to 10,000 each); stock prices them at 0.
     #[tokio::test]
     async fn aliased_holdings_over_the_ceiling_are_refused() {
