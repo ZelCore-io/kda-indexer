@@ -563,7 +563,7 @@ class V2Outcomes(unittest.TestCase):
         self.assertIn("refused-over-cap", H.V2_ORDER)
 
         path = "/txs/search?search=k00250"
-        lines = [dict(rest(path, "/txs/search"), status=503) for _ in range(3)]
+        lines = [dict(rest(path, "/txs/search"), status=503, ms=250.0) for _ in range(3)]
 
         def ans(i, again):
             if i == 250:
@@ -588,7 +588,7 @@ class V2Outcomes(unittest.TestCase):
             return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
 
         def line(p, status):
-            return dict(rest(p, "/txs/search"), status=status)
+            return dict(rest(p, "/txs/search"), status=status, ms=250.0)
         for extra in (
                 # Another request's 503s; the same request's other 5xx.
                 [line(path, 503)] + [line(other, 503)] * 2,
@@ -609,6 +609,24 @@ class V2Outcomes(unittest.TestCase):
         with Hour(250, half, extra=[line(path, 503)] * 2) as rep:
             self.assertEqual(rep["status"], "FAIL")
             self.assertTrue({"5xx", "ours-error"} <= set(codes(rep)))
+
+    def test_a_limiter_503_of_a_confirmed_request_still_counts(self):
+        # The review's case: one confirmed cap refusal, and 40 lines of the same request that
+        # ours' limiters refused. Also 503s the log cannot tie to a built 8 MB answer.
+        path = "/txs/search?search=k00250"
+
+        def ans(i, again):
+            if i == 250:
+                return self.over_cap(i, "compat/peer", "compat/node")
+            return tagged(i, ("compat/peer", "match"), ("compat/node", "match"))
+        cap = dict(rest(path, "/txs/search"), status=503, ms=250.0)
+        for why in ({"reject": "in_flight"}, {"reject": "search_global"}, {"reject": "a_new_limiter"},
+                    {"ms": 0.4}, {"ms": 0}):
+            with Hour(250, ans, extra=[cap] + [dict(cap, **why)] * 40) as rep:
+                self.assertEqual(rep["status"], "FAIL", why)
+                self.assertIn("5xx", codes(rep), why)
+                self.assertEqual(rep["served"]["compat /txs/search"]["refused_over_cap"], 1, why)
+                self.assertIn("compat /txs/search: 40 of 41 answers 5xx", " ".join(rep["reasons"]))
 
     def test_replica_identity_unread_is_split_by_side(self):
         # Ours' tip unread (its own read cut during a storage stall) is not compared, never

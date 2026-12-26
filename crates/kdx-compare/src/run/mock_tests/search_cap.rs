@@ -4,7 +4,7 @@
 
 use super::fullrow::NodeTx;
 use super::*;
-use crate::run::search_cap::SEARCH_CAP_PATH;
+use crate::run::search_cap::{RUN_PAGES, SEARCH_CAP_PATH};
 use crate::run::Outcome;
 
 const REFUSAL: &str = "response larger than 8 MB: narrow the query";
@@ -72,6 +72,25 @@ async fn serve_host(h: Host) -> String {
 
 /// `path` replayed on `["a", pair]`: `a` is ours, `b` a target of kind `b_kind`.
 async fn run(node: NodeMock, a: Host, b: Host, pair: &str, b_kind: &str, path: &str) -> Outcome {
+    let (ctx, _dir) = ctx(node, a, b, pair, b_kind).await;
+    replay(&ctx, path).await
+}
+
+async fn replay(ctx: &Ctx, path: &str) -> Outcome {
+    let req = Request::new(path.into(), Origin::Replay, None);
+    let mut o = ctx.process_tagged(&req).await;
+    assert_eq!(o.len(), 1);
+    o.remove(0).1
+}
+
+/// One run's state on `["a", pair]`, as [`run`].
+async fn ctx(
+    node: NodeMock,
+    a: Host,
+    b: Host,
+    pair: &str,
+    b_kind: &str,
+) -> (Ctx, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let (nu, au, bu) = (
         node_server(node).await,
@@ -101,11 +120,7 @@ kind = "{b_kind}"
 "#
     ))
     .unwrap();
-    let ctx = Ctx::new(cfg).await.unwrap();
-    let req = Request::new(path.into(), Origin::Replay, None);
-    let mut o = ctx.process_tagged(&req).await;
-    assert_eq!(o.len(), 1);
-    o.remove(0).1
+    (Ctx::new(cfg).await.unwrap(), dir)
 }
 
 async fn peer(a: Host, b: Host, path: &str) -> Outcome {
@@ -271,19 +286,29 @@ async fn a_page_the_search_gate_refuses_is_search_busy() {
 /// through the node's row checks. The refused answer holds two txs of 4.4 MB, `edit` changing
 /// ours' rows; one row per page, as both are over the harness's own body cap.
 async fn node_pair(edit: impl FnOnce(&mut Vec<Value>)) -> Outcome {
+    let (ctx, _dir) = node_ctx(edit, |_| {}).await;
+    replay(&ctx, PATH).await
+}
+
+/// [`node_pair`]'s run, `fail` changing the node.
+async fn node_ctx(
+    edit: impl FnOnce(&mut Vec<Value>),
+    fail: impl FnOnce(&mut NodeMock),
+) -> (Ctx, tempfile::TempDir) {
     let code = format!("(coin.transfer) {}", "x".repeat(4400 << 10));
     let txs = [NodeTx::exec(0, H, &code), NodeTx::exec(0, H - 1, &code)];
     let mut node = canon_node(&[0], H - 5..H + 5);
     for t in &txs {
         t.install(&mut node);
     }
+    fail(&mut node);
     let mut rows: Vec<Value> = txs.iter().map(NodeTx::search_row).collect();
     edit(&mut rows);
     let h = Host {
         page: 1,
         ..host(rows)
     };
-    run(node, h.clone(), h, "node", "kda_indexer_compat", PATH).await
+    ctx(node, h.clone(), h, "node", "kda_indexer_compat").await
 }
 
 #[tokio::test]
@@ -308,4 +333,64 @@ async fn the_node_pair_fails_a_refusal_of_a_small_answer() {
     let node = NodeMock::default();
     let o = run(node, h.clone(), h, "node", "kda_indexer_compat", PATH).await;
     assert_eq!(o.class, "a-error", "{}", note(&o));
+}
+
+/// A node that did not answer proves nothing: its own outcome, never the accepted refusal
+/// (with the peer down, the node pair is the only judge).
+#[tokio::test]
+async fn an_unreachable_node_does_not_accept_a_refusal() {
+    type Fail = fn(&mut NodeMock);
+    let fails: [Fail; 2] = [|n| n.poll_fail = true, |n| n.branch_fail_at = Some(H - 1)];
+    for fail in fails {
+        let (ctx, _dir) = node_ctx(|_| {}, fail).await;
+        let o = replay(&ctx, PATH).await;
+        assert_eq!(o.class, "node-unreachable", "{}", note(&o));
+        assert!(o.allowlist_ids.is_empty());
+    }
+}
+
+/// The run's node read budget spent before every sampled row was proven, the first one
+/// included or not.
+#[tokio::test]
+async fn a_spent_node_budget_does_not_accept_a_refusal() {
+    for reads in [0, 4] {
+        let (ctx, _dir) = node_ctx(|_| {}, |_| {}).await;
+        ctx.rows_budget
+            .store(reads, std::sync::atomic::Ordering::Relaxed);
+        let o = replay(&ctx, PATH).await;
+        assert_eq!(o.class, "node-unprovable", "{reads} reads: {}", note(&o));
+        assert!(o.allowlist_ids.is_empty());
+    }
+}
+
+/// One sampled row the node cannot prove leaves the proof incomplete, though the other row is
+/// proven (a plain row check would call that `match`).
+#[tokio::test]
+async fn an_unprovable_row_does_not_accept_a_refusal() {
+    let o = node_pair(|rows| rows[1]["initialCode"] = json!("(x)")).await;
+    assert_eq!(o.class, "node-unprovable", "{}", note(&o));
+    assert!(o.allowlist_ids.is_empty());
+}
+
+/// The proofs of one run read a fixed number of pages; past it a refusal stays ours' error.
+#[tokio::test]
+async fn the_proofs_of_one_run_are_capped() {
+    let h = host(rows(60, 150));
+    let (ctx, _dir) = ctx(NodeMock::default(), h.clone(), h, "b", "kda_indexer_compat").await;
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(ctx.search_cap_pages.load(Relaxed), RUN_PAGES);
+    // One proof reads three pages: two whole proofs fit, the third stops after one page.
+    ctx.search_cap_pages.store(7, Relaxed);
+    for _ in 0..2 {
+        assert_accepted(&replay(&ctx, PATH).await);
+    }
+    for _ in 0..2 {
+        let o = replay(&ctx, PATH).await;
+        assert_eq!(o.class, "a-error", "{}", note(&o));
+        assert!(
+            note(&o).contains("cap of 200 pages per run"),
+            "{}",
+            note(&o)
+        );
+    }
 }

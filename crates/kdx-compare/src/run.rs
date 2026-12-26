@@ -853,6 +853,9 @@ pub struct Ctx {
     /// Node reads the REST node rows check may still make this hour (`node_rows_reads_per_hour`,
     /// refilled each hour in `run`): its own budget, apart from the GraphQL `node_budget`.
     pub(crate) rows_budget: std::sync::atomic::AtomicUsize,
+    /// Pages the size proofs of refused searches may still read this run
+    /// ([`search_cap::RUN_PAGES`], refilled with `rows_budget` in `run`).
+    pub(crate) search_cap_pages: std::sync::atomic::AtomicUsize,
     /// GraphQL operations, sampler and oracle guard (empty without GraphQL pairs).
     pub gql: crate::graphql::GqlState,
     /// GraphQL replica pairs (A, peer) refused for the rest of the run: the peer answered as
@@ -948,6 +951,7 @@ impl Ctx {
             replica_refused: Mutex::default(),
             stock_counts_seen: Mutex::default(),
             rows_budget: std::sync::atomic::AtomicUsize::new(cfg.node_rows_reads_per_hour),
+            search_cap_pages: std::sync::atomic::AtomicUsize::new(search_cap::RUN_PAGES),
             cfg,
         };
         // The `compare/` assets and the build, logged and kept in the summary.
@@ -4607,7 +4611,8 @@ const ROWS_BUDGET_PERIOD: Duration = Duration::from_secs(3_600);
 
 /// The live run's REST node rows budget: `node_rows_reads_per_hour` again at each `every` (a
 /// budget for the whole run would starve the row checks once spent). Unspent reads do not
-/// carry over. The GraphQL `node_budget` is never touched here.
+/// carry over. The size proofs' pages ([`search_cap::RUN_PAGES`]) are refilled with it. The
+/// GraphQL `node_budget` is never touched here.
 pub(crate) async fn refill_rows_budget(ctx: Arc<Ctx>, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4618,6 +4623,8 @@ pub(crate) async fn refill_rows_budget(ctx: Arc<Ctx>, every: Duration) {
             ctx.cfg.node_rows_reads_per_hour,
             std::sync::atomic::Ordering::Relaxed,
         );
+        ctx.search_cap_pages
+            .store(search_cap::RUN_PAGES, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

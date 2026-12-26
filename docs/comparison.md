@@ -933,8 +933,14 @@ as proven.
   `allowlisted` (`search-response-cap-refusal`, `/~search-response-cap-refusal`) when it is
   that exact refusal and all of this holds: ours serves the same rows in pages of 25, each
   row once and none the query provably does not select, and together they are over the cap;
-  on a replica pair the peer refuses the request the same way; on the node pair those rows
-  pass the row checks above (else `node-diff`). A small answer refused, a request for 25 rows
+  on a replica pair the peer refuses the request the same way; on the node pair a sampled
+  part of those rows (evenly spaced, at most 19 with the default `node_rows_item_reads`)
+  passes the row checks above, every sampled row proven. A sampled row the node contradicts is
+  `node-diff`, a failed node read `node-unreachable`, a spent read budget or a row the node
+  cannot prove `node-unprovable`: never accepted. Rows outside the sample are not checked
+  against the node. The size proofs of one run (one `replay-batch`; each hour of `kda-compare
+  run`) read at most 200 pages over all requests and pairs, and a refusal past that stays
+  `a-error`. A small answer refused, a request for 25 rows
   or fewer, a peer that serves it or fails in another way, and a stock pair stay `a-error`.
   When ours' search gate refuses a page the item is `a-search-busy`. No answer is compared, so
   the hourly check counts it as `refused-over-cap`. Any other 5xx, body or `limit`

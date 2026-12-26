@@ -11,10 +11,17 @@
 //!   than the cap ([`Ctx::search_cap_proof`]). Both hosts run one build, so a small answer
 //!   wrongly refused would be refused by both: the peer alone proves nothing.
 //!
-//! On the node pair the pages' rows also go through the node's row checks (`node_rows`), so
-//! rows inflated over the cap are a `node-diff`. Any other 5xx, and a stock pair, stay
-//! `a-error`. No answer was compared: the hourly check counts the hit as `refused-over-cap`,
-//! outside its coverage floors.
+//! On the node pair a sample of the pages' rows (at most 19 with the default
+//! `node_rows_item_reads`) also goes through the node's row checks (`node_rows`): one the node
+//! contradicts is a `node-diff`, and the hit needs every sampled row proven. A failed node read
+//! is `node-unreachable`; a spent read budget or a row the node cannot prove is
+//! `node-unprovable`. Rows outside the sample are not checked against the node.
+//!
+//! The proofs of one run read at most [`RUN_PAGES`] pages (`kda-compare run` refills it each
+//! hour, with the node rows budget); past that a refusal stays an `a-error`.
+//!
+//! Any other 5xx, and a stock pair, stay `a-error`. No answer was compared: the hourly check
+//! counts the hit as `refused-over-cap`, outside its coverage floors.
 
 use super::*;
 
@@ -31,6 +38,8 @@ const PAGE_ROWS: usize = 25;
 /// Pages of one size proof at most: the ten that hold [`MAX_ROWS`], and as many again that
 /// the server cut short.
 const MAX_PAGES: usize = 2 * MAX_ROWS / PAGE_ROWS;
+/// Pages the size proofs of one run read at most, over all requests and pairs.
+pub(crate) const RUN_PAGES: usize = 200;
 
 /// True when ours answered `/txs/search` with exactly its response cap's refusal.
 pub(super) fn is_cap_refusal(req: &Request, pa: &Paged) -> bool {
@@ -116,9 +125,20 @@ impl Ctx {
         }
         let listed = pages.items.as_array().map_or(0, Vec::len);
         if peer.is_none() {
-            let o = self.rows_vs_node(req, ta, &pages).await;
-            if o.class == node_rows::NODE_DIFF {
+            // The node alone judges here (the peer may be down): only a complete proof accepts.
+            let (o, st) = self.rows_vs_node_stats(req, ta, &pages).await;
+            if o.class != "match" {
                 return o;
+            }
+            if st.checked < st.sampled {
+                return self.rows_outcome_as(
+                    req,
+                    ta,
+                    &pages,
+                    Vec::new(),
+                    &st,
+                    node_rows::NODE_UNPROVABLE,
+                );
             }
         }
         let note = format!(
@@ -127,6 +147,14 @@ impl Ctx {
         );
         self.a_refusal_hit(req, ta, b_name, pa, SEARCH_CAP_PATH, CAP_REFUSAL, &note)
             .unwrap_or_else(|| fail("the allowlist has no entry for it"))
+    }
+
+    /// Takes one page from the run's [`RUN_PAGES`]; false once they are spent.
+    fn take_search_cap_page(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.search_cap_pages
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     /// Reads the rows of a refused search from ours in pages of [`PAGE_ROWS`], up to the rows
@@ -149,6 +177,11 @@ impl Ctx {
         // The answer as one array: its brackets, the rows and the commas between them.
         let mut bytes = 2;
         for _ in 0..MAX_PAGES {
+            if !self.take_search_cap_page() {
+                return Err(why(format!(
+                    "the size proofs' cap of {RUN_PAGES} pages per run is reached"
+                )));
+            }
             let mut path = with_limit(&req.path_and_query, left.min(PAGE_ROWS));
             if let Some(t) = &next {
                 path = crate::diff::with_next(&path, t);

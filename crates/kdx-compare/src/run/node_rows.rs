@@ -459,6 +459,16 @@ impl Ctx {
 
     /// The node pair of a row route (module notes). `pa` is ours' answer (below 500).
     pub(super) async fn rows_vs_node(&self, req: &Request, ta: &Target, pa: &Paged) -> Outcome {
+        self.rows_vs_node_stats(req, ta, pa).await.0
+    }
+
+    /// [`Ctx::rows_vs_node`] and what it saw.
+    pub(super) async fn rows_vs_node_stats(
+        &self,
+        req: &Request,
+        ta: &Target,
+        pa: &Paged,
+    ) -> (Outcome, RowStats) {
         let rows: Vec<Value> = pa.items.as_array().cloned().unwrap_or_default();
         let mut stats = RowStats {
             listed: rows.len(),
@@ -700,11 +710,24 @@ impl Ctx {
         pa: &Paged,
         diff: Vec<DiffEntry>,
         stats: RowStats,
+    ) -> (Outcome, RowStats) {
+        let o = self.rows_outcome_as(req, ta, pa, diff, &stats, rows_class(&stats));
+        (o, stats)
+    }
+
+    /// The outcome of a row check with `stats`, as `class`.
+    pub(super) fn rows_outcome_as(
+        &self,
+        req: &Request,
+        ta: &Target,
+        pa: &Paged,
+        diff: Vec<DiffEntry>,
+        stats: &RowStats,
+        class: &str,
     ) -> Outcome {
-        let class = rows_class(&stats);
         let note = format!(
             "{NODE_ROWS_NOTE}{}",
-            serde_json::to_string(&stats).unwrap_or_default()
+            serde_json::to_string(stats).unwrap_or_default()
         );
         let rec = self.record(
             req,

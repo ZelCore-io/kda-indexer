@@ -667,6 +667,7 @@ async fn the_live_run_refills_the_rows_budget() {
     assert_eq!(ctx.rows_budget.load(ord), 7);
     assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
     ctx.rows_budget.store(0, ord);
+    ctx.search_cap_pages.store(0, ord);
     let h = tokio::spawn(crate::run::refill_rows_budget(
         ctx.clone(),
         std::time::Duration::from_millis(50),
@@ -674,6 +675,10 @@ async fn the_live_run_refills_the_rows_budget() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     h.abort();
     assert_eq!(ctx.rows_budget.load(ord), 7);
+    assert_eq!(
+        ctx.search_cap_pages.load(ord),
+        crate::run::search_cap::RUN_PAGES
+    );
     assert_eq!(ctx.gql.node_budget.load(ord), usize::MAX);
 }
 

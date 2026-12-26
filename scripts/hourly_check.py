@@ -187,6 +187,8 @@ REFUSED = "refused-as-stock"
 # held against the hour's 5xx share either (`cap_refusals_served`).
 OVER_CAP_IDS = {"search-response-cap-refusal"}
 OVER_CAP = "refused-over-cap"
+# The cap refuses an answer only after ours built it, over 8 MB of JSON: a faster 503 is not it.
+OVER_CAP_MIN_MS = 5.0
 GAP = {"known-gap"}
 # kda-compare's GraphQL replica pair: `replica-settled` (a difference a re-check at a stable
 # common tip found equal) and `replica-tip-skew` (equal only after the clamp dropped rows while
@@ -1287,14 +1289,24 @@ def canonical_hash(cfg, ch, height, upper):
 
 
 def ours_hash_at(cfg, ch, height):
-    """Ours' block hash of chain `ch` at `height` now (native block by height); None when ours
-    has no block there."""
+    """Ours' block hash of chain `ch` at `height` now: the block route's (the headers table),
+    but only as far as `/status` (the ingest checkpoint, what the sample read) allows it. A
+    checkpoint still at `height` with another hash is the one returned, so a checkpoint that
+    stays wrong is not hidden by a right table. None when ours has no block there, or its
+    checkpoint is below `height` or missing."""
+    tip = next((c for c in get_json(cfg["native_url"] + "/status").get("chains") or []
+                if str(c.get("chain")) == ch), {})
+    if tip.get("height") is None or tip["height"] < height:
+        return None
     try:
-        return get_json("%s/api/v1/chains/%s/blocks/%d" % (cfg["native_url"], ch, height)).get("hash")
+        block = get_json("%s/api/v1/chains/%s/blocks/%d" % (cfg["native_url"], ch, height)).get("hash")
     except urllib.error.HTTPError as ex:
         if ex.code == 404:
             return None
         raise
+    if tip["height"] == height and tip.get("hash") != block:
+        return tip.get("hash")
+    return block
 
 
 def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
@@ -1331,47 +1343,66 @@ def settled_cut(cfg, ch, height, ours_hash, wait, min_height=None):
 def settle_hash(cfg, ch, height, ours_hash, wait, f, row):
     """Judges ours' `ours_hash` at `height` against the node's canonical branch, starting from
     the cut entry `f` (None: wait for the node's next block first), inside the reorg window.
-    `ours_hash` is the sample `/status` gave, and ours can reorg as well as the node: on a
-    mismatch ours' block at `height` is read again ([`ours_hash_at`]), and the later hash is the
-    one judged from then on (`row["reread_hash"]`), so a reorg both followed is no mismatch and
-    a host that stays off the node's branch still is.
-    A match on the node's branch passes at once. A mismatch fewer than `fork_settle_depth`
-    blocks below the node's tip is not final: the node's own branch at that height can still
-    switch (it held a sibling there and built on it, then reorged onto ours), so it is judged
-    again on each deeper block ([`settled_cut`], the shared `fork_settle_s` budget) until the
-    node's chain is `fork_settle_depth` blocks past `height`. Sets `row["hash_ok"]`, and
-    `row["depth"]` (how far past `height` the node's chain was at the last judgement);
-    `row["unsettled"]` when the budget ran out first, which fails (nothing proves ours)."""
+    A match of the sampled hash on the node's branch passes at once. A mismatch fewer than
+    `fork_settle_depth` blocks below the node's tip is not final: the node's own branch at that
+    height can still switch (it held a sibling there and built on it, then reorged onto ours),
+    so it is judged again on each deeper block ([`settled_cut`], the shared `fork_settle_s`
+    budget) until the node's chain is `fork_settle_depth` blocks past `height`.
+    Ours can reorg too, after `/status` was sampled: on each mismatch ours' hash is read again
+    ([`ours_hash_at`]). Once a re-read differs (`row["reread_hash"]`, the last one) ours passes
+    only at the settle depth, with its last two re-reads, on two cuts of the node, both on the
+    node's branch (one block deeper is awaited when only the last one is). Ours going back to a
+    hash it had left fails (`row["flapped"]`), and so does a mismatch the node was already
+    `fork_settle_depth` blocks past when first sampled: that is no reorg around the sample.
+    Sets `row["hash_ok"]`, and `row["depth"]` (how far past `height` the node's chain was at
+    the last judgement); `row["unsettled"]` when the budget ran out first, which fails
+    (nothing proves ours)."""
     depth = max(1, int(cfg.get("fork_settle_depth", DEFAULTS["fork_settle_depth"])))
-    target, branch = height + 1, {}
+    sampled, target = f is not None, height + 1
+    seen, agree = [ours_hash], 0
     while True:
-        settled = True
         if f is None:
-            f, settled = settled_cut(cfg, ch, height, ours_hash, wait, target)
+            # Only the sampled hash may settle on the node's tip at `height` itself.
+            f, settled = settled_cut(cfg, ch, height, ours_hash if len(seen) == 1 else None, wait, target)
             row["resampled"] = True
-        node_h, tip = f.get("height"), f.get("hash")
-        node_hash = None
-        if tip and node_h == height:
-            node_hash = tip
-        elif tip and node_h is not None and node_h > height:
-            row["depth"] = node_h - height
-            if tip not in branch:  # a cut hash names one branch for good
-                branch[tip] = canonical_hash(cfg, ch, height, tip)
-            node_hash = branch[tip]
-        if ours_hash != node_hash:
-            now = ours_hash_at(cfg, ch, height)
-            if now != ours_hash:
-                row["reread_hash"] = ours_hash = now
-        row["hash_ok"] = node_hash is not None and ours_hash == node_hash
-        if row["hash_ok"]:
+            if not settled:
+                row["hash_ok"] = False
+                row["unsettled"] = True
+                return
+        if len(seen) == 1 and f["height"] == height and f.get("hash") == ours_hash:
+            row["hash_ok"] = True  # the node's tip is now ours
             return
-        if not settled:
-            row["unsettled"] = True
+        row["depth"] = f["height"] - height
+        node_hash = canonical_hash(cfg, ch, height, f["hash"])
+        if len(seen) == 1 and node_hash == ours_hash:
+            row["hash_ok"] = True
             return
-        if node_h - height >= depth:
+        if sampled and row["depth"] >= depth:
+            row["hash_ok"] = False
             return
-        # Within the reorg window: judge again once the node has a deeper block.
-        target, f = node_h + 1, None
+        sampled = False
+        now = ours_hash_at(cfg, ch, height)
+        if now != seen[-1]:
+            row["reread_hash"] = now
+            if now in seen:
+                row["hash_ok"] = False
+                row["flapped"] = True
+                return
+            seen.append(now)
+            agree = 0
+        agree = agree + 1 if now is not None and now == node_hash else 0
+        if row["depth"] >= depth and agree != 1:
+            row["hash_ok"] = agree > 1
+            return
+        # Judge again once the node has a deeper block.
+        target, f = f["height"] + 1, None
+
+
+def reread_text(rep):
+    """The chains whose hash was judged on a re-read of ours, for the verdict lines ("" when
+    none was): `chain 8 at 7521811 (passed)`."""
+    return ", ".join("chain %s at %s (%s)" % (ch, r.get("ours"), "passed" if r.get("hash_ok") else "failed")
+                     for ch, r in rep["follow"]["chains"].items() if "reread_hash" in r)
 
 
 def chain_follow(cfg):
@@ -1458,10 +1489,14 @@ def served_stats(entries):
 
 def cap_refusals_served(entries, paths, served):
     """Sets `refused_over_cap` on the `served` routes: the hour's compat 503 lines of exactly the
-    requests `paths`, whose replay is OVER_CAP (kda-compare confirmed the refusal). Another
-    request's 503, sampled or not, and any other status are not counted."""
+    requests `paths`, whose replay is OVER_CAP (kda-compare confirmed the refusal). Not counted:
+    a line that carries `reject` (one of ours' own limiters refused it, whatever its name), one
+    answered in under OVER_CAP_MIN_MS, another request's 503, sampled or not, and any other
+    status. The log holds neither the body nor its size, so an unnamed 503 of the same request
+    that took longer is taken for the cap's."""
     for e in entries:
-        if e.get("listener") == "compat" and int(e.get("status", 0)) == 503 and e.get("uri") in paths:
+        if (e.get("listener") == "compat" and int(e.get("status", 0)) == 503 and e.get("uri") in paths
+                and "reject" not in e and float(e.get("ms", 0)) >= OVER_CAP_MIN_MS):
             s = served["compat %s" % (e.get("route") or "unmatched")]
             s["refused_over_cap"] = s.get("refused_over_cap", 0) + 1
 
@@ -1484,7 +1519,10 @@ def failures(rep, cfg, c):
             why.append(("lag", "chain %s lag %d > %d" % (ch, r["lag"], lim)))
         if r.get("hash_ok") is False:
             budget = cfg.get("fork_settle_s", DEFAULTS["fork_settle_s"])
-            if r.get("unsettled") and r.get("depth") is None:
+            if r.get("flapped"):
+                why.append(("hash", "chain %s hash at height %s is not stable: ours went back to a block it had "
+                            "left while it was read again" % (ch, r["ours"])))
+            elif r.get("unsettled") and r.get("depth") is None:
                 why.append(("hash", "chain %s hash differs from the node's tip at height %s, and the node's "
                             "chain did not move past it within %ss" % (ch, r["ours"], budget)))
             elif r.get("unsettled"):
@@ -1669,11 +1707,12 @@ def v2_line(rep):
     fam = v2.get("families") or {}
     d, n = fam.get("differential") or {}, fam.get("node") or {}
     codes = sorted({r.split(":", 1)[0] for r in v2.get("reasons") or []})
-    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d "
+    reread = sum("reread_hash" in r for r in ((rep.get("follow") or {}).get("chains") or {}).values())
+    return ("v2=%s unexplained=%d ours-error=%d config-error=%d unattributed=%d throttled=%d %s"
             "peer-error=%d peer-lagging=%d compared=%d/%d differential=%d/%d node=%d/%d codes=%s" % (
                 v2.get("status", "NONE"), c.get("unexplained", 0), c.get("ours-error", 0),
                 c.get("config-error", 0), c.get("unattributed", 0), c.get("throttled", 0),
-                d.get("peer_error", 0),
+                "hash-reread=%d " % reread if reread else "", d.get("peer_error", 0),
                 d.get("peer_lagging", 0), (v2.get("total") or {}).get("compared", 0), rep.get("sampled", 0),
                 d.get("compared", 0), d.get("sampled", 0), n.get("compared", 0), n.get("attempted", 0),
                 ",".join(codes) or "-"))
@@ -1953,6 +1992,8 @@ def summary_text(rep):
         rep["replay"].get("not_run", 0), rep.get("skipped_local", 0))]
     if rep.get("gate") == "v2":
         out[0] += "  gate v2 (v1 shadow %s)" % v1_status(rep)
+    if reread_text(rep):
+        out[0] += "  hash re-read: " + reread_text(rep)
     c = rep["replay"]["classes"]
     out.append("classes " + " ".join("%s=%d" % (k, c[k]) for k in PRINT_ORDER if c.get(k))
                + "  (triage: " + " ".join("%s=%d" % (LETTER[k], c[k]) for k in LETTER if c.get(k)) + ")")
